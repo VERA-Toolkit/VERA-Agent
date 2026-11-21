@@ -1,0 +1,14 @@
+/bin/
+/dist/
+/coverage/
+/coverage.out
+*.test
+*.exe
+/.cache/
+/.scratch/
+/.vscode/settings.json
+/go.work
+/go.work.sum
+.env
+.env.*
+!.env.example
