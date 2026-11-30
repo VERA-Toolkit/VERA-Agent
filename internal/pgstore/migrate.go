@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package pgstore
+
+import (
+	"context"
+	"fmt"
+)
+
+// migrationLockID is an arbitrary fixed advisory-lock key. It only serializes
+// VERA-Agent schema maintenance against itself inside one database.
+const migrationLockID int64 = 0x564552414147454E // "VERAAGEN"
+
+type migration struct {
+	version    int
+	statements []string
+}
+
+// migrations is the append-only schema history. Each migration is applied
+// inside the Migrate transaction together with its schema_migrations row.
+var migrations = []migration{
+	{
+		version: 1,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS agent.sessions (
+				session_id uuid PRIMARY KEY,
+				original_operation_id text NOT NULL,
+				created_at timestamptz NOT NULL DEFAULT now()
+			)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS agent_sessions_original_operation_id_uq
+				ON agent.sessions (original_operation_id)`,
+		},
+	},
+}
+
+// Migrate applies pending schema migrations under an advisory lock and records
+// each applied version. It is an explicit maintenance action: startup code must
+// call it only from the maintenance command, never as part of normal admission.
+func (p *Pool) Migrate(ctx context.Context) error {
+	if p.pool == nil {
+		return ErrNotConnected
+	}
+
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: begin: %v", ErrConnect, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", migrationLockID); err != nil {
+		return fmt.Errorf("pgstore: acquire migration lock: %w", err)
+	}
+	if _, err := tx.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS agent"); err != nil {
+		return fmt.Errorf("pgstore: create schema: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS agent.schema_migrations (
+		version integer PRIMARY KEY,
+		applied_at timestamptz NOT NULL DEFAULT now()
+	)`); err != nil {
+		return fmt.Errorf("pgstore: create version table: %w", err)
+	}
+
+	var current int
+	if err := tx.QueryRow(ctx, "SELECT COALESCE(MAX(version), 0) FROM agent.schema_migrations").Scan(&current); err != nil {
+		return fmt.Errorf("pgstore: read schema version: %w", err)
+	}
+	if current > SchemaVersion {
+		return fmt.Errorf("%w: database at version %d, binary supports %d", ErrSchemaVersionMismatch, current, SchemaVersion)
+	}
+
+	for _, m := range migrations {
+		if m.version <= current {
+			continue
+		}
+		for _, stmt := range m.statements {
+			if _, err := tx.Exec(ctx, stmt); err != nil {
+				return fmt.Errorf("pgstore: apply migration %d: %w", m.version, err)
+			}
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO agent.schema_migrations (version) VALUES ($1)", m.version); err != nil {
+			return fmt.Errorf("pgstore: record migration %d: %w", m.version, err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("pgstore: commit migration: %w", err)
+	}
+	return nil
+}
