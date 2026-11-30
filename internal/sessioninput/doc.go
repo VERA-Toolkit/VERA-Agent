@@ -5,10 +5,9 @@
 // trusted access basis.
 //
 // It deliberately contains no PostgreSQL code and no wire encoding. The
-// persistence contract is the Store interface in this package; no Store
-// implementation ships in the production package. The package tests exercise
-// the contract with an in-memory fake; a PostgreSQL adapter is a later
-// iteration.
+// persistence contract is the Store interface in this package; the production
+// Store implementation lives in internal/pgstore. This package's tests exercise
+// the contract with an in-memory fake.
 //
 // Contract vocabulary (see the main-repo specs, not repeated here):
 //   - a logical identity is contract format version + trusted scope +

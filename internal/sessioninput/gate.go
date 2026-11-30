@@ -96,6 +96,9 @@ func (g *Gate) Admit(ctx context.Context, access Access, req Request) (AdmitResu
 		if errors.Is(err, ErrIndeterminate) {
 			return nil, &IndeterminateError{Identity: req.Identity, Stage: StageCommit, Cause: err}
 		}
+		if errors.Is(err, ErrIdentityExists) {
+			return g.resolveIdentityRace(ctx, req)
+		}
 		return nil, fmt.Errorf("sessioninput: admit: %w", err)
 	}
 
@@ -107,6 +110,31 @@ func (g *Gate) Admit(ctx context.Context, access Access, req Request) (AdmitResu
 	default:
 		return Accepted{Receipt: receipt}, nil
 	}
+}
+
+// resolveIdentityRace resolves a sessioninput.ErrIdentityExists returned by the
+// write transaction. That error means a concurrent admission for the same
+// identity won between our in-transaction FindBinding and our create/bind. The
+// write transaction has already rolled back (Store.Tx rolls back on a non-nil
+// callback error), so this is a fresh read-only Lookup under READ COMMITTED: it
+// sees the winner's committed row, never the loser's aborted partial state.
+//
+// The access basis was already verified at the top of Admit and the identity
+// (including its scope) is unchanged, so no new authorization check is needed:
+// a match returns the winner's receipt (idempotent, no new side effect) and a
+// mismatch is a conflict without revealing any other scope's data.
+func (g *Gate) resolveIdentityRace(ctx context.Context, req Request) (AdmitResult, error) {
+	found, existing, err := g.store.Lookup(ctx, req.Identity)
+	if err != nil {
+		return nil, fmt.Errorf("sessioninput: admit: reread after identity race: %w", err)
+	}
+	if !found {
+		return nil, fmt.Errorf("sessioninput: admit: %w: identity already admitted but not visible on reread", ErrIdentityExists)
+	}
+	if existing.Identity == req.Identity && existing.Binding == req.Binding {
+		return Accepted{Receipt: existing}, nil
+	}
+	return Refused{Reason: RefusalConflict}, nil
 }
 
 // Lookup reads back a session input by its original identity. It re-verifies

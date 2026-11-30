@@ -31,6 +31,33 @@ var migrations = []migration{
 				ON agent.sessions (original_operation_id)`,
 		},
 	},
+	{
+		version: 2,
+		statements: []string{
+			`CREATE TABLE IF NOT EXISTS agent.inputs (
+				original_operation_id text PRIMARY KEY,
+				intent text NOT NULL,
+				session_id uuid NOT NULL REFERENCES agent.sessions(session_id),
+				premise_shape smallint NOT NULL,
+				premise_basis text NOT NULL,
+				content_kind smallint NOT NULL,
+				content_text text,
+				content_ref text,
+				accepted_at timestamptz NOT NULL,
+				CONSTRAINT agent_inputs_intent_chk CHECK (intent IN ('new_session', 'existing')),
+				CONSTRAINT agent_inputs_premise_chk CHECK (premise_shape = 1 AND premise_basis <> ''),
+				CONSTRAINT agent_inputs_content_chk CHECK (
+					content_kind IN (1, 2)
+					AND (
+						(content_kind = 1 AND content_text IS NOT NULL AND content_ref IS NULL)
+						OR (content_kind = 2 AND content_ref IS NOT NULL AND content_text IS NULL)
+					)
+				)
+			)`,
+			`COMMENT ON COLUMN agent.inputs.premise_shape IS 'Go-side placeholder PremiseShape enum: 1 = frozen basis (the only supported shape). Not a frozen wire number; freezing the enum may require re-mapping stored values and updating this CHECK.'`,
+			`COMMENT ON COLUMN agent.inputs.content_kind IS 'Go-side placeholder ContentKind enum: 1 = body, 2 = reference. Not a frozen wire number; freezing the enum may require a migration.'`,
+		},
+	},
 }
 
 // Migrate applies pending schema migrations under an advisory lock and records

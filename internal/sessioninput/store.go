@@ -23,8 +23,8 @@ import (
 //     commit, no acknowledgement) must be reported by wrapping ErrIndeterminate.
 //     Callers treat that as "outcome unknown", never as accepted or refused.
 //
-// A PostgreSQL adapter is a later iteration; this package's tests exercise the
-// contract with an in-memory fake.
+// The production Store implementation lives in internal/pgstore; this
+// package's tests exercise the contract with an in-memory fake.
 type Store interface {
 	// Tx runs fn in a single transaction with the semantics above.
 	Tx(ctx context.Context, fn func(Tx) error) error

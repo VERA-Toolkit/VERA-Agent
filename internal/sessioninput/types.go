@@ -81,6 +81,14 @@ func (t Target) valid() bool {
 }
 
 // PremiseShape names the shape of a semantic premise.
+//
+// The numeric values are Go-side implementation placeholders, not frozen wire
+// numbers: the main-repo specs leave the precise shape numbering unfrozen.
+// The PostgreSQL adapter stores these same placeholder numbers and its
+// agent.inputs CHECK accepts only the frozen-basis value (1). If a future
+// freeze assigns frozen-basis a different number, a migration must re-map
+// stored premise_shape values and update that CHECK; the number must not be
+// treated as a frozen contract value.
 type PremiseShape uint8
 
 const (
@@ -126,6 +134,11 @@ func (p Premise) valid() bool {
 }
 
 // ContentKind names the branch of a content value.
+//
+// The numeric values are Go-side implementation placeholders, not frozen wire
+// numbers, mirroring PremiseShape. The PostgreSQL adapter stores these same
+// numbers and its agent.inputs CHECK accepts 1 (body) and 2 (reference); a
+// future freeze that renumbers them needs a migration.
 type ContentKind uint8
 
 const (
