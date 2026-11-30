@@ -10,17 +10,21 @@ import (
 )
 
 // Gate admits session inputs and reads them back. It owns no resources; the
-// Store and the ReferenceResolver are owned by the caller.
+// Store, ReferenceResolver and AccessVerifier are owned by the caller. The
+// Gate only consumes an Access after the injected AccessVerifier approves it;
+// a self-reported scope is never an authorization.
 type Gate struct {
 	store    Store
 	resolver ReferenceResolver
+	access   AccessVerifier
 }
 
 // NewGate returns a Gate backed by store. resolver may be nil only when no
 // content references are used; Admit and Lookup return a technical error if a
-// reference is encountered without a resolver.
-func NewGate(store Store, resolver ReferenceResolver) *Gate {
-	return &Gate{store: store, resolver: resolver}
+// reference is encountered without a resolver. access must be non-nil; Admit
+// and Lookup return a technical error when it is missing.
+func NewGate(store Store, resolver ReferenceResolver, access AccessVerifier) *Gate {
+	return &Gate{store: store, resolver: resolver, access: access}
 }
 
 // Admit admits one session input. It re-verifies the current access basis on
@@ -36,7 +40,11 @@ func (g *Gate) Admit(ctx context.Context, access Access, req Request) (AdmitResu
 	if reason, bad := req.refusalForStructure(); bad {
 		return Refused{Reason: reason}, nil
 	}
-	if !accessCovers(access, req.Identity.Scope) {
+	ok, err := g.verifyAccess(ctx, access, req.Identity.Scope)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
 		return Refused{Reason: RefusalDenied}, nil
 	}
 	if req.Binding.Content.Kind == ContentKindReference {
@@ -54,7 +62,7 @@ func (g *Gate) Admit(ctx context.Context, access Access, req Request) (AdmitResu
 		conflict             bool
 		targetUnattributable bool
 	)
-	err := g.store.Tx(ctx, func(tx Tx) error {
+	err = g.store.Tx(ctx, func(tx Tx) error {
 		found, existing, err := tx.FindBinding(ctx, req.Identity)
 		if err != nil {
 			return err
@@ -110,7 +118,11 @@ func (g *Gate) Lookup(ctx context.Context, access Access, q Query) (LookupResult
 	if reason, bad := identityRefusal(q.Identity); bad {
 		return Refused{Reason: reason}, nil
 	}
-	if !accessCovers(access, q.Identity.Scope) {
+	ok, err := g.verifyAccess(ctx, access, q.Identity.Scope)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
 		return Refused{Reason: RefusalDenied}, nil
 	}
 
@@ -133,9 +145,15 @@ func (g *Gate) Lookup(ctx context.Context, access Access, q Query) (LookupResult
 	return Found{Receipt: receipt}, nil
 }
 
-// accessCovers reports whether the access basis is non-empty and covers scope.
-func accessCovers(access Access, scope Scope) bool {
-	return access.GrantedScope != "" && access.GrantedScope == scope
+// verifyAccess asks the injected verifier whether access currently authorizes
+// scope. A nil verifier is a configuration error. A verifier error means the
+// access basis is denied: the Gate refuses without touching the store, so it
+// never leaks target existence.
+func (g *Gate) verifyAccess(ctx context.Context, access Access, scope Scope) (bool, error) {
+	if g.access == nil {
+		return false, errors.New("sessioninput: no access verifier configured")
+	}
+	return g.access(ctx, access, scope) == nil, nil
 }
 
 // referenceAvailable reports whether ref is currently recoverable. A nil

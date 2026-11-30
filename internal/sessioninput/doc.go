@@ -5,9 +5,10 @@
 // trusted access basis.
 //
 // It deliberately contains no PostgreSQL code and no wire encoding. The
-// persistence contract is the Store interface in this package; this iteration
-// ships only the in-memory FakeStore, which implements the same transaction
-// contract a PostgreSQL adapter must implement in a later iteration.
+// persistence contract is the Store interface in this package; no Store
+// implementation ships in the production package. The package tests exercise
+// the contract with an in-memory fake; a PostgreSQL adapter is a later
+// iteration.
 //
 // Contract vocabulary (see the main-repo specs, not repeated here):
 //   - a logical identity is contract format version + trusted scope +
@@ -22,4 +23,13 @@
 //     error for failures the domain cannot turn into a definite answer;
 //   - Lookup is read-only and returns exactly one branch: Found, Gap or
 //     Refused, plus a technical error.
+//
+// Unverified and deferred (do not treat "re-verifies access on every call" as
+// proof of these):
+//   - Scope origin: the trusted source from which Access.GrantedScope is
+//     derived is not verified here. The Gate only consumes the verdict of the
+//     injected AccessVerifier.
+//   - Processing facts on Found/Receipt and the acceptance position domain are
+//     deferred to the PostgreSQL/wire segment; this package does not add those
+//     fields yet.
 package sessioninput

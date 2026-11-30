@@ -199,12 +199,23 @@ type Receipt struct {
 // Access is the trusted current access basis required by Admit and Lookup. It
 // is assembled by the host from a trusted authority and is never derived from
 // caller input. The zero value grants nothing.
+//
+// This package does not verify where Access came from; the Gate only consumes
+// the verdict of an injected AccessVerifier, so a self-reported scope is never
+// an authorization.
 type Access struct {
 	// GrantedScope is the scope this access basis actually covers. A request
 	// or query whose identity claims a different scope is refused without
 	// revealing whether the target exists.
 	GrantedScope Scope
 }
+
+// AccessVerifier reports whether access is a currently valid, trusted access
+// basis covering scope. It returns nil when access authorizes scope, or a
+// non-nil error when it does not. The Gate refuses a non-nil error with
+// Refused{denied} and never touches the store, so a denied caller cannot
+// learn whether a target exists.
+type AccessVerifier func(ctx context.Context, access Access, scope Scope) error
 
 // Request is a session input admission request.
 type Request struct {

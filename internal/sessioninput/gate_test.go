@@ -13,6 +13,18 @@ const testScope Scope = "scope-a"
 
 func testAccess() Access { return Access{GrantedScope: testScope} }
 
+// testAccessVerifier is the structural verifier used by most tests: it
+// approves access only when the trusted granted scope covers the requested
+// scope. It is a test double, not a production authorization.
+func testAccessVerifier() AccessVerifier {
+	return func(ctx context.Context, access Access, scope Scope) error {
+		if access.GrantedScope == "" || access.GrantedScope != scope {
+			return errors.New("access does not cover scope")
+		}
+		return nil
+	}
+}
+
 func testRequest(target Target, premise Premise, content Content) Request {
 	return Request{
 		Identity: Identity{
@@ -65,7 +77,7 @@ func mustExistingTarget(t *testing.T, session string) Target {
 // duplicate side effect.
 func TestAdmitSameIdentitySameContentIsIdempotent(t *testing.T) {
 	store := NewFakeStore()
-	g := NewGate(store, nil)
+	g := NewGate(store, nil, testAccessVerifier())
 	req := testRequest(NewSessionTarget(), mustPremise(t, "basis-1"), mustBody(t, "hello"))
 	ctx := context.Background()
 
@@ -139,7 +151,7 @@ func TestAdmitSameIdentityDifferentBindingConflicts(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			store := NewFakeStore()
-			g := NewGate(store, nil)
+			g := NewGate(store, nil, testAccessVerifier())
 			ctx := context.Background()
 
 			firstReq := testRequest(NewSessionTarget(), mustPremise(t, "basis-1"), mustBody(t, "hello"))
@@ -189,7 +201,7 @@ func TestLookupReferenceUnavailablePreservesAcceptance(t *testing.T) {
 	})
 
 	store := NewFakeStore()
-	g := NewGate(store, resolver)
+	g := NewGate(store, resolver, testAccessVerifier())
 	ctx := context.Background()
 	req := testRequest(NewSessionTarget(), mustPremise(t, "basis-1"), mustRef(t, "content-1"))
 
@@ -239,7 +251,7 @@ func TestLookupReferenceUnavailablePreservesAcceptance(t *testing.T) {
 func TestAdmitDeniedDoesNotLeak(t *testing.T) {
 	t.Run("scope not covered by access", func(t *testing.T) {
 		store := NewFakeStore()
-		g := NewGate(store, nil)
+		g := NewGate(store, nil, testAccessVerifier())
 		req := testRequest(NewSessionTarget(), mustPremise(t, "basis-1"), mustBody(t, "hello"))
 		req.Identity.Scope = "scope-b"
 
@@ -259,7 +271,7 @@ func TestAdmitDeniedDoesNotLeak(t *testing.T) {
 	t.Run("existing session owned by another scope", func(t *testing.T) {
 		store := NewFakeStore()
 		store.AddSession("session-1", "other-scope")
-		g := NewGate(store, nil)
+		g := NewGate(store, nil, testAccessVerifier())
 		req := testRequest(mustExistingTarget(t, "session-1"), mustPremise(t, "basis-1"), mustBody(t, "hello"))
 
 		res, err := g.Admit(context.Background(), testAccess(), req)
@@ -276,7 +288,7 @@ func TestAdmitDeniedDoesNotLeak(t *testing.T) {
 
 	t.Run("existing session does not exist", func(t *testing.T) {
 		store := NewFakeStore()
-		g := NewGate(store, nil)
+		g := NewGate(store, nil, testAccessVerifier())
 		req := testRequest(mustExistingTarget(t, "session-1"), mustPremise(t, "basis-1"), mustBody(t, "hello"))
 
 		res, err := g.Admit(context.Background(), testAccess(), req)
@@ -290,12 +302,54 @@ func TestAdmitDeniedDoesNotLeak(t *testing.T) {
 	})
 }
 
+// The injected AccessVerifier is the authorization seam: when it rejects,
+// Admit and Lookup return Refused{denied} and never touch the store.
+func TestAccessVerifierRejectsWithoutStore(t *testing.T) {
+	verifier := AccessVerifier(func(ctx context.Context, access Access, scope Scope) error {
+		return errors.New("access basis revoked")
+	})
+
+	t.Run("admit", func(t *testing.T) {
+		store := NewFakeStore()
+		g := NewGate(store, nil, verifier)
+		req := testRequest(NewSessionTarget(), mustPremise(t, "basis-1"), mustBody(t, "hello"))
+
+		res, err := g.Admit(context.Background(), testAccess(), req)
+		if err != nil {
+			t.Fatalf("Admit: %v", err)
+		}
+		if res != (Refused{Reason: RefusalDenied}) {
+			t.Fatalf("Admit = %+v; want Refused{RefusalDenied}", res)
+		}
+		if store.TxCalls() != 0 || store.LookupCalls() != 0 {
+			t.Fatalf("verifier rejection touched the store: TxCalls=%d LookupCalls=%d", store.TxCalls(), store.LookupCalls())
+		}
+	})
+
+	t.Run("lookup", func(t *testing.T) {
+		store := NewFakeStore()
+		g := NewGate(store, nil, verifier)
+		q := Query{Identity: Identity{Version: SupportedContractVersion, Scope: testScope, Kind: OperationKindSessionInput, ID: "op-1"}}
+
+		res, err := g.Lookup(context.Background(), testAccess(), q)
+		if err != nil {
+			t.Fatalf("Lookup: %v", err)
+		}
+		if res != (Refused{Reason: RefusalDenied}) {
+			t.Fatalf("Lookup = %+v; want Refused{RefusalDenied}", res)
+		}
+		if store.LookupCalls() != 0 {
+			t.Fatalf("verifier rejection touched the store: LookupCalls=%d", store.LookupCalls())
+		}
+	})
+}
+
 // 5. An indeterminate commit is an IndeterminateError with the original
 // identity and stage, recognizable with errors.As.
 func TestAdmitIndeterminateError(t *testing.T) {
 	store := NewFakeStore()
 	store.SetTxIndeterminate()
-	g := NewGate(store, nil)
+	g := NewGate(store, nil, testAccessVerifier())
 	req := testRequest(NewSessionTarget(), mustPremise(t, "basis-1"), mustBody(t, "hello"))
 
 	res, err := g.Admit(context.Background(), testAccess(), req)
@@ -327,7 +381,7 @@ func TestAdmitIndeterminateError(t *testing.T) {
 // creates a session or binds one.
 func TestLookupIsReadOnly(t *testing.T) {
 	store := NewFakeStore()
-	g := NewGate(store, nil)
+	g := NewGate(store, nil, testAccessVerifier())
 	ctx := context.Background()
 	req := testRequest(NewSessionTarget(), mustPremise(t, "basis-1"), mustBody(t, "hello"))
 
@@ -376,7 +430,7 @@ func TestUnsupportedPremiseIsRefused(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			store := NewFakeStore()
-			g := NewGate(store, nil)
+			g := NewGate(store, nil, testAccessVerifier())
 			req := testRequest(NewSessionTarget(), tc.premise, mustBody(t, "hello"))
 
 			res, err := g.Admit(context.Background(), testAccess(), req)
@@ -398,7 +452,7 @@ func TestUnsupportedPremiseIsRefused(t *testing.T) {
 func TestAdmitDeterministicStorageFailure(t *testing.T) {
 	store := NewFakeStore()
 	store.SetCreateErr(errors.New("disk full"))
-	g := NewGate(store, nil)
+	g := NewGate(store, nil, testAccessVerifier())
 	req := testRequest(NewSessionTarget(), mustPremise(t, "basis-1"), mustBody(t, "hello"))
 
 	res, err := g.Admit(context.Background(), testAccess(), req)
@@ -425,7 +479,7 @@ func TestAdmitDeterministicStorageFailure(t *testing.T) {
 func TestAdmitExistingSessionBinds(t *testing.T) {
 	store := NewFakeStore()
 	store.AddSession("session-1", testScope)
-	g := NewGate(store, nil)
+	g := NewGate(store, nil, testAccessVerifier())
 	req := testRequest(mustExistingTarget(t, "session-1"), mustPremise(t, "basis-1"), mustBody(t, "hello"))
 
 	res, err := g.Admit(context.Background(), testAccess(), req)
@@ -451,7 +505,7 @@ func TestAdmitReferenceUnavailableIsRefused(t *testing.T) {
 	resolver := ReferenceResolver(func(ctx context.Context, ref ContentRef) error {
 		return errors.New("cannot resolve")
 	})
-	g := NewGate(store, resolver)
+	g := NewGate(store, resolver, testAccessVerifier())
 	req := testRequest(NewSessionTarget(), mustPremise(t, "basis-1"), mustRef(t, "content-1"))
 
 	res, err := g.Admit(context.Background(), testAccess(), req)
