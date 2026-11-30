@@ -15,7 +15,11 @@ import "errors"
 // SchemaVersion is the only schema version this package can operate against.
 // Migrate applies every migration up to SchemaVersion; Check refuses any other
 // version.
-const SchemaVersion = 1
+//
+// Version 1 created agent.sessions. Version 2 adds agent.inputs for session
+// input admission (intent, content binding, result association, acceptance
+// time and the recoverable original receipt).
+const SchemaVersion = 2
 
 // Error identities returned by this package. Callers must classify failures
 // with errors.Is rather than by matching error text.

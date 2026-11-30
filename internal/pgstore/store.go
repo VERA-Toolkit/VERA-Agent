@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package pgstore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+)
+
+// Statement text used by the Store. These are deliberately package constants so
+// the permission table and the read-only/DDL distinction are auditable in one
+// place.
+const (
+	findInputSQL = `SELECT original_operation_id, intent, session_id, premise_shape, premise_basis, content_kind, content_text, content_ref, accepted_at FROM agent.inputs WHERE original_operation_id = $1`
+
+	insertSessionSQL = `INSERT INTO agent.sessions (session_id, original_operation_id) VALUES ($1, $2) ON CONFLICT (original_operation_id) DO NOTHING RETURNING session_id`
+
+	insertInputSQL = `INSERT INTO agent.inputs (original_operation_id, intent, session_id, premise_shape, premise_basis, content_kind, content_text, content_ref, accepted_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (original_operation_id) DO NOTHING`
+
+	sessionExistsSQL = `SELECT original_operation_id FROM agent.sessions WHERE session_id = $1`
+)
+
+// Store implements sessioninput.Store on top of a connected Pool.
+//
+// It owns no resources beyond the caller's Pool. Tx implements the transaction
+// contract: begin, run fn, commit exactly when fn returns nil, roll back when
+// fn returns a non-nil error. Only a commit whose outcome cannot be determined
+// is reported as sessioninput.ErrIndeterminate; every earlier failure is a
+// deterministic "not admitted" error.
+type Store struct {
+	pool *Pool
+}
+
+// NewStore returns a Store backed by p. Construction performs no I/O; the pool
+// must be connected with Pool.Connect before any Store method is used.
+func (p *Pool) NewStore() *Store {
+	if p == nil {
+		return &Store{}
+	}
+	return &Store{pool: p}
+}
+
+// dbtx is the smallest query/exec surface the Store needs, satisfied by both
+// pgx.Tx (inside a transaction) and *pgxpool.Pool (for Lookup's read-only
+// snapshot).
+type dbtx interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// Tx implements sessioninput.Store.Tx.
+func (s *Store) Tx(ctx context.Context, fn func(sessioninput.Tx) error) error {
+	if s == nil || s.pool == nil || s.pool.pool == nil {
+		return ErrNotConnected
+	}
+
+	tx, err := s.pool.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: begin: %v", ErrConnect, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			// fn returned a non-nil error before the commit point, so the
+			// transaction was never committed. A rollback error here does not
+			// change that deterministic "not admitted" outcome.
+			_ = tx.Rollback(context.Background())
+		}
+	}()
+
+	if err := fn(&storeTx{tx: tx}); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("%w: commit: %v", sessioninput.ErrIndeterminate, err)
+	}
+	committed = true
+	return nil
+}
+
+// Lookup implements sessioninput.Store.Lookup as a read-only snapshot. It never
+// opens a write transaction, creates a session, or resends input.
+func (s *Store) Lookup(ctx context.Context, id sessioninput.Identity) (bool, sessioninput.Receipt, error) {
+	if s == nil || s.pool == nil || s.pool.pool == nil {
+		return false, sessioninput.Receipt{}, ErrNotConnected
+	}
+	row, found, err := findOne(ctx, s.pool.pool, encodeIdentity(id))
+	if err != nil || !found {
+		return false, sessioninput.Receipt{}, err
+	}
+	receipt, err := row.receipt()
+	if err != nil {
+		return false, sessioninput.Receipt{}, err
+	}
+	return true, receipt, nil
+}
+
+// storeTx implements sessioninput.Tx inside Store.Tx.
+type storeTx struct {
+	tx pgx.Tx
+}
+
+// FindBinding implements sessioninput.Tx.FindBinding.
+func (tx *storeTx) FindBinding(ctx context.Context, id sessioninput.Identity) (bool, sessioninput.Receipt, error) {
+	row, found, err := findOne(ctx, tx.tx, encodeIdentity(id))
+	if err != nil || !found {
+		return false, sessioninput.Receipt{}, err
+	}
+	receipt, err := row.receipt()
+	if err != nil {
+		return false, sessioninput.Receipt{}, err
+	}
+	return true, receipt, nil
+}
+
+// CreateSession implements sessioninput.Tx.CreateSession.
+//
+// Concurrency: the first INSERT claims the full four-tuple identity through the
+// existing v1 unique index on agent.sessions(original_operation_id). A loser
+// (duplicate identity) gets zero rows from ON CONFLICT DO NOTHING and returns
+// sessioninput.ErrIdentityExists; the surrounding transaction rolls back, so
+// neither an orphan session nor an orphan input can remain.
+func (tx *storeTx) CreateSession(ctx context.Context, id sessioninput.Identity, binding sessioninput.ContentBinding, acceptedAt time.Time) (sessioninput.Receipt, error) {
+	raw, err := newUUIDv4()
+	if err != nil {
+		return sessioninput.Receipt{}, fmt.Errorf("pgstore: generate session id: %w", err)
+	}
+	acceptedAt = acceptedAt.UTC()
+
+	var sessionID pgtype.UUID
+	err = tx.tx.QueryRow(ctx, insertSessionSQL, pgtype.UUID{Bytes: raw, Valid: true}, encodeIdentity(id)).Scan(&sessionID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return sessioninput.Receipt{}, fmt.Errorf("%w: %s", sessioninput.ErrIdentityExists, id)
+	}
+	if err != nil {
+		return sessioninput.Receipt{}, classifyStoreErr(err)
+	}
+
+	if err := tx.insertInput(ctx, id, "new_session", sessionID, binding, acceptedAt); err != nil {
+		return sessioninput.Receipt{}, err
+	}
+
+	return sessioninput.Receipt{
+		Identity:   id,
+		Binding:    binding,
+		Session:    sessionRefFromUUID(sessionID),
+		AcceptedAt: acceptedAt,
+	}, nil
+}
+
+// BindSession implements sessioninput.Tx.BindSession. The referenced session
+// must already exist (the caller verifies it with SessionExists first); it is
+// not created here.
+func (tx *storeTx) BindSession(ctx context.Context, id sessioninput.Identity, session sessioninput.SessionRef, binding sessioninput.ContentBinding, acceptedAt time.Time) (sessioninput.Receipt, error) {
+	raw, err := parseSessionID(session)
+	if err != nil {
+		return sessioninput.Receipt{}, fmt.Errorf("pgstore: invalid session reference: %w", err)
+	}
+	acceptedAt = acceptedAt.UTC()
+
+	if err := tx.insertInput(ctx, id, "existing", pgtype.UUID{Bytes: raw, Valid: true}, binding, acceptedAt); err != nil {
+		return sessioninput.Receipt{}, err
+	}
+
+	return sessioninput.Receipt{
+		Identity:   id,
+		Binding:    binding,
+		Session:    session,
+		AcceptedAt: acceptedAt,
+	}, nil
+}
+
+// SessionExists implements sessioninput.Tx.SessionExists as a single boolean:
+// true only when the session exists and its recorded owner scope equals scope.
+// "does not exist" and "exists but belongs to another scope" are both false, so
+// an unauthorized caller cannot distinguish them.
+//
+// The owner scope is recovered by decoding the four-tuple stored in the
+// session's original_operation_id. A session row whose original_operation_id
+// is not a decodable four-tuple (for example a pre-v2 row) is reported as false
+// because its scope cannot be attributed to this module.
+func (tx *storeTx) SessionExists(ctx context.Context, session sessioninput.SessionRef, scope sessioninput.Scope) (bool, error) {
+	raw, err := parseSessionID(session)
+	if err != nil {
+		return false, nil
+	}
+
+	var originalOperationID string
+	err = tx.tx.QueryRow(ctx, sessionExistsSQL, pgtype.UUID{Bytes: raw, Valid: true}).Scan(&originalOperationID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, classifyStoreErr(err)
+	}
+
+	owner, err := decodeIdentity(originalOperationID)
+	if err != nil {
+		return false, nil
+	}
+	return owner.Scope == scope, nil
+}
+
+// insertInput writes the agent.inputs row for id. It is shared by the new and
+// existing branches; intent names the branch. The input row is the durable form
+// of the original receipt and is always written in the same transaction as the
+// session association.
+func (tx *storeTx) insertInput(ctx context.Context, id sessioninput.Identity, intent string, sessionID pgtype.UUID, binding sessioninput.ContentBinding, acceptedAt time.Time) error {
+	var contentText, contentRef pgtype.Text
+	switch binding.Content.Kind {
+	case sessioninput.ContentKindBody:
+		contentText = pgtype.Text{String: binding.Content.Text, Valid: true}
+	case sessioninput.ContentKindReference:
+		contentRef = pgtype.Text{String: string(binding.Content.Ref), Valid: true}
+	}
+
+	tag, err := tx.tx.Exec(ctx, insertInputSQL,
+		encodeIdentity(id),
+		intent,
+		sessionID,
+		int16(binding.Premise.Shape),
+		string(binding.Premise.Basis),
+		int16(binding.Content.Kind),
+		contentText,
+		contentRef,
+		acceptedAt,
+	)
+	if err != nil {
+		return classifyStoreErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: %s", sessioninput.ErrIdentityExists, id)
+	}
+	return nil
+}
+
+// inputRow is the scanned form of one agent.inputs row. It is the durable
+// encoding of a Receipt; inputRow.receipt is the read-back reconstruction.
+type inputRow struct {
+	originalOperationID string
+	intent              string
+	sessionID           pgtype.UUID
+	premiseShape        int16
+	premiseBasis        string
+	contentKind         int16
+	contentText         pgtype.Text
+	contentRef          pgtype.Text
+	acceptedAt          time.Time
+}
+
+// findOne reads one agent.inputs row by its encoded identity.
+func findOne(ctx context.Context, q dbtx, enc string) (inputRow, bool, error) {
+	var row inputRow
+	err := q.QueryRow(ctx, findInputSQL, enc).Scan(
+		&row.originalOperationID,
+		&row.intent,
+		&row.sessionID,
+		&row.premiseShape,
+		&row.premiseBasis,
+		&row.contentKind,
+		&row.contentText,
+		&row.contentRef,
+		&row.acceptedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return inputRow{}, false, nil
+	}
+	if err != nil {
+		return inputRow{}, false, classifyStoreErr(err)
+	}
+	return row, true, nil
+}
+
+// receipt reconstructs the original Receipt from a stored row. The target is
+// recovered from intent plus the result association: new_session means
+// Target{New:true}; existing means Target{Session: <session_id>} (the target S1
+// and the result association are the same value by the Store contract).
+func (r inputRow) receipt() (sessioninput.Receipt, error) {
+	id, err := decodeIdentity(r.originalOperationID)
+	if err != nil {
+		return sessioninput.Receipt{}, err
+	}
+	target, err := targetFromIntent(r.intent, r.sessionID)
+	if err != nil {
+		return sessioninput.Receipt{}, err
+	}
+	if sessioninput.PremiseShape(r.premiseShape) != sessioninput.PremiseShapeFrozenBasis || r.premiseBasis == "" {
+		return sessioninput.Receipt{}, fmt.Errorf("pgstore: invalid premise in stored input row")
+	}
+	content, ok := contentFromRow(r.contentKind, r.contentText, r.contentRef)
+	if !ok {
+		return sessioninput.Receipt{}, fmt.Errorf("pgstore: invalid content in stored input row")
+	}
+
+	return sessioninput.Receipt{
+		Identity: id,
+		Binding: sessioninput.ContentBinding{
+			Target: target,
+			Premise: sessioninput.Premise{
+				Shape: sessioninput.PremiseShapeFrozenBasis,
+				Basis: sessioninput.BasisRef(r.premiseBasis),
+			},
+			Content: content,
+		},
+		Session:    sessionRefFromUUID(r.sessionID),
+		AcceptedAt: r.acceptedAt,
+	}, nil
+}
+
+func targetFromIntent(intent string, sessionID pgtype.UUID) (sessioninput.Target, error) {
+	switch intent {
+	case "new_session":
+		return sessioninput.NewSessionTarget(), nil
+	case "existing":
+		if !sessionID.Valid {
+			return sessioninput.Target{}, errors.New("pgstore: existing intent with null session id")
+		}
+		return sessioninput.Target{Session: sessionRefFromUUID(sessionID)}, nil
+	default:
+		return sessioninput.Target{}, fmt.Errorf("pgstore: unknown intent %q", intent)
+	}
+}
+
+func contentFromRow(kind int16, text, ref pgtype.Text) (sessioninput.Content, bool) {
+	c := sessioninput.Content{Kind: sessioninput.ContentKind(kind)}
+	switch sessioninput.ContentKind(kind) {
+	case sessioninput.ContentKindBody:
+		if !text.Valid || text.String == "" {
+			return c, false
+		}
+		c.Text = text.String
+		return c, true
+	case sessioninput.ContentKindReference:
+		if !ref.Valid || ref.String == "" {
+			return c, false
+		}
+		c.Ref = sessioninput.ContentRef(ref.String)
+		return c, true
+	default:
+		return c, false
+	}
+}
+
+// classifyStoreErr maps database errors surfaced during Store statements to the
+// package's error identities. It never produces sessioninput.ErrIndeterminate:
+// only Store.Tx's commit point can be indeterminate. Every error classified
+// here is a deterministic failure (the transaction is not committed).
+func classifyStoreErr(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch {
+		case pgErr.Code == "23505": // unique_violation (defensive; ON CONFLICT usually handles it)
+			return fmt.Errorf("%w: %v", sessioninput.ErrIdentityExists, err)
+		case pgErr.Code == "42501": // insufficient_privilege
+			return fmt.Errorf("%w: %v", ErrPermissionDenied, err)
+		case pgErr.Code == "42P01", pgErr.Code == "3F000": // undefined_table, invalid_schema_name
+			return fmt.Errorf("%w: %v", ErrNotMigrated, err)
+		case strings.HasPrefix(pgErr.Code, "08"), // connection exception class
+			pgErr.Code == "57P01", pgErr.Code == "57P02", pgErr.Code == "57P03": // admin/crash shutdown, cannot_connect_now
+			return fmt.Errorf("%w: %v", ErrConnect, err)
+		}
+	}
+	return fmt.Errorf("pgstore: %w", err)
+}

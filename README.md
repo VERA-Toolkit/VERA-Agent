@@ -4,10 +4,11 @@ Execution runtime and group coordination package.
 
 ## Status
 
-Local Go scaffold with the first persistence package (`internal/pgstore`):
-explicit PostgreSQL schema maintenance and a startup readiness check. No
-service, runtime behavior, authorization, HTTP surface, model calls, or UI is
-implemented yet.
+Local Go scaffold with a PostgreSQL persistence package (`internal/pgstore`):
+explicit schema maintenance, a startup readiness check, and a real
+`sessioninput.Store`/`Tx` adapter for dedicated session input admission and
+read-back. No service loop, authorization supplier, HTTP surface, model calls,
+or UI is implemented yet.
 
 ## Assembly criteria consumption
 
@@ -54,7 +55,13 @@ and `GOTOOLCHAIN=local`.
 
 Schema versioning records each applied version in `agent.schema_migrations`.
 Version 1 creates `agent.sessions` plus the unique
-`original_operation_id` index used for create/lookup.
+`original_operation_id` index used for create/lookup. Version 2 creates
+`agent.inputs`, the durable admission record for a session input: the four-part
+identity (contract version, trusted scope, operation kind, operation ID) in a
+single `original_operation_id` column, the intent (`new_session` | `existing`),
+the result session association, the content binding, `accepted_at`, and the
+recoverable original receipt. The existing `agent.sessions` unique index remains
+the identity-uniqueness authority for the new-session path.
 
 The explicit maintenance entry point is:
 
@@ -71,28 +78,36 @@ code.
 ## Package layout
 
 - `cmd/vera-agent-maintain/`: explicit schema maintenance and readiness check.
-- `internal/pgstore/`: PostgreSQL pool ownership, migration, and startup check.
+- `internal/pgstore/`: PostgreSQL pool ownership, migration, startup check, and
+  the `sessioninput.Store`/`Tx` implementation (`Pool.NewStore`, wired into a
+  `sessioninput.Gate` by `NewSessionInputGate`).
 - `internal/sessioninput/`: domain logic for dedicated session input admission
-  (`Admit`) and read-back (`Lookup`); no PostgreSQL code or wire encoding, and
-  no `Store` implementation in the production package (tests use an in-memory
-  fake).
+  (`Admit`) and read-back (`Lookup`); no PostgreSQL code or wire encoding. Its
+  tests use an in-memory fake; the production `Store` lives in
+  `internal/pgstore`.
 - `runtime/`, `group/`: reserved package areas; no interfaces or behavior yet.
 
 No extra framework, endpoint, domain model, or cross-repository dependency is
 implied by this layout.
 
-## Session input domain logic: unverified and deferred
+## Session input: implemented vs undecided
 
-`internal/sessioninput` implements the domain vocabulary and the
-`Admit`/`Lookup` gate, but the following are **not verified by this module yet**
-(do not treat "re-verifies access on every call" as proof of them):
+`internal/sessioninput` implements the domain vocabulary and the `Admit`/`Lookup`
+gate; `internal/pgstore` now implements the `Store`/`Tx` persistence contract on
+PostgreSQL (v2 schema). The following are still **not decided or verified**:
 
-- **Scope origin**: the trusted source from which `Access.GrantedScope` is
-  derived is not verified here. The `Gate` only consumes the verdict of an
-  injected `AccessVerifier`; a self-reported scope is never an authorization.
+- **Access supplier**: the trusted source from which `Access.GrantedScope` is
+  derived is undecided. `pgstore.NewSessionInputGate` requires an
+  `AccessVerifier`; `pgstore.UndecidedAccessVerifier` is an explicit stand-in
+  that authorizes nothing and is marked as undecided. A self-reported scope is
+  never an authorization.
+- **Real PostgreSQL behavior** (concurrency, open/reopen, lost receipts,
+  disconnect during commit, permission 42501) is exercised only by integration
+  tests that skip unless `VERA_TEST_PG_DSN` is set. No claim is made about
+  compatibility with pre-existing rows: this module has not been run against an
+  existing database.
 - **Processing facts on `Found`/`Receipt`** and the **acceptance position
-  domain** are deferred to the PostgreSQL/wire segment; this module does not
-  add those fields yet.
+  domain** remain deferred; this module does not add those fields yet.
 
 ## License
 

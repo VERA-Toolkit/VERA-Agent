@@ -11,6 +11,11 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// checkVersionSQL is the only query Check issues. It must remain a single
+// SELECT: Check performs no DDL and no migration. This const is referenced by
+// an offline test that asserts the query is read-only.
+const checkVersionSQL = "SELECT version FROM agent.schema_migrations ORDER BY version DESC LIMIT 1"
+
 // Check verifies, at admission time, that the pool can reach the database and
 // that the database schema is exactly SchemaVersion. It performs no DDL and no
 // migration: a missing or mismatched schema is an error, not a reason to create
@@ -25,7 +30,7 @@ func (p *Pool) Check(ctx context.Context) error {
 	}
 
 	var version int
-	err := p.pool.QueryRow(ctx, "SELECT version FROM agent.schema_migrations ORDER BY version DESC LIMIT 1").Scan(&version)
+	err := p.pool.QueryRow(ctx, checkVersionSQL).Scan(&version)
 	if err != nil {
 		return classifyCheckError(err)
 	}
