@@ -81,7 +81,7 @@ func (s *Store) Tx(ctx context.Context, fn func(sessioninput.Tx) error) error {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("%w: commit: %v", sessioninput.ErrIndeterminate, err)
+		return classifyCommitError(err)
 	}
 	committed = true
 	return nil
@@ -134,7 +134,10 @@ func (tx *storeTx) CreateSession(ctx context.Context, id sessioninput.Identity, 
 	if err != nil {
 		return sessioninput.Receipt{}, fmt.Errorf("pgstore: generate session id: %w", err)
 	}
-	acceptedAt = acceptedAt.UTC()
+	// Normalize to UTC microsecond precision so the stored value and the
+	// returned receipt are byte-for-byte reproducible: timestamptz has
+	// microsecond precision, and a concurrent loser re-reads the stored value.
+	acceptedAt = acceptedAt.UTC().Truncate(time.Microsecond)
 
 	var sessionID pgtype.UUID
 	err = tx.tx.QueryRow(ctx, insertSessionSQL, pgtype.UUID{Bytes: raw, Valid: true}, encodeIdentity(id)).Scan(&sessionID)
@@ -165,7 +168,8 @@ func (tx *storeTx) BindSession(ctx context.Context, id sessioninput.Identity, se
 	if err != nil {
 		return sessioninput.Receipt{}, fmt.Errorf("pgstore: invalid session reference: %w", err)
 	}
-	acceptedAt = acceptedAt.UTC()
+	// Normalize to UTC microsecond precision (see CreateSession).
+	acceptedAt = acceptedAt.UTC().Truncate(time.Microsecond)
 
 	if err := tx.insertInput(ctx, id, "existing", pgtype.UUID{Bytes: raw, Valid: true}, binding, acceptedAt); err != nil {
 		return sessioninput.Receipt{}, err
@@ -348,6 +352,46 @@ func contentFromRow(kind int16, text, ref pgtype.Text) (sessioninput.Content, bo
 	default:
 		return c, false
 	}
+}
+
+// classifyCommitError maps a Commit error to exactly one outcome class.
+//
+// The only indeterminate class is "the commit was sent and its acknowledgement
+// was lost": a transport/context error with no server answer and no proof that
+// the commit never reached the server. Every server-answered error and every
+// local state error is a deterministic "not committed".
+func classifyCommitError(err error) error {
+	// Local transaction state is already definite: the transaction was closed
+	// before commit, or the server answered the commit with a rollback.
+	if errors.Is(err, pgx.ErrTxClosed) || errors.Is(err, pgx.ErrTxCommitRollback) {
+		return fmt.Errorf("pgstore: commit not attempted or rolled back (deterministic): %w", err)
+	}
+
+	// A PgError means the server processed the commit and rejected it, so the
+	// transaction did not become durable.
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "40001": // serialization_failure: definite rollback, retryable
+			return fmt.Errorf("pgstore: commit serialization failure (not committed): %w", err)
+		case "23505": // unique_violation: identity admitted by a concurrent transaction
+			return fmt.Errorf("%w: %v", sessioninput.ErrIdentityExists, err)
+		case "23514": // check_violation
+			return fmt.Errorf("pgstore: commit constraint violation (not committed): %w", err)
+		case "42501": // insufficient_privilege
+			return fmt.Errorf("%w: %v", ErrPermissionDenied, err)
+		default:
+			return fmt.Errorf("pgstore: commit rejected by server (not committed): %w", err)
+		}
+	}
+
+	// No PgError and no local state error. If pgconn guarantees the commit was
+	// never sent, the outcome is a deterministic connection failure; otherwise
+	// the commit may or may not have become durable and is indeterminate.
+	if pgconn.SafeToRetry(err) {
+		return fmt.Errorf("%w: commit did not reach server: %v", ErrConnect, err)
+	}
+	return fmt.Errorf("%w: commit outcome unknown: %v", sessioninput.ErrIndeterminate, err)
 }
 
 // classifyStoreErr maps database errors surfaced during Store statements to the

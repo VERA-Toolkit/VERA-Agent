@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package sessioninput
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+// raceStore simulates the concurrent-admission race: inside the write
+// transaction the identity looks absent (FindBinding=false) but the write loses
+// (CreateSession/BindSession return ErrIdentityExists), while a follow-up
+// read-only Lookup sees the winner's committed receipt.
+type raceStore struct {
+	winner Receipt
+}
+
+func (s *raceStore) Tx(ctx context.Context, fn func(Tx) error) error {
+	return fn(&raceTx{})
+}
+
+func (s *raceStore) Lookup(ctx context.Context, id Identity) (bool, Receipt, error) {
+	return true, s.winner, nil
+}
+
+type raceTx struct{}
+
+func (t *raceTx) FindBinding(ctx context.Context, id Identity) (bool, Receipt, error) {
+	return false, Receipt{}, nil
+}
+
+func (t *raceTx) CreateSession(ctx context.Context, id Identity, binding ContentBinding, acceptedAt time.Time) (Receipt, error) {
+	return Receipt{}, ErrIdentityExists
+}
+
+func (t *raceTx) BindSession(ctx context.Context, id Identity, session SessionRef, binding ContentBinding, acceptedAt time.Time) (Receipt, error) {
+	return Receipt{}, ErrIdentityExists
+}
+
+func (t *raceTx) SessionExists(ctx context.Context, session SessionRef, scope Scope) (bool, error) {
+	return false, nil
+}
+
+// A concurrent loser with the same binding must get the winner's original
+// receipt (idempotent), not a technical error and not a new side effect.
+func TestAdmitIdentityRaceReturnsWinnerReceipt(t *testing.T) {
+	req := testRequest(NewSessionTarget(), mustPremise(t, "basis-1"), mustBody(t, "hello"))
+	winner := Receipt{Identity: req.Identity, Binding: req.Binding, Session: "session-1", AcceptedAt: time.Now()}
+	g := NewGate(&raceStore{winner: winner}, nil, testAccessVerifier())
+
+	res, err := g.Admit(context.Background(), testAccess(), req)
+	if err != nil {
+		t.Fatalf("Admit: %v", err)
+	}
+	accepted, ok := res.(Accepted)
+	if !ok {
+		t.Fatalf("Admit = %T; want Accepted", res)
+	}
+	if accepted.Receipt != winner {
+		t.Fatalf("receipt = %+v; want winner %+v", accepted.Receipt, winner)
+	}
+}
+
+// A concurrent loser with a different binding must get a conflict, and the old
+// binding is never updated.
+func TestAdmitIdentityRaceReturnsConflict(t *testing.T) {
+	req := testRequest(NewSessionTarget(), mustPremise(t, "basis-1"), mustBody(t, "hello"))
+	otherBinding := ContentBinding{
+		Target:  req.Binding.Target,
+		Premise: mustPremise(t, "basis-2"),
+		Content: mustBody(t, "world"),
+	}
+	winner := Receipt{Identity: req.Identity, Binding: otherBinding, Session: "session-1", AcceptedAt: time.Now()}
+	g := NewGate(&raceStore{winner: winner}, nil, testAccessVerifier())
+
+	res, err := g.Admit(context.Background(), testAccess(), req)
+	if err != nil {
+		t.Fatalf("Admit: %v", err)
+	}
+	if res != (Refused{Reason: RefusalConflict}) {
+		t.Fatalf("Admit = %+v; want Refused{conflict}", res)
+	}
+}

@@ -5,6 +5,7 @@ package pgstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -235,47 +236,69 @@ func TestStoreTxRollsBackOnError(t *testing.T) {
 	}
 }
 
-func TestStoreConcurrentCreateSessionNoOrphans(t *testing.T) {
+func TestGateConcurrentAdmitSameIdentityIsIdempotent(t *testing.T) {
 	dsn := testDSN(t)
 	migrateForTest(t, dsn)
 	p := connectPool(t, dsn)
-	store := p.NewStore()
 	ctx := context.Background()
 
-	id := testIdentity("op-race")
-	binding := testBindingNew(t)
+	gate, err := NewSessionInputGate(p, nil, testAccessVerifier())
+	if err != nil {
+		t.Fatalf("NewSessionInputGate: %v", err)
+	}
+	access := sessioninput.Access{GrantedScope: "scope-a"}
+	req := sessioninput.Request{
+		Identity: testIdentity("op-race"),
+		Binding:  testBindingNew(t),
+	}
 
 	const n = 8
 	start := make(chan struct{})
-	results := make(chan error, n)
+	type outcome struct {
+		receipt sessioninput.Receipt
+		err     error
+	}
+	results := make(chan outcome, n)
 	for i := 0; i < n; i++ {
 		go func() {
 			<-start
-			results <- store.Tx(ctx, func(tx sessioninput.Tx) error {
-				_, err := tx.CreateSession(ctx, id, binding, time.Now())
-				return err
-			})
+			res, err := gate.Admit(ctx, access, req)
+			if err != nil {
+				results <- outcome{err: err}
+				return
+			}
+			accepted, ok := res.(sessioninput.Accepted)
+			if !ok {
+				results <- outcome{err: fmt.Errorf("Admit = %T; want Accepted", res)}
+				return
+			}
+			results <- outcome{receipt: accepted.Receipt}
 		}()
 	}
 	close(start)
 
-	wins := 0
+	var first sessioninput.Receipt
+	haveFirst := false
 	for i := 0; i < n; i++ {
-		if err := <-results; err == nil {
-			wins++
-		} else if !errors.Is(err, sessioninput.ErrIdentityExists) {
-			t.Fatalf("unexpected concurrent create error: %v", err)
+		o := <-results
+		if o.err != nil {
+			t.Fatalf("concurrent Admit error: %v", o.err)
 		}
-	}
-	if wins != 1 {
-		t.Fatalf("concurrent winners = %d; want 1", wins)
+		if !haveFirst {
+			first = o.receipt
+			haveFirst = true
+			continue
+		}
+		if !receiptsEqual(first, o.receipt) {
+			t.Fatalf("concurrent loser receipt differs:\nfirst=%+v\nother=%+v", first, o.receipt)
+		}
 	}
 
 	var sessions, inputs int
-	if err := p.pool.QueryRow(ctx, "SELECT count(*) FROM agent.sessions WHERE original_operation_id = $1", encodeIdentity(id)).Scan(&sessions); err != nil {
+	if err := p.pool.QueryRow(ctx, "SELECT count(*) FROM agent.sessions WHERE original_operation_id = $1", encodeIdentity(req.Identity)).Scan(&sessions); err != nil {
 		t.Fatalf("count sessions: %v", err)
 	}
-	if err := p.pool.QueryRow(ctx, "SELECT count(*) FROM agent.inputs WHERE original_operation_id = $1", encodeIdentity(id)).Scan(&inputs); err != nil {
+	if err := p.pool.QueryRow(ctx, "SELECT count(*) FROM agent.inputs WHERE original_operation_id = $1", encodeIdentity(req.Identity)).Scan(&inputs); err != nil {
 		t.Fatalf("count inputs: %v", err)
 	}
 	if sessions != 1 || inputs != 1 {

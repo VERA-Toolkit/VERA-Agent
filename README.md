@@ -63,6 +63,42 @@ the result session association, the content binding, `accepted_at`, and the
 recoverable original receipt. The existing `agent.sessions` unique index remains
 the identity-uniqueness authority for the new-session path.
 
+### Identity encoding and enum placeholders
+
+The four-part identity is encoded as a single JSON array
+`["<version>","<scope>","<kind>","<id>"]` and stored in
+`agent.sessions.original_operation_id`. This deliberately overloads the v1
+column so its existing unique index stays the identity-uniqueness authority for
+the new-session path; `agent.inputs.original_operation_id` holds the same value
+(its primary key), so the two keys can never disagree about what "same
+identity" means. A session row whose `original_operation_id` is not this
+encoding (for example a session created by a path that is not session input)
+has no recoverable scope, so `SessionExists` reports `false` — the same answer
+as "does not exist" — rather than guessing an owner.
+
+`agent.inputs.premise_shape` (1 = frozen basis) and `agent.inputs.content_kind`
+(1 = body, 2 = reference) store Go-side placeholder enum numbers, **not frozen
+wire numbers**. The `CHECK` constraints accept only those placeholder numbers.
+The Gate accepts only the frozen-basis premise shape and refuses any other
+shape as `unsupported`; if a future freeze renumbers these enums, a migration
+must re-map stored values and update the `CHECK`s. This is recorded in the
+schema via `COMMENT ON COLUMN` and in `internal/sessioninput/types.go`.
+
+### PostgreSQL permissions
+
+The app never inserts into `agent.schema_migrations`; only the migrator does.
+
+| Principal | Object | Minimum grants (by actual statement) |
+| --- | --- | --- |
+| app (runtime) | `agent.schema_migrations` | `SELECT` (Check reads the version) |
+| app (runtime) | `agent.sessions` | `SELECT` (SessionExists), `INSERT` (CreateSession) |
+| app (runtime) | `agent.inputs` | `SELECT` (FindBinding/Lookup), `INSERT` (CreateSession/BindSession) |
+| migrator | schema `agent` | `USAGE`, `CREATE` (CREATE SCHEMA / TABLE / INDEX) |
+| migrator | `agent.schema_migrations` | `SELECT` (read current version), `INSERT` (record a version) |
+| migrator | `agent.sessions`, `agent.inputs` | DDL (CREATE TABLE/INDEX, COMMENT ON COLUMN) |
+| both | database | `CONNECT` |
+| both | `pg_advisory_xact_lock` | public function; no explicit grant |
+
 The explicit maintenance entry point is:
 
 ```sh
@@ -108,6 +144,10 @@ PostgreSQL (v2 schema). The following are still **not decided or verified**:
   existing database.
 - **Processing facts on `Found`/`Receipt`** and the **acceptance position
   domain** remain deferred; this module does not add those fields yet.
+- **Receiver / 接收范围** is not persisted yet: the main-repo spec for the
+  input's receiver (acceptance scope) is not frozen, so no column is added and
+  no runtime behavior depends on it. Deferred until the spec freezes the
+  field.
 
 ## License
 

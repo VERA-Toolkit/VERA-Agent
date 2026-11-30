@@ -54,6 +54,8 @@ var migrations = []migration{
 					)
 				)
 			)`,
+			`COMMENT ON COLUMN agent.inputs.premise_shape IS 'Go-side placeholder PremiseShape enum: 1 = frozen basis (the only supported shape). Not a frozen wire number; freezing the enum may require re-mapping stored values and updating this CHECK.'`,
+			`COMMENT ON COLUMN agent.inputs.content_kind IS 'Go-side placeholder ContentKind enum: 1 = body, 2 = reference. Not a frozen wire number; freezing the enum may require a migration.'`,
 		},
 	},
 }
