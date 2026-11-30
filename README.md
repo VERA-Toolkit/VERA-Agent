@@ -7,6 +7,15 @@ Execution runtime and group coordination package scaffold.
 Local Go bootstrap only. No service, runtime, authorization, persistence or UI is implemented.
 The public/private release boundary must be confirmed before pushing implementation or internal contracts.
 
+## Assembly criteria consumption
+
+Consumption of assembly criteria (source / principal / object / version /
+reference and the current criterion) is **not implemented**: this module has no
+real call site that would consume them, so no interface is pre-built for a seam
+without an actual caller. See
+[docs/assembly-criteria-consumption-check.md](docs/assembly-criteria-consumption-check.md)
+for the verification and its evidence boundary.
+
 ## Requirements and checks
 
 - Go 1.27.4; no external Go dependencies.
