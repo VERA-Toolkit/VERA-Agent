@@ -11,8 +11,7 @@ import (
 
 // Pool owns a pgx connection pool. It is created by NewPool without I/O and is
 // connected by an explicit Connect call. The owner of a Pool must call Close
-// when done; Close releases only resources owned by Pool and waits for
-// connections borrowed through Acquire to be returned.
+// when done.
 type Pool struct {
 	config *pgxpool.Config
 	pool   *pgxpool.Pool
@@ -54,8 +53,7 @@ func (p *Pool) Connect(ctx context.Context) error {
 }
 
 // Close releases the pool owned by this Pool. It is safe to call more than once
-// and before Connect. Close does not close connections that have been borrowed
-// through Acquire and not yet released; it waits for them to be returned.
+// and before Connect.
 func (p *Pool) Close() {
 	if p.pool != nil {
 		p.pool.Close()
@@ -69,14 +67,4 @@ func (p *Pool) Ping(ctx context.Context) error {
 		return ErrNotConnected
 	}
 	return p.pool.Ping(ctx)
-}
-
-// Acquire borrows a connection from the pool. The caller owns the returned
-// connection and must call Release on it; Pool.Close never releases or closes
-// it on the caller's behalf.
-func (p *Pool) Acquire(ctx context.Context) (*pgxpool.Conn, error) {
-	if p.pool == nil {
-		return nil, ErrNotConnected
-	}
-	return p.pool.Acquire(ctx)
 }

@@ -25,9 +25,6 @@ func TestNewPoolDoesNoIO(t *testing.T) {
 	if err := p.Ping(context.Background()); !errors.Is(err, ErrNotConnected) {
 		t.Fatalf("Ping before Connect = %v; want ErrNotConnected", err)
 	}
-	if _, err := p.Acquire(context.Background()); !errors.Is(err, ErrNotConnected) {
-		t.Fatalf("Acquire before Connect = %v; want ErrNotConnected", err)
-	}
 
 	p.Close() // must be safe before Connect
 }

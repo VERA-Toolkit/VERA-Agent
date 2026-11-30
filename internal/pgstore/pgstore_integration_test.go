@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
@@ -119,48 +120,85 @@ func TestCheckPermissionDenied(t *testing.T) {
 	}
 }
 
-func TestBorrowedConnectionNotClosedByPoolClose(t *testing.T) {
+func TestCheckFailsAfterBackendTerminated(t *testing.T) {
 	dsn := testDSN(t)
 
 	p, err := NewPool(dsn)
 	if err != nil {
 		t.Fatalf("NewPool: %v", err)
 	}
-	ctx := context.Background()
+	t.Cleanup(p.Close)
+	// Disable pgxpool's transparent idle-connection healing. This test only
+	// asserts that using a dead connection yields an explicit error; it does
+	// not claim a dropped connection must fail under the default pool config,
+	// where pgxpool would replace the dead connection with a fresh one (the
+	// better behavior).
+	p.config.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool {
+		return false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	if err := p.Connect(ctx); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
 
-	conn, err := p.Acquire(ctx)
-	if err != nil {
-		t.Fatalf("Acquire: %v", err)
+	// Read the pid of the pooled backend established by Connect, then kill that
+	// backend from an independent connection.
+	var pid int
+	if err := p.pool.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+		t.Fatalf("read backend pid: %v", err)
 	}
 
+	terminator, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connect terminator: %v", err)
+	}
+	if _, err := terminator.Exec(ctx, "SELECT pg_terminate_backend($1)", pid); err != nil {
+		_ = terminator.Close(context.Background())
+		t.Fatalf("terminate backend: %v", err)
+	}
+	for {
+		var alive bool
+		if err := terminator.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)", pid).Scan(&alive); err != nil {
+			_ = terminator.Close(context.Background())
+			t.Fatalf("check backend liveness: %v", err)
+		}
+		if !alive {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := terminator.Close(context.Background()); err != nil {
+		t.Fatalf("close terminator: %v", err)
+	}
+
+	// Check must fail with an explicit connect error: no panic, no retry, no
+	// fallback to an in-memory store.
+	start := time.Now()
+	err = p.Check(ctx)
+	if err == nil {
+		t.Fatal("Check succeeded after the backend was terminated; want an explicit failure")
+	}
+	t.Logf("Check after backend termination returned: %v", err)
+	if !errors.Is(err, ErrConnect) {
+		t.Fatalf("Check after backend termination = %v; want ErrConnect", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("Check took %v; want a prompt failure with no retry", elapsed)
+	}
+
+	// Closing the pool must not hang: no goroutine may remain stuck holding the
+	// dead connection.
 	closed := make(chan struct{})
 	go func() {
 		p.Close()
 		close(closed)
 	}()
-
-	select {
-	case <-closed:
-		t.Fatal("Pool.Close returned while a connection was still borrowed")
-	case <-time.After(200 * time.Millisecond):
-	}
-
-	var one int
-	if err := conn.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
-		t.Fatalf("borrowed connection became unusable during pool close: %v", err)
-	}
-	if one != 1 {
-		t.Fatalf("SELECT 1 = %d; want 1", one)
-	}
-
-	conn.Release()
 	select {
 	case <-closed:
 	case <-time.After(5 * time.Second):
-		t.Fatal("Pool.Close did not return after the borrowed connection was released")
+		t.Fatal("Pool.Close blocked after backend termination")
 	}
 }
 

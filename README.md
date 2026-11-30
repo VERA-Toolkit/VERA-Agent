@@ -31,8 +31,8 @@ and `GOTOOLCHAIN=local`. PostgreSQL integration tests skip unless
 `internal/pgstore` owns the Agent's PostgreSQL connection and schema lifecycle:
 
 - `pgstore.NewPool(dsn)` only parses configuration and performs no network I/O.
-- `pgstore.Pool.Connect` dials and pings; the pool owner calls `Close`, and
-  connections borrowed through `Acquire` stay owned by the borrower.
+- `pgstore.Pool.Connect` dials and pings; the pool owner calls `Close` to
+  release the underlying pool.
 - `pgstore.Pool.Migrate` applies the versioned schema explicitly. Normal
   startup never migrates, never creates databases, and never falls back to an
   in-memory store.
