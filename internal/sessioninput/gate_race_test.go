@@ -12,6 +12,12 @@ import (
 // transaction the identity looks absent (FindBinding=false) but the write loses
 // (CreateSession/BindSession return ErrIdentityExists), while a follow-up
 // read-only Lookup sees the winner's committed receipt.
+//
+// This is a sequential fake: it only proves the Gate's branch logic for a race
+// (idempotent match vs conflict). It does not exercise real PostgreSQL
+// concurrency, visibility, or commit behavior — those are covered only by the
+// SKIP-gated integration test (internal/pgstore/store_integration_test.go) and
+// remain unverified unless VERA_TEST_PG_DSN is set.
 type raceStore struct {
 	winner Receipt
 }

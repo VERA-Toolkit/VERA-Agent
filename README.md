@@ -84,20 +84,44 @@ shape as `unsupported`; if a future freeze renumbers these enums, a migration
 must re-map stored values and update the `CHECK`s. This is recorded in the
 schema via `COMMENT ON COLUMN` and in `internal/sessioninput/types.go`.
 
+`accepted_at` is normalized to UTC microsecond precision (the precision of
+PostgreSQL `timestamptz`) before storing, so the stored value and the receipt
+returned on read-back are reproducible. This is a storage/receipt consistency
+normalization choice; the contract does not require any particular precision.
+
 ### PostgreSQL permissions
 
 The app never inserts into `agent.schema_migrations`; only the migrator does.
+PostgreSQL checks privileges at several levels, so they are listed separately.
+DDL such as `CREATE INDEX` and `COMMENT ON COLUMN` is **not a grantable
+privilege**: it requires ownership of the object (or superuser), which is why
+the migrator owns the objects it creates.
 
-| Principal | Object | Minimum grants (by actual statement) |
+Database and schema level:
+
+| Level | Privilege | app (runtime) | migrator |
+| --- | --- | --- | --- |
+| database | `CONNECT` | required | required |
+| database | `CREATE` | not needed | required (for `CREATE SCHEMA`) |
+| schema `agent` | `USAGE` | required | required |
+| schema `agent` | `CREATE` | not needed | required (for `CREATE TABLE`/`CREATE INDEX` inside `agent`) |
+
+Table privileges on migrator-owned objects:
+
+| Object | app (runtime) | migrator |
 | --- | --- | --- |
-| app (runtime) | `agent.schema_migrations` | `SELECT` (Check reads the version) |
-| app (runtime) | `agent.sessions` | `SELECT` (SessionExists), `INSERT` (CreateSession) |
-| app (runtime) | `agent.inputs` | `SELECT` (FindBinding/Lookup), `INSERT` (CreateSession/BindSession) |
-| migrator | schema `agent` | `USAGE`, `CREATE` (CREATE SCHEMA / TABLE / INDEX) |
-| migrator | `agent.schema_migrations` | `SELECT` (read current version), `INSERT` (record a version) |
-| migrator | `agent.sessions`, `agent.inputs` | DDL (CREATE TABLE/INDEX, COMMENT ON COLUMN) |
-| both | database | `CONNECT` |
-| both | `pg_advisory_xact_lock` | public function; no explicit grant |
+| `agent.schema_migrations` | `SELECT` only (no write) | owner (`SELECT`, `INSERT`) |
+| `agent.sessions` | `SELECT`, `INSERT` | owner |
+| `agent.inputs` | `SELECT`, `INSERT` | owner |
+
+- The `agent.sessions`/`agent.inputs` tables and their indexes are **owned by
+the migrator**. `CREATE INDEX` and `COMMENT ON COLUMN` are owner (or
+superuser) actions, not grantable DDL privileges; do not configure them as
+grants.
+- `CREATE SCHEMA` uses the database-level `CREATE`; creating objects inside
+`agent` uses the schema-level `CREATE`. The migrator needs both.
+- `pg_advisory_xact_lock(...)` is a public function; no explicit grant is
+needed.
 
 The explicit maintenance entry point is:
 

@@ -358,8 +358,9 @@ func contentFromRow(kind int16, text, ref pgtype.Text) (sessioninput.Content, bo
 //
 // The only indeterminate class is "the commit was sent and its acknowledgement
 // was lost": a transport/context error with no server answer and no proof that
-// the commit never reached the server. Every server-answered error and every
-// local state error is a deterministic "not committed".
+// the commit never reached the server. Every other class is a deterministic
+// "not committed", including server-reported errors and local transaction
+// state errors.
 func classifyCommitError(err error) error {
 	// Local transaction state is already definite: the transaction was closed
 	// before commit, or the server answered the commit with a rollback.
@@ -367,8 +368,12 @@ func classifyCommitError(err error) error {
 		return fmt.Errorf("pgstore: commit not attempted or rolled back (deterministic): %w", err)
 	}
 
-	// A PgError means the server processed the commit and rejected it, so the
-	// transaction did not become durable.
+	// Defensive classification: under the current schema these PgError codes are
+	// normally unreachable at the commit point — constraints are not deferrable
+	// and permission is checked at statement time. They are kept (not assumed to
+	// "never happen") so that schema evolution or future deferrable constraints
+	// still classify a server-reported failure as a deterministic "not committed"
+	// rather than an indeterminate outcome.
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		switch pgErr.Code {
