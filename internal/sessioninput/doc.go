@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package sessioninput implements the domain logic for VERA-Agent dedicated
+// session input: admission (Admit) and read-back (Lookup) with an explicit
+// trusted access basis.
+//
+// It deliberately contains no PostgreSQL code and no wire encoding. The
+// persistence contract is the Store interface in this package; no Store
+// implementation ships in the production package. The package tests exercise
+// the contract with an in-memory fake; a PostgreSQL adapter is a later
+// iteration.
+//
+// Contract vocabulary (see the main-repo specs, not repeated here):
+//   - a logical identity is contract format version + trusted scope +
+//     operation kind + operation ID;
+//   - the target intent is exactly one of "new session" or "existing session
+//     S1", never guessed from empty values;
+//   - a content binding is the target intent + semantic premise + body or a
+//     legal content reference;
+//   - a premise is supported only as a frozen basis; any other shape is
+//     unsupported and is refused, never silently accepted;
+//   - Admit returns exactly one branch: Accepted or Refused, plus a technical
+//     error for failures the domain cannot turn into a definite answer;
+//   - Lookup is read-only and returns exactly one branch: Found, Gap or
+//     Refused, plus a technical error.
+//
+// Unverified and deferred (do not treat "re-verifies access on every call" as
+// proof of these):
+//   - Scope origin: the trusted source from which Access.GrantedScope is
+//     derived is not verified here. The Gate only consumes the verdict of the
+//     injected AccessVerifier.
+//   - Processing facts on Found/Receipt and the acceptance position domain are
+//     deferred to the PostgreSQL/wire segment; this package does not add those
+//     fields yet.
+package sessioninput

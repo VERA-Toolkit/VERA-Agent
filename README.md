@@ -32,8 +32,11 @@ bash scripts/check.sh
 ```
 
 The checks run `gofmt`, `go vet`, `go test`, and `go build` with `GOWORK=off`
-and `GOTOOLCHAIN=local`. PostgreSQL integration tests skip unless
-`VERA_TEST_PG_DSN` is set.
+and `GOTOOLCHAIN=local`.
+
+> **PostgreSQL integration tests are SKIPPED unless `VERA_TEST_PG_DSN` is
+> set.** A passing `check.sh` without that variable does not mean the
+> PostgreSQL paths were exercised.
 
 ## PostgreSQL hosting
 
@@ -69,10 +72,27 @@ code.
 
 - `cmd/vera-agent-maintain/`: explicit schema maintenance and readiness check.
 - `internal/pgstore/`: PostgreSQL pool ownership, migration, and startup check.
+- `internal/sessioninput/`: domain logic for dedicated session input admission
+  (`Admit`) and read-back (`Lookup`); no PostgreSQL code or wire encoding, and
+  no `Store` implementation in the production package (tests use an in-memory
+  fake).
 - `runtime/`, `group/`: reserved package areas; no interfaces or behavior yet.
 
 No extra framework, endpoint, domain model, or cross-repository dependency is
 implied by this layout.
+
+## Session input domain logic: unverified and deferred
+
+`internal/sessioninput` implements the domain vocabulary and the
+`Admit`/`Lookup` gate, but the following are **not verified by this module yet**
+(do not treat "re-verifies access on every call" as proof of them):
+
+- **Scope origin**: the trusted source from which `Access.GrantedScope` is
+  derived is not verified here. The `Gate` only consumes the verdict of an
+  injected `AccessVerifier`; a self-reported scope is never an authorization.
+- **Processing facts on `Found`/`Receipt`** and the **acceptance position
+  domain** are deferred to the PostgreSQL/wire segment; this module does not
+  add those fields yet.
 
 ## License
 
