@@ -18,6 +18,22 @@ func (f fakeReader) Read(ctx context.Context, source Source) (Criterion, error) 
 	return f.criterion, f.err
 }
 
+// sequenceReader returns each criterion in order, advancing on every read. It
+// returns the zero criterion (no current authorization) once exhausted.
+type sequenceReader struct {
+	criteria []Criterion
+	pos      int
+}
+
+func (s *sequenceReader) Read(ctx context.Context, source Source) (Criterion, error) {
+	if s.pos >= len(s.criteria) {
+		return Criterion{}, nil
+	}
+	c := s.criteria[s.pos]
+	s.pos++
+	return c, nil
+}
+
 // countingAction is the deterministic protected-action double used to prove
 // "judge-then-call". It counts invocations. It is an acceptance double only:
 // it does not represent the production model/tool path.
@@ -208,5 +224,39 @@ func TestJudgeMissingReaderIsTechnicalError(t *testing.T) {
 	}
 	if action.calls != 0 {
 		t.Fatalf("protected action calls = %d; want 0", action.calls)
+	}
+}
+
+// The current criterion is re-read on every judgment: after the governing
+// criterion is revoked (modelled here as the current criterion becoming
+// absent), the next judgment refuses and does not invoke the protected action.
+func TestJudgeRejudgesAfterRevocation(t *testing.T) {
+	reader := &sequenceReader{criteria: []Criterion{
+		validCriterion(),
+		{}, // revoked: no current authorization
+	}}
+
+	first := &countingAction{}
+	res, err := run(context.Background(), validBound(), validMaterial(), reader, first)
+	if err != nil {
+		t.Fatalf("first Judge error = %v; want nil", err)
+	}
+	if _, ok := res.(Allowed); !ok {
+		t.Fatalf("first Judge = %T; want Allowed", res)
+	}
+	if first.calls != 1 {
+		t.Fatalf("first protected action calls = %d; want 1", first.calls)
+	}
+
+	second := &countingAction{}
+	res, err = run(context.Background(), validBound(), validMaterial(), reader, second)
+	if err != nil {
+		t.Fatalf("second Judge error = %v; want nil", err)
+	}
+	if res != (Refused{Reason: ReasonCriterionMissing}) {
+		t.Fatalf("second Judge = %+v; want Refused{CriterionMissing}", res)
+	}
+	if second.calls != 0 {
+		t.Fatalf("second protected action calls = %d; want 0", second.calls)
 	}
 }
