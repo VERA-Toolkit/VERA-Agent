@@ -264,15 +264,15 @@ func (h *handler) admitInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Kind != "" && req.Kind != string(sessioninput.OperationKindSessionInput) {
-		writeError(w, http.StatusBadRequest, "invalid_request", "kind_is_fixed", "session input kind is fixed by the route")
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "kind_is_fixed", "session input kind is fixed by the route")
 		return
 	}
 	if req.ContentRef != "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "content_ref_unsupported", "content references are not supported by the development host")
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "content_ref_unsupported", "content references are not supported by the development host")
 		return
 	}
 	if req.PremiseShape != nil && *req.PremiseShape != int(sessioninput.PremiseShapeFrozenBasis) {
-		writeError(w, http.StatusBadRequest, "invalid_request", "premise_shape_unsupported", "only the frozen-basis premise shape is supported")
+		writeError(w, http.StatusUnprocessableEntity, "unsupported", "premise_shape_unsupported", "only the frozen-basis premise shape is supported")
 		return
 	}
 	if req.ContractVersion == "" || req.OperationID == "" || req.PremiseBasis == "" || req.ContentText == "" {

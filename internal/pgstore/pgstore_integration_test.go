@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -208,12 +207,25 @@ func TestCheckFailsAfterBackendTerminated(t *testing.T) {
 // createRestrictedRole creates a login-only role and returns its generated
 // password. The password is required because the test PostgreSQL surface uses
 // password authentication (scram-sha-256), not trust.
+//
+// CREATE ROLE is a utility statement and does not accept bind parameters in the
+// statement text, so the role and password are passed as bind parameters to
+// PostgreSQL's format() with %I/%L quoting, then the generated statement is
+// executed. No Go-side string interpolation of either value is used.
 func createRestrictedRole(t *testing.T, admin *Pool, ctx context.Context, dsn string) string {
 	t.Helper()
 	role := pgx.Identifier{restrictedRole}
 	db := pgx.Identifier{databaseName(t, dsn)}
 	password := randomPassword(t)
-	if _, err := admin.pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s'", role.Sanitize(), password)); err != nil {
+
+	var createRoleSQL string
+	if err := admin.pool.QueryRow(ctx,
+		`SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', $1::text, $2::text)`,
+		restrictedRole, password,
+	).Scan(&createRoleSQL); err != nil {
+		t.Fatalf("build restricted role statement: %v", err)
+	}
+	if _, err := admin.pool.Exec(ctx, createRoleSQL); err != nil {
 		t.Fatalf("create restricted role: %v", err)
 	}
 	if _, err := admin.pool.Exec(ctx, "GRANT CONNECT ON DATABASE "+db.Sanitize()+" TO "+role.Sanitize()); err != nil {

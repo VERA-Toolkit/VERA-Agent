@@ -448,11 +448,11 @@ func TestAdmitInputRoutes(t *testing.T) {
 	}{
 		{name: "invalid json", path: path, body: "{", code: 400, err: "invalid_request"},
 		{name: "invalid session id", path: "/sessions/not-a-uuid/inputs", body: validBody, code: 400, err: "invalid_request"},
-		{name: "content ref", path: path, body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_ref":"c1"}`, sessioninput.SupportedContractVersion), code: 400, err: "invalid_request"},
+		{name: "content ref", path: path, body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_ref":"c1"}`, sessioninput.SupportedContractVersion), code: 422, err: "unsupported"},
 		{name: "missing premise", path: path, body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","content_text":"hello"}`, sessioninput.SupportedContractVersion), code: 400, err: "invalid_request"},
 		{name: "self reported scope", path: path, body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","scope":"other","premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion), code: 400, err: "invalid_request"},
-		{name: "wrong kind", path: path, body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","kind":"session-create","premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion), code: 400, err: "invalid_request"},
-		{name: "unsupported premise shape", path: path, body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_shape":2,"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion), code: 400, err: "invalid_request"},
+		{name: "wrong kind", path: path, body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","kind":"session-create","premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion), code: 422, err: "unsupported"},
+		{name: "unsupported premise shape", path: path, body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_shape":2,"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion), code: 422, err: "unsupported"},
 		{name: "unsupported version", path: path, body: `{"contract_version":"other","operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, code: 422, err: "unsupported"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

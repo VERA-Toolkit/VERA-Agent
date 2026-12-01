@@ -70,8 +70,12 @@ is read from `VERA_AGENT_PG_DSN`. Every response carries
 HTTP status codes are **this development host's local transport mapping**, not
 a frozen wire: `400` invalid request, `403` denied, `404` unknown record
 (including a session in another scope), `409` conflict, `422` unsupported,
-`503` persistence/dependency unavailable or indeterminate. The JSON `reason`
-fields carry the domain refusal/gap reasons; they are the authoritative values.
+`503` persistence/dependency unavailable or indeterminate. `422 unsupported`
+covers an unsupported contract version, operation kind or premise shape (the
+same domain `unsupported` class), and the development host's unsupported
+content reference (it has no reference resolver). These are not `400 invalid
+request`. The JSON `reason` fields carry the domain refusal/gap reasons; they
+are the authoritative values.
 
 ### Run
 
@@ -108,6 +112,12 @@ Limitations of this host:
 
 - No authentication, no authorization lifecycle, no isolation, no TLS and no
   multi-user support. Any local process can call it while it runs.
+- **The first-input new-session branch is not exposed over HTTP.** The domain
+  and PostgreSQL adapter still support `Admit` with a new-session target, but
+  this host exposes only independent empty creation (`POST /sessions`) and
+  existing-session input (`POST /sessions/{id}/inputs`). The shared first-input
+  entry is unreachable over this HTTP surface; the single-machine path is
+  create first, then admit input.
 - Content references are rejected (`content_ref` is unsupported); the host has
   no reference resolver.
 - No model/provider call, no task/execution/delivery projection, no Web UI.
@@ -136,7 +146,7 @@ identity (contract version, trusted scope, operation kind, operation ID) in a
 single `original_operation_id` column, the intent (`new_session` | `existing`),
 the result session association, the content binding, `accepted_at`, and the
 recoverable original receipt. Version 3 adds `agent.sessions.scope` and a
-partial `(scope, created_at DESC, session_id)` index for bounded, stable
+partial `(scope, created_at DESC, session_id DESC)` index for bounded, stable
 session directory queries. The v3 migration is append-only: it adds a nullable
 column and an index, does not rewrite rows, does not add a NOT NULL constraint
 and does not change grants. Rows created before v3 keep a `NULL` scope and are

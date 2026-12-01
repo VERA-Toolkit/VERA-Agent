@@ -171,7 +171,7 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 		"ALTER TABLE agent.sessions ADD COLUMN scope text",
 		"agent_sessions_scope_created_idx",
 		"created_at DESC",
-		"session_id",
+		"session_id DESC",
 		"WHERE scope IS NOT NULL",
 	} {
 		if !strings.Contains(joinedV3, want) {
