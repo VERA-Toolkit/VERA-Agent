@@ -173,6 +173,123 @@ func (g *Gate) Lookup(ctx context.Context, access Access, q Query) (LookupResult
 	return Found{Receipt: receipt}, nil
 }
 
+// CreateSession creates an independent empty session for id. It re-verifies
+// the current access basis, requires the creation operation kind, and is
+// idempotent for the same identity. It never writes a session input and never
+// starts work.
+func (g *Gate) CreateSession(ctx context.Context, access Access, id Identity) (CreateResult, error) {
+	if reason, bad := creationIdentityRefusal(id); bad {
+		return Refused{Reason: reason}, nil
+	}
+	ok, err := g.verifyAccess(ctx, access, id.Scope)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return Refused{Reason: RefusalDenied}, nil
+	}
+
+	session, createdAt, replayed, err := g.store.CreateEmptySession(ctx, id)
+	if err != nil {
+		if errors.Is(err, ErrIndeterminate) {
+			return nil, &IndeterminateError{Identity: id, Stage: StageCommit, Cause: err}
+		}
+		return nil, fmt.Errorf("sessioninput: create session: %w", err)
+	}
+	return SessionCreated{Identity: id, Session: session, CreatedAt: createdAt, Replayed: replayed}, nil
+}
+
+// ListSessions reads one bounded page of sessions in the access basis's scope.
+// The caller cannot choose a scope; the query carries no scope field. An empty
+// page is a normal result, not a gap.
+func (g *Gate) ListSessions(ctx context.Context, access Access, q SessionListQuery) (SessionListResult, error) {
+	limit := q.Limit
+	if limit == 0 {
+		limit = DefaultSessionListLimit
+	}
+	if limit < 1 || limit > MaxSessionListLimit {
+		return Refused{Reason: RefusalInvalid}, nil
+	}
+	if q.After != nil && (q.After.Session == "" || q.After.CreatedAt.IsZero()) {
+		return Refused{Reason: RefusalInvalid}, nil
+	}
+	if access.GrantedScope == "" {
+		return Refused{Reason: RefusalDenied}, nil
+	}
+	ok, err := g.verifyAccess(ctx, access, access.GrantedScope)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return Refused{Reason: RefusalDenied}, nil
+	}
+
+	entries, hasMore, err := g.store.ListSessions(ctx, access.GrantedScope, q.After, limit)
+	if err != nil {
+		return nil, fmt.Errorf("sessioninput: list sessions: %w", err)
+	}
+	list := SessionList{Entries: entries}
+	if hasMore && len(entries) > 0 {
+		last := entries[len(entries)-1]
+		list.Next = &SessionCursor{CreatedAt: last.CreatedAt, Session: last.Session}
+	}
+	return list, nil
+}
+
+// GetSession reads one session by reference in the access basis's scope. A
+// session owned by another scope is reported as an unknown record, exactly like
+// a missing one, so the caller cannot distinguish the two.
+func (g *Gate) GetSession(ctx context.Context, access Access, ref SessionRef) (SessionReadResult, error) {
+	if ref == "" {
+		return Refused{Reason: RefusalInvalid}, nil
+	}
+	if access.GrantedScope == "" {
+		return Refused{Reason: RefusalDenied}, nil
+	}
+	ok, err := g.verifyAccess(ctx, access, access.GrantedScope)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return Refused{Reason: RefusalDenied}, nil
+	}
+
+	found, entry, err := g.store.GetSession(ctx, ref, access.GrantedScope)
+	if err != nil {
+		return nil, fmt.Errorf("sessioninput: get session: %w", err)
+	}
+	if !found {
+		return Gap{Reason: GapReasonUnknown, Scope: GapScopeRecord}, nil
+	}
+	return SessionFound{Entry: entry}, nil
+}
+
+// LookupSessionCreation reads a session by its original creation identity. It
+// is strictly read-only: it never creates a session or resends input. A
+// missing fact is a Gap and never authorizes a new create with another
+// identity.
+func (g *Gate) LookupSessionCreation(ctx context.Context, access Access, q Query) (SessionReadResult, error) {
+	if reason, bad := creationIdentityRefusal(q.Identity); bad {
+		return Refused{Reason: reason}, nil
+	}
+	ok, err := g.verifyAccess(ctx, access, q.Identity.Scope)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return Refused{Reason: RefusalDenied}, nil
+	}
+
+	found, entry, err := g.store.FindSessionByOperation(ctx, q.Identity)
+	if err != nil {
+		return nil, fmt.Errorf("sessioninput: lookup session creation: %w", err)
+	}
+	if !found {
+		return Gap{Reason: GapReasonUnknown, Scope: GapScopeRecord}, nil
+	}
+	return SessionFound{Entry: entry}, nil
+}
+
 // verifyAccess asks the injected verifier whether access currently authorizes
 // scope. A nil verifier is a configuration error. A verifier error means the
 // access basis is denied: the Gate refuses without touching the store, so it

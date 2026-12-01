@@ -2,6 +2,8 @@
 
 package sessioninput
 
+import "time"
+
 // RefusalReason is a programmatically recognizable domain refusal reason.
 // Callers must switch on this value, never on error text.
 type RefusalReason uint8
@@ -62,6 +64,52 @@ type Refused struct {
 
 func (Accepted) isAdmitResult() {}
 func (Refused) isAdmitResult()  {}
+
+// CreateResult is the result of CreateSession. Exactly one branch is valid:
+// SessionCreated or Refused.
+type CreateResult interface{ isCreateResult() }
+
+// SessionCreated is the successful independent empty-session creation branch.
+// Replayed is true when the same identity already owned a session; the original
+// session and creation time are returned and no new session is created.
+type SessionCreated struct {
+	Identity  Identity
+	Session   SessionRef
+	CreatedAt time.Time
+	Replayed  bool
+}
+
+func (SessionCreated) isCreateResult() {}
+func (Refused) isCreateResult()        {}
+
+// SessionReadResult is the result of a session read (single session or
+// creation-by-identity). Exactly one branch is valid: SessionFound, Gap or
+// Refused.
+type SessionReadResult interface{ isSessionReadResult() }
+
+// SessionFound is the found branch of a session read.
+type SessionFound struct {
+	Entry SessionEntry
+}
+
+func (SessionFound) isSessionReadResult() {}
+func (Refused) isSessionReadResult()      {}
+func (Gap) isSessionReadResult()          {}
+
+// SessionListResult is the result of ListSessions. Exactly one branch is
+// valid: SessionList or Refused. An empty SessionList is a valid bounded page,
+// not proof that no session exists.
+type SessionListResult interface{ isSessionListResult() }
+
+// SessionList is one bounded page. Next is non-nil only when a further page
+// exists; it is the cursor of the last returned entry.
+type SessionList struct {
+	Entries []SessionEntry
+	Next    *SessionCursor
+}
+
+func (SessionList) isSessionListResult() {}
+func (Refused) isSessionListResult()     {}
 
 // LookupResult is the result of Lookup. Exactly one branch is valid: Found,
 // Gap or Refused.

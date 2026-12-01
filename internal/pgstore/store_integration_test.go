@@ -313,10 +313,10 @@ func TestStorePermissionDenied(t *testing.T) {
 	ctx := context.Background()
 
 	dropRestrictedRole(t, admin, ctx, dsn)
-	createRestrictedRole(t, admin, ctx, dsn)
+	password := createRestrictedRole(t, admin, ctx, dsn)
 	t.Cleanup(func() { dropRestrictedRole(t, admin, context.Background(), dsn) })
 
-	p := connectPool(t, restrictedDSN(t, dsn, restrictedRole))
+	p := connectPool(t, restrictedDSN(t, dsn, restrictedRole, password))
 	store := p.NewStore()
 
 	if _, _, err := store.Lookup(ctx, testIdentity("op-x")); !errors.Is(err, ErrPermissionDenied) {

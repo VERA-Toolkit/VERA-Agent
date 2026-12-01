@@ -18,8 +18,10 @@ import "errors"
 //
 // Version 1 created agent.sessions. Version 2 adds agent.inputs for session
 // input admission (intent, content binding, result association, acceptance
-// time and the recoverable original receipt).
-const SchemaVersion = 2
+// time and the recoverable original receipt). Version 3 adds the session scope
+// column and its directory index; rows created before v3 keep a NULL scope and
+// are not included in development directory queries.
+const SchemaVersion = 3
 
 // Error identities returned by this package. Callers must classify failures
 // with errors.Is rather than by matching error text.
