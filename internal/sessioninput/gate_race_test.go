@@ -30,6 +30,22 @@ func (s *raceStore) Lookup(ctx context.Context, id Identity) (bool, Receipt, err
 	return true, s.winner, nil
 }
 
+func (s *raceStore) CreateEmptySession(ctx context.Context, id Identity) (SessionRef, time.Time, bool, error) {
+	return "", time.Time{}, false, ErrIdentityExists
+}
+
+func (s *raceStore) FindSessionByOperation(ctx context.Context, id Identity) (bool, SessionEntry, error) {
+	return false, SessionEntry{}, nil
+}
+
+func (s *raceStore) ListSessions(ctx context.Context, scope Scope, after *SessionCursor, limit int) ([]SessionEntry, bool, error) {
+	return nil, false, nil
+}
+
+func (s *raceStore) GetSession(ctx context.Context, ref SessionRef, scope Scope) (bool, SessionEntry, error) {
+	return false, SessionEntry{}, nil
+}
+
 type raceTx struct{}
 
 func (t *raceTx) FindBinding(ctx context.Context, id Identity) (bool, Receipt, error) {

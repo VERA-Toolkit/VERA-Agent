@@ -22,12 +22,27 @@ import (
 const (
 	findInputSQL = `SELECT original_operation_id, intent, session_id, premise_shape, premise_basis, content_kind, content_text, content_ref, accepted_at FROM agent.inputs WHERE original_operation_id = $1`
 
-	insertSessionSQL = `INSERT INTO agent.sessions (session_id, original_operation_id) VALUES ($1, $2) ON CONFLICT (original_operation_id) DO NOTHING RETURNING session_id`
+	insertSessionSQL = `INSERT INTO agent.sessions (session_id, original_operation_id, scope) VALUES ($1, $2, $3) ON CONFLICT (original_operation_id) DO NOTHING RETURNING session_id`
 
 	insertInputSQL = `INSERT INTO agent.inputs (original_operation_id, intent, session_id, premise_shape, premise_basis, content_kind, content_text, content_ref, accepted_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (original_operation_id) DO NOTHING`
 
 	sessionExistsSQL = `SELECT original_operation_id FROM agent.sessions WHERE session_id = $1`
+
+	// insertEmptySessionSQL creates an independent empty session. A conflicting
+	// identity returns no row; the caller must read the winner with a separate
+	// statement (never a same-statement CTE snapshot) before reporting a replay.
+	insertEmptySessionSQL = `INSERT INTO agent.sessions (session_id, original_operation_id, scope) VALUES ($1, $2, $3) ON CONFLICT (original_operation_id) DO NOTHING RETURNING session_id, created_at`
+
+	findSessionByOperationSQL = `SELECT session_id, created_at FROM agent.sessions WHERE original_operation_id = $1 AND scope = $2`
+
+	getSessionSQL = `SELECT session_id, created_at FROM agent.sessions WHERE session_id = $1 AND scope = $2`
+
+	listSessionsFirstSQL = `SELECT session_id, created_at FROM agent.sessions WHERE scope = $1 ORDER BY created_at DESC, session_id DESC LIMIT $2`
+
+	listSessionsAfterSQL = `SELECT session_id, created_at FROM agent.sessions WHERE scope = $1 AND (created_at, session_id) < ($2, $3) ORDER BY created_at DESC, session_id DESC LIMIT $4`
 )
+
+var _ sessioninput.Store = (*Store)(nil)
 
 // Store implements sessioninput.Store on top of a connected Pool.
 //
@@ -104,6 +119,141 @@ func (s *Store) Lookup(ctx context.Context, id sessioninput.Identity) (bool, ses
 	return true, receipt, nil
 }
 
+// CreateEmptySession implements sessioninput.Store.CreateEmptySession. It writes
+// no agent.inputs row.
+//
+// Concurrency/idempotency: the INSERT and the conflict read-back are separate
+// statements. A same-statement CTE would keep the snapshot taken before the
+// INSERT and could miss a concurrent winner that the INSERT waited for. After a
+// conflict, a new statement reads the committed winner; if the row is still not
+// visible, this returns a technical error instead of treating the empty result
+// as "not found" or as a successful replay.
+func (s *Store) CreateEmptySession(ctx context.Context, id sessioninput.Identity) (sessioninput.SessionRef, time.Time, bool, error) {
+	if s == nil || s.pool == nil || s.pool.pool == nil {
+		return "", time.Time{}, false, ErrNotConnected
+	}
+	raw, err := newUUIDv4()
+	if err != nil {
+		return "", time.Time{}, false, fmt.Errorf("pgstore: generate session id: %w", err)
+	}
+
+	var sessionID pgtype.UUID
+	var createdAt time.Time
+	err = s.pool.pool.QueryRow(ctx, insertEmptySessionSQL,
+		pgtype.UUID{Bytes: raw, Valid: true},
+		encodeIdentity(id),
+		string(id.Scope),
+	).Scan(&sessionID, &createdAt)
+	if err == nil {
+		return sessionRefFromUUID(sessionID), createdAt, false, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", time.Time{}, false, classifyCreateError(err)
+	}
+
+	// Conflict: the INSERT waited for the conflicting transaction. Read the
+	// winner in a new statement, i.e. with a new snapshot.
+	entry, found, err := scanSession(s.pool.pool.QueryRow(ctx, findSessionByOperationSQL, encodeIdentity(id), string(id.Scope)))
+	if err != nil {
+		return "", time.Time{}, false, err
+	}
+	if !found {
+		return "", time.Time{}, false, fmt.Errorf("pgstore: create session for %s: identity exists but its row is not visible; retry with the same identity", id)
+	}
+	return entry.Session, entry.CreatedAt, true, nil
+}
+
+// FindSessionByOperation implements sessioninput.Store.FindSessionByOperation.
+func (s *Store) FindSessionByOperation(ctx context.Context, id sessioninput.Identity) (bool, sessioninput.SessionEntry, error) {
+	if s == nil || s.pool == nil || s.pool.pool == nil {
+		return false, sessioninput.SessionEntry{}, ErrNotConnected
+	}
+	entry, found, err := scanSession(s.pool.pool.QueryRow(ctx, findSessionByOperationSQL, encodeIdentity(id), string(id.Scope)))
+	return found, entry, err
+}
+
+// ListSessions implements sessioninput.Store.ListSessions. Rows whose scope is
+// NULL (pre-v3) are intentionally excluded by the WHERE clause.
+func (s *Store) ListSessions(ctx context.Context, scope sessioninput.Scope, after *sessioninput.SessionCursor, limit int) ([]sessioninput.SessionEntry, bool, error) {
+	if s == nil || s.pool == nil || s.pool.pool == nil {
+		return nil, false, ErrNotConnected
+	}
+	if limit < 1 || limit > sessioninput.MaxSessionListLimit {
+		return nil, false, fmt.Errorf("pgstore: invalid session list limit %d", limit)
+	}
+
+	fetch := limit + 1
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if after == nil {
+		rows, err = s.pool.pool.Query(ctx, listSessionsFirstSQL, string(scope), fetch)
+	} else {
+		raw, parseErr := parseSessionID(after.Session)
+		if parseErr != nil {
+			return nil, false, fmt.Errorf("pgstore: invalid session cursor: %w", parseErr)
+		}
+		rows, err = s.pool.pool.Query(ctx, listSessionsAfterSQL, string(scope), after.CreatedAt, pgtype.UUID{Bytes: raw, Valid: true}, fetch)
+	}
+	if err != nil {
+		return nil, false, classifyStoreErr(err)
+	}
+	defer rows.Close()
+
+	entries := make([]sessioninput.SessionEntry, 0, fetch)
+	for rows.Next() {
+		var sessionID pgtype.UUID
+		var createdAt time.Time
+		if err := rows.Scan(&sessionID, &createdAt); err != nil {
+			return nil, false, classifyStoreErr(err)
+		}
+		entries = append(entries, sessioninput.SessionEntry{
+			Session:   sessionRefFromUUID(sessionID),
+			CreatedAt: createdAt,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, classifyStoreErr(err)
+	}
+
+	hasMore := len(entries) > limit
+	if hasMore {
+		entries = entries[:limit]
+	}
+	return entries, hasMore, nil
+}
+
+// GetSession implements sessioninput.Store.GetSession. A malformed session
+// reference is reported as not found, exactly like an unknown one, so callers
+// cannot distinguish it from a session owned by another scope.
+func (s *Store) GetSession(ctx context.Context, ref sessioninput.SessionRef, scope sessioninput.Scope) (bool, sessioninput.SessionEntry, error) {
+	if s == nil || s.pool == nil || s.pool.pool == nil {
+		return false, sessioninput.SessionEntry{}, ErrNotConnected
+	}
+	raw, err := parseSessionID(ref)
+	if err != nil {
+		return false, sessioninput.SessionEntry{}, nil
+	}
+	entry, found, err := scanSession(s.pool.pool.QueryRow(ctx, getSessionSQL, pgtype.UUID{Bytes: raw, Valid: true}, string(scope)))
+	return found, entry, err
+}
+
+// scanSession scans one (session_id, created_at) row. A missing row is
+// (found=false, nil), never an error.
+func scanSession(row pgx.Row) (sessioninput.SessionEntry, bool, error) {
+	var sessionID pgtype.UUID
+	var createdAt time.Time
+	err := row.Scan(&sessionID, &createdAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return sessioninput.SessionEntry{}, false, nil
+	}
+	if err != nil {
+		return sessioninput.SessionEntry{}, false, classifyStoreErr(err)
+	}
+	return sessioninput.SessionEntry{Session: sessionRefFromUUID(sessionID), CreatedAt: createdAt}, true, nil
+}
+
 // storeTx implements sessioninput.Tx inside Store.Tx.
 type storeTx struct {
 	tx pgx.Tx
@@ -140,7 +290,7 @@ func (tx *storeTx) CreateSession(ctx context.Context, id sessioninput.Identity, 
 	acceptedAt = acceptedAt.UTC().Truncate(time.Microsecond)
 
 	var sessionID pgtype.UUID
-	err = tx.tx.QueryRow(ctx, insertSessionSQL, pgtype.UUID{Bytes: raw, Valid: true}, encodeIdentity(id)).Scan(&sessionID)
+	err = tx.tx.QueryRow(ctx, insertSessionSQL, pgtype.UUID{Bytes: raw, Valid: true}, encodeIdentity(id), string(id.Scope)).Scan(&sessionID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return sessioninput.Receipt{}, fmt.Errorf("%w: %s", sessioninput.ErrIdentityExists, id)
 	}
@@ -352,6 +502,22 @@ func contentFromRow(kind int16, text, ref pgtype.Text) (sessioninput.Content, bo
 	default:
 		return c, false
 	}
+}
+
+// classifyCreateError maps a single-statement create error to exactly one
+// outcome class. A server answer or a connection failure that is safe to retry
+// is a deterministic "not created"; any other transport failure may have
+// reached the server and is reported as indeterminate so the caller never
+// treats "unknown" as "not created".
+func classifyCreateError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return classifyStoreErr(err)
+	}
+	if pgconn.SafeToRetry(err) {
+		return fmt.Errorf("%w: %v", ErrConnect, err)
+	}
+	return fmt.Errorf("%w: create session outcome unknown: %v", sessioninput.ErrIndeterminate, err)
 }
 
 // classifyCommitError maps a Commit error to exactly one outcome class.

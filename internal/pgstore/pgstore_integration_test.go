@@ -4,7 +4,10 @@ package pgstore
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -108,12 +111,12 @@ func TestCheckPermissionDenied(t *testing.T) {
 	ctx := context.Background()
 
 	dropRestrictedRole(t, admin, ctx, dsn)
-	createRestrictedRole(t, admin, ctx, dsn)
+	password := createRestrictedRole(t, admin, ctx, dsn)
 	t.Cleanup(func() {
 		dropRestrictedRole(t, admin, context.Background(), dsn)
 	})
 
-	p := connectPool(t, restrictedDSN(t, dsn, restrictedRole))
+	p := connectPool(t, restrictedDSN(t, dsn, restrictedRole, password))
 	err := p.Check(ctx)
 	if !errors.Is(err, ErrPermissionDenied) {
 		t.Fatalf("Check with restricted role = %v; want ErrPermissionDenied", err)
@@ -202,16 +205,30 @@ func TestCheckFailsAfterBackendTerminated(t *testing.T) {
 	}
 }
 
-func createRestrictedRole(t *testing.T, admin *Pool, ctx context.Context, dsn string) {
+// createRestrictedRole creates a login-only role and returns its generated
+// password. The password is required because the test PostgreSQL surface uses
+// password authentication (scram-sha-256), not trust.
+func createRestrictedRole(t *testing.T, admin *Pool, ctx context.Context, dsn string) string {
 	t.Helper()
 	role := pgx.Identifier{restrictedRole}
 	db := pgx.Identifier{databaseName(t, dsn)}
-	if _, err := admin.pool.Exec(ctx, "CREATE ROLE "+role.Sanitize()+" LOGIN"); err != nil {
+	password := randomPassword(t)
+	if _, err := admin.pool.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s'", role.Sanitize(), password)); err != nil {
 		t.Fatalf("create restricted role: %v", err)
 	}
 	if _, err := admin.pool.Exec(ctx, "GRANT CONNECT ON DATABASE "+db.Sanitize()+" TO "+role.Sanitize()); err != nil {
 		t.Fatalf("grant connect: %v", err)
 	}
+	return password
+}
+
+func randomPassword(t *testing.T) string {
+	t.Helper()
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatalf("generate restricted role password: %v", err)
+	}
+	return hex.EncodeToString(b[:])
 }
 
 func dropRestrictedRole(t *testing.T, admin *Pool, ctx context.Context, dsn string) {
@@ -249,13 +266,13 @@ func unreachableDSN(t *testing.T, dsn string) string {
 	return u.String()
 }
 
-func restrictedDSN(t *testing.T, dsn, role string) string {
+func restrictedDSN(t *testing.T, dsn, role, password string) string {
 	t.Helper()
 	u, err := url.Parse(dsn)
 	if err != nil {
 		t.Fatalf("parse test DSN: %v", err)
 	}
-	u.User = url.User(role)
+	u.User = url.UserPassword(role, password)
 	return u.String()
 }
 

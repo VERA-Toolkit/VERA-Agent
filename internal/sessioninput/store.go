@@ -33,6 +33,26 @@ type Store interface {
 	// snapshot. It returns found=false when no fact exists. It must never
 	// create a session, resend input or start any execution.
 	Lookup(ctx context.Context, id Identity) (found bool, receipt Receipt, err error)
+
+	// CreateEmptySession persists an independent empty session for id. It is
+	// idempotent for the same identity: an existing row returns the original
+	// session and created time with replayed=true. It does not write an input
+	// and must not start any execution.
+	CreateEmptySession(ctx context.Context, id Identity) (session SessionRef, createdAt time.Time, replayed bool, err error)
+
+	// FindSessionByOperation reads the session owned by a creation identity.
+	// found=false when no such session exists in the identity's scope.
+	FindSessionByOperation(ctx context.Context, id Identity) (found bool, entry SessionEntry, err error)
+
+	// ListSessions reads one bounded page in scope. after is nil for the first
+	// page. Ordering is (created_at DESC, session_id DESC); limit must be in
+	// [1, MaxSessionListLimit]. hasMore reports whether at least one more row
+	// exists beyond the returned page.
+	ListSessions(ctx context.Context, scope Scope, after *SessionCursor, limit int) (entries []SessionEntry, hasMore bool, err error)
+
+	// GetSession reads one session by id, but only when it belongs to scope. A
+	// session owned by another scope is reported exactly like a missing one.
+	GetSession(ctx context.Context, ref SessionRef, scope Scope) (found bool, entry SessionEntry, err error)
 }
 
 // Tx is a transaction handle valid only inside Store.Tx.

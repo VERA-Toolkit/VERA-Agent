@@ -58,6 +58,14 @@ var migrations = []migration{
 			`COMMENT ON COLUMN agent.inputs.content_kind IS 'Go-side placeholder ContentKind enum: 1 = body, 2 = reference. Not a frozen wire number; freezing the enum may require a migration.'`,
 		},
 	},
+	{
+		version: 3,
+		statements: []string{
+			`ALTER TABLE agent.sessions ADD COLUMN scope text`,
+			`COMMENT ON COLUMN agent.sessions.scope IS 'Trusted scope from the session owner identity. NULL for rows created before schema v3; those rows are not included in development directory queries (list/get). New rows always carry a scope.'`,
+			`CREATE INDEX agent_sessions_scope_created_idx ON agent.sessions (scope, created_at DESC, session_id) WHERE scope IS NOT NULL`,
+		},
+	},
 }
 
 // Migrate applies pending schema migrations under an advisory lock and records

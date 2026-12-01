@@ -123,15 +123,30 @@ func TestInputRowReceiptRejectsCorruptRows(t *testing.T) {
 	}
 }
 
-func TestSchemaVersionAndV2Migration(t *testing.T) {
-	if SchemaVersion != 2 {
-		t.Fatalf("SchemaVersion = %d; want 2", SchemaVersion)
+func TestSchemaVersionAndMigrations(t *testing.T) {
+	if SchemaVersion != 3 {
+		t.Fatalf("SchemaVersion = %d; want 3", SchemaVersion)
 	}
-	last := migrations[len(migrations)-1]
-	if last.version != 2 {
-		t.Fatalf("last migration version = %d; want 2", last.version)
+	var v2, v3 *migration
+	for i := range migrations {
+		switch migrations[i].version {
+		case 2:
+			v2 = &migrations[i]
+		case 3:
+			v3 = &migrations[i]
+		}
 	}
-	joined := strings.Join(last.statements, "\n")
+	if v2 == nil {
+		t.Fatal("v2 migration not found")
+	}
+	if v3 == nil {
+		t.Fatal("v3 migration not found")
+	}
+	if migrations[len(migrations)-1].version != 3 {
+		t.Fatalf("last migration version = %d; want 3", migrations[len(migrations)-1].version)
+	}
+
+	joinedV2 := strings.Join(v2.statements, "\n")
 	for _, want := range []string{
 		"agent.inputs",
 		"original_operation_id",
@@ -146,8 +161,28 @@ func TestSchemaVersionAndV2Migration(t *testing.T) {
 		"new_session",
 		"existing",
 	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("v2 migration missing %q:\n%s", want, joined)
+		if !strings.Contains(joinedV2, want) {
+			t.Fatalf("v2 migration missing %q:\n%s", want, joinedV2)
+		}
+	}
+
+	joinedV3 := strings.Join(v3.statements, "\n")
+	for _, want := range []string{
+		"ALTER TABLE agent.sessions ADD COLUMN scope text",
+		"agent_sessions_scope_created_idx",
+		"created_at DESC",
+		"session_id",
+		"WHERE scope IS NOT NULL",
+	} {
+		if !strings.Contains(joinedV3, want) {
+			t.Fatalf("v3 migration missing %q:\n%s", want, joinedV3)
+		}
+	}
+	// v3 is append-only: it adds a nullable column and an index; it must not
+	// rewrite existing rows or drop/alter existing columns.
+	for _, forbidden := range []string{"UPDATE ", "DELETE ", "DROP ", "ALTER COLUMN", "SET NOT NULL", "ADD COLUMN scope text NOT NULL"} {
+		if strings.Contains(strings.ToUpper(joinedV3), forbidden) {
+			t.Fatalf("v3 migration contains %q:\n%s", forbidden, joinedV3)
 		}
 	}
 }

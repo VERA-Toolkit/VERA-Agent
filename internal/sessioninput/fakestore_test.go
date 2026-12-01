@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -20,24 +21,37 @@ import (
 type FakeStore struct {
 	mu       sync.Mutex
 	receipts map[Identity]Receipt
-	sessions map[SessionRef]Scope
+	sessions map[SessionRef]fakeSession
 	nextID   uint64
+	now      func() time.Time
 
-	createCalls int
-	bindCalls   int
-	txCalls     int
-	lookupCalls int
+	createCalls      int
+	bindCalls        int
+	txCalls          int
+	lookupCalls      int
+	emptyCreateCalls int
 
 	// Failure injection.
 	createErr       error
+	emptyErr        error
 	txIndeterminate bool
+}
+
+// fakeSession is the fake's storage shape for one session. operation is the
+// identity that created it (a session-create identity for empty sessions, or
+// the first session-input identity for the input-new-session branch).
+type fakeSession struct {
+	scope     Scope
+	createdAt time.Time
+	operation Identity
 }
 
 // NewFakeStore returns an empty FakeStore.
 func NewFakeStore() *FakeStore {
 	return &FakeStore{
 		receipts: make(map[Identity]Receipt),
-		sessions: make(map[SessionRef]Scope),
+		sessions: make(map[SessionRef]fakeSession),
+		now:      func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -46,7 +60,7 @@ func NewFakeStore() *FakeStore {
 func (s *FakeStore) AddSession(session SessionRef, scope Scope) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.sessions[session] = scope
+	s.sessions[session] = fakeSession{scope: scope, createdAt: s.now()}
 }
 
 // SetCreateErr makes the next CreateSession call return err.
@@ -54,6 +68,27 @@ func (s *FakeStore) SetCreateErr(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.createErr = err
+}
+
+// SetEmptyCreateErr makes the next CreateEmptySession call return err.
+func (s *FakeStore) SetEmptyCreateErr(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.emptyErr = err
+}
+
+// SetNow overrides the fake clock used for empty-session creation times.
+func (s *FakeStore) SetNow(now func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.now = now
+}
+
+// EmptyCreateCalls reports how many independent empty sessions were created.
+func (s *FakeStore) EmptyCreateCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.emptyCreateCalls
 }
 
 // SetTxIndeterminate makes the next Tx call run fn (so its writes are applied)
@@ -110,20 +145,22 @@ func (s *FakeStore) Receipt(id Identity) (Receipt, bool) {
 
 // fakeStoreSnapshot captures the mutable state a Tx callback may change.
 type fakeStoreSnapshot struct {
-	nextID      uint64
-	createCalls int
-	bindCalls   int
-	receipts    map[Identity]Receipt
-	sessions    map[SessionRef]Scope
+	nextID           uint64
+	createCalls      int
+	bindCalls        int
+	emptyCreateCalls int
+	receipts         map[Identity]Receipt
+	sessions         map[SessionRef]fakeSession
 }
 
 func (s *FakeStore) snapshot() fakeStoreSnapshot {
 	return fakeStoreSnapshot{
-		nextID:      s.nextID,
-		createCalls: s.createCalls,
-		bindCalls:   s.bindCalls,
-		receipts:    cloneReceipts(s.receipts),
-		sessions:    cloneSessions(s.sessions),
+		nextID:           s.nextID,
+		createCalls:      s.createCalls,
+		bindCalls:        s.bindCalls,
+		emptyCreateCalls: s.emptyCreateCalls,
+		receipts:         cloneReceipts(s.receipts),
+		sessions:         cloneSessions(s.sessions),
 	}
 }
 
@@ -131,6 +168,7 @@ func (s *FakeStore) restore(snap fakeStoreSnapshot) {
 	s.nextID = snap.nextID
 	s.createCalls = snap.createCalls
 	s.bindCalls = snap.bindCalls
+	s.emptyCreateCalls = snap.emptyCreateCalls
 	s.receipts = snap.receipts
 	s.sessions = snap.sessions
 }
@@ -143,8 +181,8 @@ func cloneReceipts(in map[Identity]Receipt) map[Identity]Receipt {
 	return out
 }
 
-func cloneSessions(in map[SessionRef]Scope) map[SessionRef]Scope {
-	out := make(map[SessionRef]Scope, len(in))
+func cloneSessions(in map[SessionRef]fakeSession) map[SessionRef]fakeSession {
+	out := make(map[SessionRef]fakeSession, len(in))
 	for k, v := range in {
 		out[k] = v
 	}
@@ -179,6 +217,86 @@ func (s *FakeStore) Lookup(ctx context.Context, id Identity) (bool, Receipt, err
 	return ok, r, nil
 }
 
+// CreateEmptySession implements Store.CreateEmptySession.
+func (s *FakeStore) CreateEmptySession(ctx context.Context, id Identity) (SessionRef, time.Time, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.emptyCreateCalls++
+	if s.emptyErr != nil {
+		return "", time.Time{}, false, s.emptyErr
+	}
+	for session, entry := range s.sessions {
+		if entry.operation == id {
+			return session, entry.createdAt, true, nil
+		}
+	}
+	s.nextID++
+	session := SessionRef(fmt.Sprintf("session-%d", s.nextID))
+	createdAt := s.now().UTC().Truncate(time.Microsecond)
+	s.sessions[session] = fakeSession{scope: id.Scope, createdAt: createdAt, operation: id}
+	return session, createdAt, false, nil
+}
+
+// FindSessionByOperation implements Store.FindSessionByOperation.
+func (s *FakeStore) FindSessionByOperation(ctx context.Context, id Identity) (bool, SessionEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for session, entry := range s.sessions {
+		if entry.operation == id && entry.scope == id.Scope {
+			return true, SessionEntry{Session: session, CreatedAt: entry.createdAt}, nil
+		}
+	}
+	return false, SessionEntry{}, nil
+}
+
+// ListSessions implements Store.ListSessions.
+func (s *FakeStore) ListSessions(ctx context.Context, scope Scope, after *SessionCursor, limit int) ([]SessionEntry, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if limit < 1 || limit > MaxSessionListLimit {
+		return nil, false, fmt.Errorf("fake: invalid session list limit %d", limit)
+	}
+	entries := make([]SessionEntry, 0, len(s.sessions))
+	for session, entry := range s.sessions {
+		if entry.scope != scope {
+			continue
+		}
+		entries = append(entries, SessionEntry{Session: session, CreatedAt: entry.createdAt})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if !entries[i].CreatedAt.Equal(entries[j].CreatedAt) {
+			return entries[i].CreatedAt.After(entries[j].CreatedAt)
+		}
+		return entries[i].Session > entries[j].Session
+	})
+	if after != nil {
+		filtered := entries[:0]
+		for _, entry := range entries {
+			if entry.CreatedAt.Before(after.CreatedAt) ||
+				(entry.CreatedAt.Equal(after.CreatedAt) && entry.Session < after.Session) {
+				filtered = append(filtered, entry)
+			}
+		}
+		entries = filtered
+	}
+	hasMore := len(entries) > limit
+	if hasMore {
+		entries = entries[:limit]
+	}
+	return entries, hasMore, nil
+}
+
+// GetSession implements Store.GetSession.
+func (s *FakeStore) GetSession(ctx context.Context, ref SessionRef, scope Scope) (bool, SessionEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.sessions[ref]
+	if !ok || entry.scope != scope {
+		return false, SessionEntry{}, nil
+	}
+	return true, SessionEntry{Session: ref, CreatedAt: entry.createdAt}, nil
+}
+
 // fakeTx implements Tx against its owning FakeStore. It is valid only inside
 // FakeStore.Tx, which holds the store lock for the callback's duration.
 type fakeTx struct {
@@ -199,7 +317,7 @@ func (t *fakeTx) CreateSession(ctx context.Context, id Identity, binding Content
 	}
 	t.store.nextID++
 	session := SessionRef(fmt.Sprintf("session-%d", t.store.nextID))
-	t.store.sessions[session] = id.Scope
+	t.store.sessions[session] = fakeSession{scope: id.Scope, createdAt: acceptedAt, operation: id}
 	receipt := Receipt{Identity: id, Binding: binding, Session: session, AcceptedAt: acceptedAt}
 	t.store.receipts[id] = receipt
 	t.store.createCalls++
@@ -221,7 +339,7 @@ func (t *fakeTx) SessionExists(ctx context.Context, session SessionRef, scope Sc
 	if !ok {
 		return false, nil
 	}
-	return owner == scope, nil
+	return owner.scope == scope, nil
 }
 
 // TestFakeStoreTxRollsBackOnError proves the rollback contract: a callback

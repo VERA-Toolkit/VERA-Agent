@@ -9,15 +9,25 @@ import (
 )
 
 // SupportedContractVersion is the only contract format version this package
-// understands. OperationKindSessionInput is the only operation kind it admits.
+// understands. OperationKindSessionInput is the dedicated session-input kind;
+// OperationKindSessionCreate is the independent empty-session creation kind.
 //
 // These values are internal placeholders, not frozen wire encodings: the
 // main-repo specs leave the precise values unfrozen. They exist so that this
 // package can refuse unknown versions and kinds instead of silently accepting
 // them.
 const (
-	SupportedContractVersion  ContractVersion = "agent-session-input-v1"
-	OperationKindSessionInput OperationKind   = "session-input"
+	SupportedContractVersion   ContractVersion = "agent-session-input-v1"
+	OperationKindSessionInput  OperationKind   = "session-input"
+	OperationKindSessionCreate OperationKind   = "session-create"
+)
+
+// DefaultSessionListLimit and MaxSessionListLimit bound one session directory
+// page. They are Go-side limits, not frozen wire values. A zero requested limit
+// means DefaultSessionListLimit; a limit above MaxSessionListLimit is refused.
+const (
+	DefaultSessionListLimit = 50
+	MaxSessionListLimit     = 200
 )
 
 // ContractVersion is the contract format version component of a logical
@@ -51,6 +61,30 @@ func (id Identity) String() string {
 
 // SessionRef identifies an existing session S1.
 type SessionRef string
+
+// SessionEntry is one bounded, read-only session directory entry. It carries
+// only facts this package can verify from persistence; it is not a task,
+// execution or delivery projection.
+type SessionEntry struct {
+	Session   SessionRef
+	CreatedAt time.Time
+}
+
+// SessionCursor is the unique sort key of a session directory page:
+// (CreatedAt DESC, Session DESC). Both fields together are required so that
+// entries created in the same microsecond do not drift between pages.
+type SessionCursor struct {
+	CreatedAt time.Time
+	Session   SessionRef
+}
+
+// SessionListQuery asks for one bounded page of sessions in the access basis's
+// scope. After is nil for the first page. Limit 0 means DefaultSessionListLimit;
+// other values must be in [1, MaxSessionListLimit].
+type SessionListQuery struct {
+	Limit int
+	After *SessionCursor
+}
 
 // Target is the caller's target intent for a session input: exactly one of a
 // new session or an existing session S1. The two branches are mutually
@@ -260,6 +294,22 @@ func identityRefusal(id Identity) (RefusalReason, bool) {
 		return RefusalUnsupported, true
 	}
 	if id.Kind != OperationKindSessionInput {
+		return RefusalUnsupported, true
+	}
+	return 0, false
+}
+
+// creationIdentityRefusal returns the structural refusal for an independent
+// empty-session creation identity. Creation uses its own operation kind; the
+// session-input kind is not interchangeable with it.
+func creationIdentityRefusal(id Identity) (RefusalReason, bool) {
+	if id.Version == "" || id.Scope == "" || id.Kind == "" || id.ID == "" {
+		return RefusalInvalid, true
+	}
+	if id.Version != SupportedContractVersion {
+		return RefusalUnsupported, true
+	}
+	if id.Kind != OperationKindSessionCreate {
 		return RefusalUnsupported, true
 	}
 	return 0, false
