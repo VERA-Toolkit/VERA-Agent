@@ -62,8 +62,11 @@ func TestCreateSessionIdempotentAndEmpty(t *testing.T) {
 	if first.Replayed {
 		t.Fatal("first create Replayed = true; want false")
 	}
-	if first.CreatedAt != fixed {
-		t.Fatalf("first CreatedAt = %v; want %v", first.CreatedAt, fixed)
+	if first.Entry.CreatedAt != fixed {
+		t.Fatalf("first CreatedAt = %v; want %v", first.Entry.CreatedAt, fixed)
+	}
+	if first.Entry.Title == "" {
+		t.Fatal("first created entry has no title")
 	}
 	if store.SessionCount() != 1 {
 		t.Fatalf("SessionCount = %d; want 1", store.SessionCount())
@@ -76,7 +79,7 @@ func TestCreateSessionIdempotentAndEmpty(t *testing.T) {
 	if !second.Replayed {
 		t.Fatal("second create Replayed = false; want true")
 	}
-	if second.Session != first.Session || !second.CreatedAt.Equal(first.CreatedAt) {
+	if second.Entry != first.Entry {
 		t.Fatalf("replay = %+v; want original %+v", second, first)
 	}
 	if store.SessionCount() != 1 {
@@ -232,9 +235,9 @@ func TestGetSessionUnknownAndOtherScope(t *testing.T) {
 	ctx := context.Background()
 	created := mustCreated(t, mustCreate(t, g, ctx, testCreateAccess(testScope), testCreateIdentity(testScope, "create-1")))
 
-	found := mustSessionFound(t, mustGetSession(t, g, ctx, testCreateAccess(testScope), created.Session))
-	if found.Entry.Session != created.Session {
-		t.Fatalf("GetSession entry = %+v; want %s", found.Entry, created.Session)
+	found := mustSessionFound(t, mustGetSession(t, g, ctx, testCreateAccess(testScope), created.Entry.Session))
+	if found.Entry != created.Entry {
+		t.Fatalf("GetSession entry = %+v; want %+v", found.Entry, created.Entry)
 	}
 
 	for _, tc := range []struct {
@@ -242,7 +245,7 @@ func TestGetSessionUnknownAndOtherScope(t *testing.T) {
 		access Access
 		ref    SessionRef
 	}{
-		{name: "other scope", access: testCreateAccess("scope-other"), ref: created.Session},
+		{name: "other scope", access: testCreateAccess("scope-other"), ref: created.Entry.Session},
 		{name: "missing", access: testCreateAccess(testScope), ref: "session-999"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -271,8 +274,8 @@ func TestLookupSessionCreation(t *testing.T) {
 	created := mustCreated(t, mustCreate(t, g, ctx, testCreateAccess(testScope), id))
 
 	found := mustSessionFound(t, mustLookupCreation(t, g, ctx, testCreateAccess(testScope), id))
-	if found.Entry.Session != created.Session || !found.Entry.CreatedAt.Equal(created.CreatedAt) {
-		t.Fatalf("LookupSessionCreation = %+v; want %+v", found.Entry, created)
+	if found.Entry != created.Entry {
+		t.Fatalf("LookupSessionCreation = %+v; want %+v", found.Entry, created.Entry)
 	}
 
 	missing := id

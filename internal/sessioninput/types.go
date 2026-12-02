@@ -66,7 +66,11 @@ type SessionRef string
 // only facts this package can verify from persistence; it is not a task,
 // execution or delivery projection.
 type SessionEntry struct {
-	Session   SessionRef
+	Session SessionRef
+	// Title is the server-generated session title ("Session " plus the first
+	// eight lowercase hex digits of the session UUID). Renaming is outside this
+	// batch.
+	Title     string
 	CreatedAt time.Time
 }
 
@@ -236,12 +240,25 @@ type ContentBinding struct {
 // association and the acceptance time. It does not imply that a task exists,
 // or that the input was applied, answered or started. The acceptance position
 // domain is not yet represented (see the main-repo specs' unfrozen items).
+//
+// SessionTitle and SessionCreatedAt are read from the session row at the same
+// time as the receipt so a read-back never has to guess or re-query them.
+// ExpiredAt is the maintenance tombstone time; a non-zero value means the
+// admission fact was marked expired (it is never deleted).
 type Receipt struct {
-	Identity   Identity
-	Binding    ContentBinding
-	Session    SessionRef
-	AcceptedAt time.Time
+	Identity         Identity
+	Binding          ContentBinding
+	Session          SessionRef
+	SessionTitle     string
+	SessionCreatedAt time.Time
+	AcceptedAt       time.Time
+	ExpiredAt        time.Time
 }
+
+// Expired reports whether maintenance marked this admission fact expired. An
+// expired fact is still the authoritative original acceptance; it is not
+// deleted and it does not authorize a new admission under the same identity.
+func (r Receipt) Expired() bool { return !r.ExpiredAt.IsZero() }
 
 // Access is the trusted current access basis required by Admit and Lookup. It
 // is assembled by the host from a trusted authority and is never derived from

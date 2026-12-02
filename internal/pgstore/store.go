@@ -20,26 +20,38 @@ import (
 // the permission table and the read-only/DDL distinction are auditable in one
 // place.
 const (
-	findInputSQL = `SELECT original_operation_id, intent, session_id, premise_shape, premise_basis, content_kind, content_text, content_ref, accepted_at FROM agent.inputs WHERE original_operation_id = $1`
+	// findInputSQL reads one admission fact together with its session facts.
+	// The session join is authoritative: the receipt carries the session title
+	// and creation time from the same row the input is bound to.
+	findInputSQL = `SELECT i.original_operation_id, i.intent, i.session_id, i.premise_shape, i.premise_basis, i.content_kind, i.content_text, i.content_ref, i.accepted_at, i.expired_at, s.title, s.created_at
+		FROM agent.inputs i JOIN agent.sessions s ON s.session_id = i.session_id
+		WHERE i.original_operation_id = $1`
 
-	insertSessionSQL = `INSERT INTO agent.sessions (session_id, original_operation_id, scope) VALUES ($1, $2, $3) ON CONFLICT (original_operation_id) DO NOTHING RETURNING session_id`
+	insertSessionSQL = `INSERT INTO agent.sessions (session_id, original_operation_id, scope, title) VALUES ($1, $2, $3, $4) ON CONFLICT (original_operation_id) DO NOTHING RETURNING session_id, created_at`
 
 	insertInputSQL = `INSERT INTO agent.inputs (original_operation_id, intent, session_id, premise_shape, premise_basis, content_kind, content_text, content_ref, accepted_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (original_operation_id) DO NOTHING`
 
 	sessionExistsSQL = `SELECT original_operation_id FROM agent.sessions WHERE session_id = $1`
 
+	sessionFactsSQL = `SELECT title, created_at FROM agent.sessions WHERE session_id = $1`
+
 	// insertEmptySessionSQL creates an independent empty session. A conflicting
 	// identity returns no row; the caller must read the winner with a separate
 	// statement (never a same-statement CTE snapshot) before reporting a replay.
-	insertEmptySessionSQL = `INSERT INTO agent.sessions (session_id, original_operation_id, scope) VALUES ($1, $2, $3) ON CONFLICT (original_operation_id) DO NOTHING RETURNING session_id, created_at`
+	insertEmptySessionSQL = `INSERT INTO agent.sessions (session_id, original_operation_id, scope, title) VALUES ($1, $2, $3, $4) ON CONFLICT (original_operation_id) DO NOTHING RETURNING session_id, created_at, title`
 
-	findSessionByOperationSQL = `SELECT session_id, created_at FROM agent.sessions WHERE original_operation_id = $1 AND scope = $2`
+	findSessionByOperationSQL = `SELECT session_id, created_at, title FROM agent.sessions WHERE original_operation_id = $1 AND scope = $2`
 
-	getSessionSQL = `SELECT session_id, created_at FROM agent.sessions WHERE session_id = $1 AND scope = $2`
+	getSessionSQL = `SELECT session_id, created_at, title FROM agent.sessions WHERE session_id = $1 AND scope = $2`
 
-	listSessionsFirstSQL = `SELECT session_id, created_at FROM agent.sessions WHERE scope = $1 ORDER BY created_at DESC, session_id DESC LIMIT $2`
+	listSessionsFirstSQL = `SELECT session_id, created_at, title FROM agent.sessions WHERE scope = $1 ORDER BY created_at DESC, session_id DESC LIMIT $2`
 
-	listSessionsAfterSQL = `SELECT session_id, created_at FROM agent.sessions WHERE scope = $1 AND (created_at, session_id) < ($2, $3) ORDER BY created_at DESC, session_id DESC LIMIT $4`
+	listSessionsAfterSQL = `SELECT session_id, created_at, title FROM agent.sessions WHERE scope = $1 AND (created_at, session_id) < ($2, $3) ORDER BY created_at DESC, session_id DESC LIMIT $4`
+
+	// expireInputsSQL marks old admission facts expired; it never deletes a
+	// fact. $1 is a number of seconds fed to make_interval so Go duration text
+	// (for example "3m0s") is never parsed by PostgreSQL.
+	expireInputsSQL = `UPDATE agent.inputs SET expired_at = now() WHERE accepted_at < now() - make_interval(secs => $1) AND expired_at IS NULL`
 )
 
 var _ sessioninput.Store = (*Store)(nil)
@@ -128,39 +140,42 @@ func (s *Store) Lookup(ctx context.Context, id sessioninput.Identity) (bool, ses
 // conflict, a new statement reads the committed winner; if the row is still not
 // visible, this returns a technical error instead of treating the empty result
 // as "not found" or as a successful replay.
-func (s *Store) CreateEmptySession(ctx context.Context, id sessioninput.Identity) (sessioninput.SessionRef, time.Time, bool, error) {
+func (s *Store) CreateEmptySession(ctx context.Context, id sessioninput.Identity) (sessioninput.SessionEntry, bool, error) {
 	if s == nil || s.pool == nil || s.pool.pool == nil {
-		return "", time.Time{}, false, ErrNotConnected
+		return sessioninput.SessionEntry{}, false, ErrNotConnected
 	}
 	raw, err := newUUIDv4()
 	if err != nil {
-		return "", time.Time{}, false, fmt.Errorf("pgstore: generate session id: %w", err)
+		return sessioninput.SessionEntry{}, false, fmt.Errorf("pgstore: generate session id: %w", err)
 	}
+	title := sessionTitle(raw)
 
 	var sessionID pgtype.UUID
 	var createdAt time.Time
+	var storedTitle string
 	err = s.pool.pool.QueryRow(ctx, insertEmptySessionSQL,
 		pgtype.UUID{Bytes: raw, Valid: true},
 		encodeIdentity(id),
 		string(id.Scope),
-	).Scan(&sessionID, &createdAt)
+		title,
+	).Scan(&sessionID, &createdAt, &storedTitle)
 	if err == nil {
-		return sessionRefFromUUID(sessionID), createdAt, false, nil
+		return sessioninput.SessionEntry{Session: sessionRefFromUUID(sessionID), Title: storedTitle, CreatedAt: createdAt}, false, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return "", time.Time{}, false, classifyCreateError(err)
+		return sessioninput.SessionEntry{}, false, classifyCreateError(err)
 	}
 
 	// Conflict: the INSERT waited for the conflicting transaction. Read the
 	// winner in a new statement, i.e. with a new snapshot.
 	entry, found, err := scanSession(s.pool.pool.QueryRow(ctx, findSessionByOperationSQL, encodeIdentity(id), string(id.Scope)))
 	if err != nil {
-		return "", time.Time{}, false, err
+		return sessioninput.SessionEntry{}, false, err
 	}
 	if !found {
-		return "", time.Time{}, false, fmt.Errorf("pgstore: create session for %s: identity exists but its row is not visible; retry with the same identity", id)
+		return sessioninput.SessionEntry{}, false, fmt.Errorf("pgstore: create session for %s: identity exists but its row is not visible; retry with the same identity", id)
 	}
-	return entry.Session, entry.CreatedAt, true, nil
+	return entry, true, nil
 }
 
 // FindSessionByOperation implements sessioninput.Store.FindSessionByOperation.
@@ -205,11 +220,13 @@ func (s *Store) ListSessions(ctx context.Context, scope sessioninput.Scope, afte
 	for rows.Next() {
 		var sessionID pgtype.UUID
 		var createdAt time.Time
-		if err := rows.Scan(&sessionID, &createdAt); err != nil {
+		var title string
+		if err := rows.Scan(&sessionID, &createdAt, &title); err != nil {
 			return nil, false, classifyStoreErr(err)
 		}
 		entries = append(entries, sessioninput.SessionEntry{
 			Session:   sessionRefFromUUID(sessionID),
+			Title:     title,
 			CreatedAt: createdAt,
 		})
 	}
@@ -239,19 +256,20 @@ func (s *Store) GetSession(ctx context.Context, ref sessioninput.SessionRef, sco
 	return found, entry, err
 }
 
-// scanSession scans one (session_id, created_at) row. A missing row is
+// scanSession scans one (session_id, created_at, title) row. A missing row is
 // (found=false, nil), never an error.
 func scanSession(row pgx.Row) (sessioninput.SessionEntry, bool, error) {
 	var sessionID pgtype.UUID
 	var createdAt time.Time
-	err := row.Scan(&sessionID, &createdAt)
+	var title string
+	err := row.Scan(&sessionID, &createdAt, &title)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return sessioninput.SessionEntry{}, false, nil
 	}
 	if err != nil {
 		return sessioninput.SessionEntry{}, false, classifyStoreErr(err)
 	}
-	return sessioninput.SessionEntry{Session: sessionRefFromUUID(sessionID), CreatedAt: createdAt}, true, nil
+	return sessioninput.SessionEntry{Session: sessionRefFromUUID(sessionID), Title: title, CreatedAt: createdAt}, true, nil
 }
 
 // storeTx implements sessioninput.Tx inside Store.Tx.
@@ -284,13 +302,15 @@ func (tx *storeTx) CreateSession(ctx context.Context, id sessioninput.Identity, 
 	if err != nil {
 		return sessioninput.Receipt{}, fmt.Errorf("pgstore: generate session id: %w", err)
 	}
+	title := sessionTitle(raw)
 	// Normalize to UTC microsecond precision so the stored value and the
 	// returned receipt are byte-for-byte reproducible: timestamptz has
 	// microsecond precision, and a concurrent loser re-reads the stored value.
 	acceptedAt = acceptedAt.UTC().Truncate(time.Microsecond)
 
 	var sessionID pgtype.UUID
-	err = tx.tx.QueryRow(ctx, insertSessionSQL, pgtype.UUID{Bytes: raw, Valid: true}, encodeIdentity(id), string(id.Scope)).Scan(&sessionID)
+	var createdAt time.Time
+	err = tx.tx.QueryRow(ctx, insertSessionSQL, pgtype.UUID{Bytes: raw, Valid: true}, encodeIdentity(id), string(id.Scope), title).Scan(&sessionID, &createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return sessioninput.Receipt{}, fmt.Errorf("%w: %s", sessioninput.ErrIdentityExists, id)
 	}
@@ -303,16 +323,19 @@ func (tx *storeTx) CreateSession(ctx context.Context, id sessioninput.Identity, 
 	}
 
 	return sessioninput.Receipt{
-		Identity:   id,
-		Binding:    binding,
-		Session:    sessionRefFromUUID(sessionID),
-		AcceptedAt: acceptedAt,
+		Identity:         id,
+		Binding:          binding,
+		Session:          sessionRefFromUUID(sessionID),
+		SessionTitle:     title,
+		SessionCreatedAt: createdAt,
+		AcceptedAt:       acceptedAt,
 	}, nil
 }
 
 // BindSession implements sessioninput.Tx.BindSession. The referenced session
 // must already exist (the caller verifies it with SessionExists first); it is
-// not created here.
+// not created here. The session facts carried by the receipt are read inside the
+// same transaction.
 func (tx *storeTx) BindSession(ctx context.Context, id sessioninput.Identity, session sessioninput.SessionRef, binding sessioninput.ContentBinding, acceptedAt time.Time) (sessioninput.Receipt, error) {
 	raw, err := parseSessionID(session)
 	if err != nil {
@@ -321,15 +344,26 @@ func (tx *storeTx) BindSession(ctx context.Context, id sessioninput.Identity, se
 	// Normalize to UTC microsecond precision (see CreateSession).
 	acceptedAt = acceptedAt.UTC().Truncate(time.Microsecond)
 
+	var title string
+	var sessionCreatedAt time.Time
+	if err := tx.tx.QueryRow(ctx, sessionFactsSQL, pgtype.UUID{Bytes: raw, Valid: true}).Scan(&title, &sessionCreatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return sessioninput.Receipt{}, fmt.Errorf("pgstore: bind to missing session %s", session)
+		}
+		return sessioninput.Receipt{}, classifyStoreErr(err)
+	}
+
 	if err := tx.insertInput(ctx, id, "existing", pgtype.UUID{Bytes: raw, Valid: true}, binding, acceptedAt); err != nil {
 		return sessioninput.Receipt{}, err
 	}
 
 	return sessioninput.Receipt{
-		Identity:   id,
-		Binding:    binding,
-		Session:    session,
-		AcceptedAt: acceptedAt,
+		Identity:         id,
+		Binding:          binding,
+		Session:          session,
+		SessionTitle:     title,
+		SessionCreatedAt: sessionCreatedAt,
+		AcceptedAt:       acceptedAt,
 	}, nil
 }
 
@@ -409,9 +443,13 @@ type inputRow struct {
 	contentText         pgtype.Text
 	contentRef          pgtype.Text
 	acceptedAt          time.Time
+	expiredAt           pgtype.Timestamptz
+	sessionTitle        string
+	sessionCreatedAt    time.Time
 }
 
-// findOne reads one agent.inputs row by its encoded identity.
+// findOne reads one agent.inputs row together with its session facts by its
+// encoded identity.
 func findOne(ctx context.Context, q dbtx, enc string) (inputRow, bool, error) {
 	var row inputRow
 	err := q.QueryRow(ctx, findInputSQL, enc).Scan(
@@ -424,6 +462,9 @@ func findOne(ctx context.Context, q dbtx, enc string) (inputRow, bool, error) {
 		&row.contentText,
 		&row.contentRef,
 		&row.acceptedAt,
+		&row.expiredAt,
+		&row.sessionTitle,
+		&row.sessionCreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return inputRow{}, false, nil
@@ -455,6 +496,11 @@ func (r inputRow) receipt() (sessioninput.Receipt, error) {
 		return sessioninput.Receipt{}, fmt.Errorf("pgstore: invalid content in stored input row")
 	}
 
+	var expiredAt time.Time
+	if r.expiredAt.Valid {
+		expiredAt = r.expiredAt.Time
+	}
+
 	return sessioninput.Receipt{
 		Identity: id,
 		Binding: sessioninput.ContentBinding{
@@ -465,8 +511,11 @@ func (r inputRow) receipt() (sessioninput.Receipt, error) {
 			},
 			Content: content,
 		},
-		Session:    sessionRefFromUUID(r.sessionID),
-		AcceptedAt: r.acceptedAt,
+		Session:          sessionRefFromUUID(r.sessionID),
+		SessionTitle:     r.sessionTitle,
+		SessionCreatedAt: r.sessionCreatedAt,
+		AcceptedAt:       r.acceptedAt,
+		ExpiredAt:        expiredAt,
 	}, nil
 }
 

@@ -59,7 +59,8 @@ func (g *Gate) Admit(ctx context.Context, access Access, req Request) (AdmitResu
 
 	var (
 		receipt              Receipt
-		conflict             bool
+		refusal              *Refused
+		replayed             bool
 		targetUnattributable bool
 	)
 	err = g.store.Tx(ctx, func(tx Tx) error {
@@ -68,11 +69,12 @@ func (g *Gate) Admit(ctx context.Context, access Access, req Request) (AdmitResu
 			return err
 		}
 		if found {
-			if existing.Identity == req.Identity && existing.Binding == req.Binding {
-				receipt = existing
+			refusal = conflictFor(existing, req)
+			if refusal != nil {
 				return nil
 			}
-			conflict = true
+			receipt = existing
+			replayed = true
 			return nil
 		}
 
@@ -103,12 +105,43 @@ func (g *Gate) Admit(ctx context.Context, access Access, req Request) (AdmitResu
 	}
 
 	switch {
-	case conflict:
-		return Refused{Reason: RefusalConflict}, nil
+	case refusal != nil:
+		return *refusal, nil
 	case targetUnattributable:
 		return Refused{Reason: RefusalDenied}, nil
 	default:
-		return Accepted{Receipt: receipt}, nil
+		return Accepted{Receipt: receipt, Replayed: replayed}, nil
+	}
+}
+
+// conflictFor reports the refusal for an existing admission fact of the same
+// identity, or nil when the request is an exact replay. An expired identity is
+// always a conflict with reason identity_expired: the old fact is preserved and
+// no new fact is created, so an expired identity can never be re-admitted under
+// the same operation ID.
+func conflictFor(existing Receipt, req Request) *Refused {
+	if existing.Expired() {
+		return &Refused{Reason: RefusalConflict, Detail: RefusalDetailIdentityExpired}
+	}
+	if existing.Identity == req.Identity && existing.Binding == req.Binding {
+		return nil
+	}
+	return &Refused{Reason: RefusalConflict, Detail: bindingConflictDetail(existing.Binding, req.Binding)}
+}
+
+// bindingConflictDetail names the first differing part of a changed binding.
+// The order is an implementation choice, not a frozen contract; a request that
+// changed several parts is still a conflict either way.
+func bindingConflictDetail(recorded, requested ContentBinding) RefusalDetail {
+	switch {
+	case recorded.Target != requested.Target:
+		return RefusalDetailTargetMismatch
+	case recorded.Premise != requested.Premise:
+		return RefusalDetailPremiseMismatch
+	case recorded.Content != requested.Content:
+		return RefusalDetailContentMismatch
+	default:
+		return RefusalDetailContentMismatch
 	}
 }
 
@@ -131,10 +164,13 @@ func (g *Gate) resolveIdentityRace(ctx context.Context, req Request) (AdmitResul
 	if !found {
 		return nil, fmt.Errorf("sessioninput: admit: %w: identity already admitted but not visible on reread", ErrIdentityExists)
 	}
-	if existing.Identity == req.Identity && existing.Binding == req.Binding {
-		return Accepted{Receipt: existing}, nil
+	if existing.Expired() {
+		return Refused{Reason: RefusalConflict, Detail: RefusalDetailIdentityExpired}, nil
 	}
-	return Refused{Reason: RefusalConflict}, nil
+	if existing.Identity == req.Identity && existing.Binding == req.Binding {
+		return Accepted{Receipt: existing, Replayed: true}, nil
+	}
+	return Refused{Reason: RefusalConflict, Detail: bindingConflictDetail(existing.Binding, req.Binding)}, nil
 }
 
 // Lookup reads back a session input by its original identity. It re-verifies
@@ -160,6 +196,9 @@ func (g *Gate) Lookup(ctx context.Context, access Access, q Query) (LookupResult
 	}
 	if !found {
 		return Gap{Reason: GapReasonUnknown, Scope: GapScopeRecord}, nil
+	}
+	if receipt.Expired() {
+		return Gap{Reason: GapReasonExpired, Scope: GapScopeRecord}, nil
 	}
 	if receipt.Binding.Content.Kind == ContentKindReference {
 		available, err := g.referenceAvailable(ctx, receipt.Binding.Content.Ref)
@@ -189,14 +228,14 @@ func (g *Gate) CreateSession(ctx context.Context, access Access, id Identity) (C
 		return Refused{Reason: RefusalDenied}, nil
 	}
 
-	session, createdAt, replayed, err := g.store.CreateEmptySession(ctx, id)
+	session, replayed, err := g.store.CreateEmptySession(ctx, id)
 	if err != nil {
 		if errors.Is(err, ErrIndeterminate) {
 			return nil, &IndeterminateError{Identity: id, Stage: StageCommit, Cause: err}
 		}
 		return nil, fmt.Errorf("sessioninput: create session: %w", err)
 	}
-	return SessionCreated{Identity: id, Session: session, CreatedAt: createdAt, Replayed: replayed}, nil
+	return SessionCreated{Identity: id, Entry: session, Replayed: replayed}, nil
 }
 
 // ListSessions reads one bounded page of sessions in the access basis's scope.

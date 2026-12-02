@@ -30,15 +30,17 @@ type Store interface {
 	Tx(ctx context.Context, fn func(Tx) error) error
 
 	// Lookup reads the persisted admission fact for id as a plain, read-only
-	// snapshot. It returns found=false when no fact exists. It must never
-	// create a session, resend input or start any execution.
+	// snapshot. It returns found=false when no fact exists. A fact marked
+	// expired by maintenance is still returned with found=true (the caller
+	// reads Receipt.Expired); it is never deleted. It must never create a
+	// session, resend input or start any execution.
 	Lookup(ctx context.Context, id Identity) (found bool, receipt Receipt, err error)
 
 	// CreateEmptySession persists an independent empty session for id. It is
 	// idempotent for the same identity: an existing row returns the original
-	// session and created time with replayed=true. It does not write an input
-	// and must not start any execution.
-	CreateEmptySession(ctx context.Context, id Identity) (session SessionRef, createdAt time.Time, replayed bool, err error)
+	// session entry (including its server-generated title) with replayed=true.
+	// It does not write an input and must not start any execution.
+	CreateEmptySession(ctx context.Context, id Identity) (entry SessionEntry, replayed bool, err error)
 
 	// FindSessionByOperation reads the session owned by a creation identity.
 	// found=false when no such session exists in the identity's scope.

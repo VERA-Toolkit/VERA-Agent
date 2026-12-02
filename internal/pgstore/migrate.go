@@ -66,6 +66,19 @@ var migrations = []migration{
 			`CREATE INDEX agent_sessions_scope_created_idx ON agent.sessions (scope, created_at DESC, session_id DESC) WHERE scope IS NOT NULL`,
 		},
 	},
+	{
+		version: 4,
+		statements: []string{
+			`ALTER TABLE agent.sessions ADD COLUMN title text NOT NULL DEFAULT ''`,
+			`UPDATE agent.sessions SET title = 'Session ' || left(session_id::text, 8) WHERE title = ''`,
+			`ALTER TABLE agent.sessions ALTER COLUMN title DROP DEFAULT`,
+			`ALTER TABLE agent.sessions ADD CONSTRAINT agent_sessions_title_chk CHECK (title <> '')`,
+			`COMMENT ON COLUMN agent.sessions.title IS 'Server-generated session title: "Session " plus the first eight lowercase hex digits of session_id. Renaming is outside this batch.'`,
+			`ALTER TABLE agent.inputs ADD COLUMN expired_at timestamptz`,
+			`COMMENT ON COLUMN agent.inputs.expired_at IS 'Maintenance tombstone time. NULL means live. Non-NULL means lookup reports gap/expired and the same identity is refused as conflict/identity_expired; the acceptance fact is never deleted.'`,
+			`CREATE INDEX agent_inputs_unexpired_accepted_idx ON agent.inputs (accepted_at) WHERE expired_at IS NULL`,
+		},
+	},
 }
 
 // Migrate applies pending schema migrations under an advisory lock and records

@@ -5,14 +5,15 @@ Execution runtime and group coordination package.
 ## Status
 
 Local Go scaffold with a PostgreSQL persistence package (`internal/pgstore`):
-explicit schema maintenance, a startup readiness check, and a real
+explicit schema maintenance (schema v4), a startup readiness check, and a real
 `sessioninput.Store`/`Tx` adapter for dedicated session input admission and
-read-back. A **development-only, unauthenticated, unisolated** thin HTTP host
-(`cmd/vera-agent-dev`, `internal/devhttp`) exposes session creation, a bounded
-session directory, single-session read, existing-session input admission and
-original-identity lookup. It is disabled by default and loopback-only. No
-production service loop, authentication supplier, isolation, model calls or UI
-is implemented.
+read-back. A **development-only, loopback-only, access-file-scoped** thin HTTP
+host (`cmd/vera-agent-dev`, `internal/devhttp`) exposes health, session creation,
+a bounded session directory, single-session read, existing-session input
+admission and original-identity lookup. It is disabled by default and loops back
+only. It still has no production service loop, no isolation, no multi-user
+support, no model calls and no UI. Expiry is written by the separate
+`vera-agent-maintain expire` command, not over HTTP.
 
 ## Assembly criteria consumption
 
@@ -43,84 +44,123 @@ and `GOTOOLCHAIN=local`.
 > set.** The thin HTTP integration additionally needs `VERA_TEST_PG_APP_DSN` (a
 > restricted app role) and skips unless both are set. A passing `check.sh`
 > without those variables does not mean the PostgreSQL or HTTP paths were
-> exercised.
+> exercised. The integration cases use fixed operation IDs in places, so they
+> require a **clean database** (reset the schema first) to be re-runnable.
 
 ## Development-only thin HTTP host
 
-> **DEVELOPMENT ONLY — unauthenticated, unisolated.** This host has no
-> authentication, no authorization lifecycle, no isolation and no transport
-> security. It must only be started explicitly, must only listen on loopback,
-> and must never be exposed as a public API. The fixed subject/scope
-> `dev:local` is a label, not a verified identity.
+> **DEVELOPMENT ONLY — loopback-only, access-file-scoped, no isolation.** This
+> host is not a production service. It has no isolation, no multi-user support
+> and no transport security. It must only be started explicitly, must only
+> listen on loopback, and must never be exposed as a public API. Its trusted
+> access basis comes from an owner-injected local file, not from a request:
+> a request can never supply a subject, scope or role.
 
-The host is off unless `--dev-unauthenticated` is passed; it refuses a
+The host is off unless `--dev-unauthenticated` is passed. It refuses a
 non-loopback listen address and never migrates the database at startup. The DSN
-is read from `VERA_AGENT_PG_DSN`. Every response carries
-`X-VERA-Warning: development-only, unauthenticated, unisolated` and
-`X-VERA-Dev-Subject: dev:local`.
+is read from `VERA_AGENT_PG_DSN`.
+
+Required flags:
+
+- `--access-file <path>`: JSON `{"subject":"dev:local","scope":"dev:local","expires_at":"<RFC 3339>"}`.
+  The file is read at startup (startup fails if it is missing, malformed or
+  already expired) and **re-read on every request**: deleting it or letting it
+  expire takes effect on the next request. Missing/unusable → `403 denied/access_missing`;
+  expired → `403 denied/access_expired`. An empty subject/scope is
+  `access_missing`.
+- `--agent-instance <id>`: the instance identity returned by `GET /health`.
+  When omitted the host generates one and logs it. The effective value is always
+  returned by `GET /health`.
+
+Every request except `GET /health` must carry
+`X-VERA-Agent-Instance: <instance-id>`; a missing or different value is
+`403 denied/instance_mismatch` and does not touch the store. Every request,
+including `/health`, must carry an allowed `Host` header built from the actual
+listen address (`127.0.0.1:<port>`, `[::1]:<port>`, and `localhost:<port>` only
+when bound there); a foreign `Host` is `400 invalid/host_not_allowed` (DNS
+rebinding defense). Every response carries
+`X-VERA-Warning: local-development, access-file-scoped, loopback-only`.
 
 | Method and path | Purpose |
 | --- | --- |
-| `POST /sessions` | Create an independent empty session for an original creation identity; idempotent replay returns the same session. |
-| `GET /sessions` | Bounded page of sessions in the fixed development scope, ordered by `(created_at DESC, session_id DESC)` with an opaque cursor. |
-| `GET /sessions/{id}` | Read one session in the fixed development scope. |
+| `GET /health` | Report `instance_id`, `schema_version`, `contract_version`, `model_calls`, `tool_calls` and `development_only`. Needs neither the instance header nor a current access file. |
+| `POST /sessions` | Create an independent empty session for an original creation identity; idempotent replay returns the original receipt. |
+| `GET /sessions` | Bounded page of sessions in the access file's scope, ordered by `(created_at DESC, session_id DESC)` with an opaque cursor. |
+| `GET /sessions/{id}` | Read one session in the access file's scope. |
 | `POST /sessions/{id}/inputs` | Admit a session input for an existing session; idempotent replay returns the original receipt; a changed binding is a conflict. |
 | `GET /lookup` | Read back a session-input receipt (`kind=session-input`) or a session creation (`kind=session-create`) by its original identity. |
 
-HTTP status codes are **this development host's local transport mapping**, not
-a frozen wire: `400` invalid request, `403` denied, `404` unknown record
-(including a session in another scope), `409` conflict, `422` unsupported,
-`503` persistence/dependency unavailable or indeterminate. `422 unsupported`
-covers an unsupported contract version, operation kind or premise shape (the
-same domain `unsupported` class), and the development host's unsupported
-content reference (it has no reference resolver). These are not `400 invalid
-request`. The JSON `reason` fields carry the domain refusal/gap reasons; they
-are the authoritative values.
+Wire status mapping (the session-input HTTP contract): `201 created`, `200
+replayed|listed|found|accepted|gap`, `202 unknown/commit`, `400 invalid`, `403
+denied`, `409 conflict`, `422 unsupported`, `503 unknown/storage`. A missing
+record is a normal `200 gap` (reason `unknown` or `expired`), never a `404`.
+Every refusal is `{"outcome":"refused","refusal":{"code","reason"}}`; every
+technical failure is `{"outcome":"unknown",...}` with a failure class. The raw
+driver error is never logged or returned.
+
+Session titles are server-generated as `Session ` plus the first eight lowercase
+hex digits of the session UUID; renaming is outside this batch.
 
 ### Run
 
 ```sh
-# 1. Explicit maintenance: apply the schema (v3) before starting the host.
+# 0. Owner-injected trusted access file (the only access basis).
+cat > /tmp/vera-agent-access.json <<'JSON'
+{"subject":"dev:local","scope":"dev:local","expires_at":"2099-01-01T00:00:00Z"}
+JSON
+
+# 1. Explicit maintenance: apply the schema (v4) before starting the host.
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
   go run ./cmd/vera-agent-maintain -migrate
 
-# 2. Start the development-only host. Without --dev-unauthenticated it refuses.
+# 2. Start the development host. Without --dev-unauthenticated it refuses.
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
-  go run ./cmd/vera-agent-dev --dev-unauthenticated --addr 127.0.0.1:0
+  go run ./cmd/vera-agent-dev --dev-unauthenticated --addr 127.0.0.1:0 \
+    --agent-instance agent-dev-1 --access-file /tmp/vera-agent-access.json
 ```
 
-The printed address is the loopback base URL. Example requests (the version and
+The printed address is the loopback base URL and the logged instance id is the
+value `GET /health` returns. Example requests (replace `INSTANCE` with that id;
 operation IDs below are internal placeholder values, not a frozen wire):
 
 ```sh
+curl -sS http://127.0.0.1:PORT/health
+
 curl -sS -X POST http://127.0.0.1:PORT/sessions \
   -H 'Content-Type: application/json' \
+  -H 'X-VERA-Agent-Instance: INSTANCE' \
   -d '{"contract_version":"agent-session-input-v1","operation_id":"dev-create-1"}'
 
-curl -sS 'http://127.0.0.1:PORT/sessions?limit=20'
-curl -sS http://127.0.0.1:PORT/sessions/SESSION_ID
+curl -sS -H 'X-VERA-Agent-Instance: INSTANCE' 'http://127.0.0.1:PORT/sessions?limit=20'
+curl -sS -H 'X-VERA-Agent-Instance: INSTANCE' http://127.0.0.1:PORT/sessions/SESSION_ID
 
 curl -sS -X POST http://127.0.0.1:PORT/sessions/SESSION_ID/inputs \
   -H 'Content-Type: application/json' \
+  -H 'X-VERA-Agent-Instance: INSTANCE' \
   -d '{"contract_version":"agent-session-input-v1","operation_id":"dev-input-1","premise_basis":"dev-basis","content_text":"hello"}'
 
-curl -sS 'http://127.0.0.1:PORT/lookup?version=agent-session-input-v1&kind=session-input&id=dev-input-1'
-curl -sS 'http://127.0.0.1:PORT/lookup?version=agent-session-input-v1&kind=session-create&id=dev-create-1'
+curl -sS -H 'X-VERA-Agent-Instance: INSTANCE' \
+  'http://127.0.0.1:PORT/lookup?version=agent-session-input-v1&kind=session-input&id=dev-input-1'
+curl -sS -H 'X-VERA-Agent-Instance: INSTANCE' \
+  'http://127.0.0.1:PORT/lookup?version=agent-session-input-v1&kind=session-create&id=dev-create-1'
 ```
 
 Limitations of this host:
 
-- No authentication, no authorization lifecycle, no isolation, no TLS and no
-  multi-user support. Any local process can call it while it runs.
+- No authentication lifecycle, no isolation, no TLS and no multi-user support.
+  The access file is an owner-injected development grant, not a login system;
+  any local process that can read it can act within its scope while it is valid.
 - **The first-input new-session branch is not exposed over HTTP.** The domain
   and PostgreSQL adapter still support `Admit` with a new-session target, but
   this host exposes only independent empty creation (`POST /sessions`) and
   existing-session input (`POST /sessions/{id}/inputs`). The shared first-input
   entry is unreachable over this HTTP surface; the single-machine path is
   create first, then admit input.
-- Content references are rejected (`content_ref` is unsupported); the host has
-  no reference resolver.
-- No model/provider call, no task/execution/delivery projection, no Web UI.
+- Content references are rejected (`content_ref` is not a wire field); the host
+  has no reference resolver.
+- No model/provider call, no task/execution/delivery projection, no Web UI. The
+  injected `model_calls`/`tool_calls` counters exist only to prove they stay at
+  zero.
 - A creation is a real persistent session fact, but it does not start any work
   and does not imply a task or an answer exists.
 
@@ -147,11 +187,34 @@ single `original_operation_id` column, the intent (`new_session` | `existing`),
 the result session association, the content binding, `accepted_at`, and the
 recoverable original receipt. Version 3 adds `agent.sessions.scope` and a
 partial `(scope, created_at DESC, session_id DESC)` index for bounded, stable
-session directory queries. The v3 migration is append-only: it adds a nullable
-column and an index, does not rewrite rows, does not add a NOT NULL constraint
-and does not change grants. Rows created before v3 keep a `NULL` scope and are
-**not included in development directory queries** (list/get); this is a
-fail-closed query boundary, not a security acceptance.
+session directory queries; the v3 migration is append-only and rows created
+before v3 keep a `NULL` scope (they are **not included in development directory
+queries**; this is a fail-closed query boundary, not a security acceptance).
+Version 4 adds `agent.sessions.title` (server-generated, backfilled for
+existing rows, `NOT NULL` with `CHECK (title <> '')`) and
+`agent.inputs.expired_at` (`timestamptz`, `NULL` = live) with a partial
+`accepted_at` index over live rows. Expiry is a **mark, never a delete**: lookup
+reports `gap/expired` for a marked fact, and the same identity is refused as
+`conflict/identity_expired` instead of being re-admitted.
+
+### Session title and expiry maintenance
+
+`title` is generated at insert time as `Session ` plus the first eight lowercase
+hex digits of the session UUID; the v4 backfill uses the same rule. Renaming and
+session deletion are outside this batch.
+
+`agent.inputs.expired_at` is written only by the explicit maintenance command:
+
+```sh
+VERA_AGENT_PG_DSN='postgres://migrator@127.0.0.1:5432/vera_dev?sslmode=disable' \
+  go run ./cmd/vera-agent-maintain expire --older-than 3s
+```
+
+It runs one `UPDATE ... SET expired_at = now() WHERE accepted_at < now() -
+make_interval(secs => $1) AND expired_at IS NULL` and prints the number of rows
+newly marked (`0s` marks every current input). It never deletes a row. The
+command mutates `agent.inputs`, so it requires the migration/owner role; the
+runtime app role deliberately cannot run it.
 
 ### Identity encoding and enum placeholders
 
@@ -212,9 +275,13 @@ Table privileges on migrator-owned objects:
 the migrator**. `CREATE INDEX` and `COMMENT ON COLUMN` are owner (or
 superuser) actions, not grantable DDL privileges; do not configure them as
 grants.
-- The v3 `agent.sessions.scope` column needs **no new app grant**: the existing
-table-level `SELECT`/`INSERT` on `agent.sessions` covers it. The migrator's
-owner role performs the `ALTER TABLE ... ADD COLUMN` and `CREATE INDEX`.
+- The v3 `agent.sessions.scope` column and the v4 `title`/`expired_at` columns
+  need **no new app grant**: the existing table-level `SELECT`/`INSERT` on
+  `agent.sessions` covers `title`, and `SELECT` on `agent.inputs` covers
+  `expired_at`. The migrator's owner role performs the `ALTER TABLE`, the `UPDATE` title backfill and `CREATE INDEX`.
+- `expire` performs `UPDATE agent.inputs`; the app role is intentionally not
+  granted `UPDATE` or `DELETE`, so expiry is a migration-role operation. Do not
+  add `UPDATE`/`DELETE` on `agent.inputs` to the app grant set.
 - `CREATE SCHEMA` uses the database-level `CREATE`; creating objects inside
 `agent` uses the schema-level `CREATE`. The migrator needs both.
 - `pg_advisory_xact_lock(...)` is a public function; no explicit grant is
@@ -227,6 +294,8 @@ VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
   go run ./cmd/vera-agent-maintain -migrate
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
   go run ./cmd/vera-agent-maintain -check
+VERA_AGENT_PG_DSN='postgres://migrator@127.0.0.1:5432/vera_dev?sslmode=disable' \
+  go run ./cmd/vera-agent-maintain expire --older-than 3s
 ```
 
 The DSN is read from `VERA_AGENT_PG_DSN`; it is never hard-coded in product
@@ -234,15 +303,17 @@ code.
 
 ## Package layout
 
-- `cmd/vera-agent-maintain/`: explicit schema maintenance and readiness check.
-- `cmd/vera-agent-dev/`: development-only, unauthenticated, unisolated HTTP
-  host; requires the explicit `--dev-unauthenticated` flag and a loopback
-  address.
-- `internal/devhttp/`: the five-route development handler, fixed `dev:local`
-  label/scope, loopback address validation and local JSON mapping.
-- `internal/pgstore/`: PostgreSQL pool ownership, migration, startup check, and
-  the `sessioninput.Store`/`Tx` implementation (`Pool.NewStore`, wired into a
-  `sessioninput.Gate` by `NewSessionInputGate`).
+- `cmd/vera-agent-maintain/`: explicit schema maintenance, readiness check and
+  the `expire` subcommand.
+- `cmd/vera-agent-dev/`: development-only, loopback-only, access-file-scoped
+  HTTP host; requires the explicit `--dev-unauthenticated`, `--access-file` and
+  (optionally) `--agent-instance` flags and a loopback address.
+- `internal/devhttp/`: the six-route development handler, Host allowlist,
+  instance binding, per-request access-file reading and local JSON mapping.
+- `internal/pgstore/`: PostgreSQL pool ownership, migration, startup check, the
+  `sessioninput.Store`/`Tx` implementation (`Pool.NewStore`, wired into a
+  `sessioninput.Gate` by `NewSessionInputGate`), and the expiry maintenance
+  statement.
 - `internal/sessioninput/`: domain logic for dedicated session input admission
   (`Admit`), read-back (`Lookup`), independent empty-session creation, bounded
   session list, single-session read and creation-identity lookup; no PostgreSQL
@@ -258,26 +329,32 @@ library; it adds no HTTP framework and no provider client.
 
 `internal/sessioninput` implements the domain vocabulary, `Admit`/`Lookup`, and
 the independent create/list/get/lookup-creation additions; `internal/pgstore`
-implements the extended `Store` persistence contract on PostgreSQL (v3 schema).
+implements the extended `Store` persistence contract on PostgreSQL (v4 schema).
 The following are still **not decided or verified**:
 
-- **Access supplier**: the trusted source from which `Access.GrantedScope` is
-  derived is undecided. `pgstore.NewSessionInputGate` requires an
-  `AccessVerifier`; `pgstore.UndecidedAccessVerifier` is an explicit stand-in
-  that authorizes nothing and is marked as undecided. A self-reported scope is
-  never an authorization.
-- **Real PostgreSQL behavior** (concurrency, open/reopen, lost receipts,
-  disconnect during commit, permission 42501, the create conflict read-back) is
+- **Access supplier for production**: the development host derives its access
+  basis from the owner-injected `--access-file`; that is a development grant,
+  not a login or identity provider. A production trusted source is undecided.
+  `pgstore.NewSessionInputGate` still requires an `AccessVerifier`, and
+  `pgstore.UndecidedAccessVerifier` remains the fail-closed stand-in. A
+  self-reported scope is never an authorization.
+- **Real PostgreSQL behavior**: concurrency, pool close/reopen durability,
+  permission 42501, the create conflict read-back and expiry marking are
   exercised only by integration tests that skip unless `VERA_TEST_PG_DSN` (and,
-  for the thin HTTP host, `VERA_TEST_PG_APP_DSN`) is set. No claim is made about
-  compatibility with pre-existing rows: rows created before v3 keep a `NULL`
-  scope and are outside development directory queries.
+  for the thin HTTP host, `VERA_TEST_PG_APP_DSN`) is set. **Not verified**: lost-
+  receipt recovery after a lost response, and the v4 backfill against a
+  pre-existing v3 database (the integration tests migrate a fresh schema). No
+  claim is made about compatibility with pre-existing rows: rows created before
+  v3 keep a `NULL` scope and are outside development directory queries.
 - **Processing facts on `Found`/`Receipt`** and the **acceptance position
   domain** remain deferred; this module does not add those fields yet.
 - **Receiver / 接收范围** is not persisted yet: the main-repo spec for the
   input's receiver (acceptance scope) is not frozen, so no column is added and
   no runtime behavior depends on it. Deferred until the spec freezes the
   field.
+- **Expiry retention policy** (how old an input must be, and whether expired
+  rows are ever removed) is a maintenance choice, not frozen here. Expiry only
+  marks `expired_at`; deleting expired rows is not implemented.
 
 ## License
 

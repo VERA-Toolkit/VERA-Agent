@@ -3,6 +3,7 @@
 package pgstore
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ func TestInputRowReceiptRoundTripNewSession(t *testing.T) {
 		t.Fatalf("parseSessionID: %v", err)
 	}
 	accepted := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	sessionCreated := accepted.Add(-time.Minute)
 
 	row := inputRow{
 		originalOperationID: encodeIdentity(id),
@@ -35,13 +37,22 @@ func TestInputRowReceiptRoundTripNewSession(t *testing.T) {
 		contentKind:         int16(binding.Content.Kind),
 		contentText:         pgtype.Text{String: binding.Content.Text, Valid: true},
 		acceptedAt:          accepted,
+		sessionTitle:        "Session f47ac10b",
+		sessionCreatedAt:    sessionCreated,
 	}
 
 	got, err := row.receipt()
 	if err != nil {
 		t.Fatalf("receipt: %v", err)
 	}
-	want := sessioninput.Receipt{Identity: id, Binding: binding, Session: sessioninput.SessionRef(sessionID), AcceptedAt: accepted}
+	want := sessioninput.Receipt{
+		Identity:         id,
+		Binding:          binding,
+		Session:          sessioninput.SessionRef(sessionID),
+		SessionTitle:     "Session f47ac10b",
+		SessionCreatedAt: sessionCreated,
+		AcceptedAt:       accepted,
+	}
 	if got != want {
 		t.Fatalf("receipt mismatch:\n got=%+v\nwant=%+v", got, want)
 	}
@@ -63,6 +74,7 @@ func TestInputRowReceiptRoundTripExistingSession(t *testing.T) {
 		t.Fatalf("parseSessionID: %v", err)
 	}
 	accepted := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	expired := accepted.Add(time.Hour)
 
 	row := inputRow{
 		originalOperationID: encodeIdentity(id),
@@ -73,15 +85,29 @@ func TestInputRowReceiptRoundTripExistingSession(t *testing.T) {
 		contentKind:         int16(binding.Content.Kind),
 		contentRef:          pgtype.Text{String: string(binding.Content.Ref), Valid: true},
 		acceptedAt:          accepted,
+		expiredAt:           pgtype.Timestamptz{Time: expired, Valid: true},
+		sessionTitle:        "Session f47ac10b",
+		sessionCreatedAt:    accepted,
 	}
 
 	got, err := row.receipt()
 	if err != nil {
 		t.Fatalf("receipt: %v", err)
 	}
-	want := sessioninput.Receipt{Identity: id, Binding: binding, Session: "f47ac10b-58cc-4372-a567-0e02b2c3d479", AcceptedAt: accepted}
+	want := sessioninput.Receipt{
+		Identity:         id,
+		Binding:          binding,
+		Session:          "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+		SessionTitle:     "Session f47ac10b",
+		SessionCreatedAt: accepted,
+		AcceptedAt:       accepted,
+		ExpiredAt:        expired,
+	}
 	if got != want {
 		t.Fatalf("receipt mismatch:\n got=%+v\nwant=%+v", got, want)
+	}
+	if !got.Expired() {
+		t.Fatal("Expired() = false for a row with expired_at")
 	}
 }
 
@@ -99,6 +125,7 @@ func TestInputRowReceiptRejectsCorruptRows(t *testing.T) {
 		contentKind:         int16(sessioninput.ContentKindBody),
 		contentText:         pgtype.Text{String: "hello", Valid: true},
 		acceptedAt:          time.Now().UTC(),
+		sessionTitle:        "Session f47ac10b",
 	}
 
 	cases := []struct {
@@ -123,17 +150,36 @@ func TestInputRowReceiptRejectsCorruptRows(t *testing.T) {
 	}
 }
 
-func TestSchemaVersionAndMigrations(t *testing.T) {
-	if SchemaVersion != 3 {
-		t.Fatalf("SchemaVersion = %d; want 3", SchemaVersion)
+func TestSessionTitleFormat(t *testing.T) {
+	re := regexp.MustCompile(`^Session [0-9a-f]{8}$`)
+	for i := 0; i < 64; i++ {
+		raw, err := newUUIDv4()
+		if err != nil {
+			t.Fatalf("newUUIDv4: %v", err)
+		}
+		title := sessionTitle(raw)
+		if !re.MatchString(title) {
+			t.Fatalf("sessionTitle(%x) = %q; want ^Session [0-9a-f]{8}$", raw, title)
+		}
+		if want := "Session " + formatUUID(raw)[:8]; title != want {
+			t.Fatalf("sessionTitle = %q; want %q (first eight lowercase hex digits)", title, want)
+		}
 	}
-	var v2, v3 *migration
+}
+
+func TestSchemaVersionAndMigrations(t *testing.T) {
+	if SchemaVersion != 4 {
+		t.Fatalf("SchemaVersion = %d; want 4", SchemaVersion)
+	}
+	var v2, v3, v4 *migration
 	for i := range migrations {
 		switch migrations[i].version {
 		case 2:
 			v2 = &migrations[i]
 		case 3:
 			v3 = &migrations[i]
+		case 4:
+			v4 = &migrations[i]
 		}
 	}
 	if v2 == nil {
@@ -142,8 +188,11 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	if v3 == nil {
 		t.Fatal("v3 migration not found")
 	}
-	if migrations[len(migrations)-1].version != 3 {
-		t.Fatalf("last migration version = %d; want 3", migrations[len(migrations)-1].version)
+	if v4 == nil {
+		t.Fatal("v4 migration not found")
+	}
+	if migrations[len(migrations)-1].version != 4 {
+		t.Fatalf("last migration version = %d; want 4", migrations[len(migrations)-1].version)
 	}
 
 	joinedV2 := strings.Join(v2.statements, "\n")
@@ -183,6 +232,60 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	for _, forbidden := range []string{"UPDATE ", "DELETE ", "DROP ", "ALTER COLUMN", "SET NOT NULL", "ADD COLUMN scope text NOT NULL"} {
 		if strings.Contains(strings.ToUpper(joinedV3), forbidden) {
 			t.Fatalf("v3 migration contains %q:\n%s", forbidden, joinedV3)
+		}
+	}
+
+	joinedV4 := strings.Join(v4.statements, "\n")
+	for _, want := range []string{
+		"ALTER TABLE agent.sessions ADD COLUMN title text NOT NULL DEFAULT ''",
+		"UPDATE agent.sessions SET title = 'Session ' || left(session_id::text, 8) WHERE title = ''",
+		"ALTER TABLE agent.sessions ALTER COLUMN title DROP DEFAULT",
+		"agent_sessions_title_chk",
+		"CHECK (title <> '')",
+		"ALTER TABLE agent.inputs ADD COLUMN expired_at timestamptz",
+	} {
+		if !strings.Contains(joinedV4, want) {
+			t.Fatalf("v4 migration missing %q:\n%s", want, joinedV4)
+		}
+	}
+	// v4 marks expiry instead of deleting admission facts. It does drop the
+	// temporary '' default after backfilling, but must not drop tables/columns.
+	for _, forbidden := range []string{"DELETE ", "DROP TABLE", "DROP COLUMN", "CREATE TABLE"} {
+		if strings.Contains(strings.ToUpper(joinedV4), forbidden) {
+			t.Fatalf("v4 migration contains %q:\n%s", forbidden, joinedV4)
+		}
+	}
+}
+
+// Expire must be a single UPDATE that marks expired_at; it must never delete an
+// admission fact (the P7 anti-replay semantics depend on the row surviving).
+func TestExpireStatementNeverDeletes(t *testing.T) {
+	upper := strings.ToUpper(expireInputsSQL)
+	if !strings.Contains(upper, "UPDATE AGENT.INPUTS") {
+		t.Fatalf("expire statement is not an UPDATE on agent.inputs: %s", expireInputsSQL)
+	}
+	if !strings.Contains(upper, "EXPIRED_AT") {
+		t.Fatalf("expire statement does not set expired_at: %s", expireInputsSQL)
+	}
+	for _, forbidden := range []string{"DELETE", "DROP", "TRUNCATE"} {
+		if strings.Contains(upper, forbidden) {
+			t.Fatalf("expire statement contains %s: %s", forbidden, expireInputsSQL)
+		}
+	}
+	for name, stmt := range map[string]string{
+		"findInputSQL":       findInputSQL,
+		"insertInputSQL":     insertInputSQL,
+		"insertSessionSQL":   insertSessionSQL,
+		"sessionExistsSQL":   sessionExistsSQL,
+		"getSessionSQL":      getSessionSQL,
+		"listFirstSQL":       listSessionsFirstSQL,
+		"listAfterSQL":       listSessionsAfterSQL,
+		"sessionFactsSQL":    sessionFactsSQL,
+		"emptySessionSQL":    insertEmptySessionSQL,
+		"findByOperationSQL": findSessionByOperationSQL,
+	} {
+		if strings.Contains(strings.ToUpper(stmt), "DELETE") {
+			t.Fatalf("%s contains DELETE: %s", name, stmt)
 		}
 	}
 }

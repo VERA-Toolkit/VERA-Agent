@@ -42,9 +42,15 @@ type FakeStore struct {
 // the first session-input identity for the input-new-session branch).
 type fakeSession struct {
 	scope     Scope
+	title     string
 	createdAt time.Time
 	operation Identity
 }
+
+// fakeTitle renders a stable fake title. The production generated form is
+// "Session " + the first eight lowercase hex digits of the session UUID; the
+// fake uses a non-UUID session reference, so it only preserves the prefix.
+func fakeTitle(session SessionRef) string { return "Session fake-" + string(session) }
 
 // NewFakeStore returns an empty FakeStore.
 func NewFakeStore() *FakeStore {
@@ -60,7 +66,21 @@ func NewFakeStore() *FakeStore {
 func (s *FakeStore) AddSession(session SessionRef, scope Scope) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.sessions[session] = fakeSession{scope: scope, createdAt: s.now()}
+	s.sessions[session] = fakeSession{scope: scope, title: fakeTitle(session), createdAt: s.now()}
+}
+
+// Expire marks an existing admission fact expired without deleting it. It is
+// the test-only equivalent of the maintenance expire command.
+func (s *FakeStore) Expire(id Identity) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	receipt, ok := s.receipts[id]
+	if !ok {
+		return false
+	}
+	receipt.ExpiredAt = s.now().UTC().Truncate(time.Microsecond)
+	s.receipts[id] = receipt
+	return true
 }
 
 // SetCreateErr makes the next CreateSession call return err.
@@ -218,23 +238,24 @@ func (s *FakeStore) Lookup(ctx context.Context, id Identity) (bool, Receipt, err
 }
 
 // CreateEmptySession implements Store.CreateEmptySession.
-func (s *FakeStore) CreateEmptySession(ctx context.Context, id Identity) (SessionRef, time.Time, bool, error) {
+func (s *FakeStore) CreateEmptySession(ctx context.Context, id Identity) (SessionEntry, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.emptyCreateCalls++
 	if s.emptyErr != nil {
-		return "", time.Time{}, false, s.emptyErr
+		return SessionEntry{}, false, s.emptyErr
 	}
 	for session, entry := range s.sessions {
 		if entry.operation == id {
-			return session, entry.createdAt, true, nil
+			return SessionEntry{Session: session, Title: entry.title, CreatedAt: entry.createdAt}, true, nil
 		}
 	}
 	s.nextID++
 	session := SessionRef(fmt.Sprintf("session-%d", s.nextID))
 	createdAt := s.now().UTC().Truncate(time.Microsecond)
-	s.sessions[session] = fakeSession{scope: id.Scope, createdAt: createdAt, operation: id}
-	return session, createdAt, false, nil
+	title := fakeTitle(session)
+	s.sessions[session] = fakeSession{scope: id.Scope, title: title, createdAt: createdAt, operation: id}
+	return SessionEntry{Session: session, Title: title, CreatedAt: createdAt}, false, nil
 }
 
 // FindSessionByOperation implements Store.FindSessionByOperation.
@@ -243,7 +264,7 @@ func (s *FakeStore) FindSessionByOperation(ctx context.Context, id Identity) (bo
 	defer s.mu.Unlock()
 	for session, entry := range s.sessions {
 		if entry.operation == id && entry.scope == id.Scope {
-			return true, SessionEntry{Session: session, CreatedAt: entry.createdAt}, nil
+			return true, SessionEntry{Session: session, Title: entry.title, CreatedAt: entry.createdAt}, nil
 		}
 	}
 	return false, SessionEntry{}, nil
@@ -261,7 +282,7 @@ func (s *FakeStore) ListSessions(ctx context.Context, scope Scope, after *Sessio
 		if entry.scope != scope {
 			continue
 		}
-		entries = append(entries, SessionEntry{Session: session, CreatedAt: entry.createdAt})
+		entries = append(entries, SessionEntry{Session: session, Title: entry.title, CreatedAt: entry.createdAt})
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		if !entries[i].CreatedAt.Equal(entries[j].CreatedAt) {
@@ -294,7 +315,7 @@ func (s *FakeStore) GetSession(ctx context.Context, ref SessionRef, scope Scope)
 	if !ok || entry.scope != scope {
 		return false, SessionEntry{}, nil
 	}
-	return true, SessionEntry{Session: ref, CreatedAt: entry.createdAt}, nil
+	return true, SessionEntry{Session: ref, Title: entry.title, CreatedAt: entry.createdAt}, nil
 }
 
 // fakeTx implements Tx against its owning FakeStore. It is valid only inside
@@ -317,8 +338,16 @@ func (t *fakeTx) CreateSession(ctx context.Context, id Identity, binding Content
 	}
 	t.store.nextID++
 	session := SessionRef(fmt.Sprintf("session-%d", t.store.nextID))
-	t.store.sessions[session] = fakeSession{scope: id.Scope, createdAt: acceptedAt, operation: id}
-	receipt := Receipt{Identity: id, Binding: binding, Session: session, AcceptedAt: acceptedAt}
+	title := fakeTitle(session)
+	t.store.sessions[session] = fakeSession{scope: id.Scope, title: title, createdAt: acceptedAt, operation: id}
+	receipt := Receipt{
+		Identity:         id,
+		Binding:          binding,
+		Session:          session,
+		SessionTitle:     title,
+		SessionCreatedAt: acceptedAt,
+		AcceptedAt:       acceptedAt,
+	}
 	t.store.receipts[id] = receipt
 	t.store.createCalls++
 	return receipt, nil
@@ -328,7 +357,18 @@ func (t *fakeTx) BindSession(ctx context.Context, id Identity, session SessionRe
 	if _, exists := t.store.receipts[id]; exists {
 		return Receipt{}, fmt.Errorf("%w: %s", ErrIdentityExists, id)
 	}
-	receipt := Receipt{Identity: id, Binding: binding, Session: session, AcceptedAt: acceptedAt}
+	entry, ok := t.store.sessions[session]
+	if !ok {
+		return Receipt{}, fmt.Errorf("fake: bind to missing session %s", session)
+	}
+	receipt := Receipt{
+		Identity:         id,
+		Binding:          binding,
+		Session:          session,
+		SessionTitle:     entry.title,
+		SessionCreatedAt: entry.createdAt,
+		AcceptedAt:       acceptedAt,
+	}
 	t.store.receipts[id] = receipt
 	t.store.bindCalls++
 	return receipt, nil

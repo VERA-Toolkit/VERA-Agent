@@ -64,7 +64,10 @@ func receiptsEqual(a, b sessioninput.Receipt) bool {
 	return a.Identity == b.Identity &&
 		a.Binding == b.Binding &&
 		a.Session == b.Session &&
-		a.AcceptedAt.Equal(b.AcceptedAt)
+		a.SessionTitle == b.SessionTitle &&
+		a.SessionCreatedAt.Equal(b.SessionCreatedAt) &&
+		a.AcceptedAt.Equal(b.AcceptedAt) &&
+		a.ExpiredAt.Equal(b.ExpiredAt)
 }
 
 func runCreate(t *testing.T, store sessioninput.Store, id sessioninput.Identity, binding sessioninput.ContentBinding) sessioninput.Receipt {
