@@ -33,6 +33,13 @@ func formatUUID(b [16]byte) string {
 	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }
 
+// sessionTitle renders the server-generated session title: "Session " plus the
+// first eight lowercase hex digits of the session UUID. It is the only title
+// generator in this batch; renaming is outside this batch.
+func sessionTitle(b [16]byte) string {
+	return "Session " + hex.EncodeToString(b[:4])
+}
+
 // parseSessionID converts a SessionRef back to raw UUID bytes. agent.sessions
 // stores session_id as uuid, so every valid session reference is a UUID.
 func parseSessionID(s sessioninput.SessionRef) ([16]byte, error) {

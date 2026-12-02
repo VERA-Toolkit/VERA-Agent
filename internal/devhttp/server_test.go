@@ -4,12 +4,18 @@ package devhttp
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,11 +23,17 @@ import (
 )
 
 const (
-	testSession = sessioninput.SessionRef("11111111-1111-4111-8111-111111111111")
+	testSession       = sessioninput.SessionRef("11111111-1111-4111-8111-111111111111")
+	testInstance      = "agent-test"
+	testHost          = "127.0.0.1:7777"
+	testScope         = sessioninput.Scope("dev:local")
+	testSchemaVersion = 4
 )
 
 var testTime = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
+// fakeGate records how often any store-backed method is called so tests can
+// prove that a refused request never reaches the store.
 type fakeGate struct {
 	createFn         func(context.Context, sessioninput.Access, sessioninput.Identity) (sessioninput.CreateResult, error)
 	listFn           func(context.Context, sessioninput.Access, sessioninput.SessionListQuery) (sessioninput.SessionListResult, error)
@@ -29,11 +41,12 @@ type fakeGate struct {
 	admitFn          func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error)
 	lookupFn         func(context.Context, sessioninput.Access, sessioninput.Query) (sessioninput.LookupResult, error)
 	lookupCreationFn func(context.Context, sessioninput.Access, sessioninput.Query) (sessioninput.SessionReadResult, error)
-	lastAccess       sessioninput.Access
+
+	calls int
 }
 
 func (f *fakeGate) CreateSession(ctx context.Context, access sessioninput.Access, id sessioninput.Identity) (sessioninput.CreateResult, error) {
-	f.lastAccess = access
+	f.calls++
 	if f.createFn == nil {
 		return nil, errors.New("unexpected CreateSession")
 	}
@@ -41,7 +54,7 @@ func (f *fakeGate) CreateSession(ctx context.Context, access sessioninput.Access
 }
 
 func (f *fakeGate) ListSessions(ctx context.Context, access sessioninput.Access, q sessioninput.SessionListQuery) (sessioninput.SessionListResult, error) {
-	f.lastAccess = access
+	f.calls++
 	if f.listFn == nil {
 		return nil, errors.New("unexpected ListSessions")
 	}
@@ -49,7 +62,7 @@ func (f *fakeGate) ListSessions(ctx context.Context, access sessioninput.Access,
 }
 
 func (f *fakeGate) GetSession(ctx context.Context, access sessioninput.Access, ref sessioninput.SessionRef) (sessioninput.SessionReadResult, error) {
-	f.lastAccess = access
+	f.calls++
 	if f.getFn == nil {
 		return nil, errors.New("unexpected GetSession")
 	}
@@ -57,7 +70,7 @@ func (f *fakeGate) GetSession(ctx context.Context, access sessioninput.Access, r
 }
 
 func (f *fakeGate) Admit(ctx context.Context, access sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
-	f.lastAccess = access
+	f.calls++
 	if f.admitFn == nil {
 		return nil, errors.New("unexpected Admit")
 	}
@@ -65,7 +78,7 @@ func (f *fakeGate) Admit(ctx context.Context, access sessioninput.Access, req se
 }
 
 func (f *fakeGate) Lookup(ctx context.Context, access sessioninput.Access, q sessioninput.Query) (sessioninput.LookupResult, error) {
-	f.lastAccess = access
+	f.calls++
 	if f.lookupFn == nil {
 		return nil, errors.New("unexpected Lookup")
 	}
@@ -73,20 +86,33 @@ func (f *fakeGate) Lookup(ctx context.Context, access sessioninput.Access, q ses
 }
 
 func (f *fakeGate) LookupSessionCreation(ctx context.Context, access sessioninput.Access, q sessioninput.Query) (sessioninput.SessionReadResult, error) {
-	f.lastAccess = access
+	f.calls++
 	if f.lookupCreationFn == nil {
 		return nil, errors.New("unexpected LookupSessionCreation")
 	}
 	return f.lookupCreationFn(ctx, access, q)
 }
 
-func testIdentity() sessioninput.Identity {
+func testInputIdentity() sessioninput.Identity {
 	return sessioninput.Identity{
 		Version: sessioninput.SupportedContractVersion,
-		Scope:   DevScope,
+		Scope:   testScope,
 		Kind:    sessioninput.OperationKindSessionInput,
 		ID:      "op-1",
 	}
+}
+
+func testCreateIdentity() sessioninput.Identity {
+	return sessioninput.Identity{
+		Version: sessioninput.SupportedContractVersion,
+		Scope:   testScope,
+		Kind:    sessioninput.OperationKindSessionCreate,
+		ID:      "create-1",
+	}
+}
+
+func testEntry() sessioninput.SessionEntry {
+	return sessioninput.SessionEntry{Session: testSession, Title: "Session 11111111", CreatedAt: testTime}
 }
 
 func testReceipt(t *testing.T) sessioninput.Receipt {
@@ -104,43 +130,85 @@ func testReceipt(t *testing.T) sessioninput.Receipt {
 		t.Fatalf("ExistingSessionTarget: %v", err)
 	}
 	return sessioninput.Receipt{
-		Identity:   testIdentity(),
-		Binding:    sessioninput.ContentBinding{Target: target, Premise: premise, Content: content},
-		Session:    testSession,
-		AcceptedAt: testTime,
+		Identity:         testInputIdentity(),
+		Binding:          sessioninput.ContentBinding{Target: target, Premise: premise, Content: content},
+		Session:          testSession,
+		SessionTitle:     "Session 11111111",
+		SessionCreatedAt: testTime.Add(-time.Minute),
+		AcceptedAt:       testTime,
+	}
+}
+
+// writeAccessFile writes a valid access file and returns its path.
+func writeAccessFile(t *testing.T, scope sessioninput.Scope, expiresAt time.Time) string {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{
+		"subject":    "dev:local",
+		"scope":      string(scope),
+		"expires_at": expiresAt.UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		t.Fatalf("marshal access file: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "access.json")
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatalf("write access file: %v", err)
+	}
+	return path
+}
+
+func validConfig(t *testing.T, gate Gate, accessPath string) Config {
+	t.Helper()
+	return Config{
+		Enabled:       true,
+		Gate:          gate,
+		InstanceID:    testInstance,
+		HostAllowlist: []string{testHost},
+		Access:        NewAccessFile(accessPath),
+		SchemaVersion: testSchemaVersion,
 	}
 }
 
 func newTestHandler(t *testing.T, gate Gate) http.Handler {
 	t.Helper()
-	h, err := NewHandler(Config{Enabled: true, Scope: DevScope, Subject: DevSubject, Gate: gate})
+	return newHandlerWithAccess(t, gate, writeAccessFile(t, testScope, time.Now().Add(time.Hour)))
+}
+
+func newHandlerWithAccess(t *testing.T, gate Gate, accessPath string) http.Handler {
+	t.Helper()
+	h, err := NewHandler(validConfig(t, gate, accessPath))
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
 	}
 	return h
 }
 
-// do sends a request and asserts the development warning on every response.
-func do(t *testing.T, h http.Handler, method, target, body string) *httptest.ResponseRecorder {
+type requestOption func(*http.Request)
+
+func withoutInstance(r *http.Request) { r.Header.Del(InstanceHeader) }
+func withInstance(id string) requestOption {
+	return func(r *http.Request) { r.Header.Set(InstanceHeader, id) }
+}
+func withHost(host string) requestOption { return func(r *http.Request) { r.Host = host } }
+
+// do sends a request with the default Host and instance header and asserts the
+// development warning on every response.
+func do(t *testing.T, h http.Handler, method, target, body string, opts ...requestOption) *httptest.ResponseRecorder {
 	t.Helper()
-	var reader *strings.Reader
-	if body == "" {
-		reader = strings.NewReader("")
-	} else {
-		reader = strings.NewReader(body)
-	}
-	req := httptest.NewRequest(method, target, reader)
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	req.Host = testHost
+	req.Header.Set(InstanceHeader, testInstance)
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for _, opt := range opts {
+		opt(req)
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
-	if got := rec.Header().Get("X-VERA-Warning"); got != "development-only, unauthenticated, unisolated" {
-		t.Fatalf("%s %s X-VERA-Warning = %q", method, target, got)
-	}
-	if got := rec.Header().Get("X-VERA-Dev-Subject"); got != DevSubject {
-		t.Fatalf("%s %s X-VERA-Dev-Subject = %q", method, target, got)
+	if got := rec.Header().Get("X-VERA-Warning"); got != warningHeaderValue {
+		t.Fatalf("%s %s X-VERA-Warning = %q; want %q", method, target, got, warningHeaderValue)
 	}
 	return rec
 }
@@ -154,6 +222,15 @@ func decodeBody(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	return body
 }
 
+func object(t *testing.T, parent map[string]any, key string) map[string]any {
+	t.Helper()
+	v, ok := parent[key].(map[string]any)
+	if !ok {
+		t.Fatalf("body[%q] = %v; want object; body=%v", key, parent[key], parent)
+	}
+	return v
+}
+
 func assertStatus(t *testing.T, rec *httptest.ResponseRecorder, want int) {
 	t.Helper()
 	if rec.Code != want {
@@ -161,24 +238,65 @@ func assertStatus(t *testing.T, rec *httptest.ResponseRecorder, want int) {
 	}
 }
 
-func assertErrorCode(t *testing.T, rec *httptest.ResponseRecorder, want string) {
+func assertRefused(t *testing.T, rec *httptest.ResponseRecorder, status int, code, reason string) {
 	t.Helper()
+	assertStatus(t, rec, status)
 	body := decodeBody(t, rec)
-	if got := body["error"]; got != want {
-		t.Fatalf("error = %v; want %q; body=%s", got, want, rec.Body.String())
+	if body["outcome"] != "refused" {
+		t.Fatalf("outcome = %v; want refused; body=%s", body["outcome"], rec.Body.String())
+	}
+	refusal := object(t, body, "refusal")
+	if refusal["code"] != code || refusal["reason"] != reason {
+		t.Fatalf("refusal = %v; want {%s %s}; body=%s", refusal, code, reason, rec.Body.String())
+	}
+	if _, ok := body["receipt"]; ok {
+		t.Fatalf("refused response carries a receipt: %s", rec.Body.String())
+	}
+}
+
+func assertUnknown(t *testing.T, rec *httptest.ResponseRecorder, status int, stage string) {
+	t.Helper()
+	assertStatus(t, rec, status)
+	body := decodeBody(t, rec)
+	if body["outcome"] != "unknown" || body["stage"] != stage {
+		t.Fatalf("body = %v; want outcome=unknown stage=%s", body, stage)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, body["observed_at"].(string)); err != nil {
+		t.Fatalf("unknown observed_at = %v: %v", body["observed_at"], err)
+	}
+	if _, ok := body["receipt"]; ok {
+		t.Fatalf("unknown response carries a receipt: %s", rec.Body.String())
 	}
 }
 
 func TestConfigRequiresExplicitDevMode(t *testing.T) {
-	_, err := NewHandler(Config{Gate: &fakeGate{}})
-	if !errors.Is(err, ErrDevModeRequired) {
+	accessPath := writeAccessFile(t, testScope, time.Now().Add(time.Hour))
+	if _, err := NewHandler(Config{Gate: &fakeGate{}, Access: NewAccessFile(accessPath)}); !errors.Is(err, ErrDevModeRequired) {
 		t.Fatalf("NewHandler(disabled) = %v; want ErrDevModeRequired", err)
 	}
-	if err := (Config{Enabled: true, Scope: DevScope, Subject: DevSubject}).Validate(); err == nil {
-		t.Fatal("Validate without Gate = nil; want error")
+
+	base := validConfig(t, &fakeGate{}, accessPath)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{name: "no gate", mutate: func(c *Config) { c.Gate = nil }},
+		{name: "no instance", mutate: func(c *Config) { c.InstanceID = "" }},
+		{name: "no host allowlist", mutate: func(c *Config) { c.HostAllowlist = nil }},
+		{name: "no access file", mutate: func(c *Config) { c.Access = nil }},
+		{name: "no schema version", mutate: func(c *Config) { c.SchemaVersion = 0 }},
+		{name: "bad limit", mutate: func(c *Config) { c.MaxListLimit = sessioninput.MaxSessionListLimit + 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			tc.mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Fatal("Validate = nil; want error")
+			}
+		})
 	}
-	if err := (Config{Enabled: true, Scope: "other", Subject: DevSubject, Gate: &fakeGate{}}).Validate(); err == nil {
-		t.Fatal("Validate with non-dev scope = nil; want error")
+	if err := base.Validate(); err != nil {
+		t.Fatalf("valid config = %v; want nil", err)
 	}
 }
 
@@ -209,71 +327,286 @@ func TestValidateListenAddr(t *testing.T) {
 	}
 }
 
-func TestDevAccessVerifierOnlyAllowsFixedScope(t *testing.T) {
-	verify := DevAccessVerifier(DevScope)
-	ctx := context.Background()
+func TestHostAllowlistFromAddr(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		addr *net.TCPAddr
+		want []string
+	}{
+		{name: "ipv4", addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8080}, want: []string{"127.0.0.1:8080", "[::1]:8080"}},
+		{name: "ipv6", addr: &net.TCPAddr{IP: net.ParseIP("::1"), Port: 9090}, want: []string{"127.0.0.1:9090", "[::1]:9090"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := HostAllowlistFromAddr(tc.addr)
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("HostAllowlistFromAddr(%v) = %v; want %v", tc.addr, got, tc.want)
+			}
+		})
+	}
+	if got := HostAllowlistFromAddr(nil); got != nil {
+		t.Fatalf("HostAllowlistFromAddr(nil) = %v; want nil", got)
+	}
+}
 
-	if err := verify(ctx, sessioninput.Access{GrantedScope: DevScope}, DevScope); err != nil {
-		t.Fatalf("fixed scope denied: %v", err)
+func TestAccessFileRead(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	t.Run("valid", func(t *testing.T) {
+		f := NewAccessFile(writeAccessFile(t, testScope, now.Add(time.Hour)))
+		f.now = func() time.Time { return now }
+		grant, err := f.Read()
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		if grant.Scope != testScope || grant.Subject != "dev:local" {
+			t.Fatalf("grant = %+v; want dev:local", grant)
+		}
+	})
+
+	t.Run("expired", func(t *testing.T) {
+		f := NewAccessFile(writeAccessFile(t, testScope, now.Add(-time.Second)))
+		f.now = func() time.Time { return now }
+		if _, err := f.Read(); !errors.Is(err, ErrAccessExpired) {
+			t.Fatalf("Read = %v; want ErrAccessExpired", err)
+		}
+	})
+
+	t.Run("missing file", func(t *testing.T) {
+		f := NewAccessFile(filepath.Join(t.TempDir(), "absent.json"))
+		if _, err := f.Read(); !errors.Is(err, ErrAccessMissing) {
+			t.Fatalf("Read = %v; want ErrAccessMissing", err)
+		}
+	})
+
+	t.Run("empty scope", func(t *testing.T) {
+		f := NewAccessFile(writeAccessFile(t, "", now.Add(time.Hour)))
+		f.now = func() time.Time { return now }
+		if _, err := f.Read(); !errors.Is(err, ErrAccessMissing) {
+			t.Fatalf("Read = %v; want ErrAccessMissing", err)
+		}
+	})
+
+	t.Run("malformed", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "access.json")
+		if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if _, err := NewAccessFile(path).Read(); !errors.Is(err, ErrAccessMissing) {
+			t.Fatalf("Read = %v; want ErrAccessMissing", err)
+		}
+	})
+}
+
+func TestAccessBasisVerifier(t *testing.T) {
+	ctx := context.Background()
+	if err := AccessBasisVerifier(ctx, sessioninput.Access{GrantedScope: testScope}, testScope); err != nil {
+		t.Fatalf("matching scope denied: %v", err)
 	}
-	if err := verify(ctx, sessioninput.Access{GrantedScope: "other"}, "other"); err == nil {
-		t.Fatal("non-dev access approved; want denied")
+	for _, tc := range []struct {
+		access sessioninput.Access
+		scope  sessioninput.Scope
+	}{
+		{access: sessioninput.Access{}, scope: testScope},
+		{access: sessioninput.Access{GrantedScope: testScope}, scope: ""},
+		{access: sessioninput.Access{GrantedScope: testScope}, scope: "other"},
+	} {
+		if err := AccessBasisVerifier(ctx, tc.access, tc.scope); err == nil {
+			t.Fatalf("AccessBasisVerifier(%+v,%q) = nil; want error", tc.access, tc.scope)
+		}
 	}
-	if err := verify(ctx, sessioninput.Access{GrantedScope: DevScope}, "other"); err == nil {
-		t.Fatal("non-dev request approved; want denied")
+}
+
+func TestHealth(t *testing.T) {
+	// Health must work even while the access file is expired: it is the only
+	// route the owner/Client can use to discover the instance.
+	expiredPath := writeAccessFile(t, testScope, time.Now().Add(-time.Minute))
+	var modelCalls, toolCalls atomic.Int64
+	cfg := validConfig(t, &fakeGate{}, expiredPath)
+	cfg.Counters = Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls}
+	h, err := NewHandler(cfg)
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
 	}
-	if err := DevAccessVerifier("")(ctx, sessioninput.Access{GrantedScope: DevScope}, DevScope); err == nil {
-		t.Fatal("empty configured scope approved; want denied")
+
+	rec := do(t, h, http.MethodGet, "/health", "", withoutInstance)
+	assertStatus(t, rec, http.StatusOK)
+	body := decodeBody(t, rec)
+	for key, want := range map[string]any{
+		"instance_id":      testInstance,
+		"schema_version":   float64(testSchemaVersion),
+		"contract_version": string(sessioninput.SupportedContractVersion),
+		"model_calls":      float64(0),
+		"tool_calls":       float64(0),
+		"development_only": true,
+	} {
+		if body[key] != want {
+			t.Fatalf("health[%q] = %v; want %v; body=%v", key, body[key], want, body)
+		}
 	}
+
+	modelCalls.Store(3)
+	toolCalls.Store(2)
+	body = decodeBody(t, do(t, h, http.MethodGet, "/health", ""))
+	if body["model_calls"] != float64(3) || body["tool_calls"] != float64(2) {
+		t.Fatalf("counters = %v/%v; want 3/2", body["model_calls"], body["tool_calls"])
+	}
+}
+
+func TestInstanceMismatchDoesNotTouchGate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []requestOption
+	}{
+		{name: "wrong instance", opts: []requestOption{withInstance("wrong-instance")}},
+		{name: "missing instance", opts: []requestOption{withoutInstance}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := &fakeGate{}
+			rec := do(t, newTestHandler(t, gate), http.MethodPost, "/sessions", `{"contract_version":"agent-session-input-v1","operation_id":"x"}`, tc.opts...)
+			assertRefused(t, rec, http.StatusForbidden, "denied", "instance_mismatch")
+			if gate.calls != 0 {
+				t.Fatalf("gate calls = %d; want 0 (instance check must not touch the store)", gate.calls)
+			}
+		})
+	}
+}
+
+func TestHostNotAllowed(t *testing.T) {
+	gate := &fakeGate{}
+	rec := do(t, newTestHandler(t, gate), http.MethodPost, "/sessions", `{"contract_version":"agent-session-input-v1","operation_id":"x"}`, withHost("evil.example"))
+	assertRefused(t, rec, http.StatusBadRequest, "invalid", "host_not_allowed")
+	if gate.calls != 0 {
+		t.Fatalf("gate calls = %d; want 0 (Host check must not touch the store)", gate.calls)
+	}
+
+	// Health is also behind the Host check (DNS-rebinding defense).
+	rec = do(t, newTestHandler(t, gate), http.MethodGet, "/health", "", withHost("evil.example"))
+	assertRefused(t, rec, http.StatusBadRequest, "invalid", "host_not_allowed")
+}
+
+func TestAccessFileDenials(t *testing.T) {
+	gate := &fakeGate{}
+	body := `{"contract_version":"agent-session-input-v1","operation_id":"x"}`
+
+	t.Run("expired", func(t *testing.T) {
+		f := NewAccessFile(writeAccessFile(t, testScope, time.Now().Add(-time.Minute)))
+		rec := do(t, newHandlerWithAccess(t, gate, f.path), http.MethodPost, "/sessions", body)
+		assertRefused(t, rec, http.StatusForbidden, "denied", "access_expired")
+		if gate.calls != 0 {
+			t.Fatalf("gate calls = %d; want 0", gate.calls)
+		}
+	})
+
+	t.Run("missing", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "absent.json")
+		rec := do(t, newHandlerWithAccess(t, gate, path), http.MethodPost, "/sessions", body)
+		assertRefused(t, rec, http.StatusForbidden, "denied", "access_missing")
+		if gate.calls != 0 {
+			t.Fatalf("gate calls = %d; want 0", gate.calls)
+		}
+	})
+
+	t.Run("empty scope", func(t *testing.T) {
+		path := writeAccessFile(t, "", time.Now().Add(time.Hour))
+		rec := do(t, newHandlerWithAccess(t, gate, path), http.MethodPost, "/sessions", body)
+		assertRefused(t, rec, http.StatusForbidden, "denied", "access_missing")
+	})
+
+	t.Run("file removed at runtime", func(t *testing.T) {
+		path := writeAccessFile(t, testScope, time.Now().Add(time.Hour))
+		h := newHandlerWithAccess(t, gate, path)
+		if err := os.Remove(path); err != nil {
+			t.Fatalf("remove access file: %v", err)
+		}
+		rec := do(t, h, http.MethodPost, "/sessions", body)
+		assertRefused(t, rec, http.StatusForbidden, "denied", "access_missing")
+	})
 }
 
 func TestCreateSessionRoutes(t *testing.T) {
 	createBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"create-1"}`, sessioninput.SupportedContractVersion)
 
 	t.Run("created", func(t *testing.T) {
-		gate := &fakeGate{createFn: func(_ context.Context, _ sessioninput.Access, id sessioninput.Identity) (sessioninput.CreateResult, error) {
-			return sessioninput.SessionCreated{Identity: id, Session: testSession, CreatedAt: testTime}, nil
+		gate := &fakeGate{createFn: func(_ context.Context, access sessioninput.Access, id sessioninput.Identity) (sessioninput.CreateResult, error) {
+			if access.GrantedScope != testScope || id.Scope != testScope {
+				t.Fatalf("access/identity = %+v / %+v", access, id)
+			}
+			if id.Kind != sessioninput.OperationKindSessionCreate {
+				t.Fatalf("identity kind = %q; want session-create", id.Kind)
+			}
+			return sessioninput.SessionCreated{Identity: id, Entry: testEntry()}, nil
 		}}
 		rec := do(t, newTestHandler(t, gate), http.MethodPost, "/sessions", createBody)
 		assertStatus(t, rec, http.StatusCreated)
 		body := decodeBody(t, rec)
-		if body["session_id"] != string(testSession) {
-			t.Fatalf("session_id = %v; want %s", body["session_id"], testSession)
+		if body["outcome"] != "created" {
+			t.Fatalf("outcome = %v; want created", body["outcome"])
 		}
-		if _, ok := body["replayed"]; ok {
-			t.Fatalf("replayed present on first create: %v", body)
+		receipt := object(t, body, "receipt")
+		op := object(t, receipt, "operation")
+		if op["version"] != string(sessioninput.SupportedContractVersion) || op["scope"] != string(testScope) ||
+			op["kind"] != "session-create" || op["id"] != "create-1" {
+			t.Fatalf("operation = %v", op)
 		}
-		if gate.lastAccess.GrantedScope != DevScope {
-			t.Fatalf("gate access = %+v; want dev scope", gate.lastAccess)
+		acceptance := object(t, receipt, "acceptance")
+		if acceptance["fact"] != "accepted" || acceptance["stored_in"] != "agent-postgres" ||
+			acceptance["schema_version"] != float64(testSchemaVersion) || acceptance["accepted_at"] != formatTime(testTime) {
+			t.Fatalf("acceptance = %v", acceptance)
+		}
+		target := object(t, receipt, "target")
+		if target["mode"] != "new" {
+			t.Fatalf("target = %v; want mode new", target)
+		}
+		if _, ok := target["session_id"]; ok {
+			t.Fatalf("create receipt carries target.session_id: %v", target)
+		}
+		content := object(t, receipt, "content")
+		if content["kind"] != "none" {
+			t.Fatalf("content = %v; want kind none", content)
+		}
+		if _, ok := content["digest"]; ok {
+			t.Fatalf("create receipt carries content.digest: %v", content)
+		}
+		session := object(t, receipt, "session")
+		if session["session_id"] != string(testSession) || session["title"] != "Session 11111111" || session["created_at"] != formatTime(testTime) {
+			t.Fatalf("session = %v", session)
+		}
+		if state := object(t, receipt, "processing")["state"]; state != "accepted-not-executed" {
+			t.Fatalf("processing.state = %v", state)
 		}
 	})
 
 	t.Run("replayed", func(t *testing.T) {
 		gate := &fakeGate{createFn: func(_ context.Context, _ sessioninput.Access, id sessioninput.Identity) (sessioninput.CreateResult, error) {
-			return sessioninput.SessionCreated{Identity: id, Session: testSession, CreatedAt: testTime, Replayed: true}, nil
+			return sessioninput.SessionCreated{Identity: id, Entry: testEntry(), Replayed: true}, nil
 		}}
 		rec := do(t, newTestHandler(t, gate), http.MethodPost, "/sessions", createBody)
 		assertStatus(t, rec, http.StatusOK)
-		if body := decodeBody(t, rec); body["replayed"] != true {
-			t.Fatalf("replayed = %v; want true", body["replayed"])
+		body := decodeBody(t, rec)
+		if body["outcome"] != "replayed" {
+			t.Fatalf("outcome = %v; want replayed", body["outcome"])
+		}
+		if target := object(t, object(t, body, "receipt"), "target"); target["mode"] != "new" {
+			t.Fatalf("target = %v", target)
 		}
 	})
 
 	for _, tc := range []struct {
-		name string
-		body string
-		code int
-		err  string
+		name   string
+		body   string
+		code   int
+		codeID string
+		reason string
 	}{
-		{name: "invalid json", body: "{", code: 400, err: "invalid_request"},
-		{name: "missing identity", body: `{}`, code: 400, err: "invalid_request"},
-		{name: "unsupported version", body: `{"contract_version":"other","operation_id":"x"}`, code: 422, err: "unsupported"},
-		{name: "self reported scope", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"x","scope":"other"}`, sessioninput.SupportedContractVersion), code: 400, err: "invalid_request"},
+		{name: "invalid json", body: "{", code: 400, codeID: "invalid", reason: "invalid_json"},
+		{name: "missing operation id", body: fmt.Sprintf(`{"contract_version":%q}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "missing_field"},
+		{name: "unknown field scope", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"x","scope":"dev:local"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "unknown_field"},
+		{name: "unknown field role", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"x","role":"admin"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "unknown_field"},
+		{name: "unsupported version", body: `{"contract_version":"agent-session-input-v2","operation_id":"x"}`, code: 422, codeID: "unsupported", reason: "unsupported_version"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := do(t, newTestHandler(t, &fakeGate{}), http.MethodPost, "/sessions", tc.body)
-			assertStatus(t, rec, tc.code)
-			assertErrorCode(t, rec, tc.err)
+			assertRefused(t, rec, tc.code, tc.codeID, tc.reason)
 		})
 	}
 
@@ -282,8 +615,16 @@ func TestCreateSessionRoutes(t *testing.T) {
 			return sessioninput.Refused{Reason: sessioninput.RefusalDenied}, nil
 		}}
 		rec := do(t, newTestHandler(t, gate), http.MethodPost, "/sessions", createBody)
-		assertStatus(t, rec, http.StatusForbidden)
-		assertErrorCode(t, rec, "denied")
+		assertRefused(t, rec, http.StatusForbidden, "denied", "denied")
+	})
+
+	t.Run("self reported query field", func(t *testing.T) {
+		gate := &fakeGate{}
+		rec := do(t, newTestHandler(t, gate), http.MethodPost, "/sessions?scope=other", createBody)
+		assertRefused(t, rec, http.StatusBadRequest, "invalid", "unknown_field")
+		if gate.calls != 0 {
+			t.Fatalf("gate calls = %d; want 0", gate.calls)
+		}
 	})
 
 	t.Run("storage unavailable", func(t *testing.T) {
@@ -291,22 +632,25 @@ func TestCreateSessionRoutes(t *testing.T) {
 			return nil, errors.New("db down")
 		}}
 		rec := do(t, newTestHandler(t, gate), http.MethodPost, "/sessions", createBody)
-		assertStatus(t, rec, http.StatusServiceUnavailable)
-		assertErrorCode(t, rec, "storage_unavailable")
+		assertUnknown(t, rec, http.StatusServiceUnavailable, "storage")
+		if kind := decodeBody(t, rec)["kind"]; kind != "session-create" {
+			t.Fatalf("unknown kind = %v; want session-create", kind)
+		}
 	})
 
-	t.Run("indeterminate", func(t *testing.T) {
+	t.Run("indeterminate commit", func(t *testing.T) {
 		gate := &fakeGate{createFn: func(_ context.Context, _ sessioninput.Access, id sessioninput.Identity) (sessioninput.CreateResult, error) {
 			return nil, &sessioninput.IndeterminateError{Identity: id, Stage: sessioninput.StageCommit, Cause: sessioninput.ErrIndeterminate}
 		}}
 		rec := do(t, newTestHandler(t, gate), http.MethodPost, "/sessions", createBody)
-		assertStatus(t, rec, http.StatusServiceUnavailable)
+		assertUnknown(t, rec, http.StatusAccepted, "commit")
 		body := decodeBody(t, rec)
-		if body["error"] != "indeterminate" || body["outcome"] != "indeterminate" || body["stage"] != "commit" {
-			t.Fatalf("indeterminate body = %v", body)
+		if kind := body["kind"]; kind != "session-create" {
+			t.Fatalf("unknown kind = %v; want session-create", kind)
 		}
-		if body["identity"] == nil {
-			t.Fatalf("indeterminate body missing identity: %v", body)
+		op := object(t, body, "operation")
+		if op["kind"] != "session-create" || op["id"] != "create-1" {
+			t.Fatalf("unknown operation = %v", op)
 		}
 	})
 }
@@ -314,23 +658,33 @@ func TestCreateSessionRoutes(t *testing.T) {
 func TestListSessionsRoutes(t *testing.T) {
 	t.Run("page", func(t *testing.T) {
 		gate := &fakeGate{listFn: func(_ context.Context, access sessioninput.Access, q sessioninput.SessionListQuery) (sessioninput.SessionListResult, error) {
-			if access.GrantedScope != DevScope {
-				t.Fatalf("access = %+v; want dev scope", access)
+			if access.GrantedScope != testScope {
+				t.Fatalf("access = %+v; want test scope", access)
 			}
 			if q.Limit != 1 {
 				t.Fatalf("limit = %d; want 1", q.Limit)
 			}
 			return sessioninput.SessionList{
-				Entries: []sessioninput.SessionEntry{{Session: testSession, CreatedAt: testTime}},
+				Entries: []sessioninput.SessionEntry{testEntry()},
 				Next:    &sessioninput.SessionCursor{CreatedAt: testTime, Session: testSession},
 			}, nil
 		}}
 		rec := do(t, newTestHandler(t, gate), http.MethodGet, "/sessions?limit=1", "")
 		assertStatus(t, rec, http.StatusOK)
 		body := decodeBody(t, rec)
-		cursor, _ := body["next_cursor"].(string)
-		if body["has_more"] != true || cursor == "" {
-			t.Fatalf("page body = %v", body)
+		if body["outcome"] != "listed" || body["has_more"] != true {
+			t.Fatalf("body = %v", body)
+		}
+		sessions := body["sessions"].([]any)
+		entry := sessions[0].(map[string]any)
+		if entry["session_id"] != string(testSession) || entry["title"] != "Session 11111111" || entry["created_at"] != formatTime(testTime) {
+			t.Fatalf("entry = %v", entry)
+		}
+		if cursor, _ := body["next_cursor"].(string); cursor == "" {
+			t.Fatalf("next_cursor missing: %v", body)
+		}
+		if _, ok := body["local"]; ok {
+			t.Fatalf("L1 list carries local: %v", body)
 		}
 	})
 
@@ -344,21 +698,24 @@ func TestListSessionsRoutes(t *testing.T) {
 		if sessions, ok := body["sessions"].([]any); !ok || len(sessions) != 0 {
 			t.Fatalf("sessions = %v; want []", body["sessions"])
 		}
+		if body["has_more"] != false {
+			t.Fatalf("has_more = %v; want false", body["has_more"])
+		}
 	})
 
 	for _, tc := range []struct {
-		name string
-		path string
+		name   string
+		path   string
+		reason string
 	}{
-		{name: "invalid limit", path: "/sessions?limit=abc"},
-		{name: "limit over max", path: fmt.Sprintf("/sessions?limit=%d", sessioninput.MaxSessionListLimit+1)},
-		{name: "invalid cursor", path: "/sessions?cursor=not-base64"},
-		{name: "scope is fixed", path: "/sessions?scope=other"},
+		{name: "invalid limit", path: "/sessions?limit=abc", reason: "invalid_limit"},
+		{name: "limit over max", path: fmt.Sprintf("/sessions?limit=%d", sessioninput.MaxSessionListLimit+1), reason: "invalid_limit"},
+		{name: "invalid cursor", path: "/sessions?cursor=not-base64", reason: "invalid_cursor"},
+		{name: "self reported scope", path: "/sessions?scope=other", reason: "unknown_field"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := do(t, newTestHandler(t, &fakeGate{}), http.MethodGet, tc.path, "")
-			assertStatus(t, rec, http.StatusBadRequest)
-			assertErrorCode(t, rec, "invalid_request")
+			assertRefused(t, rec, http.StatusBadRequest, "invalid", tc.reason)
 		})
 	}
 
@@ -367,7 +724,7 @@ func TestListSessionsRoutes(t *testing.T) {
 			return sessioninput.Refused{Reason: sessioninput.RefusalDenied}, nil
 		}}
 		rec := do(t, newTestHandler(t, gate), http.MethodGet, "/sessions", "")
-		assertStatus(t, rec, http.StatusForbidden)
+		assertRefused(t, rec, http.StatusForbidden, "denied", "denied")
 	})
 }
 
@@ -376,31 +733,53 @@ func TestGetSessionRoutes(t *testing.T) {
 
 	t.Run("found", func(t *testing.T) {
 		gate := &fakeGate{getFn: func(context.Context, sessioninput.Access, sessioninput.SessionRef) (sessioninput.SessionReadResult, error) {
-			return sessioninput.SessionFound{Entry: sessioninput.SessionEntry{Session: testSession, CreatedAt: testTime}}, nil
+			return sessioninput.SessionFound{Entry: testEntry()}, nil
 		}}
 		rec := do(t, newTestHandler(t, gate), http.MethodGet, path, "")
 		assertStatus(t, rec, http.StatusOK)
-		if body := decodeBody(t, rec); body["session_id"] != string(testSession) {
-			t.Fatalf("body = %v", body)
+		body := decodeBody(t, rec)
+		if body["outcome"] != "found" {
+			t.Fatalf("outcome = %v", body["outcome"])
+		}
+		session := object(t, body, "session")
+		if session["session_id"] != string(testSession) || session["title"] != "Session 11111111" {
+			t.Fatalf("session = %v", session)
+		}
+		if _, ok := body["local"]; ok {
+			t.Fatalf("L1 get carries local: %v", body)
 		}
 	})
+
+	for _, reason := range []sessioninput.GapReason{sessioninput.GapReasonUnknown, sessioninput.GapReasonExpired} {
+		t.Run("gap "+reason.String(), func(t *testing.T) {
+			gate := &fakeGate{getFn: func(context.Context, sessioninput.Access, sessioninput.SessionRef) (sessioninput.SessionReadResult, error) {
+				return sessioninput.Gap{Reason: reason, Scope: sessioninput.GapScopeRecord}, nil
+			}}
+			rec := do(t, newTestHandler(t, gate), http.MethodGet, path, "")
+			assertStatus(t, rec, http.StatusOK)
+			body := decodeBody(t, rec)
+			if body["outcome"] != "gap" {
+				t.Fatalf("outcome = %v", body["outcome"])
+			}
+			gap := object(t, body, "gap")
+			if gap["reason"] != reason.String() || gap["scope"] != "record" {
+				t.Fatalf("gap = %v", gap)
+			}
+			if _, ok := gap["observed_at"]; ok {
+				t.Fatalf("session read gap carries observed_at: %v", gap)
+			}
+			if _, ok := gap["source"]; ok {
+				t.Fatalf("session read gap carries source: %v", gap)
+			}
+			if _, ok := body["session"]; ok {
+				t.Fatalf("gap response carries a session: %v", body)
+			}
+		})
+	}
 
 	t.Run("invalid id", func(t *testing.T) {
 		rec := do(t, newTestHandler(t, &fakeGate{}), http.MethodGet, "/sessions/not-a-uuid", "")
-		assertStatus(t, rec, http.StatusBadRequest)
-		assertErrorCode(t, rec, "invalid_request")
-	})
-
-	t.Run("unknown", func(t *testing.T) {
-		gate := &fakeGate{getFn: func(context.Context, sessioninput.Access, sessioninput.SessionRef) (sessioninput.SessionReadResult, error) {
-			return sessioninput.Gap{Reason: sessioninput.GapReasonUnknown, Scope: sessioninput.GapScopeRecord}, nil
-		}}
-		rec := do(t, newTestHandler(t, gate), http.MethodGet, path, "")
-		assertStatus(t, rec, http.StatusNotFound)
-		body := decodeBody(t, rec)
-		if body["found"] != false || body["gap"] == nil {
-			t.Fatalf("body = %v", body)
-		}
+		assertRefused(t, rec, http.StatusBadRequest, "invalid", "invalid_session_id")
 	})
 
 	t.Run("denied", func(t *testing.T) {
@@ -408,8 +787,7 @@ func TestGetSessionRoutes(t *testing.T) {
 			return sessioninput.Refused{Reason: sessioninput.RefusalDenied}, nil
 		}}
 		rec := do(t, newTestHandler(t, gate), http.MethodGet, path, "")
-		assertStatus(t, rec, http.StatusForbidden)
-		assertErrorCode(t, rec, "denied")
+		assertRefused(t, rec, http.StatusForbidden, "denied", "denied")
 	})
 }
 
@@ -419,80 +797,139 @@ func TestAdmitInputRoutes(t *testing.T) {
 
 	t.Run("accepted", func(t *testing.T) {
 		gate := &fakeGate{admitFn: func(_ context.Context, access sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
-			if access.GrantedScope != DevScope {
-				t.Fatalf("access = %+v; want dev scope", access)
+			if access.GrantedScope != testScope || req.Identity.Scope != testScope {
+				t.Fatalf("access/identity = %+v / %+v", access, req.Identity)
 			}
 			if req.Binding.Target.Session != testSession {
 				t.Fatalf("target = %+v; want %s", req.Binding.Target, testSession)
+			}
+			if req.Binding.Content.Text != "hello" {
+				t.Fatalf("content = %+v", req.Binding.Content)
 			}
 			return sessioninput.Accepted{Receipt: testReceipt(t)}, nil
 		}}
 		rec := do(t, newTestHandler(t, gate), http.MethodPost, path, validBody)
 		assertStatus(t, rec, http.StatusOK)
 		body := decodeBody(t, rec)
-		if body["accepted"] != true {
-			t.Fatalf("body = %v", body)
+		if body["outcome"] != "accepted" {
+			t.Fatalf("outcome = %v", body["outcome"])
 		}
-		receipt, ok := body["receipt"].(map[string]any)
-		if !ok || receipt["session_id"] != string(testSession) || receipt["accepted_at"] != formatTime(testTime) {
-			t.Fatalf("receipt = %v", body["receipt"])
+		receipt := object(t, body, "receipt")
+		target := object(t, receipt, "target")
+		if target["mode"] != "existing" || target["session_id"] != string(testSession) {
+			t.Fatalf("target = %v", target)
+		}
+		content := object(t, receipt, "content")
+		sum := sha256.Sum256([]byte("hello"))
+		if content["kind"] != "text" || content["digest"] != "sha256:"+hex.EncodeToString(sum[:]) || content["length"] != float64(5) {
+			t.Fatalf("content = %v", content)
+		}
+		session := object(t, receipt, "session")
+		if session["session_id"] != string(testSession) || session["title"] != "Session 11111111" {
+			t.Fatalf("session = %v", session)
+		}
+	})
+
+	t.Run("replayed", func(t *testing.T) {
+		gate := &fakeGate{admitFn: func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error) {
+			return sessioninput.Accepted{Receipt: testReceipt(t), Replayed: true}, nil
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodPost, path, validBody)
+		assertStatus(t, rec, http.StatusOK)
+		if body := decodeBody(t, rec); body["outcome"] != "replayed" {
+			t.Fatalf("outcome = %v; want replayed", body["outcome"])
 		}
 	})
 
 	for _, tc := range []struct {
-		name string
-		path string
-		body string
-		code int
-		err  string
+		name   string
+		detail sessioninput.RefusalDetail
+		reason string
 	}{
-		{name: "invalid json", path: path, body: "{", code: 400, err: "invalid_request"},
-		{name: "invalid session id", path: "/sessions/not-a-uuid/inputs", body: validBody, code: 400, err: "invalid_request"},
-		{name: "content ref", path: path, body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_ref":"c1"}`, sessioninput.SupportedContractVersion), code: 422, err: "unsupported"},
-		{name: "missing premise", path: path, body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","content_text":"hello"}`, sessioninput.SupportedContractVersion), code: 400, err: "invalid_request"},
-		{name: "self reported scope", path: path, body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","scope":"other","premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion), code: 400, err: "invalid_request"},
-		{name: "wrong kind", path: path, body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","kind":"session-create","premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion), code: 422, err: "unsupported"},
-		{name: "unsupported premise shape", path: path, body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_shape":2,"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion), code: 422, err: "unsupported"},
-		{name: "unsupported version", path: path, body: `{"contract_version":"other","operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, code: 422, err: "unsupported"},
+		{name: "content mismatch", detail: sessioninput.RefusalDetailContentMismatch, reason: "content_mismatch"},
+		{name: "target mismatch", detail: sessioninput.RefusalDetailTargetMismatch, reason: "target_mismatch"},
+		{name: "premise mismatch", detail: sessioninput.RefusalDetailPremiseMismatch, reason: "premise_mismatch"},
+		{name: "identity expired", detail: sessioninput.RefusalDetailIdentityExpired, reason: "identity_expired"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rec := do(t, newTestHandler(t, &fakeGate{}), http.MethodPost, tc.path, tc.body)
-			assertStatus(t, rec, tc.code)
-			assertErrorCode(t, rec, tc.err)
+		t.Run("conflict "+tc.name, func(t *testing.T) {
+			gate := &fakeGate{admitFn: func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error) {
+				return sessioninput.Refused{Reason: sessioninput.RefusalConflict, Detail: tc.detail}, nil
+			}}
+			rec := do(t, newTestHandler(t, gate), http.MethodPost, path, validBody)
+			assertRefused(t, rec, http.StatusConflict, "conflict", tc.reason)
 		})
 	}
 
 	for _, tc := range []struct {
-		name string
-		code int
-		err  string
-		gate *fakeGate
+		name   string
+		body   string
+		code   int
+		codeID string
+		reason string
 	}{
-		{name: "conflict", code: 409, err: "conflict", gate: &fakeGate{admitFn: func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error) {
-			return sessioninput.Refused{Reason: sessioninput.RefusalConflict}, nil
-		}}},
-		{name: "unsupported", code: 422, err: "unsupported", gate: &fakeGate{admitFn: func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error) {
-			return sessioninput.Refused{Reason: sessioninput.RefusalUnsupported}, nil
-		}}},
-		{name: "denied", code: 403, err: "denied", gate: &fakeGate{admitFn: func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error) {
-			return sessioninput.Refused{Reason: sessioninput.RefusalDenied}, nil
-		}}},
-		{name: "unavailable", code: 503, err: "unavailable", gate: &fakeGate{admitFn: func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error) {
-			return sessioninput.Refused{Reason: sessioninput.RefusalUnavailable}, nil
-		}}},
-		{name: "storage", code: 503, err: "storage_unavailable", gate: &fakeGate{admitFn: func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error) {
-			return nil, errors.New("db down")
-		}}},
-		{name: "indeterminate", code: 503, err: "indeterminate", gate: &fakeGate{admitFn: func(_ context.Context, _ sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
-			return nil, &sessioninput.IndeterminateError{Identity: req.Identity, Stage: sessioninput.StageCommit, Cause: sessioninput.ErrIndeterminate}
-		}}},
+		{name: "invalid json", body: "{", code: 400, codeID: "invalid", reason: "invalid_json"},
+		{name: "missing operation id", body: fmt.Sprintf(`{"contract_version":%q,"content_text":"hello","premise_basis":"basis-1"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "missing_field"},
+		{name: "missing premise", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","content_text":"hello"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "missing_field"},
+		{name: "empty content", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":""}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "invalid_content"},
+		{name: "unknown field scope", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello","scope":"other"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "unknown_field"},
+		{name: "unknown field content_ref", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello","content_ref":"c1"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "unknown_field"},
+		{name: "unsupported version", body: `{"contract_version":"other","operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, code: 422, codeID: "unsupported", reason: "unsupported_version"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rec := do(t, newTestHandler(t, tc.gate), http.MethodPost, path, validBody)
-			assertStatus(t, rec, tc.code)
-			assertErrorCode(t, rec, tc.err)
+			rec := do(t, newTestHandler(t, &fakeGate{}), http.MethodPost, path, tc.body)
+			assertRefused(t, rec, tc.code, tc.codeID, tc.reason)
 		})
 	}
+
+	t.Run("invalid session id", func(t *testing.T) {
+		rec := do(t, newTestHandler(t, &fakeGate{}), http.MethodPost, "/sessions/not-a-uuid/inputs", validBody)
+		assertRefused(t, rec, http.StatusBadRequest, "invalid", "invalid_session_id")
+	})
+
+	for _, tc := range []struct {
+		name   string
+		reason sessioninput.RefusalReason
+		status int
+		code   string
+	}{
+		{name: "denied", reason: sessioninput.RefusalDenied, status: 403, code: "denied"},
+		{name: "unsupported", reason: sessioninput.RefusalUnsupported, status: 422, code: "unsupported"},
+		{name: "unavailable", reason: sessioninput.RefusalUnavailable, status: 503, code: "unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := &fakeGate{admitFn: func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error) {
+				return sessioninput.Refused{Reason: tc.reason}, nil
+			}}
+			rec := do(t, newTestHandler(t, gate), http.MethodPost, path, validBody)
+			assertRefused(t, rec, tc.status, tc.code, tc.code)
+		})
+	}
+
+	t.Run("storage unavailable", func(t *testing.T) {
+		gate := &fakeGate{admitFn: func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error) {
+			return nil, errors.New("db down")
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodPost, path, validBody)
+		assertUnknown(t, rec, http.StatusServiceUnavailable, "storage")
+		if kind := decodeBody(t, rec)["kind"]; kind != "session-input" {
+			t.Fatalf("unknown kind = %v; want session-input", kind)
+		}
+	})
+
+	t.Run("indeterminate commit", func(t *testing.T) {
+		gate := &fakeGate{admitFn: func(_ context.Context, _ sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
+			return nil, &sessioninput.IndeterminateError{Identity: req.Identity, Stage: sessioninput.StageCommit, Cause: sessioninput.ErrIndeterminate}
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodPost, path, validBody)
+		assertUnknown(t, rec, http.StatusAccepted, "commit")
+		body := decodeBody(t, rec)
+		if kind := body["kind"]; kind != "session-input" {
+			t.Fatalf("unknown kind = %v; want session-input", kind)
+		}
+		if op := object(t, body, "operation"); op["id"] != "op-1" || op["kind"] != "session-input" {
+			t.Fatalf("unknown operation = %v", op)
+		}
+	})
 }
 
 func TestLookupRoutes(t *testing.T) {
@@ -501,7 +938,7 @@ func TestLookupRoutes(t *testing.T) {
 
 	t.Run("input found", func(t *testing.T) {
 		gate := &fakeGate{lookupFn: func(_ context.Context, access sessioninput.Access, q sessioninput.Query) (sessioninput.LookupResult, error) {
-			if access.GrantedScope != DevScope || q.Identity.Scope != DevScope {
+			if access.GrantedScope != testScope || q.Identity.Scope != testScope {
 				t.Fatalf("access/identity = %+v / %+v", access, q.Identity)
 			}
 			return sessioninput.Found{Receipt: testReceipt(t)}, nil
@@ -509,73 +946,140 @@ func TestLookupRoutes(t *testing.T) {
 		rec := do(t, newTestHandler(t, gate), http.MethodGet, inputQuery, "")
 		assertStatus(t, rec, http.StatusOK)
 		body := decodeBody(t, rec)
-		if body["kind"] != "session-input" || body["found"] != true || body["receipt"] == nil {
+		if body["outcome"] != "found" || body["kind"] != "session-input" {
 			t.Fatalf("body = %v", body)
 		}
-	})
-
-	t.Run("input gap unknown", func(t *testing.T) {
-		gate := &fakeGate{lookupFn: func(context.Context, sessioninput.Access, sessioninput.Query) (sessioninput.LookupResult, error) {
-			return sessioninput.Gap{Reason: sessioninput.GapReasonUnknown, Scope: sessioninput.GapScopeRecord}, nil
-		}}
-		rec := do(t, newTestHandler(t, gate), http.MethodGet, inputQuery, "")
-		assertStatus(t, rec, http.StatusNotFound)
-		body := decodeBody(t, rec)
-		gap, _ := body["gap"].(map[string]any)
-		if body["found"] != false || gap["reason"] != "unknown" || gap["scope"] != "record" {
-			t.Fatalf("body = %v", body)
+		finding := object(t, body, "finding")
+		if finding["source"] != "agent-postgres" {
+			t.Fatalf("finding.source = %v", finding["source"])
 		}
-	})
-
-	t.Run("input gap unavailable", func(t *testing.T) {
-		gate := &fakeGate{lookupFn: func(context.Context, sessioninput.Access, sessioninput.Query) (sessioninput.LookupResult, error) {
-			return sessioninput.Gap{Reason: sessioninput.GapReasonUnavailable, Scope: sessioninput.GapScopeContent}, nil
-		}}
-		rec := do(t, newTestHandler(t, gate), http.MethodGet, inputQuery, "")
-		assertStatus(t, rec, http.StatusServiceUnavailable)
-		body := decodeBody(t, rec)
-		gap, _ := body["gap"].(map[string]any)
-		if gap["reason"] != "unavailable" || gap["scope"] != "content" {
-			t.Fatalf("body = %v", body)
+		if _, err := time.Parse(time.RFC3339Nano, finding["observed_at"].(string)); err != nil {
+			t.Fatalf("observed_at = %v: %v", finding["observed_at"], err)
+		}
+		coverage := finding["coverage"].([]any)
+		if len(coverage) != 2 || coverage[0] != "record" || coverage[1] != "content" {
+			t.Fatalf("coverage = %v; want [record content]", coverage)
+		}
+		receipt := object(t, finding, "receipt")
+		if object(t, receipt, "operation")["id"] != "op-1" {
+			t.Fatalf("receipt = %v", receipt)
+		}
+		if object(t, receipt, "processing")["state"] != "accepted-not-executed" {
+			t.Fatalf("processing = %v", receipt["processing"])
 		}
 	})
 
 	t.Run("creation found", func(t *testing.T) {
 		gate := &fakeGate{lookupCreationFn: func(context.Context, sessioninput.Access, sessioninput.Query) (sessioninput.SessionReadResult, error) {
-			return sessioninput.SessionFound{Entry: sessioninput.SessionEntry{Session: testSession, CreatedAt: testTime}}, nil
+			return sessioninput.SessionFound{Entry: testEntry()}, nil
 		}}
 		rec := do(t, newTestHandler(t, gate), http.MethodGet, createQuery, "")
 		assertStatus(t, rec, http.StatusOK)
 		body := decodeBody(t, rec)
-		session, _ := body["session"].(map[string]any)
-		if body["kind"] != "session-create" || body["found"] != true || session["session_id"] != string(testSession) {
+		if body["outcome"] != "found" || body["kind"] != "session-create" {
 			t.Fatalf("body = %v", body)
+		}
+		finding := object(t, body, "finding")
+		session := object(t, finding, "session")
+		if session["session_id"] != string(testSession) || session["title"] != "Session 11111111" {
+			t.Fatalf("finding.session = %v", session)
+		}
+		// The original creation receipt must be recoverable from the session
+		// row, not just the session projection.
+		receipt := object(t, finding, "receipt")
+		op := object(t, receipt, "operation")
+		if op["version"] != string(sessioninput.SupportedContractVersion) || op["scope"] != string(testScope) ||
+			op["kind"] != "session-create" || op["id"] != "create-1" {
+			t.Fatalf("creation receipt operation = %v", op)
+		}
+		acceptance := object(t, receipt, "acceptance")
+		if acceptance["fact"] != "accepted" || acceptance["stored_in"] != "agent-postgres" ||
+			acceptance["schema_version"] != float64(testSchemaVersion) || acceptance["accepted_at"] != formatTime(testTime) {
+			t.Fatalf("creation receipt acceptance = %v", acceptance)
+		}
+		if target := object(t, receipt, "target"); target["mode"] != "new" {
+			t.Fatalf("creation receipt target = %v", target)
+		}
+		if content := object(t, receipt, "content"); content["kind"] != "none" {
+			t.Fatalf("creation receipt content = %v", content)
+		}
+		if receiptSession := object(t, receipt, "session"); receiptSession["session_id"] != string(testSession) {
+			t.Fatalf("creation receipt session = %v", receiptSession)
+		}
+		if state := object(t, receipt, "processing")["state"]; state != "accepted-not-executed" {
+			t.Fatalf("creation receipt processing = %v", state)
+		}
+		if coverage := finding["coverage"].([]any); len(coverage) != 1 || coverage[0] != "record" {
+			t.Fatalf("coverage = %v; want [record]", coverage)
 		}
 	})
 
-	t.Run("creation gap", func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		reason sessioninput.GapReason
+	}{
+		{name: "unknown", reason: sessioninput.GapReasonUnknown},
+		{name: "expired", reason: sessioninput.GapReasonExpired},
+		{name: "unavailable", reason: sessioninput.GapReasonUnavailable},
+	} {
+		t.Run("input gap "+tc.name, func(t *testing.T) {
+			gate := &fakeGate{lookupFn: func(context.Context, sessioninput.Access, sessioninput.Query) (sessioninput.LookupResult, error) {
+				return sessioninput.Gap{Reason: tc.reason, Scope: sessioninput.GapScopeRecord}, nil
+			}}
+			rec := do(t, newTestHandler(t, gate), http.MethodGet, inputQuery, "")
+			assertStatus(t, rec, http.StatusOK)
+			body := decodeBody(t, rec)
+			if body["outcome"] != "gap" || body["kind"] != "session-input" {
+				t.Fatalf("body = %v", body)
+			}
+			gap := object(t, body, "gap")
+			if gap["reason"] != tc.reason.String() || gap["scope"] != "record" {
+				t.Fatalf("gap = %v", gap)
+			}
+			if gap["source"] != "agent-postgres" {
+				t.Fatalf("gap.source = %v; want agent-postgres", gap["source"])
+			}
+			if _, err := time.Parse(time.RFC3339Nano, gap["observed_at"].(string)); err != nil {
+				t.Fatalf("gap.observed_at = %v: %v", gap["observed_at"], err)
+			}
+			if _, ok := body["receipt"]; ok {
+				t.Fatalf("gap response carries a receipt: %v", body)
+			}
+		})
+	}
+
+	t.Run("creation gap unknown", func(t *testing.T) {
 		gate := &fakeGate{lookupCreationFn: func(context.Context, sessioninput.Access, sessioninput.Query) (sessioninput.SessionReadResult, error) {
 			return sessioninput.Gap{Reason: sessioninput.GapReasonUnknown, Scope: sessioninput.GapScopeRecord}, nil
 		}}
 		rec := do(t, newTestHandler(t, gate), http.MethodGet, createQuery, "")
-		assertStatus(t, rec, http.StatusNotFound)
+		assertStatus(t, rec, http.StatusOK)
+		if body := decodeBody(t, rec); body["outcome"] != "gap" || body["kind"] != "session-create" {
+			t.Fatalf("body = %v", body)
+		}
 	})
 
+	for _, field := range []string{"scope", "role", "access", "approved"} {
+		t.Run("self reported "+field, func(t *testing.T) {
+			rec := do(t, newTestHandler(t, &fakeGate{}), http.MethodGet, inputQuery+"&"+field+"=x", "")
+			assertRefused(t, rec, http.StatusBadRequest, "invalid", "unknown_field")
+		})
+	}
+
 	for _, tc := range []struct {
-		name string
-		path string
-		code int
-		err  string
+		name   string
+		path   string
+		code   int
+		codeID string
+		reason string
 	}{
-		{name: "missing query", path: "/lookup", code: 400, err: "invalid_request"},
-		{name: "unsupported version", path: "/lookup?version=other&kind=session-input&id=op-1", code: 422, err: "unsupported"},
-		{name: "unsupported kind", path: fmt.Sprintf("/lookup?version=%s&kind=other&id=op-1", sessioninput.SupportedContractVersion), code: 422, err: "unsupported"},
-		{name: "scope is fixed", path: inputQuery + "&scope=other", code: 400, err: "invalid_request"},
+		{name: "missing query", path: "/lookup", code: 400, codeID: "invalid", reason: "missing_field"},
+		{name: "unsupported version", path: "/lookup?version=other&kind=session-input&id=op-1", code: 422, codeID: "unsupported", reason: "unsupported_version"},
+		{name: "unsupported kind", path: fmt.Sprintf("/lookup?version=%s&kind=other&id=op-1", sessioninput.SupportedContractVersion), code: 422, codeID: "unsupported", reason: "unsupported_kind"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := do(t, newTestHandler(t, &fakeGate{}), http.MethodGet, tc.path, "")
-			assertStatus(t, rec, tc.code)
-			assertErrorCode(t, rec, tc.err)
+			assertRefused(t, rec, tc.code, tc.codeID, tc.reason)
 		})
 	}
 
@@ -584,8 +1088,19 @@ func TestLookupRoutes(t *testing.T) {
 			return sessioninput.Refused{Reason: sessioninput.RefusalDenied}, nil
 		}}
 		rec := do(t, newTestHandler(t, gate), http.MethodGet, inputQuery, "")
-		assertStatus(t, rec, http.StatusForbidden)
-		assertErrorCode(t, rec, "denied")
+		assertRefused(t, rec, http.StatusForbidden, "denied", "denied")
+	})
+
+	t.Run("storage unavailable", func(t *testing.T) {
+		gate := &fakeGate{lookupFn: func(context.Context, sessioninput.Access, sessioninput.Query) (sessioninput.LookupResult, error) {
+			return nil, errors.New("db down")
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodGet, inputQuery, "")
+		assertUnknown(t, rec, http.StatusServiceUnavailable, "storage")
+		body := decodeBody(t, rec)
+		if kind := body["kind"]; kind != "session-input" {
+			t.Fatalf("unknown kind = %v; want session-input", kind)
+		}
 	})
 }
 

@@ -5,6 +5,7 @@ package pgstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -92,5 +93,28 @@ func TestClassifyCommitError(t *testing.T) {
 				t.Fatalf("test case %q cannot be both indeterminate and a specific error", tc.name)
 			}
 		})
+	}
+}
+
+func TestFailureClass(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{ErrSchemaVersionMismatch, "schema-version-mismatch"},
+		{ErrPermissionDenied, "permission-denied"},
+		{ErrNotMigrated, "not-migrated"},
+		{ErrConnect, "connect-failed"},
+		{ErrInvalidConfig, "invalid-config"},
+		{errors.New("other"), "error"},
+	}
+	for _, tc := range cases {
+		if got := FailureClass(tc.err); got != tc.want {
+			t.Fatalf("FailureClass(%v) = %q; want %q", tc.err, got, tc.want)
+		}
+	}
+	// A wrapped sentinel classifies as the sentinel.
+	if got := FailureClass(fmt.Errorf("startup: %w", ErrConnect)); got != "connect-failed" {
+		t.Fatalf("FailureClass(wrapped connect) = %q; want connect-failed", got)
 	}
 }

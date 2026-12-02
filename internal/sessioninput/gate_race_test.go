@@ -30,8 +30,8 @@ func (s *raceStore) Lookup(ctx context.Context, id Identity) (bool, Receipt, err
 	return true, s.winner, nil
 }
 
-func (s *raceStore) CreateEmptySession(ctx context.Context, id Identity) (SessionRef, time.Time, bool, error) {
-	return "", time.Time{}, false, ErrIdentityExists
+func (s *raceStore) CreateEmptySession(ctx context.Context, id Identity) (SessionEntry, bool, error) {
+	return SessionEntry{}, false, ErrIdentityExists
 }
 
 func (s *raceStore) FindSessionByOperation(ctx context.Context, id Identity) (bool, SessionEntry, error) {
@@ -100,7 +100,7 @@ func TestAdmitIdentityRaceReturnsConflict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Admit: %v", err)
 	}
-	if res != (Refused{Reason: RefusalConflict}) {
-		t.Fatalf("Admit = %+v; want Refused{conflict}", res)
+	if res != (Refused{Reason: RefusalConflict, Detail: RefusalDetailPremiseMismatch}) {
+		t.Fatalf("Admit = %+v; want Refused{conflict,premise_mismatch}", res)
 	}
 }
