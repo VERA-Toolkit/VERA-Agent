@@ -4,7 +4,10 @@ package devhttp
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +17,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
@@ -22,6 +26,16 @@ import (
 // ErrDevModeRequired is returned when the development host is constructed
 // without an explicit opt-in. There is no default-enabled path.
 var ErrDevModeRequired = errors.New("devhttp: development-only host is disabled; an explicit development opt-in is required")
+
+// InstanceHeader is the request header that binds a request to the running
+// Agent instance. Every request except GET /health must carry it; a missing or
+// different value is refused before any store access.
+const InstanceHeader = "X-VERA-Agent-Instance"
+
+// warningHeaderValue is the honest self-description of this host: the access
+// basis comes from an owner-injected local file and the listener is loopback
+// only. It is still a development host with no isolation or transport security.
+const warningHeaderValue = "local-development, access-file-scoped, loopback-only"
 
 // Gate is the minimal local seam the HTTP host consumes. *sessioninput.Gate
 // implements it; tests use a small fake instead of a full Store.
@@ -36,31 +50,72 @@ type Gate interface {
 
 var _ Gate = (*sessioninput.Gate)(nil)
 
-// Config is the development host configuration. Enabled must be set by an
-// explicit development opt-in; Scope and Subject must be the fixed DevScope and
-// DevSubject values.
-type Config struct {
-	Enabled      bool
-	Scope        sessioninput.Scope
-	Subject      string
-	Gate         Gate
-	MaxListLimit int
+// Counters is the injectable zero-call counter set exposed by GET /health. A nil
+// counter reads as zero. This batch has no model or tool adapter, so the real
+// command injects counters that stay at zero.
+type Counters struct {
+	ModelCalls *atomic.Int64
+	ToolCalls  *atomic.Int64
 }
 
-// Validate rejects a disabled host and any configuration that is not the fixed
-// development configuration.
+func (c Counters) snapshot() (modelCalls, toolCalls int64) {
+	if c.ModelCalls != nil {
+		modelCalls = c.ModelCalls.Load()
+	}
+	if c.ToolCalls != nil {
+		toolCalls = c.ToolCalls.Load()
+	}
+	if modelCalls < 0 {
+		modelCalls = 0
+	}
+	if toolCalls < 0 {
+		toolCalls = 0
+	}
+	return modelCalls, toolCalls
+}
+
+// Config is the development host configuration.
+type Config struct {
+	// Enabled must be set by an explicit development opt-in.
+	Enabled bool
+	Gate    Gate
+	// InstanceID is the running Agent instance identity. GET /health returns
+	// exactly this value and every other request must present it.
+	InstanceID string
+	// HostAllowlist is the exact set of accepted Host header values, built
+	// from the actual listen address (see HostAllowlistFromAddr).
+	HostAllowlist []string
+	// Access is the re-read trusted access file.
+	Access *AccessFile
+	// Counters is exposed by GET /health.
+	Counters Counters
+	// SchemaVersion is the persistence schema version reported by GET /health.
+	SchemaVersion int
+	// MaxListLimit bounds one session page; zero means the domain maximum.
+	MaxListLimit int
+	// Now is the clock used for lookup observed_at. Nil means time.Now.
+	Now func() time.Time
+}
+
+// Validate rejects a disabled host and any incomplete or unsafe configuration.
 func (c Config) Validate() error {
 	if !c.Enabled {
 		return ErrDevModeRequired
 	}
-	if c.Scope != DevScope {
-		return fmt.Errorf("devhttp: development scope must be %q", DevScope)
-	}
-	if c.Subject != DevSubject {
-		return fmt.Errorf("devhttp: development subject must be %q", DevSubject)
-	}
 	if c.Gate == nil {
 		return errors.New("devhttp: gate is required")
+	}
+	if c.InstanceID == "" {
+		return errors.New("devhttp: agent instance id is required")
+	}
+	if len(c.HostAllowlist) == 0 {
+		return errors.New("devhttp: at least one allowed Host value is required")
+	}
+	if c.Access == nil {
+		return errors.New("devhttp: trusted access file is required")
+	}
+	if c.SchemaVersion < 1 {
+		return errors.New("devhttp: schema version is required")
 	}
 	if c.MaxListLimit != 0 && (c.MaxListLimit < 1 || c.MaxListLimit > sessioninput.MaxSessionListLimit) {
 		return fmt.Errorf("devhttp: max list limit must be in [1,%d]", sessioninput.MaxSessionListLimit)
@@ -68,8 +123,8 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// NewHandler builds the five-route development handler. It rejects a disabled
-// or non-development configuration; it never falls back to an enabled default.
+// NewHandler builds the six-route development handler. It rejects a disabled or
+// incomplete configuration; it never falls back to an enabled default.
 func NewHandler(c Config) (http.Handler, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -81,12 +136,23 @@ func NewHandler(c Config) (http.Handler, error) {
 	h := &handler{cfg: c, maxListLimit: maxListLimit}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", h.health)
 	mux.HandleFunc("POST /sessions", h.createSession)
 	mux.HandleFunc("GET /sessions", h.listSessions)
 	mux.HandleFunc("GET /sessions/{id}", h.getSession)
 	mux.HandleFunc("POST /sessions/{id}/inputs", h.admitInput)
 	mux.HandleFunc("GET /lookup", h.lookup)
 	return h.wrap(mux), nil
+}
+
+// NewInstanceID generates a random Agent instance identity. The command uses it
+// when the owner does not pass --agent-instance.
+func NewInstanceID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("devhttp: generate instance id: %w", err)
+	}
+	return "agent-" + hex.EncodeToString(b[:]), nil
 }
 
 // ValidateListenAddr rejects anything that is not an explicit loopback listen
@@ -106,202 +172,279 @@ func ValidateListenAddr(addr string) error {
 	return nil
 }
 
+// HostAllowlistFromAddr builds the Host allowlist from the actual listener
+// address: both loopback textual forms for the bound port, plus "localhost" when
+// the listener itself is bound to localhost. A zero or unknown port yields no
+// allowlist, which Config.Validate rejects.
+func HostAllowlistFromAddr(addr net.Addr) []string {
+	if addr == nil {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(addr.String())
+	if err != nil || port == "" || port == "0" {
+		return nil
+	}
+	allow := []string{"127.0.0.1:" + port, "[::1]:" + port}
+	if strings.EqualFold(host, "localhost") {
+		allow = append(allow, "localhost:"+port)
+	}
+	return allow
+}
+
 type handler struct {
 	cfg          Config
 	maxListLimit int
 }
 
-func (h *handler) access() sessioninput.Access {
-	return sessioninput.Access{GrantedScope: h.cfg.Scope}
+type accessKey struct{}
+
+func (h *handler) access(r *http.Request) sessioninput.Access {
+	grant, _ := r.Context().Value(accessKey{}).(AccessGrant)
+	return sessioninput.Access{GrantedScope: grant.Scope}
 }
 
-func (h *handler) identity(version, kind, id string) sessioninput.Identity {
+func (h *handler) identity(r *http.Request, version, kind, id string) sessioninput.Identity {
+	grant, _ := r.Context().Value(accessKey{}).(AccessGrant)
 	return sessioninput.Identity{
 		Version: sessioninput.ContractVersion(version),
-		Scope:   h.cfg.Scope,
+		Scope:   grant.Scope,
 		Kind:    sessioninput.OperationKind(kind),
 		ID:      sessioninput.OperationID(id),
 	}
 }
 
-// wrap marks every response, including errors, as development-only,
-// unauthenticated and unisolated. It also turns a panic into a JSON 500 instead
-// of dropping the connection.
+func (h *handler) now() time.Time {
+	if h.cfg.Now != nil {
+		return h.cfg.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// wrap marks every response with the honest development warning, enforces the
+// Host allowlist and the instance/access binding before any route runs, and
+// turns a panic into a JSON technical failure instead of dropping the
+// connection.
 func (h *handler) wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-VERA-Warning", "development-only, unauthenticated, unisolated")
-		w.Header().Set("X-VERA-Dev-Subject", h.cfg.Subject)
+		w.Header().Set("X-VERA-Warning", warningHeaderValue)
 		defer func() {
 			if rec := recover(); rec != nil {
-				log.Printf("devhttp: panic serving %s %s: %v", r.Method, r.URL.Path, rec)
-				writeError(w, http.StatusInternalServerError, "internal", "", "internal error")
+				// Log the fact, never the panic value: it could carry driver
+				// or DSN text.
+				log.Print("devhttp: panic recovered while serving a request")
+				writeUnknown(w, http.StatusInternalServerError, "storage", "", formatTime(h.now()), nil)
 			}
 		}()
-		next.ServeHTTP(w, r)
+		if !h.hostAllowed(r.Host) {
+			writeRefused(w, http.StatusBadRequest, "invalid", "host_not_allowed")
+			return
+		}
+		// GET /health is the only route that needs neither the instance header
+		// nor a current access file: the owner and Client use it to discover the
+		// instance even while access is revoked.
+		if r.Method == http.MethodGet && r.URL.Path == "/health" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.Header.Get(InstanceHeader) != h.cfg.InstanceID {
+			writeRefused(w, http.StatusForbidden, "denied", "instance_mismatch")
+			return
+		}
+		grant, err := h.cfg.Access.Read()
+		if err != nil {
+			reason := "access_missing"
+			if errors.Is(err, ErrAccessExpired) {
+				reason = "access_expired"
+			}
+			writeRefused(w, http.StatusForbidden, "denied", reason)
+			return
+		}
+		// A query string is not a trusted scope source either. Reject any
+		// self-reported trusted field on every non-health route.
+		if forbiddenQueryField(r.URL.Query()) != "" {
+			writeRefused(w, http.StatusBadRequest, "invalid", "unknown_field")
+			return
+		}
+		ctx := context.WithValue(r.Context(), accessKey{}, grant)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (h *handler) hostAllowed(host string) bool {
+	if host == "" {
+		return false
+	}
+	for _, allowed := range h.cfg.HostAllowlist {
+		if strings.EqualFold(allowed, host) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *handler) health(w http.ResponseWriter, r *http.Request) {
+	modelCalls, toolCalls := h.cfg.Counters.snapshot()
+	writeJSON(w, http.StatusOK, healthResponse{
+		InstanceID:      h.cfg.InstanceID,
+		SchemaVersion:   h.cfg.SchemaVersion,
+		ContractVersion: string(sessioninput.SupportedContractVersion),
+		ModelCalls:      modelCalls,
+		ToolCalls:       toolCalls,
+		DevelopmentOnly: true,
 	})
 }
 
 func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
 	var req createSessionRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid_json", err.Error())
+		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
 		return
 	}
 	if req.ContractVersion == "" || req.OperationID == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "missing_identity", "contract_version and operation_id are required")
+		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
 		return
 	}
 	if req.ContractVersion != string(sessioninput.SupportedContractVersion) {
-		writeError(w, http.StatusUnprocessableEntity, "unsupported", "unsupported_version", "unsupported contract version")
+		writeRefused(w, http.StatusUnprocessableEntity, "unsupported", "unsupported_version")
 		return
 	}
 
-	id := h.identity(req.ContractVersion, string(sessioninput.OperationKindSessionCreate), req.OperationID)
-	result, err := h.cfg.Gate.CreateSession(r.Context(), h.access(), id)
+	id := h.identity(r, req.ContractVersion, string(sessioninput.OperationKindSessionCreate), req.OperationID)
+	result, err := h.cfg.Gate.CreateSession(r.Context(), h.access(r), id)
 	if err != nil {
-		h.writeTechnicalError(w, id, err)
+		h.writeTechnicalError(w, id, string(sessioninput.OperationKindSessionCreate), err)
 		return
 	}
 	switch v := result.(type) {
 	case sessioninput.SessionCreated:
 		status := http.StatusCreated
+		outcome := "created"
 		if v.Replayed {
 			status = http.StatusOK
+			outcome = "replayed"
 		}
-		writeJSON(w, status, sessionResponse{
-			SessionID: string(v.Session),
-			CreatedAt: formatTime(v.CreatedAt),
-			Replayed:  v.Replayed,
+		writeJSON(w, status, createSessionResponse{
+			Outcome: outcome,
+			Receipt: createReceipt(v.Identity, v.Entry, h.cfg.SchemaVersion),
 		})
 	case sessioninput.Refused:
-		writeRefused(w, v.Reason)
+		writeRefusedResult(w, v)
 	default:
-		writeError(w, http.StatusInternalServerError, "internal", "", "unexpected create result")
+		log.Print("devhttp: unexpected create result type")
+		writeUnknown(w, http.StatusInternalServerError, "storage", "", formatTime(h.now()), nil)
 	}
 }
 
 func (h *handler) listSessions(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Query().Get("scope") != "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "scope_is_fixed", "scope is fixed by the development host")
+	if unknown := forbiddenQueryField(r.URL.Query()); unknown != "" {
+		writeRefused(w, http.StatusBadRequest, "invalid", "unknown_field")
 		return
 	}
 	limit, err := h.parseLimit(r.URL.Query().Get("limit"))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid_limit", err.Error())
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_limit")
 		return
 	}
 	after, err := decodeCursor(r.URL.Query().Get("cursor"))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid_cursor", err.Error())
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_cursor")
 		return
 	}
 
-	result, err := h.cfg.Gate.ListSessions(r.Context(), h.access(), sessioninput.SessionListQuery{Limit: limit, After: after})
+	result, err := h.cfg.Gate.ListSessions(r.Context(), h.access(r), sessioninput.SessionListQuery{Limit: limit, After: after})
 	if err != nil {
-		h.writeTechnicalError(w, sessioninput.Identity{}, err)
+		h.writeTechnicalError(w, sessioninput.Identity{}, "", err)
 		return
 	}
 	switch v := result.(type) {
 	case sessioninput.SessionList:
-		resp := listSessionsResponse{Sessions: make([]sessionResponse, 0, len(v.Entries))}
+		resp := listSessionsResponse{
+			Outcome:  "listed",
+			Sessions: make([]sessionJSON, 0, len(v.Entries)),
+			HasMore:  v.Next != nil,
+		}
 		for _, entry := range v.Entries {
-			resp.Sessions = append(resp.Sessions, sessionResponse{
-				SessionID: string(entry.Session),
-				CreatedAt: formatTime(entry.CreatedAt),
-			})
+			resp.Sessions = append(resp.Sessions, sessionJSONFrom(entry))
 		}
 		if v.Next != nil {
 			resp.NextCursor = encodeCursor(*v.Next)
-			resp.HasMore = true
 		}
 		writeJSON(w, http.StatusOK, resp)
 	case sessioninput.Refused:
-		writeRefused(w, v.Reason)
+		writeRefusedResult(w, v)
 	default:
-		writeError(w, http.StatusInternalServerError, "internal", "", "unexpected list result")
+		log.Print("devhttp: unexpected list result type")
+		writeUnknown(w, http.StatusInternalServerError, "storage", "", formatTime(h.now()), nil)
 	}
 }
 
 func (h *handler) getSession(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if !validUUID(id) {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid_session_id", "session id must be a UUID")
+	ref := r.PathValue("id")
+	if !validUUID(ref) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_session_id")
 		return
 	}
-	result, err := h.cfg.Gate.GetSession(r.Context(), h.access(), sessioninput.SessionRef(id))
+	result, err := h.cfg.Gate.GetSession(r.Context(), h.access(r), sessioninput.SessionRef(ref))
 	if err != nil {
-		h.writeTechnicalError(w, sessioninput.Identity{}, err)
+		h.writeTechnicalError(w, sessioninput.Identity{}, "", err)
 		return
 	}
 	switch v := result.(type) {
 	case sessioninput.SessionFound:
-		writeJSON(w, http.StatusOK, sessionResponse{
-			SessionID: string(v.Entry.Session),
-			CreatedAt: formatTime(v.Entry.CreatedAt),
-		})
+		session := sessionJSONFrom(v.Entry)
+		writeJSON(w, http.StatusOK, getSessionResponse{Outcome: "found", Session: &session})
 	case sessioninput.Gap:
-		writeGap(w, "", v)
+		writeGap(w, "", v, "", "")
 	case sessioninput.Refused:
-		writeRefused(w, v.Reason)
+		writeRefusedResult(w, v)
 	default:
-		writeError(w, http.StatusInternalServerError, "internal", "", "unexpected session result")
+		log.Print("devhttp: unexpected session result type")
+		writeUnknown(w, http.StatusInternalServerError, "storage", "", formatTime(h.now()), nil)
 	}
 }
 
 func (h *handler) admitInput(w http.ResponseWriter, r *http.Request) {
 	ref := r.PathValue("id")
 	if !validUUID(ref) {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid_session_id", "session id must be a UUID")
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_session_id")
 		return
 	}
 	var req admitInputRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid_json", err.Error())
+		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
 		return
 	}
-	if req.Scope != "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "scope_is_fixed", "scope is fixed by the development host")
+	if req.ContractVersion == "" || req.OperationID == "" || req.PremiseBasis == "" {
+		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
 		return
 	}
-	if req.Kind != "" && req.Kind != string(sessioninput.OperationKindSessionInput) {
-		writeError(w, http.StatusUnprocessableEntity, "unsupported", "kind_is_fixed", "session input kind is fixed by the route")
-		return
-	}
-	if req.ContentRef != "" {
-		writeError(w, http.StatusUnprocessableEntity, "unsupported", "content_ref_unsupported", "content references are not supported by the development host")
-		return
-	}
-	if req.PremiseShape != nil && *req.PremiseShape != int(sessioninput.PremiseShapeFrozenBasis) {
-		writeError(w, http.StatusUnprocessableEntity, "unsupported", "premise_shape_unsupported", "only the frozen-basis premise shape is supported")
-		return
-	}
-	if req.ContractVersion == "" || req.OperationID == "" || req.PremiseBasis == "" || req.ContentText == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "missing_field", "contract_version, operation_id, premise_basis and content_text are required")
+	if req.ContentText == "" {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_content")
 		return
 	}
 	if req.ContractVersion != string(sessioninput.SupportedContractVersion) {
-		writeError(w, http.StatusUnprocessableEntity, "unsupported", "unsupported_version", "unsupported contract version")
+		writeRefused(w, http.StatusUnprocessableEntity, "unsupported", "unsupported_version")
 		return
 	}
 
 	target, err := sessioninput.ExistingSessionTarget(sessioninput.SessionRef(ref))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid_target", err.Error())
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_target")
 		return
 	}
 	premise, err := sessioninput.FrozenBasisPremise(sessioninput.BasisRef(req.PremiseBasis))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid_premise", err.Error())
+		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
 		return
 	}
 	content, err := sessioninput.BodyContent(req.ContentText)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid_content", err.Error())
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_content")
 		return
 	}
 
-	id := h.identity(req.ContractVersion, string(sessioninput.OperationKindSessionInput), req.OperationID)
-	result, err := h.cfg.Gate.Admit(r.Context(), h.access(), sessioninput.Request{
+	id := h.identity(r, req.ContractVersion, string(sessioninput.OperationKindSessionInput), req.OperationID)
+	result, err := h.cfg.Gate.Admit(r.Context(), h.access(r), sessioninput.Request{
 		Identity: id,
 		Binding: sessioninput.ContentBinding{
 			Target:  target,
@@ -310,79 +453,103 @@ func (h *handler) admitInput(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 	if err != nil {
-		h.writeTechnicalError(w, id, err)
+		h.writeTechnicalError(w, id, string(sessioninput.OperationKindSessionInput), err)
 		return
 	}
 	switch v := result.(type) {
 	case sessioninput.Accepted:
+		outcome := "accepted"
+		if v.Replayed {
+			outcome = "replayed"
+		}
 		writeJSON(w, http.StatusOK, admitInputResponse{
-			Accepted: true,
-			Receipt:  receiptToJSON(v.Receipt),
+			Outcome: outcome,
+			Receipt: inputReceipt(v.Receipt, h.cfg.SchemaVersion),
 		})
 	case sessioninput.Refused:
-		writeRefused(w, v.Reason)
+		writeRefusedResult(w, v)
 	default:
-		writeError(w, http.StatusInternalServerError, "internal", "", "unexpected admission result")
+		log.Print("devhttp: unexpected admission result type")
+		writeUnknown(w, http.StatusInternalServerError, "storage", string(sessioninput.OperationKindSessionInput), formatTime(h.now()), nil)
 	}
 }
 
 func (h *handler) lookup(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
-	if query.Get("scope") != "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "scope_is_fixed", "scope is fixed by the development host")
+	if unknown := forbiddenQueryField(query); unknown != "" {
+		writeRefused(w, http.StatusBadRequest, "invalid", "unknown_field")
 		return
 	}
 	version, kind, id := query.Get("version"), query.Get("kind"), query.Get("id")
 	if version == "" || kind == "" || id == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request", "missing_identity", "version, kind and id are required")
+		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
 		return
 	}
 	if version != string(sessioninput.SupportedContractVersion) {
-		writeError(w, http.StatusUnprocessableEntity, "unsupported", "unsupported_version", "unsupported contract version")
+		writeRefused(w, http.StatusUnprocessableEntity, "unsupported", "unsupported_version")
 		return
 	}
-	identity := h.identity(version, kind, id)
+	identity := h.identity(r, version, kind, id)
 
 	switch sessioninput.OperationKind(kind) {
 	case sessioninput.OperationKindSessionInput:
-		result, err := h.cfg.Gate.Lookup(r.Context(), h.access(), sessioninput.Query{Identity: identity})
+		result, err := h.cfg.Gate.Lookup(r.Context(), h.access(r), sessioninput.Query{Identity: identity})
 		if err != nil {
-			h.writeTechnicalError(w, identity, err)
+			h.writeTechnicalError(w, identity, kind, err)
 			return
 		}
 		switch v := result.(type) {
 		case sessioninput.Found:
-			receipt := receiptToJSON(v.Receipt)
-			writeJSON(w, http.StatusOK, lookupResponse{Kind: kind, Found: true, Receipt: &receipt})
+			receipt := inputReceipt(v.Receipt, h.cfg.SchemaVersion)
+			writeJSON(w, http.StatusOK, lookupFoundResponse{
+				Outcome: "found",
+				Kind:    kind,
+				Finding: &findingJSON{
+					Receipt:    &receipt,
+					ObservedAt: formatTime(h.now()),
+					Coverage:   coverageFor(v.Receipt),
+					Source:     sourcePostgres,
+				},
+			})
 		case sessioninput.Gap:
-			writeGap(w, kind, v)
+			writeGap(w, kind, v, formatTime(h.now()), sourcePostgres)
 		case sessioninput.Refused:
-			writeRefused(w, v.Reason)
+			writeRefusedResult(w, v)
 		default:
-			writeError(w, http.StatusInternalServerError, "internal", "", "unexpected lookup result")
+			log.Print("devhttp: unexpected lookup result type")
+			writeUnknown(w, http.StatusInternalServerError, "storage", kind, formatTime(h.now()), nil)
 		}
 	case sessioninput.OperationKindSessionCreate:
-		result, err := h.cfg.Gate.LookupSessionCreation(r.Context(), h.access(), sessioninput.Query{Identity: identity})
+		result, err := h.cfg.Gate.LookupSessionCreation(r.Context(), h.access(r), sessioninput.Query{Identity: identity})
 		if err != nil {
-			h.writeTechnicalError(w, identity, err)
+			h.writeTechnicalError(w, identity, kind, err)
 			return
 		}
 		switch v := result.(type) {
 		case sessioninput.SessionFound:
-			session := sessionResponse{
-				SessionID: string(v.Entry.Session),
-				CreatedAt: formatTime(v.Entry.CreatedAt),
-			}
-			writeJSON(w, http.StatusOK, lookupResponse{Kind: kind, Found: true, Session: &session})
+			receipt := createReceipt(identity, v.Entry, h.cfg.SchemaVersion)
+			session := sessionJSONFrom(v.Entry)
+			writeJSON(w, http.StatusOK, lookupFoundResponse{
+				Outcome: "found",
+				Kind:    kind,
+				Finding: &findingJSON{
+					Receipt:    &receipt,
+					Session:    &session,
+					ObservedAt: formatTime(h.now()),
+					Coverage:   []string{"record"},
+					Source:     sourcePostgres,
+				},
+			})
 		case sessioninput.Gap:
-			writeGap(w, kind, v)
+			writeGap(w, kind, v, formatTime(h.now()), sourcePostgres)
 		case sessioninput.Refused:
-			writeRefused(w, v.Reason)
+			writeRefusedResult(w, v)
 		default:
-			writeError(w, http.StatusInternalServerError, "internal", "", "unexpected session lookup result")
+			log.Print("devhttp: unexpected session lookup result type")
+			writeUnknown(w, http.StatusInternalServerError, "storage", kind, formatTime(h.now()), nil)
 		}
 	default:
-		writeError(w, http.StatusUnprocessableEntity, "unsupported", "unsupported_kind", "unsupported operation kind")
+		writeRefused(w, http.StatusUnprocessableEntity, "unsupported", "unsupported_kind")
 	}
 }
 
@@ -400,65 +567,100 @@ func (h *handler) parseLimit(raw string) (int, error) {
 	return n, nil
 }
 
-// writeTechnicalError maps only the indeterminate domain outcome separately;
-// every other non-domain failure is a persistence/technical failure. The raw
-// error is logged, never returned, so a DSN or other internal detail is not
-// reflected to the caller.
-func (h *handler) writeTechnicalError(w http.ResponseWriter, id sessioninput.Identity, err error) {
+// writeTechnicalError maps the indeterminate domain outcome separately from a
+// definite storage failure. Only the failure class is logged, never the driver
+// error text, so a DSN or other internal detail cannot reach the log.
+func (h *handler) writeTechnicalError(w http.ResponseWriter, id sessioninput.Identity, kind string, err error) {
 	var indeterminate *sessioninput.IndeterminateError
 	if errors.As(err, &indeterminate) || errors.Is(err, sessioninput.ErrIndeterminate) {
-		resp := errorResponse{
-			Error:   "indeterminate",
-			Outcome: "indeterminate",
-			Stage:   sessioninput.StageCommit.String(),
+		known := id
+		if indeterminate != nil {
+			known = indeterminate.Identity
 		}
-		switch {
-		case indeterminate != nil:
-			resp.Stage = indeterminate.Stage.String()
-			identity := identityToJSON(indeterminate.Identity)
-			resp.Identity = &identity
-		case id.ID != "":
-			identity := identityToJSON(id)
-			resp.Identity = &identity
-		}
-		writeJSON(w, http.StatusServiceUnavailable, resp)
+		writeUnknown(w, http.StatusAccepted, sessioninput.StageCommit.String(), kind, formatTime(h.now()), operationPtr(known))
 		return
 	}
-	log.Printf("devhttp: technical error: %v", err)
-	writeError(w, http.StatusServiceUnavailable, "storage_unavailable", "", "persistence is unavailable")
+	log.Print("devhttp: technical failure (class=storage)")
+	writeUnknown(w, http.StatusServiceUnavailable, "storage", kind, formatTime(h.now()), operationPtr(id))
 }
 
-func writeRefused(w http.ResponseWriter, reason sessioninput.RefusalReason) {
-	switch reason {
+func operationPtr(id sessioninput.Identity) *operationJSON {
+	if id.ID == "" {
+		return nil
+	}
+	op := operationFrom(id)
+	return &op
+}
+
+func writeRefusedResult(w http.ResponseWriter, refusal sessioninput.Refused) {
+	status := http.StatusInternalServerError
+	switch refusal.Reason {
 	case sessioninput.RefusalInvalid:
-		writeError(w, http.StatusBadRequest, "invalid_request", reason.String(), "")
+		status = http.StatusBadRequest
 	case sessioninput.RefusalUnsupported:
-		writeError(w, http.StatusUnprocessableEntity, "unsupported", reason.String(), "")
+		status = http.StatusUnprocessableEntity
 	case sessioninput.RefusalDenied:
-		writeError(w, http.StatusForbidden, "denied", reason.String(), "")
+		status = http.StatusForbidden
 	case sessioninput.RefusalUnavailable:
-		writeError(w, http.StatusServiceUnavailable, "unavailable", reason.String(), "")
+		status = http.StatusServiceUnavailable
 	case sessioninput.RefusalConflict:
-		writeError(w, http.StatusConflict, "conflict", reason.String(), "")
-	default:
-		writeError(w, http.StatusInternalServerError, "internal", "", "unknown refusal")
+		status = http.StatusConflict
 	}
+	reason := refusal.Reason.String()
+	if detail := refusal.Detail.String(); detail != "" {
+		reason = detail
+	}
+	writeRefused(w, status, refusal.Reason.String(), reason)
 }
 
-func writeGap(w http.ResponseWriter, kind string, gap sessioninput.Gap) {
-	resp := lookupResponse{
-		Kind:  kind,
-		Found: false,
-		Gap:   &gapJSON{Reason: gap.Reason.String(), Scope: gap.Scope.String()},
+// writeRefused writes the single refused branch: outcome, code and reason.
+func writeRefused(w http.ResponseWriter, status int, code, reason string) {
+	writeJSON(w, status, refusedResponse{
+		Outcome: "refused",
+		Refusal: refusalJSON{Code: code, Reason: reason},
+	})
+}
+
+// writeUnknown writes the single unknown branch. It never carries a receipt.
+// The lookup payload requires the kind and observation time alongside the
+// failure stage.
+func writeUnknown(w http.ResponseWriter, status int, stage, kind, observedAt string, operation *operationJSON) {
+	writeJSON(w, status, unknownResponse{
+		Outcome:    "unknown",
+		Kind:       kind,
+		Stage:      stage,
+		ObservedAt: observedAt,
+		Operation:  operation,
+	})
+}
+
+// writeGap writes a gap branch. Every gap is a normal 200 result, including
+// unavailable content and an expired record. Lookup gaps also carry the
+// observation time and source, as required by the lookup payload; a session
+// read gap carries only reason and scope.
+func writeGap(w http.ResponseWriter, kind string, gap sessioninput.Gap, observedAt, source string) {
+	writeJSON(w, http.StatusOK, gapResponse{
+		Outcome: "gap",
+		Kind:    kind,
+		Gap: gapJSON{
+			Reason:     gap.Reason.String(),
+			Scope:      gap.Scope.String(),
+			ObservedAt: observedAt,
+			Source:     source,
+		},
+	})
+}
+
+// forbiddenQueryField reports the first caller-supplied field that would claim
+// a trusted value. Scope, role, access and approved can only come from the
+// service side; their presence is a structural error even when empty.
+func forbiddenQueryField(query map[string][]string) string {
+	for _, name := range []string{"scope", "role", "access", "approved"} {
+		if _, ok := query[name]; ok {
+			return name
+		}
 	}
-	switch gap.Reason {
-	case sessioninput.GapReasonUnknown:
-		writeJSON(w, http.StatusNotFound, resp)
-	case sessioninput.GapReasonUnavailable:
-		writeJSON(w, http.StatusServiceUnavailable, resp)
-	default:
-		writeError(w, http.StatusInternalServerError, "internal", "", "unknown gap")
-	}
+	return ""
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
@@ -474,30 +676,37 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	return nil
 }
 
+// decodeErrorReason maps a decode failure to a wire reason without reflecting
+// the decoder text (which can quote caller input).
+func decodeErrorReason(err error) string {
+	if strings.Contains(err.Error(), "unknown field") {
+		return "unknown_field"
+	}
+	return "invalid_json"
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func writeError(w http.ResponseWriter, status int, code, reason, message string) {
-	writeJSON(w, status, errorResponse{Error: code, Reason: reason, Message: message})
-}
-
 func formatTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
+var base64URL = base64.RawURLEncoding
+
 func encodeCursor(c sessioninput.SessionCursor) string {
 	raw := formatTime(c.CreatedAt) + "|" + string(c.Session)
-	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+	return base64URL.EncodeToString([]byte(raw))
 }
 
 func decodeCursor(s string) (*sessioninput.SessionCursor, error) {
 	if s == "" {
 		return nil, nil
 	}
-	decoded, err := base64.RawURLEncoding.DecodeString(s)
+	decoded, err := base64URL.DecodeString(s)
 	if err != nil {
 		return nil, errors.New("cursor is not valid base64url")
 	}
@@ -535,57 +744,10 @@ func validUUID(s string) bool {
 	return true
 }
 
-func identityToJSON(id sessioninput.Identity) identityJSON {
-	return identityJSON{
-		Version: string(id.Version),
-		Scope:   string(id.Scope),
-		Kind:    string(id.Kind),
-		ID:      string(id.ID),
-	}
-}
+const sourcePostgres = "agent-postgres"
 
-func receiptToJSON(r sessioninput.Receipt) receiptJSON {
-	target := targetJSON{Kind: "existing", Session: string(r.Binding.Target.Session)}
-	if r.Binding.Target.New {
-		target = targetJSON{Kind: "new_session"}
-	}
-	return receiptJSON{
-		Identity:   identityToJSON(r.Identity),
-		SessionID:  string(r.Session),
-		AcceptedAt: formatTime(r.AcceptedAt),
-		Target:     target,
-		Premise: premiseJSON{
-			Shape: premiseShapeLabel(r.Binding.Premise.Shape),
-			Basis: string(r.Binding.Premise.Basis),
-		},
-		Content: contentJSON{
-			Kind: contentKindLabel(r.Binding.Content.Kind),
-			Text: r.Binding.Content.Text,
-			Ref:  string(r.Binding.Content.Ref),
-		},
-	}
-}
-
-func premiseShapeLabel(shape sessioninput.PremiseShape) string {
-	if shape == sessioninput.PremiseShapeFrozenBasis {
-		return "frozen_basis"
-	}
-	return "unknown"
-}
-
-func contentKindLabel(kind sessioninput.ContentKind) string {
-	switch kind {
-	case sessioninput.ContentKindBody:
-		return "body"
-	case sessioninput.ContentKindReference:
-		return "reference"
-	default:
-		return "unknown"
-	}
-}
-
-// Wire shapes are local to this development host. They are not a frozen A02
-// wire and not a replacement for the managed Router wire.
+// Wire shapes below are the session-input HTTP contract shapes. They are local
+// to this development host and are not a frozen public wire.
 type createSessionRequest struct {
 	ContractVersion string `json:"contract_version"`
 	OperationID     string `json:"operation_id"`
@@ -594,81 +756,211 @@ type createSessionRequest struct {
 type admitInputRequest struct {
 	ContractVersion string `json:"contract_version"`
 	OperationID     string `json:"operation_id"`
-	Kind            string `json:"kind,omitempty"`
-	Scope           string `json:"scope,omitempty"`
 	PremiseBasis    string `json:"premise_basis"`
-	PremiseShape    *int   `json:"premise_shape,omitempty"`
 	ContentText     string `json:"content_text"`
-	ContentRef      string `json:"content_ref,omitempty"`
 }
 
-type sessionResponse struct {
-	SessionID string `json:"session_id"`
-	CreatedAt string `json:"created_at"`
-	Replayed  bool   `json:"replayed,omitempty"`
+type healthResponse struct {
+	InstanceID      string `json:"instance_id"`
+	SchemaVersion   int    `json:"schema_version"`
+	ContractVersion string `json:"contract_version"`
+	ModelCalls      int64  `json:"model_calls"`
+	ToolCalls       int64  `json:"tool_calls"`
+	DevelopmentOnly bool   `json:"development_only"`
+}
+
+type createSessionResponse struct {
+	Outcome string      `json:"outcome"`
+	Receipt receiptJSON `json:"receipt"`
 }
 
 type listSessionsResponse struct {
-	Sessions   []sessionResponse `json:"sessions"`
-	NextCursor string            `json:"next_cursor,omitempty"`
-	HasMore    bool              `json:"has_more"`
+	Outcome    string        `json:"outcome"`
+	Sessions   []sessionJSON `json:"sessions"`
+	HasMore    bool          `json:"has_more"`
+	NextCursor string        `json:"next_cursor,omitempty"`
+}
+
+type getSessionResponse struct {
+	Outcome string       `json:"outcome"`
+	Session *sessionJSON `json:"session"`
 }
 
 type admitInputResponse struct {
-	Accepted bool        `json:"accepted"`
-	Receipt  receiptJSON `json:"receipt"`
+	Outcome string      `json:"outcome"`
+	Receipt receiptJSON `json:"receipt"`
 }
 
-type lookupResponse struct {
-	Kind    string           `json:"kind,omitempty"`
-	Found   bool             `json:"found"`
-	Receipt *receiptJSON     `json:"receipt,omitempty"`
-	Session *sessionResponse `json:"session,omitempty"`
-	Gap     *gapJSON         `json:"gap,omitempty"`
+type lookupFoundResponse struct {
+	Outcome string       `json:"outcome"`
+	Kind    string       `json:"kind"`
+	Finding *findingJSON `json:"finding"`
 }
 
-type gapJSON struct {
-	Reason string `json:"reason"`
-	Scope  string `json:"scope"`
+type gapResponse struct {
+	Outcome string  `json:"outcome"`
+	Kind    string  `json:"kind,omitempty"`
+	Gap     gapJSON `json:"gap"`
 }
 
-type errorResponse struct {
-	Error    string        `json:"error"`
-	Reason   string        `json:"reason,omitempty"`
-	Message  string        `json:"message,omitempty"`
-	Outcome  string        `json:"outcome,omitempty"`
-	Stage    string        `json:"stage,omitempty"`
-	Identity *identityJSON `json:"identity,omitempty"`
+type refusedResponse struct {
+	Outcome string      `json:"outcome"`
+	Refusal refusalJSON `json:"refusal"`
 }
 
-type identityJSON struct {
+type unknownResponse struct {
+	Outcome    string         `json:"outcome"`
+	Kind       string         `json:"kind,omitempty"`
+	Stage      string         `json:"stage"`
+	ObservedAt string         `json:"observed_at"`
+	Operation  *operationJSON `json:"operation,omitempty"`
+}
+
+type sessionJSON struct {
+	SessionID string `json:"session_id"`
+	Title     string `json:"title"`
+	CreatedAt string `json:"created_at"`
+}
+
+type receiptJSON struct {
+	Operation  operationJSON  `json:"operation"`
+	Acceptance acceptanceJSON `json:"acceptance"`
+	Target     targetJSON     `json:"target"`
+	Content    contentJSON    `json:"content"`
+	Session    sessionJSON    `json:"session"`
+	Processing processingJSON `json:"processing"`
+}
+
+type operationJSON struct {
 	Version string `json:"version"`
 	Scope   string `json:"scope"`
 	Kind    string `json:"kind"`
 	ID      string `json:"id"`
 }
 
-type targetJSON struct {
-	Kind    string `json:"kind"`
-	Session string `json:"session,omitempty"`
+type acceptanceJSON struct {
+	Fact          string `json:"fact"`
+	StoredIn      string `json:"stored_in"`
+	SchemaVersion int    `json:"schema_version"`
+	AcceptedAt    string `json:"accepted_at"`
 }
 
-type premiseJSON struct {
-	Shape string `json:"shape"`
-	Basis string `json:"basis"`
+type targetJSON struct {
+	Mode      string `json:"mode"`
+	SessionID string `json:"session_id,omitempty"`
 }
 
 type contentJSON struct {
-	Kind string `json:"kind"`
-	Text string `json:"text,omitempty"`
-	Ref  string `json:"ref,omitempty"`
+	Kind   string `json:"kind"`
+	Digest string `json:"digest,omitempty"`
+	Length int    `json:"length,omitempty"`
 }
 
-type receiptJSON struct {
-	Identity   identityJSON `json:"identity"`
-	SessionID  string       `json:"session_id"`
-	AcceptedAt string       `json:"accepted_at"`
-	Target     targetJSON   `json:"target"`
-	Premise    premiseJSON  `json:"premise"`
-	Content    contentJSON  `json:"content"`
+type processingJSON struct {
+	State string `json:"state"`
+}
+
+type refusalJSON struct {
+	Code   string `json:"code"`
+	Reason string `json:"reason"`
+}
+
+type gapJSON struct {
+	Reason     string `json:"reason"`
+	Scope      string `json:"scope"`
+	ObservedAt string `json:"observed_at,omitempty"`
+	Source     string `json:"source,omitempty"`
+}
+
+type findingJSON struct {
+	Receipt    *receiptJSON `json:"receipt,omitempty"`
+	Session    *sessionJSON `json:"session,omitempty"`
+	ObservedAt string       `json:"observed_at"`
+	Coverage   []string     `json:"coverage"`
+	Source     string       `json:"source"`
+}
+
+func sessionJSONFrom(entry sessioninput.SessionEntry) sessionJSON {
+	return sessionJSON{
+		SessionID: string(entry.Session),
+		Title:     entry.Title,
+		CreatedAt: formatTime(entry.CreatedAt),
+	}
+}
+
+func operationFrom(id sessioninput.Identity) operationJSON {
+	return operationJSON{
+		Version: string(id.Version),
+		Scope:   string(id.Scope),
+		Kind:    string(id.Kind),
+		ID:      string(id.ID),
+	}
+}
+
+// createReceipt synthesises the original session-creation receipt from a stored
+// session entry. It is used both for the create response and for lookup, so a
+// creation read-back returns the same receipt shape as the original response.
+func createReceipt(id sessioninput.Identity, entry sessioninput.SessionEntry, schemaVersion int) receiptJSON {
+	return receiptJSON{
+		Operation: operationFrom(id),
+		Acceptance: acceptanceJSON{
+			Fact:          "accepted",
+			StoredIn:      sourcePostgres,
+			SchemaVersion: schemaVersion,
+			AcceptedAt:    formatTime(entry.CreatedAt),
+		},
+		Target:     targetJSON{Mode: "new"},
+		Content:    contentJSON{Kind: "none"},
+		Session:    sessionJSONFrom(entry),
+		Processing: processingJSON{State: "accepted-not-executed"},
+	}
+}
+
+func inputReceipt(receipt sessioninput.Receipt, schemaVersion int) receiptJSON {
+	target := targetJSON{Mode: "existing", SessionID: string(receipt.Session)}
+	if receipt.Binding.Target.New {
+		target = targetJSON{Mode: "new"}
+	}
+	return receiptJSON{
+		Operation: operationFrom(receipt.Identity),
+		Acceptance: acceptanceJSON{
+			Fact:          "accepted",
+			StoredIn:      sourcePostgres,
+			SchemaVersion: schemaVersion,
+			AcceptedAt:    formatTime(receipt.AcceptedAt),
+		},
+		Target:  target,
+		Content: contentFromBinding(receipt.Binding.Content),
+		Session: sessionJSON{
+			SessionID: string(receipt.Session),
+			Title:     receipt.SessionTitle,
+			CreatedAt: formatTime(receipt.SessionCreatedAt),
+		},
+		Processing: processingJSON{State: "accepted-not-executed"},
+	}
+}
+
+// contentFromBinding renders the receipt content. For inline body text the
+// digest is the SHA-256 of the UTF-8 bytes and length is the UTF-8 byte count;
+// the body itself is never reflected.
+func contentFromBinding(content sessioninput.Content) contentJSON {
+	if content.Kind != sessioninput.ContentKindBody {
+		return contentJSON{Kind: "reference"}
+	}
+	sum := sha256.Sum256([]byte(content.Text))
+	return contentJSON{
+		Kind:   "text",
+		Digest: "sha256:" + hex.EncodeToString(sum[:]),
+		Length: len(content.Text),
+	}
+}
+
+// coverageFor reports which parts of the original fact the finding carries. An
+// inline body's digest and length are part of the record, so the content is
+// covered; a reference's content is not returned.
+func coverageFor(receipt sessioninput.Receipt) []string {
+	if receipt.Binding.Content.Kind == sessioninput.ContentKindBody {
+		return []string{"record", "content"}
+	}
+	return []string{"record"}
 }

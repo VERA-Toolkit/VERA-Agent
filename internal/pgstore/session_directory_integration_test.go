@@ -39,8 +39,8 @@ func insertSessionAt(t *testing.T, p *Pool, id sessioninput.Identity, session se
 		t.Fatalf("parseSessionID(%q): %v", session, err)
 	}
 	_, err = p.pool.Exec(context.Background(),
-		`INSERT INTO agent.sessions (session_id, original_operation_id, scope, created_at) VALUES ($1, $2, $3, $4)`,
-		pgtype.UUID{Bytes: raw, Valid: true}, encodeIdentity(id), string(id.Scope), at,
+		`INSERT INTO agent.sessions (session_id, original_operation_id, scope, title, created_at) VALUES ($1, $2, $3, $4, $5)`,
+		pgtype.UUID{Bytes: raw, Valid: true}, encodeIdentity(id), string(id.Scope), sessionTitle(raw), at,
 	)
 	if err != nil {
 		t.Fatalf("insert session at %s: %v", at, err)
@@ -57,29 +57,32 @@ func TestStoreCreateEmptySessionIdempotent(t *testing.T) {
 	ctx := context.Background()
 
 	id := testCreateIdentity("scope-dir-create", "create-1")
-	first, firstAt, replay, err := store.CreateEmptySession(ctx, id)
+	first, replay, err := store.CreateEmptySession(ctx, id)
 	if err != nil {
 		t.Fatalf("CreateEmptySession: %v", err)
 	}
 	if replay {
 		t.Fatal("first create replay = true; want false")
 	}
+	if first.Title != "Session "+string(first.Session)[:8] {
+		t.Fatalf("title = %q; want server-generated title for %s", first.Title, first.Session)
+	}
 
-	second, secondAt, replay, err := store.CreateEmptySession(ctx, id)
+	second, replay, err := store.CreateEmptySession(ctx, id)
 	if err != nil {
 		t.Fatalf("CreateEmptySession replay: %v", err)
 	}
 	if !replay {
 		t.Fatal("second create replay = false; want true")
 	}
-	if second != first || !secondAt.Equal(firstAt) {
-		t.Fatalf("replay = (%s,%v); want (%s,%v)", second, secondAt, first, firstAt)
+	if second != first {
+		t.Fatalf("replay = %+v; want %+v", second, first)
 	}
 
 	if got := countRows(t, p, `SELECT count(*) FROM agent.sessions WHERE original_operation_id = $1`, encodeIdentity(id)); got != 1 {
 		t.Fatalf("session rows = %d; want 1", got)
 	}
-	raw, err := parseSessionID(first)
+	raw, err := parseSessionID(first.Session)
 	if err != nil {
 		t.Fatalf("parseSessionID: %v", err)
 	}
@@ -91,18 +94,18 @@ func TestStoreCreateEmptySessionIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FindSessionByOperation: %v", err)
 	}
-	if !found || entry.Session != first || !entry.CreatedAt.Equal(firstAt) {
-		t.Fatalf("FindSessionByOperation = (%v,%+v); want (%s,%v)", found, entry, first, firstAt)
+	if !found || entry != first {
+		t.Fatalf("FindSessionByOperation = (%v,%+v); want (true,%+v)", found, entry, first)
 	}
 
-	found, entry, err = store.GetSession(ctx, first, id.Scope)
+	found, entry, err = store.GetSession(ctx, first.Session, id.Scope)
 	if err != nil {
 		t.Fatalf("GetSession: %v", err)
 	}
-	if !found || entry.Session != first {
-		t.Fatalf("GetSession = (%v,%+v); want found %s", found, entry, first)
+	if !found || entry != first {
+		t.Fatalf("GetSession = (%v,%+v); want (true,%+v)", found, entry, first)
 	}
-	found, _, err = store.GetSession(ctx, first, "scope-other")
+	found, _, err = store.GetSession(ctx, first.Session, "scope-other")
 	if err != nil {
 		t.Fatalf("GetSession other scope: %v", err)
 	}
@@ -124,10 +127,9 @@ func TestStoreCreateEmptySessionConcurrent(t *testing.T) {
 
 	const n = 8
 	type outcome struct {
-		session sessioninput.SessionRef
-		at      time.Time
-		replay  bool
-		err     error
+		entry  sessioninput.SessionEntry
+		replay bool
+		err    error
 	}
 	outcomes := make(chan outcome, n)
 	start := make(chan struct{})
@@ -137,8 +139,8 @@ func TestStoreCreateEmptySessionConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			session, at, replay, err := store.CreateEmptySession(ctx, id)
-			outcomes <- outcome{session: session, at: at, replay: replay, err: err}
+			entry, replay, err := store.CreateEmptySession(ctx, id)
+			outcomes <- outcome{entry: entry, replay: replay, err: err}
 		}()
 	}
 	close(start)
@@ -146,19 +148,18 @@ func TestStoreCreateEmptySessionConcurrent(t *testing.T) {
 	close(outcomes)
 
 	var (
-		wantSession sessioninput.SessionRef
-		wantAt      time.Time
-		created     int
+		want    sessioninput.SessionEntry
+		created int
 	)
 	for out := range outcomes {
 		if out.err != nil {
 			t.Fatalf("concurrent CreateEmptySession: %v", out.err)
 		}
-		if wantSession == "" {
-			wantSession, wantAt = out.session, out.at
+		if want.Session == "" {
+			want = out.entry
 		}
-		if out.session != wantSession || !out.at.Equal(wantAt) {
-			t.Fatalf("concurrent outcome = (%s,%v); want (%s,%v)", out.session, out.at, wantSession, wantAt)
+		if out.entry != want {
+			t.Fatalf("concurrent outcome = %+v; want %+v", out.entry, want)
 		}
 		if !out.replay {
 			created++
@@ -170,7 +171,7 @@ func TestStoreCreateEmptySessionConcurrent(t *testing.T) {
 	if got := countRows(t, p, `SELECT count(*) FROM agent.sessions WHERE original_operation_id = $1`, encodeIdentity(id)); got != 1 {
 		t.Fatalf("session rows = %d; want 1", got)
 	}
-	raw, err := parseSessionID(wantSession)
+	raw, err := parseSessionID(want.Session)
 	if err != nil {
 		t.Fatalf("parseSessionID: %v", err)
 	}
@@ -207,8 +208,8 @@ func TestStoreListSessionsScopedCursorStable(t *testing.T) {
 		t.Fatalf("parseSessionID: %v", err)
 	}
 	if _, err := p.pool.Exec(ctx,
-		`INSERT INTO agent.sessions (session_id, original_operation_id, created_at) VALUES ($1, $2, $3)`,
-		pgtype.UUID{Bytes: rawNull, Valid: true}, encodeIdentity(nullID), at,
+		`INSERT INTO agent.sessions (session_id, original_operation_id, title, created_at) VALUES ($1, $2, $3, $4)`,
+		pgtype.UUID{Bytes: rawNull, Valid: true}, encodeIdentity(nullID), sessionTitle(rawNull), at,
 	); err != nil {
 		t.Fatalf("insert NULL-scope session: %v", err)
 	}
@@ -263,5 +264,50 @@ func TestStoreCreateSessionWritesScope(t *testing.T) {
 	}
 	if scope != string(id.Scope) {
 		t.Fatalf("scope = %q; want %q", scope, id.Scope)
+	}
+}
+
+// A session fact survives a full pool close/reopen: the session is durable
+// PostgreSQL state, not process-local memory.
+func TestStoreReopenKeepsSession(t *testing.T) {
+	dsn := testDSN(t)
+	migrateForTest(t, dsn)
+	ctx := context.Background()
+
+	scope := sessioninput.Scope("scope-reopen")
+	id := testCreateIdentity(scope, fmt.Sprintf("create-reopen-%d", time.Now().UnixNano()))
+
+	first := connectPool(t, dsn)
+	entry, replayed, err := first.NewStore().CreateEmptySession(ctx, id)
+	if err != nil || replayed {
+		t.Fatalf("CreateEmptySession = (%+v,%v,%v); want a new session", entry, replayed, err)
+	}
+	first.Close()
+
+	second := connectPool(t, dsn)
+	store := second.NewStore()
+
+	found, got, err := store.FindSessionByOperation(ctx, id)
+	if err != nil {
+		t.Fatalf("FindSessionByOperation after reopen: %v", err)
+	}
+	if !found || got != entry {
+		t.Fatalf("FindSessionByOperation after reopen = (%v,%+v); want (true,%+v)", found, got, entry)
+	}
+
+	entries, hasMore, err := store.ListSessions(ctx, scope, nil, 50)
+	if err != nil {
+		t.Fatalf("ListSessions after reopen: %v", err)
+	}
+	if hasMore || len(entries) != 1 || entries[0] != entry {
+		t.Fatalf("ListSessions after reopen = (%v,%v); want [%+v]", entries, hasMore, entry)
+	}
+
+	found, got, err = store.GetSession(ctx, entry.Session, scope)
+	if err != nil {
+		t.Fatalf("GetSession after reopen: %v", err)
+	}
+	if !found || got != entry {
+		t.Fatalf("GetSession after reopen = (%v,%+v); want (true,%+v)", found, got, entry)
 	}
 }

@@ -28,7 +28,11 @@
 //     Refused;
 //   - CreateSession returns SessionCreated or Refused; ListSessions returns a
 //     bounded page or Refused; GetSession and LookupSessionCreation return
-//     SessionFound, Gap or Refused.
+//     SessionFound, Gap or Refused;
+//   - every session entry carries the server-generated title;
+//   - an admission fact marked expired by maintenance is preserved: Lookup
+//     returns Gap{expired, record} and a repeated admission is
+//     Refused{conflict, identity_expired}, never a new fact.
 //
 // Unverified and deferred (do not treat "re-verifies access on every call" as
 // proof of these):

@@ -2,8 +2,6 @@
 
 package sessioninput
 
-import "time"
-
 // RefusalReason is a programmatically recognizable domain refusal reason.
 // Callers must switch on this value, never on error text.
 type RefusalReason uint8
@@ -45,21 +43,65 @@ func (r RefusalReason) String() string {
 	}
 }
 
+// RefusalDetail names the precise reason inside a refusal code. It is a
+// programmatically recognizable value; callers must switch on it, never on
+// error text. RefusalDetailNone means the reason is exactly the refusal code.
+type RefusalDetail uint8
+
+const (
+	// RefusalDetailNone means no more specific reason than the refusal code.
+	RefusalDetailNone RefusalDetail = iota
+	// RefusalDetailContentMismatch means the same identity was admitted before
+	// with different content.
+	RefusalDetailContentMismatch
+	// RefusalDetailTargetMismatch means the same identity was admitted before
+	// with a different target.
+	RefusalDetailTargetMismatch
+	// RefusalDetailPremiseMismatch means the same identity was admitted before
+	// with a different premise.
+	RefusalDetailPremiseMismatch
+	// RefusalDetailIdentityExpired means the identity already has an admission
+	// fact that maintenance marked expired. The old fact is preserved and no
+	// new fact is created.
+	RefusalDetailIdentityExpired
+)
+
+func (d RefusalDetail) String() string {
+	switch d {
+	case RefusalDetailContentMismatch:
+		return "content_mismatch"
+	case RefusalDetailTargetMismatch:
+		return "target_mismatch"
+	case RefusalDetailPremiseMismatch:
+		return "premise_mismatch"
+	case RefusalDetailIdentityExpired:
+		return "identity_expired"
+	default:
+		return ""
+	}
+}
+
 // AdmitResult is the result of Admit. Exactly one branch is valid: Accepted
 // or Refused. A non-nil error alongside a result is never a domain refusal.
 type AdmitResult interface{ isAdmitResult() }
 
 // Accepted is the successful admission branch. It carries the dedicated
 // receipt; it does not imply a task exists or that the input was applied,
-// answered or started.
+// answered or started. Replayed is true when the same identity and binding
+// already had an admission fact; the original receipt is returned unchanged.
 type Accepted struct {
-	Receipt Receipt
+	Receipt  Receipt
+	Replayed bool
 }
 
 // Refused is the deterministic domain refusal branch, shared by Admit and
 // Lookup. It is a normal result, never an error.
 type Refused struct {
 	Reason RefusalReason
+	// Detail refines Reason for cases the wire distinguishes (for example the
+	// three conflict kinds and an expired identity). Detail is None for every
+	// refusal that is fully described by Reason.
+	Detail RefusalDetail
 }
 
 func (Accepted) isAdmitResult() {}
@@ -71,12 +113,11 @@ type CreateResult interface{ isCreateResult() }
 
 // SessionCreated is the successful independent empty-session creation branch.
 // Replayed is true when the same identity already owned a session; the original
-// session and creation time are returned and no new session is created.
+// session entry and creation time are returned and no new session is created.
 type SessionCreated struct {
-	Identity  Identity
-	Session   SessionRef
-	CreatedAt time.Time
-	Replayed  bool
+	Identity Identity
+	Entry    SessionEntry
+	Replayed bool
 }
 
 func (SessionCreated) isCreateResult() {}
@@ -133,6 +174,10 @@ const (
 	// GapReasonUnavailable means the admission fact exists but a referenced
 	// content is currently unrecoverable. The acceptance fact is preserved.
 	GapReasonUnavailable
+	// GapReasonExpired means the admission fact exists but maintenance marked
+	// it expired. The fact is not deleted and is not proof that the input was
+	// never admitted.
+	GapReasonExpired
 )
 
 func (g GapReason) String() string {
@@ -141,6 +186,8 @@ func (g GapReason) String() string {
 		return "unknown"
 	case GapReasonUnavailable:
 		return "unavailable"
+	case GapReasonExpired:
+		return "expired"
 	default:
 		return "unknown-gap"
 	}

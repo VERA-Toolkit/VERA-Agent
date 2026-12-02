@@ -20,8 +20,11 @@ import "errors"
 // input admission (intent, content binding, result association, acceptance
 // time and the recoverable original receipt). Version 3 adds the session scope
 // column and its directory index; rows created before v3 keep a NULL scope and
-// are not included in development directory queries.
-const SchemaVersion = 3
+// are not included in development directory queries. Version 4 adds the
+// server-generated session title (backfilled, NOT NULL, with a non-empty title
+// CHECK) and the agent.inputs.expired_at tombstone column used by maintenance
+// expire.
+const SchemaVersion = 4
 
 // Error identities returned by this package. Callers must classify failures
 // with errors.Is rather than by matching error text.
@@ -33,3 +36,23 @@ var (
 	ErrSchemaVersionMismatch = errors.New("pgstore: schema version mismatch")
 	ErrPermissionDenied      = errors.New("pgstore: permission denied")
 )
+
+// FailureClass names a failure class using this package's sentinels. Startup
+// diagnostics print only this class, never the raw driver error (which can
+// carry connection-string detail).
+func FailureClass(err error) string {
+	switch {
+	case errors.Is(err, ErrSchemaVersionMismatch):
+		return "schema-version-mismatch"
+	case errors.Is(err, ErrPermissionDenied):
+		return "permission-denied"
+	case errors.Is(err, ErrNotMigrated):
+		return "not-migrated"
+	case errors.Is(err, ErrConnect):
+		return "connect-failed"
+	case errors.Is(err, ErrInvalidConfig):
+		return "invalid-config"
+	default:
+		return "error"
+	}
+}

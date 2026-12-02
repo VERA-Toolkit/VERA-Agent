@@ -89,6 +89,9 @@ func TestAdmitSameIdentitySameContentIsIdempotent(t *testing.T) {
 	if !ok {
 		t.Fatalf("first Admit = %T; want Accepted", first)
 	}
+	if firstAccepted.Replayed {
+		t.Fatal("first Admit Replayed = true; want false")
+	}
 	if store.CreateCalls() != 1 {
 		t.Fatalf("CreateCalls after first Admit = %d; want 1", store.CreateCalls())
 	}
@@ -103,6 +106,9 @@ func TestAdmitSameIdentitySameContentIsIdempotent(t *testing.T) {
 	secondAccepted, ok := second.(Accepted)
 	if !ok {
 		t.Fatalf("resend Admit = %T; want Accepted", second)
+	}
+	if !secondAccepted.Replayed {
+		t.Fatal("resend Admit Replayed = false; want true")
 	}
 	if firstAccepted.Receipt != secondAccepted.Receipt {
 		t.Fatalf("resend changed the receipt:\n first = %+v\nsecond = %+v", firstAccepted.Receipt, secondAccepted.Receipt)
@@ -124,6 +130,7 @@ func TestAdmitSameIdentityDifferentBindingConflicts(t *testing.T) {
 	cases := []struct {
 		name   string
 		mutate func(ContentBinding) ContentBinding
+		detail RefusalDetail
 	}{
 		{
 			name: "content",
@@ -131,6 +138,7 @@ func TestAdmitSameIdentityDifferentBindingConflicts(t *testing.T) {
 				b.Content = mustBody(t, "world")
 				return b
 			},
+			detail: RefusalDetailContentMismatch,
 		},
 		{
 			name: "target",
@@ -138,6 +146,7 @@ func TestAdmitSameIdentityDifferentBindingConflicts(t *testing.T) {
 				b.Target = mustExistingTarget(t, "session-x")
 				return b
 			},
+			detail: RefusalDetailTargetMismatch,
 		},
 		{
 			name: "premise",
@@ -145,6 +154,7 @@ func TestAdmitSameIdentityDifferentBindingConflicts(t *testing.T) {
 				b.Premise = mustPremise(t, "basis-2")
 				return b
 			},
+			detail: RefusalDetailPremiseMismatch,
 		},
 	}
 
@@ -171,8 +181,8 @@ func TestAdmitSameIdentityDifferentBindingConflicts(t *testing.T) {
 			if err != nil {
 				t.Fatalf("conflict Admit: %v", err)
 			}
-			if res != (Refused{Reason: RefusalConflict}) {
-				t.Fatalf("conflict Admit = %+v; want Refused{RefusalConflict}", res)
+			if res != (Refused{Reason: RefusalConflict, Detail: tc.detail}) {
+				t.Fatalf("conflict Admit = %+v; want Refused{RefusalConflict,%v}", res, tc.detail)
 			}
 
 			after, ok := store.Receipt(firstReq.Identity)
@@ -517,5 +527,50 @@ func TestAdmitReferenceUnavailableIsRefused(t *testing.T) {
 	}
 	if store.TxCalls() != 0 {
 		t.Fatalf("unavailable Admit opened a transaction: TxCalls=%d", store.TxCalls())
+	}
+}
+
+// 9. Maintenance expiry preserves the original admission fact: lookup reports a
+// Gap with reason expired, and the same identity can never be re-admitted.
+func TestExpiredAdmissionIsGapAndConflict(t *testing.T) {
+	store := NewFakeStore()
+	g := NewGate(store, nil, testAccessVerifier())
+	ctx := context.Background()
+	req := testRequest(NewSessionTarget(), mustPremise(t, "basis-1"), mustBody(t, "hello"))
+
+	res, err := g.Admit(ctx, testAccess(), req)
+	if err != nil {
+		t.Fatalf("Admit: %v", err)
+	}
+	if _, ok := res.(Accepted); !ok {
+		t.Fatalf("Admit = %T; want Accepted", res)
+	}
+	if !store.Expire(req.Identity) {
+		t.Fatal("Expire: receipt not found")
+	}
+
+	lookup, err := g.Lookup(ctx, testAccess(), Query{Identity: req.Identity})
+	if err != nil {
+		t.Fatalf("Lookup after expire: %v", err)
+	}
+	if lookup != (Gap{Reason: GapReasonExpired, Scope: GapScopeRecord}) {
+		t.Fatalf("Lookup after expire = %+v; want Gap{expired, record}", lookup)
+	}
+
+	// The same identity and binding is still a conflict after expiry: an
+	// expired identity never becomes re-admittable under the same operation ID.
+	res, err = g.Admit(ctx, testAccess(), req)
+	if err != nil {
+		t.Fatalf("Admit after expire: %v", err)
+	}
+	if res != (Refused{Reason: RefusalConflict, Detail: RefusalDetailIdentityExpired}) {
+		t.Fatalf("Admit after expire = %+v; want Refused{conflict,identity_expired}", res)
+	}
+	if store.CreateCalls() != 1 || store.BindCalls() != 0 || store.SessionCount() != 1 {
+		t.Fatalf("expired re-admit created a fact: CreateCalls=%d BindCalls=%d SessionCount=%d",
+			store.CreateCalls(), store.BindCalls(), store.SessionCount())
+	}
+	if receipt, ok := store.Receipt(req.Identity); !ok || !receipt.Expired() {
+		t.Fatalf("expired fact missing or not marked expired: %+v", receipt)
 	}
 }
