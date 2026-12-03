@@ -216,6 +216,10 @@ func (g *Gate) Lookup(ctx context.Context, access Access, q Query) (LookupResult
 // the current access basis, requires the creation operation kind, and is
 // idempotent for the same identity. It never writes a session input and never
 // starts work.
+//
+// Retained only for the shared store contract tests: no production entry point
+// calls it and the HTTP host cannot reach it. The host forms a session only
+// together with its first input (Admit with a new-session target).
 func (g *Gate) CreateSession(ctx context.Context, access Access, id Identity) (CreateResult, error) {
 	if reason, bad := creationIdentityRefusal(id); bad {
 		return Refused{Reason: reason}, nil
