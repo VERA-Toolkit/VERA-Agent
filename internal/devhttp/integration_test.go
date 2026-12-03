@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
@@ -27,6 +29,8 @@ import (
 const (
 	adminDSNEnv = "VERA_TEST_PG_DSN"
 	appDSNEnv   = "VERA_TEST_PG_APP_DSN"
+
+	devScope = "dev:local"
 )
 
 // These tests exercise the real HTTP handler against a real PostgreSQL Store.
@@ -56,6 +60,13 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		t.Fatalf("Check(admin): %v", err)
 	}
 
+	// A direct admin connection is used only for read-only invariant queries.
+	adminConn, err := pgx.Connect(ctx, adminDSN)
+	if err != nil {
+		t.Fatalf("pgx.Connect(admin): %v", err)
+	}
+	defer func() { _ = adminConn.Close(ctx) }()
+
 	appPool, err := pgstore.NewPool(appDSN)
 	if err != nil {
 		t.Fatalf("NewPool(app): %v", err)
@@ -71,7 +82,7 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	accessPath := filepath.Join(t.TempDir(), "access.json")
 	accessJSON, err := json.Marshal(map[string]string{
 		"subject":    "dev:local",
-		"scope":      "dev:local",
+		"scope":      devScope,
 		"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 	})
 	if err != nil {
@@ -129,99 +140,243 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	}
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	// AC1: the withdrawn empty-session creation path refuses and writes nothing.
 	createID := "create-" + suffix
-	createBody := map[string]any{
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions", map[string]any{
 		"contract_version": sessioninput.SupportedContractVersion,
 		"operation_id":     createID,
+	}, nil)
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("POST /sessions = %d %v; want 422 unsupported", status, body)
+	}
+	if refusal := mustObject(t, body, "refusal"); refusal["code"] != "unsupported" || refusal["reason"] != "unsupported_kind" {
+		t.Fatalf("POST /sessions refusal = %v; want unsupported/unsupported_kind", refusal)
+	}
+	if _, ok := body["receipt"]; ok {
+		t.Fatalf("refused create carries a receipt: %v", body)
+	}
+	if n := countRows(t, adminConn, `SELECT count(*) FROM agent.sessions WHERE original_operation_id LIKE '%' || $1 || '%'`, createID); n != 0 {
+		t.Fatalf("agent.sessions rows for refused creation identity = %d; want 0", n)
+	}
+	if n := countRows(t, adminConn, `SELECT count(*) FROM agent.inputs WHERE original_operation_id LIKE '%' || $1 || '%'`, createID); n != 0 {
+		t.Fatalf("agent.inputs rows for refused creation identity = %d; want 0", n)
+	}
+	status, body = call(t, client, http.MethodGet, srv.URL+"/lookup?"+url.Values{
+		"version": {string(sessioninput.SupportedContractVersion)},
+		"kind":    {string(sessioninput.OperationKindSessionCreate)},
+		"id":      {createID},
+	}.Encode(), nil, nil)
+	if status != http.StatusOK || body["outcome"] != "gap" || mustObject(t, body, "gap")["reason"] != "unknown" {
+		t.Fatalf("lookup of the refused creation = %d %v; want 200 gap/unknown", status, body)
 	}
 
-	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions", createBody, nil)
-	if status != http.StatusCreated || body["outcome"] != "created" {
-		t.Fatalf("POST /sessions = %d %v; want 201 created", status, body)
+	// AC2: a first input whose content cannot be stored leaves neither a session
+	// nor an input behind. PostgreSQL refuses NUL in text, so the INSERT into
+	// agent.inputs fails after the session INSERT, inside the same transaction.
+	failID := "atomic-fail-" + suffix
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", map[string]any{
+		"contract_version": sessioninput.SupportedContractVersion,
+		"operation_id":     failID,
+		"premise_basis":    "basis-" + suffix,
+		"content_text":     "inadmissible\x00content",
+	}, nil)
+	if status != http.StatusServiceUnavailable || body["outcome"] != "unknown" || body["stage"] != "storage" {
+		t.Fatalf("inadmissible first input = %d %v; want 503 unknown/storage", status, body)
+	}
+	if n := countRows(t, adminConn, `SELECT count(*) FROM agent.sessions WHERE original_operation_id LIKE '%' || $1 || '%'`, failID); n != 0 {
+		t.Fatalf("agent.sessions rows after failed first input = %d; want 0 (no residual session)", n)
+	}
+	if n := countRows(t, adminConn, `SELECT count(*) FROM agent.inputs WHERE original_operation_id LIKE '%' || $1 || '%'`, failID); n != 0 {
+		t.Fatalf("agent.inputs rows after failed first input = %d; want 0 (no residual input)", n)
+	}
+
+	// AC2/AC3: one first input creates its session in the same transaction, and
+	// the same operation id replays the same session and receipt. The body is
+	// the host-client shape, which states the target branch explicitly.
+	firstID := "first-" + suffix
+	firstBody := map[string]any{
+		"contract_version": sessioninput.SupportedContractVersion,
+		"operation_id":     firstID,
+		"target":           map[string]any{"mode": "new"},
+		"premise_basis":    "basis-" + suffix,
+		"content_text":     "hello",
+	}
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", firstBody, nil)
+	if status != http.StatusOK || body["outcome"] != "accepted" {
+		t.Fatalf("POST /sessions/inputs = %d %v; want 200 accepted", status, body)
 	}
 	receipt := mustObject(t, body, "receipt")
+	if kind := mustObject(t, receipt, "operation")["kind"]; kind != "session-input" {
+		t.Fatalf("first-input operation.kind = %v; want session-input", kind)
+	}
+	target := mustObject(t, receipt, "target")
+	if target["mode"] != "new" {
+		t.Fatalf("first-input target = %v; want mode new", target)
+	}
+	if _, ok := target["session_id"]; ok {
+		t.Fatalf("first-input target carries session_id: %v", target)
+	}
 	session := mustObject(t, receipt, "session")
 	sessionID, _ := session["session_id"].(string)
 	if sessionID == "" {
-		t.Fatalf("POST /sessions body missing session_id: %v", body)
+		t.Fatalf("first-input receipt missing session_id: %v", body)
 	}
 	title, _ := session["title"].(string)
 	if !regexp.MustCompile(`^Session [0-9a-f]{8}$`).MatchString(title) {
 		t.Fatalf("session title = %q; want ^Session [0-9a-f]{8}$", title)
 	}
-	target := mustObject(t, receipt, "target")
-	if target["mode"] != "new" {
-		t.Fatalf("create target = %v", target)
-	}
-	if _, ok := target["session_id"]; ok {
-		t.Fatalf("create target carries session_id: %v", target)
-	}
-	if content := mustObject(t, receipt, "content"); content["kind"] != "none" {
-		t.Fatalf("create content = %v", content)
-	}
 	acceptedAt := mustObject(t, receipt, "acceptance")["accepted_at"]
 
-	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions", createBody, nil)
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", firstBody, nil)
 	if status != http.StatusOK || body["outcome"] != "replayed" {
-		t.Fatalf("replayed POST /sessions = %d %v; want 200 replayed", status, body)
+		t.Fatalf("replayed POST /sessions/inputs = %d %v; want 200 replayed", status, body)
 	}
 	replayed := mustObject(t, body, "receipt")
-	if mustObject(t, replayed, "session")["session_id"] != sessionID ||
-		mustObject(t, replayed, "acceptance")["accepted_at"] != acceptedAt {
-		t.Fatalf("replayed receipt = %v; want original session/accepted_at", replayed)
+	if got := mustObject(t, replayed, "session")["session_id"]; got != sessionID {
+		t.Fatalf("replayed session = %v; want %s (one operation id, one session)", got, sessionID)
+	}
+	if got := mustObject(t, replayed, "acceptance")["accepted_at"]; got != acceptedAt {
+		t.Fatalf("replayed accepted_at = %v; want the original %v", got, acceptedAt)
 	}
 
 	status, body = call(t, client, http.MethodGet, srv.URL+"/sessions/"+sessionID, nil, nil)
 	if status != http.StatusOK || body["outcome"] != "found" {
 		t.Fatalf("GET /sessions/{id} = %d %v; want 200 found", status, body)
 	}
-	if mustObject(t, body, "session")["session_id"] != sessionID {
-		t.Fatalf("GET /sessions/{id} body = %v", body)
-	}
 
+	// A later input targets the existing session.
 	inputID := "input-" + suffix
 	inputBody := map[string]any{
 		"contract_version": sessioninput.SupportedContractVersion,
 		"operation_id":     inputID,
 		"premise_basis":    "basis-" + suffix,
-		"content_text":     "hello",
+		"content_text":     "second input",
 	}
 	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/"+sessionID+"/inputs", inputBody, nil)
 	if status != http.StatusOK || body["outcome"] != "accepted" {
-		t.Fatalf("POST inputs = %d %v; want 200 accepted", status, body)
+		t.Fatalf("POST existing-session input = %d %v; want 200 accepted", status, body)
 	}
 	inputReceipt := mustObject(t, body, "receipt")
 	if mustObject(t, inputReceipt, "session")["session_id"] != sessionID {
 		t.Fatalf("receipt session = %v; want %s", inputReceipt["session"], sessionID)
 	}
 	if mustObject(t, inputReceipt, "target")["mode"] != "existing" {
-		t.Fatalf("receipt target = %v", inputReceipt["target"])
-	}
-	if mustObject(t, inputReceipt, "content")["kind"] != "text" {
-		t.Fatalf("receipt content = %v", inputReceipt["content"])
+		t.Fatalf("existing-session receipt target = %v", inputReceipt["target"])
 	}
 	inputAcceptedAt := mustObject(t, inputReceipt, "acceptance")["accepted_at"]
 
 	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/"+sessionID+"/inputs", inputBody, nil)
 	if status != http.StatusOK || body["outcome"] != "replayed" {
-		t.Fatalf("replayed POST inputs = %d %v; want 200 replayed", status, body)
+		t.Fatalf("replayed existing-session input = %d %v; want 200 replayed", status, body)
 	}
 	if mustObject(t, mustObject(t, body, "receipt"), "acceptance")["accepted_at"] != inputAcceptedAt {
 		t.Fatalf("replayed accepted_at changed: %v", body)
 	}
 
-	changed := map[string]any{
+	// AC3: concurrent first inputs with the same operation id commit exactly one
+	// session; the loser replays the winner's receipt. The unique constraint on
+	// agent.sessions(original_operation_id) is the arbiter, not an application
+	// pre-check.
+	raceID := "race-" + suffix
+	raceBody := map[string]any{
 		"contract_version": sessioninput.SupportedContractVersion,
-		"operation_id":     inputID,
+		"operation_id":     raceID,
 		"premise_basis":    "basis-" + suffix,
-		"content_text":     "different",
+		"content_text":     "concurrent first input",
 	}
-	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/"+sessionID+"/inputs", changed, nil)
-	if status != http.StatusConflict {
-		t.Fatalf("changed-content POST inputs = %d %v; want 409 conflict", status, body)
+	results := make(chan firstInputOutcome, 2)
+	start := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			results <- postFirstInput(client, srv.URL, raceBody)
+		}()
 	}
-	if reason := mustObject(t, body, "refusal")["reason"]; reason != "content_mismatch" {
-		t.Fatalf("conflict reason = %v; want content_mismatch", reason)
+	close(start)
+	first, second := <-results, <-results
+	for _, r := range []firstInputOutcome{first, second} {
+		if r.err != nil {
+			t.Fatalf("concurrent first input: %v", r.err)
+		}
+		if r.status != http.StatusOK {
+			t.Fatalf("concurrent first input status = %d; want 200", r.status)
+		}
+		if r.sessionID == "" {
+			t.Fatalf("concurrent first input carried no session id: %+v", r)
+		}
+	}
+	if first.sessionID != second.sessionID {
+		t.Fatalf("concurrent first inputs created different sessions: %s vs %s", first.sessionID, second.sessionID)
+	}
+	if outcomes := first.outcome + "," + second.outcome; outcomes != "accepted,replayed" && outcomes != "replayed,accepted" {
+		t.Fatalf("concurrent outcomes = %q; want one accepted and one replayed", outcomes)
+	}
+	if n := countRows(t, adminConn, `SELECT count(*) FROM agent.sessions WHERE original_operation_id LIKE '%' || $1 || '%'`, raceID); n != 1 {
+		t.Fatalf("sessions for the raced identity = %d; want exactly 1", n)
+	}
+
+	// AC3 second half: two different operation ids sending the same text are
+	// independent operations, so they form two sessions and are not merged by
+	// content. Both must be accepted once (never a replay of each other).
+	diffA := "diff-a-" + suffix
+	diffB := "diff-b-" + suffix
+	sameText := "same text from independent operations"
+	diffBodies := []map[string]any{
+		{
+			"contract_version": sessioninput.SupportedContractVersion,
+			"operation_id":     diffA,
+			"premise_basis":    "basis-" + suffix,
+			"content_text":     sameText,
+		},
+		{
+			"contract_version": sessioninput.SupportedContractVersion,
+			"operation_id":     diffB,
+			"premise_basis":    "basis-" + suffix,
+			"content_text":     sameText,
+		},
+	}
+	diffResults := make(chan namedOutcome, len(diffBodies))
+	diffStart := make(chan struct{})
+	for _, body := range diffBodies {
+		go func(id string, body map[string]any) {
+			<-diffStart
+			diffResults <- namedOutcome{id: id, outcome: postFirstInput(client, srv.URL, body)}
+		}(body["operation_id"].(string), body)
+	}
+	close(diffStart)
+	independent := map[string]firstInputOutcome{}
+	for range diffBodies {
+		result := <-diffResults
+		independent[result.id] = result.outcome
+	}
+	for id, r := range independent {
+		if r.err != nil {
+			t.Fatalf("independent first input %q: %v", id, r.err)
+		}
+		if r.status != http.StatusOK || r.outcome != "accepted" {
+			t.Fatalf("independent first input %q = %d %q; want 200 accepted", id, r.status, r.outcome)
+		}
+		if r.sessionID == "" {
+			t.Fatalf("independent first input %q carried no session id: %+v", id, r)
+		}
+	}
+	if independent[diffA].sessionID == independent[diffB].sessionID {
+		t.Fatalf("different operation ids with the same text shared session %s; want independent sessions", independent[diffA].sessionID)
+	}
+	for _, id := range []string{diffA, diffB} {
+		if n := countRows(t, adminConn, `SELECT count(*) FROM agent.sessions WHERE original_operation_id LIKE '%' || $1 || '%'`, id); n != 1 {
+			t.Fatalf("sessions for independent identity %q = %d; want exactly 1", id, n)
+		}
+	}
+	// Each identity keeps its own receipt: a replay of the first returns its own
+	// session, not the other one.
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", diffBodies[0], nil)
+	if status != http.StatusOK || body["outcome"] != "replayed" {
+		t.Fatalf("replay of the first independent identity = %d %v; want 200 replayed", status, body)
+	}
+	if got := mustObject(t, mustObject(t, body, "receipt"), "session")["session_id"]; got != independent[diffA].sessionID {
+		t.Fatalf("replay of %q session = %v; want its own %s", diffA, got, independent[diffA].sessionID)
 	}
 
 	lookupInput := srv.URL + "/lookup?" + url.Values{
@@ -237,40 +392,11 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	if mustObject(t, finding, "receipt")["operation"] == nil {
 		t.Fatalf("lookup finding = %v", finding)
 	}
-	if finding["source"] != "agent-postgres" {
+	if finding["source"] != pgstore.SourceLabel {
 		t.Fatalf("lookup source = %v", finding["source"])
 	}
-
-	lookupCreate := srv.URL + "/lookup?" + url.Values{
-		"version": {string(sessioninput.SupportedContractVersion)},
-		"kind":    {string(sessioninput.OperationKindSessionCreate)},
-		"id":      {createID},
-	}.Encode()
-	status, body = call(t, client, http.MethodGet, lookupCreate, nil, nil)
-	if status != http.StatusOK || body["outcome"] != "found" {
-		t.Fatalf("lookup creation = %d %v; want 200 found", status, body)
-	}
-	creationFinding := mustObject(t, body, "finding")
-	if mustObject(t, creationFinding, "session")["session_id"] != sessionID {
-		t.Fatalf("lookup creation body = %v", body)
-	}
-	// A creation read-back returns the original creation receipt, not just the
-	// session projection.
-	creationReceipt := mustObject(t, creationFinding, "receipt")
-	if op := mustObject(t, creationReceipt, "operation"); op["kind"] != "session-create" || op["id"] != createID {
-		t.Fatalf("creation receipt operation = %v", op)
-	}
-	if mustObject(t, creationReceipt, "acceptance")["accepted_at"] != acceptedAt {
-		t.Fatalf("creation receipt accepted_at = %v; want %v", mustObject(t, creationReceipt, "acceptance"), acceptedAt)
-	}
-	if mustObject(t, creationReceipt, "target")["mode"] != "new" {
-		t.Fatalf("creation receipt target = %v", creationReceipt["target"])
-	}
-	if mustObject(t, creationReceipt, "content")["kind"] != "none" {
-		t.Fatalf("creation receipt content = %v", creationReceipt["content"])
-	}
-	if mustObject(t, creationReceipt, "session")["session_id"] != sessionID {
-		t.Fatalf("creation receipt session = %v", creationReceipt["session"])
+	if mustObject(t, mustObject(t, finding, "receipt"), "session")["session_id"] != sessionID {
+		t.Fatalf("lookup session = %v; want %s", mustObject(t, mustObject(t, finding, "receipt"), "session"), sessionID)
 	}
 
 	status, body = call(t, client, http.MethodGet, srv.URL+"/sessions/00000000-0000-0000-0000-000000000000", nil, nil)
@@ -288,31 +414,50 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	}
 
 	// A session in another scope must not be listed or readable through the
-	// development scope.
+	// development scope. It is created through the same first-input transaction,
+	// because empty-session creation no longer exists.
 	store := appPool.NewStore()
 	other := sessioninput.Identity{
 		Version: sessioninput.SupportedContractVersion,
 		Scope:   sessioninput.Scope("scope-other-" + suffix),
-		Kind:    sessioninput.OperationKindSessionCreate,
-		ID:      sessioninput.OperationID("create-other-" + suffix),
+		Kind:    sessioninput.OperationKindSessionInput,
+		ID:      sessioninput.OperationID("other-" + suffix),
 	}
-	otherEntry, _, err := store.CreateEmptySession(ctx, other)
-	if err != nil {
-		t.Fatalf("CreateEmptySession(other scope): %v", err)
+	var otherEntry sessioninput.Receipt
+	if err := store.Tx(ctx, func(tx sessioninput.Tx) error {
+		premise, err := sessioninput.FrozenBasisPremise("basis-other")
+		if err != nil {
+			return err
+		}
+		content, err := sessioninput.BodyContent("other scope input")
+		if err != nil {
+			return err
+		}
+		otherEntry, err = tx.CreateSession(ctx, other, sessioninput.ContentBinding{
+			Target:  sessioninput.NewSessionTarget(),
+			Premise: premise,
+			Content: content,
+		}, time.Now().UTC())
+		return err
+	}); err != nil {
+		t.Fatalf("CreateSession(other scope): %v", err)
 	}
 	status, body = call(t, client, http.MethodGet, srv.URL+"/sessions/"+string(otherEntry.Session), nil, nil)
 	if status != http.StatusOK || body["outcome"] != "gap" {
 		t.Fatalf("GET other-scope session = %d %v; want 200 gap", status, body)
 	}
 
-	// Bounded pagination over three sessions in the development scope.
+	// Bounded pagination over three first-input sessions in the development
+	// scope.
 	for i := 0; i < 2; i++ {
-		status, body = call(t, client, http.MethodPost, srv.URL+"/sessions", map[string]any{
+		status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", map[string]any{
 			"contract_version": sessioninput.SupportedContractVersion,
 			"operation_id":     fmt.Sprintf("page-%s-%d", suffix, i),
+			"premise_basis":    "basis-" + suffix,
+			"content_text":     fmt.Sprintf("page %d", i),
 		}, nil)
-		if status != http.StatusCreated {
-			t.Fatalf("page create = %d %v; want 201", status, body)
+		if status != http.StatusOK {
+			t.Fatalf("page first input = %d %v; want 200", status, body)
 		}
 	}
 	status, body = call(t, client, http.MethodGet, srv.URL+"/sessions?limit=200", nil, nil)
@@ -332,7 +477,7 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("list did not return the created session %s", sessionID)
+		t.Fatalf("list did not return the first-input session %s", sessionID)
 	}
 
 	// Two bounded pages must not repeat an entry.
@@ -357,8 +502,27 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		t.Fatalf("cursor page repeated session %v", firstEntry)
 	}
 
+	// AC4: no session created through this host lacks an input. The query is
+	// restricted to the sessions this run created (every operation id carries
+	// the run's suffix), so external rows in the same scope cannot mask or fake
+	// the result.
+	if n := countRows(t, adminConn,
+		`SELECT count(*) FROM agent.sessions s
+		 LEFT JOIN agent.inputs i ON i.session_id = s.session_id
+		 WHERE s.original_operation_id LIKE '%' || $1 || '%' AND i.session_id IS NULL`, suffix); n != 0 {
+		t.Fatalf("sessions created by this run without an input = %d; want 0", n)
+	}
+	var wholeDatabase int
+	if err := adminConn.QueryRow(ctx,
+		`SELECT count(*) FROM agent.sessions s
+		 LEFT JOIN agent.inputs i ON i.session_id = s.session_id
+		 WHERE i.session_id IS NULL`).Scan(&wholeDatabase); err != nil {
+		t.Fatalf("count sessions without input: %v", err)
+	}
+	t.Logf("sessions without an input elsewhere in the database: %d (store-contract fixtures such as CreateEmptySession write these; outside the AC4 scope)", wholeDatabase)
+
 	// Instance binding: a wrong instance is refused as denied/instance_mismatch.
-	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions", createBody, func(req *http.Request) {
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", firstBody, func(req *http.Request) {
 		req.Header.Set(devhttp.InstanceHeader, "wrong-instance")
 	})
 	if status != http.StatusForbidden || mustObject(t, body, "refusal")["reason"] != "instance_mismatch" {
@@ -372,6 +536,67 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	if status != http.StatusBadRequest || mustObject(t, body, "refusal")["reason"] != "host_not_allowed" {
 		t.Fatalf("foreign Host = %d %v; want 400 host_not_allowed", status, body)
 	}
+}
+
+// firstInputOutcome is one concurrent first-input response, reduced to the
+// facts the race assertion needs. It never calls t.Fatalf: it runs on a
+// non-test goroutine.
+type firstInputOutcome struct {
+	status    int
+	outcome   string
+	sessionID string
+	err       error
+}
+
+// namedOutcome pairs a concurrent first-input response with the operation id
+// that produced it.
+type namedOutcome struct {
+	id      string
+	outcome firstInputOutcome
+}
+
+// postFirstInput sends one first-input request without touching *testing.T, so
+// it can be called concurrently.
+func postFirstInput(client *http.Client, baseURL string, body map[string]any) firstInputOutcome {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return firstInputOutcome{err: err}
+	}
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/sessions/inputs", bytes.NewReader(raw))
+	if err != nil {
+		return firstInputOutcome{err: err}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(devhttp.InstanceHeader, "agent-integration")
+	resp, err := client.Do(req)
+	if err != nil {
+		return firstInputOutcome{err: err}
+	}
+	defer resp.Body.Close()
+	decoded := map[string]any{}
+	if rawResp, readErr := io.ReadAll(resp.Body); readErr == nil && len(rawResp) > 0 {
+		if jsonErr := json.Unmarshal(rawResp, &decoded); jsonErr != nil {
+			return firstInputOutcome{status: resp.StatusCode, err: jsonErr}
+		}
+	}
+	out := firstInputOutcome{status: resp.StatusCode}
+	out.outcome, _ = decoded["outcome"].(string)
+	if receipt, ok := decoded["receipt"].(map[string]any); ok {
+		if session, ok := receipt["session"].(map[string]any); ok {
+			out.sessionID, _ = session["session_id"].(string)
+		}
+	}
+	return out
+}
+
+// countRows runs one read-only scalar query with a single argument.
+func countRows(t *testing.T, conn *pgx.Conn, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := conn.QueryRow(context.Background(), query, args...).Scan(&n); err != nil {
+		t.Fatalf("count query: %v", err)
+	}
+	return n
 }
 
 // call sends one request with the instance header and asserts the development

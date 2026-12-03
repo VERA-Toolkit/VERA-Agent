@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package sessioninput implements the domain logic for VERA-Agent dedicated
-// session facts: session-input admission (Admit) and read-back (Lookup),
-// independent empty-session creation, a bounded session directory (ListSessions,
-// GetSession) and creation-identity lookup (LookupSessionCreation), all with an
-// explicit trusted access basis.
+// session facts: session-input admission (Admit) and read-back (Lookup), a
+// bounded session directory (ListSessions, GetSession) and creation-identity
+// lookup (LookupSessionCreation), all with an explicit trusted access basis.
+//
+// An independent empty-session creation API (Gate.CreateSession and
+// Store.CreateEmptySession) is retained only for the shared store contract
+// tests: no production entry point calls it and the HTTP host cannot reach it.
+// The host creates a session only together with its first input.
 //
 // It deliberately contains no PostgreSQL code and no wire encoding. The
 // persistence contract is the Store interface in this package; the production
@@ -14,8 +18,10 @@
 // Contract vocabulary (see the main-repo specs, not repeated here):
 //   - a logical identity is contract format version + trusted scope +
 //     operation kind + operation ID;
-//   - session-input and independent session-create use distinct operation
-//     kinds; a create does not become a first input and writes no input row;
+//   - session-input and session-create use distinct operation kinds. The
+//     session-create path is retained only for the shared store contract tests;
+//     it is not reachable from a production entry point and the HTTP host
+//     writes no empty session;
 //   - the target intent is exactly one of "new session" or "existing session
 //     S1", never guessed from empty values;
 //   - a content binding is the target intent + semantic premise + body or a
@@ -26,9 +32,9 @@
 //     error for failures the domain cannot turn into a definite answer;
 //   - Lookup is read-only and returns exactly one branch: Found, Gap or
 //     Refused;
-//   - CreateSession returns SessionCreated or Refused; ListSessions returns a
-//     bounded page or Refused; GetSession and LookupSessionCreation return
-//     SessionFound, Gap or Refused;
+//   - CreateSession (contract-test-only) returns SessionCreated or Refused;
+//     ListSessions returns a bounded page or Refused; GetSession and
+//     LookupSessionCreation return SessionFound, Gap or Refused;
 //   - every session entry carries the server-generated title;
 //   - an admission fact marked expired by maintenance is preserved: Lookup
 //     returns Gap{expired, record} and a repeated admission is

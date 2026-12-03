@@ -40,6 +40,10 @@ type Store interface {
 	// idempotent for the same identity: an existing row returns the original
 	// session entry (including its server-generated title) with replayed=true.
 	// It does not write an input and must not start any execution.
+	//
+	// Retained only for the shared store contract tests: no production entry
+	// point calls it and the HTTP host cannot reach it. The host creates a
+	// session only together with its first input (Tx.CreateSession).
 	CreateEmptySession(ctx context.Context, id Identity) (entry SessionEntry, replayed bool, err error)
 
 	// FindSessionByOperation reads the session owned by a creation identity.

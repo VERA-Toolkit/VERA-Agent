@@ -8,6 +8,6 @@
 // only listen on loopback, and must not be reused as a public API. The trusted
 // access basis (subject/scope/expires_at) is read from an owner-injected local
 // file on every request; the host never takes a scope from the request body or
-// query string. The agent instance identity is fixed at startup and every
-// request except GET /health must present it.
+// query string. The Agent process-instance identity is fixed at startup and
+// every request except GET /health must present it.
 package devhttp

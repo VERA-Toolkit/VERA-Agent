@@ -145,6 +145,11 @@ func (s *Store) Lookup(ctx context.Context, id sessioninput.Identity) (bool, ses
 // CreateEmptySession implements sessioninput.Store.CreateEmptySession. It writes
 // no agent.inputs row.
 //
+// Retained only for the shared store contract tests and pre-withdrawal
+// fixtures: no production entry point calls it and the HTTP host cannot reach
+// it. The host creates sessions only through a first input (Tx.CreateSession),
+// which writes the session and its input in one transaction.
+//
 // Concurrency/idempotency: the INSERT and the conflict read-back are separate
 // statements. A same-statement CTE would keep the snapshot taken before the
 // INSERT and could miss a concurrent winner that the INSERT waited for. After a

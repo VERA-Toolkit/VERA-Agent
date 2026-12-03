@@ -35,7 +35,6 @@ var testTime = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 // fakeGate records how often any store-backed method is called so tests can
 // prove that a refused request never reaches the store.
 type fakeGate struct {
-	createFn         func(context.Context, sessioninput.Access, sessioninput.Identity) (sessioninput.CreateResult, error)
 	listFn           func(context.Context, sessioninput.Access, sessioninput.SessionListQuery) (sessioninput.SessionListResult, error)
 	getFn            func(context.Context, sessioninput.Access, sessioninput.SessionRef) (sessioninput.SessionReadResult, error)
 	admitFn          func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error)
@@ -43,14 +42,6 @@ type fakeGate struct {
 	lookupCreationFn func(context.Context, sessioninput.Access, sessioninput.Query) (sessioninput.SessionReadResult, error)
 
 	calls int
-}
-
-func (f *fakeGate) CreateSession(ctx context.Context, access sessioninput.Access, id sessioninput.Identity) (sessioninput.CreateResult, error) {
-	f.calls++
-	if f.createFn == nil {
-		return nil, errors.New("unexpected CreateSession")
-	}
-	return f.createFn(ctx, access, id)
 }
 
 func (f *fakeGate) ListSessions(ctx context.Context, access sessioninput.Access, q sessioninput.SessionListQuery) (sessioninput.SessionListResult, error) {
@@ -102,15 +93,6 @@ func testInputIdentity() sessioninput.Identity {
 	}
 }
 
-func testCreateIdentity() sessioninput.Identity {
-	return sessioninput.Identity{
-		Version: sessioninput.SupportedContractVersion,
-		Scope:   testScope,
-		Kind:    sessioninput.OperationKindSessionCreate,
-		ID:      "create-1",
-	}
-}
-
 func testEntry() sessioninput.SessionEntry {
 	return sessioninput.SessionEntry{Session: testSession, Title: "Session 11111111", CreatedAt: testTime}
 }
@@ -132,6 +114,28 @@ func testReceipt(t *testing.T) sessioninput.Receipt {
 	return sessioninput.Receipt{
 		Identity:         testInputIdentity(),
 		Binding:          sessioninput.ContentBinding{Target: target, Premise: premise, Content: content},
+		Session:          testSession,
+		SessionTitle:     "Session 11111111",
+		SessionCreatedAt: testTime.Add(-time.Minute),
+		AcceptedAt:       testTime,
+	}
+}
+
+// testNewSessionReceipt is the receipt of a first input that created its
+// session in the same transaction.
+func testNewSessionReceipt(t *testing.T) sessioninput.Receipt {
+	t.Helper()
+	premise, err := sessioninput.FrozenBasisPremise("basis-1")
+	if err != nil {
+		t.Fatalf("FrozenBasisPremise: %v", err)
+	}
+	content, err := sessioninput.BodyContent("hello")
+	if err != nil {
+		t.Fatalf("BodyContent: %v", err)
+	}
+	return sessioninput.Receipt{
+		Identity:         testInputIdentity(),
+		Binding:          sessioninput.ContentBinding{Target: sessioninput.NewSessionTarget(), Premise: premise, Content: content},
 		Session:          testSession,
 		SessionTitle:     "Session 11111111",
 		SessionCreatedAt: testTime.Add(-time.Minute),
@@ -525,73 +529,197 @@ func TestAccessFileDenials(t *testing.T) {
 	})
 }
 
-func TestCreateSessionRoutes(t *testing.T) {
-	createBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"create-1"}`, sessioninput.SupportedContractVersion)
+func TestCreateSessionIsUnsupported(t *testing.T) {
+	const path = "/sessions"
 
-	t.Run("created", func(t *testing.T) {
-		gate := &fakeGate{createFn: func(_ context.Context, access sessioninput.Access, id sessioninput.Identity) (sessioninput.CreateResult, error) {
-			if access.GrantedScope != testScope || id.Scope != testScope {
-				t.Fatalf("access/identity = %+v / %+v", access, id)
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "well formed request", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"create-1"}`, sessioninput.SupportedContractVersion)},
+		{name: "malformed json", body: "{"},
+		{name: "empty object", body: `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := &fakeGate{}
+			rec := do(t, newTestHandler(t, gate), http.MethodPost, path, tc.body)
+			assertRefused(t, rec, http.StatusUnprocessableEntity, "unsupported", "unsupported_kind")
+			if gate.calls != 0 {
+				t.Fatalf("gate calls = %d; want 0 (empty-session creation is withdrawn)", gate.calls)
 			}
-			if id.Kind != sessioninput.OperationKindSessionCreate {
-				t.Fatalf("identity kind = %q; want session-create", id.Kind)
+		})
+	}
+
+	t.Run("instance binding is checked first", func(t *testing.T) {
+		gate := &fakeGate{}
+		rec := do(t, newTestHandler(t, gate), http.MethodPost, path,
+			fmt.Sprintf(`{"contract_version":%q,"operation_id":"create-1"}`, sessioninput.SupportedContractVersion), withoutInstance)
+		assertRefused(t, rec, http.StatusForbidden, "denied", "instance_mismatch")
+		if gate.calls != 0 {
+			t.Fatalf("gate calls = %d; want 0", gate.calls)
+		}
+	})
+
+	t.Run("self reported query field", func(t *testing.T) {
+		gate := &fakeGate{}
+		rec := do(t, newTestHandler(t, gate), http.MethodPost, path+"?scope=other",
+			fmt.Sprintf(`{"contract_version":%q,"operation_id":"create-1"}`, sessioninput.SupportedContractVersion))
+		assertRefused(t, rec, http.StatusBadRequest, "invalid", "unknown_field")
+		if gate.calls != 0 {
+			t.Fatalf("gate calls = %d; want 0", gate.calls)
+		}
+	})
+}
+
+func TestAdmitFirstInputRoutes(t *testing.T) {
+	const path = "/sessions/inputs"
+	validBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion)
+
+	t.Run("accepted with a new session target", func(t *testing.T) {
+		gate := &fakeGate{admitFn: func(_ context.Context, access sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
+			if access.GrantedScope != testScope || req.Identity.Scope != testScope {
+				t.Fatalf("access/identity = %+v / %+v", access, req.Identity)
 			}
-			return sessioninput.SessionCreated{Identity: id, Entry: testEntry()}, nil
+			if req.Identity.Kind != sessioninput.OperationKindSessionInput {
+				t.Fatalf("identity kind = %q; want session-input", req.Identity.Kind)
+			}
+			if !req.Binding.Target.New || req.Binding.Target.Session != "" {
+				t.Fatalf("target = %+v; want the new-session branch with no session id", req.Binding.Target)
+			}
+			if req.Binding.Content.Text != "hello" {
+				t.Fatalf("content = %+v", req.Binding.Content)
+			}
+			return sessioninput.Accepted{Receipt: testNewSessionReceipt(t)}, nil
 		}}
-		rec := do(t, newTestHandler(t, gate), http.MethodPost, "/sessions", createBody)
-		assertStatus(t, rec, http.StatusCreated)
+		rec := do(t, newTestHandler(t, gate), http.MethodPost, path, validBody)
+		assertStatus(t, rec, http.StatusOK)
 		body := decodeBody(t, rec)
-		if body["outcome"] != "created" {
-			t.Fatalf("outcome = %v; want created", body["outcome"])
+		if body["outcome"] != "accepted" {
+			t.Fatalf("outcome = %v", body["outcome"])
 		}
 		receipt := object(t, body, "receipt")
-		op := object(t, receipt, "operation")
-		if op["version"] != string(sessioninput.SupportedContractVersion) || op["scope"] != string(testScope) ||
-			op["kind"] != "session-create" || op["id"] != "create-1" {
+		if op := object(t, receipt, "operation"); op["kind"] != "session-input" || op["id"] != "op-1" {
 			t.Fatalf("operation = %v", op)
-		}
-		acceptance := object(t, receipt, "acceptance")
-		if acceptance["fact"] != "accepted" || acceptance["stored_in"] != "agent-postgres" ||
-			acceptance["schema_version"] != float64(testSchemaVersion) || acceptance["accepted_at"] != formatTime(testTime) {
-			t.Fatalf("acceptance = %v", acceptance)
 		}
 		target := object(t, receipt, "target")
 		if target["mode"] != "new" {
 			t.Fatalf("target = %v; want mode new", target)
 		}
 		if _, ok := target["session_id"]; ok {
-			t.Fatalf("create receipt carries target.session_id: %v", target)
-		}
-		content := object(t, receipt, "content")
-		if content["kind"] != "none" {
-			t.Fatalf("content = %v; want kind none", content)
-		}
-		if _, ok := content["digest"]; ok {
-			t.Fatalf("create receipt carries content.digest: %v", content)
+			t.Fatalf("new-target receipt carries target.session_id: %v", target)
 		}
 		session := object(t, receipt, "session")
-		if session["session_id"] != string(testSession) || session["title"] != "Session 11111111" || session["created_at"] != formatTime(testTime) {
+		if session["session_id"] != string(testSession) || session["title"] != "Session 11111111" {
 			t.Fatalf("session = %v", session)
+		}
+		content := object(t, receipt, "content")
+		sum := sha256.Sum256([]byte("hello"))
+		if content["kind"] != "text" || content["digest"] != "sha256:"+hex.EncodeToString(sum[:]) || content["length"] != float64(5) {
+			t.Fatalf("content = %v", content)
 		}
 		if state := object(t, receipt, "processing")["state"]; state != "accepted-not-executed" {
 			t.Fatalf("processing.state = %v", state)
 		}
 	})
 
-	t.Run("replayed", func(t *testing.T) {
-		gate := &fakeGate{createFn: func(_ context.Context, _ sessioninput.Access, id sessioninput.Identity) (sessioninput.CreateResult, error) {
-			return sessioninput.SessionCreated{Identity: id, Entry: testEntry(), Replayed: true}, nil
+	t.Run("client body shape with target mode new", func(t *testing.T) {
+		// The exact body a host client sends for a first input: the target
+		// branch is an explicit request field, not only a route inference.
+		clientBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{"mode":"new"},"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion)
+		gate := &fakeGate{admitFn: func(_ context.Context, access sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
+			if access.GrantedScope != testScope || req.Identity.Scope != testScope {
+				t.Fatalf("access/identity = %+v / %+v", access, req.Identity)
+			}
+			if !req.Binding.Target.New || req.Binding.Target.Session != "" {
+				t.Fatalf("target = %+v; want the new-session branch", req.Binding.Target)
+			}
+			return sessioninput.Accepted{Receipt: testNewSessionReceipt(t)}, nil
 		}}
-		rec := do(t, newTestHandler(t, gate), http.MethodPost, "/sessions", createBody)
+		rec := do(t, newTestHandler(t, gate), http.MethodPost, path, clientBody)
+		assertStatus(t, rec, http.StatusOK)
+		if body := decodeBody(t, rec); body["outcome"] != "accepted" {
+			t.Fatalf("outcome = %v; want accepted", body["outcome"])
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		body   string
+		codeID string
+		reason string
+	}{
+		{
+			name:   "target mode existing",
+			body:   fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{"mode":"existing"},"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion),
+			codeID: "invalid",
+			reason: "target_mode_not_allowed",
+		},
+		{
+			name:   "target mode unknown",
+			body:   fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{"mode":"other"},"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion),
+			codeID: "invalid",
+			reason: "target_mode_not_allowed",
+		},
+		{
+			name:   "target without mode",
+			body:   fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{},"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion),
+			codeID: "invalid",
+			reason: "missing_field",
+		},
+		{
+			name:   "target with session id",
+			body:   fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{"mode":"new","session_id":%q},"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion, testSession),
+			codeID: "invalid",
+			reason: "unknown_field",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := &fakeGate{}
+			rec := do(t, newTestHandler(t, gate), http.MethodPost, path, tc.body)
+			assertRefused(t, rec, http.StatusBadRequest, tc.codeID, tc.reason)
+			if gate.calls != 0 {
+				t.Fatalf("gate calls = %d; want 0", gate.calls)
+			}
+		})
+	}
+
+	t.Run("replay returns the same session", func(t *testing.T) {
+		gate := &fakeGate{admitFn: func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error) {
+			return sessioninput.Accepted{Receipt: testNewSessionReceipt(t), Replayed: true}, nil
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodPost, path, validBody)
 		assertStatus(t, rec, http.StatusOK)
 		body := decodeBody(t, rec)
 		if body["outcome"] != "replayed" {
 			t.Fatalf("outcome = %v; want replayed", body["outcome"])
 		}
-		if target := object(t, object(t, body, "receipt"), "target"); target["mode"] != "new" {
-			t.Fatalf("target = %v", target)
+		receipt := object(t, body, "receipt")
+		if session := object(t, receipt, "session"); session["session_id"] != string(testSession) {
+			t.Fatalf("replayed session = %v; want %s", session, testSession)
+		}
+		if target := object(t, receipt, "target"); target["mode"] != "new" {
+			t.Fatalf("replayed target = %v; want the original new-session mode", target)
 		}
 	})
+
+	for _, tc := range []struct {
+		name   string
+		detail sessioninput.RefusalDetail
+		reason string
+	}{
+		{name: "content mismatch", detail: sessioninput.RefusalDetailContentMismatch, reason: "content_mismatch"},
+		{name: "target mismatch", detail: sessioninput.RefusalDetailTargetMismatch, reason: "target_mismatch"},
+		{name: "premise mismatch", detail: sessioninput.RefusalDetailPremiseMismatch, reason: "premise_mismatch"},
+		{name: "identity expired", detail: sessioninput.RefusalDetailIdentityExpired, reason: "identity_expired"},
+	} {
+		t.Run("conflict "+tc.name, func(t *testing.T) {
+			gate := &fakeGate{admitFn: func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error) {
+				return sessioninput.Refused{Reason: sessioninput.RefusalConflict, Detail: tc.detail}, nil
+			}}
+			rec := do(t, newTestHandler(t, gate), http.MethodPost, path, validBody)
+			assertRefused(t, rec, http.StatusConflict, "conflict", tc.reason)
+		})
+	}
 
 	for _, tc := range []struct {
 		name   string
@@ -601,60 +729,94 @@ func TestCreateSessionRoutes(t *testing.T) {
 		reason string
 	}{
 		{name: "invalid json", body: "{", code: 400, codeID: "invalid", reason: "invalid_json"},
-		{name: "missing operation id", body: fmt.Sprintf(`{"contract_version":%q}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "missing_field"},
-		{name: "unknown field scope", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"x","scope":"dev:local"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "unknown_field"},
-		{name: "unknown field role", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"x","role":"admin"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "unknown_field"},
-		{name: "unsupported version", body: `{"contract_version":"agent-session-input-v2","operation_id":"x"}`, code: 422, codeID: "unsupported", reason: "unsupported_version"},
+		{name: "missing operation id", body: fmt.Sprintf(`{"contract_version":%q,"content_text":"hello","premise_basis":"basis-1"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "missing_field"},
+		{name: "missing premise", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","content_text":"hello"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "missing_field"},
+		{name: "empty content", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":""}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "invalid_content"},
+		{name: "unknown field session_id", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello","session_id":%q}`, sessioninput.SupportedContractVersion, testSession), code: 400, codeID: "invalid", reason: "unknown_field"},
+		{name: "unsupported version", body: `{"contract_version":"other","operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, code: 422, codeID: "unsupported", reason: "unsupported_version"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rec := do(t, newTestHandler(t, &fakeGate{}), http.MethodPost, "/sessions", tc.body)
+			rec := do(t, newTestHandler(t, &fakeGate{}), http.MethodPost, path, tc.body)
 			assertRefused(t, rec, tc.code, tc.codeID, tc.reason)
 		})
 	}
 
-	t.Run("denied", func(t *testing.T) {
-		gate := &fakeGate{createFn: func(context.Context, sessioninput.Access, sessioninput.Identity) (sessioninput.CreateResult, error) {
-			return sessioninput.Refused{Reason: sessioninput.RefusalDenied}, nil
-		}}
-		rec := do(t, newTestHandler(t, gate), http.MethodPost, "/sessions", createBody)
-		assertRefused(t, rec, http.StatusForbidden, "denied", "denied")
-	})
+	for _, tc := range []struct {
+		name   string
+		reason sessioninput.RefusalReason
+		status int
+		code   string
+	}{
+		{name: "denied", reason: sessioninput.RefusalDenied, status: 403, code: "denied"},
+		{name: "unsupported", reason: sessioninput.RefusalUnsupported, status: 422, code: "unsupported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := &fakeGate{admitFn: func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error) {
+				return sessioninput.Refused{Reason: tc.reason}, nil
+			}}
+			rec := do(t, newTestHandler(t, gate), http.MethodPost, path, validBody)
+			assertRefused(t, rec, tc.status, tc.code, tc.code)
+		})
+	}
 
-	t.Run("self reported query field", func(t *testing.T) {
-		gate := &fakeGate{}
-		rec := do(t, newTestHandler(t, gate), http.MethodPost, "/sessions?scope=other", createBody)
-		assertRefused(t, rec, http.StatusBadRequest, "invalid", "unknown_field")
-		if gate.calls != 0 {
-			t.Fatalf("gate calls = %d; want 0", gate.calls)
-		}
-	})
-
-	t.Run("storage unavailable", func(t *testing.T) {
-		gate := &fakeGate{createFn: func(context.Context, sessioninput.Access, sessioninput.Identity) (sessioninput.CreateResult, error) {
+	t.Run("storage unavailable writes no receipt", func(t *testing.T) {
+		gate := &fakeGate{admitFn: func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error) {
 			return nil, errors.New("db down")
 		}}
-		rec := do(t, newTestHandler(t, gate), http.MethodPost, "/sessions", createBody)
+		rec := do(t, newTestHandler(t, gate), http.MethodPost, path, validBody)
 		assertUnknown(t, rec, http.StatusServiceUnavailable, "storage")
-		if kind := decodeBody(t, rec)["kind"]; kind != "session-create" {
-			t.Fatalf("unknown kind = %v; want session-create", kind)
+		if kind := decodeBody(t, rec)["kind"]; kind != "session-input" {
+			t.Fatalf("unknown kind = %v; want session-input", kind)
 		}
 	})
 
-	t.Run("indeterminate commit", func(t *testing.T) {
-		gate := &fakeGate{createFn: func(_ context.Context, _ sessioninput.Access, id sessioninput.Identity) (sessioninput.CreateResult, error) {
-			return nil, &sessioninput.IndeterminateError{Identity: id, Stage: sessioninput.StageCommit, Cause: sessioninput.ErrIndeterminate}
+	t.Run("indeterminate commit reports the operation", func(t *testing.T) {
+		gate := &fakeGate{admitFn: func(_ context.Context, _ sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
+			return nil, &sessioninput.IndeterminateError{Identity: req.Identity, Stage: sessioninput.StageCommit, Cause: sessioninput.ErrIndeterminate}
 		}}
-		rec := do(t, newTestHandler(t, gate), http.MethodPost, "/sessions", createBody)
+		rec := do(t, newTestHandler(t, gate), http.MethodPost, path, validBody)
 		assertUnknown(t, rec, http.StatusAccepted, "commit")
 		body := decodeBody(t, rec)
-		if kind := body["kind"]; kind != "session-create" {
-			t.Fatalf("unknown kind = %v; want session-create", kind)
-		}
-		op := object(t, body, "operation")
-		if op["kind"] != "session-create" || op["id"] != "create-1" {
+		if op := object(t, body, "operation"); op["id"] != "op-1" || op["kind"] != "session-input" {
 			t.Fatalf("unknown operation = %v", op)
 		}
 	})
+}
+
+// TestInputRouteDispatch pins the routing of the two input paths. The literal
+// "/sessions/inputs" segment and the "/sessions/{id}/inputs" wildcard differ in
+// segment count, so they coexist; GET on the literal segment still falls
+// through to the single-session read, which rejects "inputs" as a session id.
+func TestInputRouteDispatch(t *testing.T) {
+	admitBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion)
+	createBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"create-1"}`, sessioninput.SupportedContractVersion)
+
+	var targets []sessioninput.Target
+	gate := &fakeGate{admitFn: func(_ context.Context, _ sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
+		targets = append(targets, req.Binding.Target)
+		return sessioninput.Accepted{Receipt: testNewSessionReceipt(t)}, nil
+	}}
+	h := newTestHandler(t, gate)
+
+	rec := do(t, h, http.MethodPost, "/sessions/inputs", admitBody)
+	assertStatus(t, rec, http.StatusOK)
+	if len(targets) != 1 || !targets[0].New || targets[0].Session != "" {
+		t.Fatalf("POST /sessions/inputs target = %+v; want the new-session branch", targets)
+	}
+
+	rec = do(t, h, http.MethodPost, "/sessions/"+string(testSession)+"/inputs", admitBody)
+	assertStatus(t, rec, http.StatusOK)
+	if len(targets) != 2 || targets[1].New || targets[1].Session != testSession {
+		t.Fatalf("POST /sessions/{id}/inputs target = %+v; want the existing-session branch", targets)
+	}
+
+	// GET on the literal segment is not an input route: it resolves to the
+	// single-session read as {id}="inputs" and is refused as an invalid id.
+	rec = do(t, h, http.MethodGet, "/sessions/inputs", "")
+	assertRefused(t, rec, http.StatusBadRequest, "invalid", "invalid_session_id")
+
+	rec = do(t, h, http.MethodPost, "/sessions", createBody)
+	assertRefused(t, rec, http.StatusUnprocessableEntity, "unsupported", "unsupported_kind")
 }
 
 func TestListSessionsRoutes(t *testing.T) {
@@ -875,6 +1037,7 @@ func TestAdmitInputRoutes(t *testing.T) {
 		{name: "empty content", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":""}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "invalid_content"},
 		{name: "unknown field scope", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello","scope":"other"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "unknown_field"},
 		{name: "unknown field content_ref", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello","content_ref":"c1"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "unknown_field"},
+		{name: "unknown field target", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello","target":{"mode":"new"}}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "unknown_field"},
 		{name: "unsupported version", body: `{"contract_version":"other","operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, code: 422, codeID: "unsupported", reason: "unsupported_version"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

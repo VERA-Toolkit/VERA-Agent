@@ -10,9 +10,10 @@ single-user SQLite bootstrap backend (`internal/sqlitestore`): explicit schema
 maintenance (schema v4), a startup readiness check, and a real
 `sessioninput.Store`/`Tx` adapter for dedicated session input admission and
 read-back. A **development-only, loopback-only, access-file-scoped** thin HTTP
-host (`cmd/vera-agent-dev`, `internal/devhttp`) exposes health, session creation,
-a bounded session directory, single-session read, existing-session input
-admission and original-identity lookup. It is disabled by default and loops back
+host (`cmd/vera-agent-dev`, `internal/devhttp`) exposes health, first-input
+session formation, a bounded session directory, single-session read,
+existing-session input admission and original-identity lookup. It is disabled by
+default and loops back
 only. It still has no production service loop, no isolation, no multi-user
 support, no model calls and no UI. Expiry is written by the separate
 `vera-agent-maintain expire` command, not over HTTP.
@@ -100,9 +101,10 @@ Required flags:
   expire takes effect on the next request. Missing/unusable → `403 denied/access_missing`;
   expired → `403 denied/access_expired`. An empty subject/scope is
   `access_missing`.
-- `--agent-instance <id>`: the instance identity returned by `GET /health`.
-  When omitted the host generates one and logs it. The effective value is always
-  returned by `GET /health`.
+- `--agent-instance <id>`: the Agent **process-instance** identity returned by
+  `GET /health` (it changes when the process restarts; the logical Agent instance
+  is a separate, stable name). When omitted the host generates one and logs it.
+  The effective value is always returned by `GET /health`.
 
 Every request except `GET /health` must carry
 `X-VERA-Agent-Instance: <instance-id>`; a missing or different value is
@@ -116,11 +118,19 @@ rebinding defense). Every response carries
 | Method and path | Purpose |
 | --- | --- |
 | `GET /health` | Report `instance_id`, `schema_version`, `contract_version`, `model_calls`, `tool_calls` and `development_only`. Needs neither the instance header nor a current access file. |
-| `POST /sessions` | Create an independent empty session for an original creation identity; idempotent replay returns the original receipt. |
+| `POST /sessions` | **Withdrawn**: the Agent no longer creates a session without an input. Always `422 unsupported/unsupported_kind`; the request never reaches the store. |
 | `GET /sessions` | Bounded page of sessions in the access file's scope, ordered by `(created_at DESC, session_id DESC)` with an opaque cursor. |
 | `GET /sessions/{id}` | Read one session in the access file's scope. |
-| `POST /sessions/{id}/inputs` | Admit a session input for an existing session; idempotent replay returns the original receipt; a changed binding is a conflict. |
-| `GET /lookup` | Read back a session-input receipt (`kind=session-input`) or a session creation (`kind=session-create`) by its original identity. |
+| `POST /sessions/inputs` | Admit the first input of a new session: the request carries no session id, and the session and its input are created in one transaction. The optional `target` field may state `{"mode":"new"}` explicitly; an omitted target means the same because the route selects the branch, and any other mode is refused. The receipt reports `kind=session-input`, `target.mode=new` and the new `session.session_id`. |
+| `POST /sessions/{id}/inputs` | Admit a session input for an existing session (`target.mode=existing`); idempotent replay returns the original receipt; a changed binding is a conflict. |
+| `GET /lookup` | Read back a session-input receipt (`kind=session-input`) by its original identity; a session-creation fact (`kind=session-create`) is still readable when it predates the withdrawal, but no new one can be produced. |
+
+Any session created **through this host** has at least one input: no route
+creates an empty session, and the first-input branch writes both rows in the
+same transaction (a failure leaves neither behind). This is a property of the
+HTTP surface, not of the database schema: the domain package retains an
+independent creation API that no production entry point calls (see the next
+section).
 
 Wire status mapping (the session-input HTTP contract): `201 created`, `200
 replayed|listed|found|accepted|gap`, `202 unknown/commit`, `400 invalid`, `403
@@ -158,23 +168,23 @@ operation IDs below are internal placeholder values, not a frozen wire):
 ```sh
 curl -sS http://127.0.0.1:PORT/health
 
-curl -sS -X POST http://127.0.0.1:PORT/sessions \
-  -H 'Content-Type: application/json' \
-  -H 'X-VERA-Agent-Instance: INSTANCE' \
-  -d '{"contract_version":"agent-session-input-v1","operation_id":"dev-create-1"}'
-
-curl -sS -H 'X-VERA-Agent-Instance: INSTANCE' 'http://127.0.0.1:PORT/sessions?limit=20'
-curl -sS -H 'X-VERA-Agent-Instance: INSTANCE' http://127.0.0.1:PORT/sessions/SESSION_ID
-
-curl -sS -X POST http://127.0.0.1:PORT/sessions/SESSION_ID/inputs \
+# The first input creates its session; no session id is sent.
+curl -sS -X POST http://127.0.0.1:PORT/sessions/inputs \
   -H 'Content-Type: application/json' \
   -H 'X-VERA-Agent-Instance: INSTANCE' \
   -d '{"contract_version":"agent-session-input-v1","operation_id":"dev-input-1","premise_basis":"dev-basis","content_text":"hello"}'
 
+curl -sS -H 'X-VERA-Agent-Instance: INSTANCE' 'http://127.0.0.1:PORT/sessions?limit=20'
+curl -sS -H 'X-VERA-Agent-Instance: INSTANCE' http://127.0.0.1:PORT/sessions/SESSION_ID
+
+# A later input targets the existing session.
+curl -sS -X POST http://127.0.0.1:PORT/sessions/SESSION_ID/inputs \
+  -H 'Content-Type: application/json' \
+  -H 'X-VERA-Agent-Instance: INSTANCE' \
+  -d '{"contract_version":"agent-session-input-v1","operation_id":"dev-input-2","premise_basis":"dev-basis","content_text":"second"}'
+
 curl -sS -H 'X-VERA-Agent-Instance: INSTANCE' \
   'http://127.0.0.1:PORT/lookup?version=agent-session-input-v1&kind=session-input&id=dev-input-1'
-curl -sS -H 'X-VERA-Agent-Instance: INSTANCE' \
-  'http://127.0.0.1:PORT/lookup?version=agent-session-input-v1&kind=session-create&id=dev-create-1'
 ```
 
 Limitations of this host:
@@ -182,19 +192,27 @@ Limitations of this host:
 - No authentication lifecycle, no isolation, no TLS and no multi-user support.
   The access file is an owner-injected development grant, not a login system;
   any local process that can read it can act within its scope while it is valid.
-- **The first-input new-session branch is not exposed over HTTP.** The domain
-  and PostgreSQL adapter still support `Admit` with a new-session target, but
-  this host exposes only independent empty creation (`POST /sessions`) and
-  existing-session input (`POST /sessions/{id}/inputs`). The shared first-input
-  entry is unreachable over this HTTP surface; the single-machine path is
-  create first, then admit input.
+- **Sessions are formed only by a first input.** `POST /sessions` is withdrawn
+  and always refused (`422 unsupported/unsupported_kind`); the session and its
+  first input are written in one transaction by `POST /sessions/inputs`. The
+  domain package still contains an independent empty-session creation API, but no
+  executable HTTP path reaches it, and no route can produce a session with zero
+  inputs. The store implementations of that API are annotated as retained for the
+  store contract tests only; no production call site exists:
+  `git grep -n 'CreateEmptySession' -- '*.go' ':!*_test.go'` lists only the two
+  backend implementations, the domain interface, the `Gate.CreateSession`
+  wrapper -- which has no caller anywhere -- and the shared store contract
+  fixture, which is imported only from test files. `git grep -n '.CreateSession('`
+  lists the method declarations, the first-input `tx.CreateSession` call and the
+  same fixture; it contains no call of `Gate.CreateSession`. The only production
+  session write is `tx.CreateSession` on the first-input path.
 - Content references are rejected (`content_ref` is not a wire field); the host
   has no reference resolver.
 - No model/provider call, no task/execution/delivery projection, no Web UI. The
   injected `model_calls`/`tool_calls` counters exist only to prove they stay at
   zero.
-- A creation is a real persistent session fact, but it does not start any work
-  and does not imply a task or an answer exists.
+- A session is a real persistent fact created by its first input, but that does
+  not start any work and does not imply a task or an answer exists.
 
 ## PostgreSQL hosting
 
@@ -263,7 +281,8 @@ encoding (for example a session created by a path that is not session input)
 has no recoverable scope, so `SessionExists` reports `false` — the same answer
 as "does not exist" — rather than guessing an owner. From schema v3,
 `agent.sessions.scope` is the directory query key and is written with every new
-row (both the independent creation path and the first-input path).
+row (the first-input path writes it; the independent creation path, still present
+in the domain package but no longer reachable over HTTP, writes it too).
 `SessionExists` keeps using the decoded identity so pre-v3 sessions remain
 bindable even though their `scope` column is `NULL`.
 
@@ -336,6 +355,27 @@ The DSN is read from `VERA_AGENT_PG_DSN`; when it is unset the maintenance
 command targets the SQLite bootstrap store instead. It is never hard-coded in
 product code.
 
+### Resetting the test database (idempotent)
+
+The conformance profile requires a clean schema (see the P00-01 contract
+§11.3). `DROP SCHEMA` also drops the app role's grants, so the reset is
+**drop → migrate → re-grant**; skipping the last step makes the app-role check
+fail with `permission denied for schema agent` (SQLSTATE 42501). Run this with
+the admin DSN before a PostgreSQL test leg:
+
+```sh
+psql "$VERA_TEST_PG_DSN" -v ON_ERROR_STOP=1 -c 'DROP SCHEMA IF EXISTS agent CASCADE'
+VERA_AGENT_PG_DSN="$VERA_TEST_PG_DSN" go run ./cmd/vera-agent-maintain -migrate
+psql "$VERA_TEST_PG_DSN" -v ON_ERROR_STOP=1 \
+  -c "GRANT USAGE ON SCHEMA agent TO $APP_ROLE" \
+  -c "GRANT SELECT, INSERT ON agent.sessions, agent.inputs TO $APP_ROLE" \
+  -c "GRANT SELECT ON agent.schema_migrations TO $APP_ROLE"
+```
+
+`$APP_ROLE` is the restricted runtime role; `$VERA_TEST_PG_APP_DSN` must then
+connect as that role. The steps are idempotent and can be repeated between test
+runs.
+
 ## Package layout
 
 - `cmd/vera-agent-maintain/`: explicit schema maintenance, readiness check and
@@ -343,8 +383,10 @@ product code.
 - `cmd/vera-agent-dev/`: development-only, loopback-only, access-file-scoped
   HTTP host; requires the explicit `--dev-unauthenticated`, `--access-file` and
   (optionally) `--agent-instance` flags and a loopback address.
-- `internal/devhttp/`: the six-route development handler, Host allowlist,
-  instance binding, per-request access-file reading and local JSON mapping.
+- `internal/devhttp/`: the development handler (health, withdrawn empty-session
+  creation, first-input session formation, the session directory, single-session
+  read, existing-session input admission and lookup), Host allowlist, instance
+  binding, per-request access-file reading and local JSON mapping.
 - `internal/pgstore/`: PostgreSQL pool ownership, migration, startup check, the
   `sessioninput.Store`/`Tx` implementation (`Pool.NewStore`, wired into a
   `sessioninput.Gate` by `NewSessionInputGate`), and the expiry maintenance
@@ -363,8 +405,10 @@ library; it adds no HTTP framework and no provider client.
 ## Session input: implemented vs undecided
 
 `internal/sessioninput` implements the domain vocabulary, `Admit`/`Lookup`, and
-the independent create/list/get/lookup-creation additions; `internal/pgstore`
+the create/list/get/lookup-creation additions; `internal/pgstore`
 implements the extended `Store` persistence contract on PostgreSQL (v4 schema).
+The HTTP transport no longer exposes independent empty-session creation: a
+session is formed only together with its first input.
 The following are still **not decided or verified**:
 
 - **Access supplier for production**: the development host derives its access

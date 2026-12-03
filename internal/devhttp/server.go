@@ -38,9 +38,11 @@ const InstanceHeader = "X-VERA-Agent-Instance"
 const warningHeaderValue = "local-development, access-file-scoped, loopback-only"
 
 // Gate is the minimal local seam the HTTP host consumes. *sessioninput.Gate
-// implements it; tests use a small fake instead of a full Store.
+// implements it; tests use a small fake instead of a full Store. Independent
+// empty-session creation is deliberately absent: the only way to create a
+// session over this transport is a first input, so a session never exists
+// without at least one input.
 type Gate interface {
-	CreateSession(ctx context.Context, access sessioninput.Access, id sessioninput.Identity) (sessioninput.CreateResult, error)
 	ListSessions(ctx context.Context, access sessioninput.Access, q sessioninput.SessionListQuery) (sessioninput.SessionListResult, error)
 	GetSession(ctx context.Context, access sessioninput.Access, ref sessioninput.SessionRef) (sessioninput.SessionReadResult, error)
 	Admit(ctx context.Context, access sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error)
@@ -79,8 +81,10 @@ type Config struct {
 	// Enabled must be set by an explicit development opt-in.
 	Enabled bool
 	Gate    Gate
-	// InstanceID is the running Agent instance identity. GET /health returns
-	// exactly this value and every other request must present it.
+	// InstanceID is the running Agent process-instance identity (it changes when
+	// the process restarts). The logical Agent instance is a separate, stable
+	// name and is not represented by this field. GET /health returns exactly this
+	// value and every other request must present it.
 	InstanceID string
 	// HostAllowlist is the exact set of accepted Host header values, built
 	// from the actual listen address (see HostAllowlistFromAddr).
@@ -134,7 +138,7 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// NewHandler builds the six-route development handler. It rejects a disabled or
+// NewHandler builds the development handler. It rejects a disabled or
 // incomplete configuration; it never falls back to an enabled default.
 func NewHandler(c Config) (http.Handler, error) {
 	if err := c.Validate(); err != nil {
@@ -148,10 +152,11 @@ func NewHandler(c Config) (http.Handler, error) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.health)
-	mux.HandleFunc("POST /sessions", h.createSession)
+	mux.HandleFunc("POST /sessions", h.createSessionWithdrawn)
 	mux.HandleFunc("GET /sessions", h.listSessions)
 	mux.HandleFunc("GET /sessions/{id}", h.getSession)
 	mux.HandleFunc("POST /sessions/{id}/inputs", h.admitInput)
+	mux.HandleFunc("POST /sessions/inputs", h.admitFirstInput)
 	mux.HandleFunc("GET /lookup", h.lookup)
 	return h.wrap(mux), nil
 }
@@ -305,45 +310,13 @@ func (h *handler) health(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
-	var req createSessionRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
-		return
-	}
-	if req.ContractVersion == "" || req.OperationID == "" {
-		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
-		return
-	}
-	if req.ContractVersion != string(sessioninput.SupportedContractVersion) {
-		writeRefused(w, http.StatusUnprocessableEntity, "unsupported", "unsupported_version")
-		return
-	}
-
-	id := h.identity(r, req.ContractVersion, string(sessioninput.OperationKindSessionCreate), req.OperationID)
-	result, err := h.cfg.Gate.CreateSession(r.Context(), h.access(r), id)
-	if err != nil {
-		h.writeTechnicalError(w, id, string(sessioninput.OperationKindSessionCreate), err)
-		return
-	}
-	switch v := result.(type) {
-	case sessioninput.SessionCreated:
-		status := http.StatusCreated
-		outcome := "created"
-		if v.Replayed {
-			status = http.StatusOK
-			outcome = "replayed"
-		}
-		writeJSON(w, status, createSessionResponse{
-			Outcome: outcome,
-			Receipt: createReceipt(v.Identity, v.Entry, h.cfg.SchemaVersion, h.cfg.Source),
-		})
-	case sessioninput.Refused:
-		writeRefusedResult(w, v)
-	default:
-		log.Print("devhttp: unexpected create result type")
-		writeUnknown(w, http.StatusInternalServerError, "storage", "", formatTime(h.now()), nil)
-	}
+// createSessionWithdrawn answers the withdrawn independent empty-session
+// creation path. The agent no longer accepts an empty session: a session is
+// created only together with its first input (see admitFirstInput). The refusal
+// is structural and happens before any store access, so this path can never
+// write an agent.sessions or agent.inputs row.
+func (h *handler) createSessionWithdrawn(w http.ResponseWriter, _ *http.Request) {
+	writeRefused(w, http.StatusUnprocessableEntity, "unsupported", "unsupported_kind")
 }
 
 func (h *handler) listSessions(w http.ResponseWriter, r *http.Request) {
@@ -414,10 +387,18 @@ func (h *handler) getSession(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// admitInput admits an input for the existing session named in the request
+// path. The target mode is always "existing"; a request body that names a
+// target is a structural error on this route, exactly as before.
 func (h *handler) admitInput(w http.ResponseWriter, r *http.Request) {
 	ref := r.PathValue("id")
 	if !validUUID(ref) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_session_id")
+		return
+	}
+	target, err := sessioninput.ExistingSessionTarget(sessioninput.SessionRef(ref))
+	if err != nil {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_target")
 		return
 	}
 	var req admitInputRequest
@@ -425,6 +406,58 @@ func (h *handler) admitInput(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
 		return
 	}
+	h.admit(w, r, target, req)
+}
+
+// admitFirstInput admits the first input of a new session. The request carries
+// no session id: the Agent creates the session and admits the input in one
+// transaction, so a failure leaves neither a session nor an input behind. The
+// receipt reports target.mode="new" and the new session.
+//
+// The request may name the target branch explicitly, {"target":{"mode":"new"}},
+// which is the wire shape a host client sends; an omitted target means the same
+// thing because this route selects the branch. Any other mode is refused rather
+// than silently ignored.
+func (h *handler) admitFirstInput(w http.ResponseWriter, r *http.Request) {
+	var req admitFirstInputRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
+		return
+	}
+	target, ok := firstInputTarget(w, req.Target)
+	if !ok {
+		return
+	}
+	h.admit(w, r, target, admitInputRequest{
+		ContractVersion: req.ContractVersion,
+		OperationID:     req.OperationID,
+		PremiseBasis:    req.PremiseBasis,
+		ContentText:     req.ContentText,
+	})
+}
+
+// firstInputTarget maps the optional request target to the new-session branch.
+// It reports false after writing the refusal when the target is not usable.
+func firstInputTarget(w http.ResponseWriter, target *admitTargetRequest) (sessioninput.Target, bool) {
+	if target == nil {
+		// A request without a target relies on the route's semantics.
+		return sessioninput.NewSessionTarget(), true
+	}
+	switch target.Mode {
+	case "new":
+		return sessioninput.NewSessionTarget(), true
+	case "":
+		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
+	default:
+		// "existing" belongs to POST /sessions/{id}/inputs, which names its
+		// session in the path; an unknown mode is refused the same way.
+		writeRefused(w, http.StatusBadRequest, "invalid", "target_mode_not_allowed")
+	}
+	return sessioninput.Target{}, false
+}
+
+// admit validates one decoded input request and admits it against target.
+func (h *handler) admit(w http.ResponseWriter, r *http.Request, target sessioninput.Target, req admitInputRequest) {
 	if req.ContractVersion == "" || req.OperationID == "" || req.PremiseBasis == "" {
 		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
 		return
@@ -438,11 +471,6 @@ func (h *handler) admitInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, err := sessioninput.ExistingSessionTarget(sessioninput.SessionRef(ref))
-	if err != nil {
-		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_target")
-		return
-	}
 	premise, err := sessioninput.FrozenBasisPremise(sessioninput.BasisRef(req.PremiseBasis))
 	if err != nil {
 		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
@@ -757,16 +785,31 @@ func validUUID(s string) bool {
 
 // Wire shapes below are the session-input HTTP contract shapes. They are local
 // to this development host and are not a frozen public wire.
-type createSessionRequest struct {
-	ContractVersion string `json:"contract_version"`
-	OperationID     string `json:"operation_id"`
-}
-
+// admitInputRequest is the body of POST /sessions/{id}/inputs. It has no target
+// field: the session is named in the path, so target is never a request field
+// on this route.
 type admitInputRequest struct {
 	ContractVersion string `json:"contract_version"`
 	OperationID     string `json:"operation_id"`
 	PremiseBasis    string `json:"premise_basis"`
 	ContentText     string `json:"content_text"`
+}
+
+// admitFirstInputRequest is the body of POST /sessions/inputs. target is the
+// optional explicit branch selector; only mode "new" is meaningful because the
+// route itself carries no session id. A target naming a session id is an
+// unknown field and is refused.
+type admitFirstInputRequest struct {
+	ContractVersion string              `json:"contract_version"`
+	OperationID     string              `json:"operation_id"`
+	Target          *admitTargetRequest `json:"target"`
+	PremiseBasis    string              `json:"premise_basis"`
+	ContentText     string              `json:"content_text"`
+}
+
+// admitTargetRequest is the target branch of a first-input request.
+type admitTargetRequest struct {
+	Mode string `json:"mode"`
 }
 
 type healthResponse struct {
@@ -776,11 +819,6 @@ type healthResponse struct {
 	ModelCalls      int64  `json:"model_calls"`
 	ToolCalls       int64  `json:"tool_calls"`
 	DevelopmentOnly bool   `json:"development_only"`
-}
-
-type createSessionResponse struct {
-	Outcome string      `json:"outcome"`
-	Receipt receiptJSON `json:"receipt"`
 }
 
 type listSessionsResponse struct {
