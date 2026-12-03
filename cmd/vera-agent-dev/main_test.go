@@ -3,8 +3,11 @@
 package main
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
+
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
 )
 
 const parseableDSN = "postgres://nobody@127.0.0.1:1/nope?sslmode=disable"
@@ -36,9 +39,35 @@ func TestRunRejectsUnusableAccessFile(t *testing.T) {
 	}
 }
 
-func TestRunRequiresDSN(t *testing.T) {
+// Without a PostgreSQL DSN the host selects the single-user SQLite bootstrap
+// store instead of refusing to start.
+func TestOpenBackendWithoutDSNUsesBootstrapStore(t *testing.T) {
 	t.Setenv(dsnEnv, "")
-	if code := run([]string{"--dev-unauthenticated", "--addr", "127.0.0.1:0", "--access-file", "access.json"}); code != 2 {
-		t.Fatalf("run(no DSN) = %d; want 2", code)
+	path := filepath.Join(t.TempDir(), "agent.db")
+	t.Setenv(sqlitePathEnv, path)
+
+	backend, source, statusLine, err := openBackend(context.Background())
+	if err != nil {
+		t.Fatalf("openBackend: %v", err)
+	}
+	defer func() {
+		if err := backend.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+	if source != sqlitestore.SourceLabel {
+		t.Fatalf("source = %q; want %q", source, sqlitestore.SourceLabel)
+	}
+	if statusLine != sqlitestore.StatusLine {
+		t.Fatalf("status line = %q; want the bootstrap status %q", statusLine, sqlitestore.StatusLine)
+	}
+	if got := backend.SchemaVersion(); got != sqlitestore.SchemaVersion {
+		t.Fatalf("schema version = %d; want %d (SQLite bootstrap)", got, sqlitestore.SchemaVersion)
+	}
+	if err := backend.Check(context.Background()); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if b, ok := backend.(*sqlitestore.Store); !ok || b.Path() != path {
+		t.Fatalf("backend = %T; want the SQLite store at %q", backend, path)
 	}
 }

@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package sqlitestore is the single-user bootstrap backend for session input.
+//
+// It exists so that one device can run the Agent with no external service: no
+// PostgreSQL, no migrations, no extra process. Open creates (bootstraps) the
+// schema of a single SQLite file on first use.
+//
+// This backend is NOT production and it is NOT an acceptance anchor. The
+// authoritative persistence contract for the Agent and Router is PostgreSQL
+// (the persistence contract requires Agent and Router facts in PostgreSQL); SQLite only carries
+// bootstrap-period, single-user facts. Any acceptance claim must be reproduced
+// on the PostgreSQL backend. The schema here is intentionally independent of
+// the PostgreSQL migration chain.
+package sqlitestore
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	// The pure-Go SQLite driver: no CGO, matching the client's existing choice.
+	_ "modernc.org/sqlite"
+
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
+)
+
+// SchemaVersion is the bootstrap schema version this backend creates. It is
+// reported for diagnostics only and is unrelated to the PostgreSQL schema
+// version.
+const SchemaVersion = 1
+
+// DefaultFileName is the SQLite file used by the bootstrap path when no path is
+// configured. It lives in the process working directory.
+const DefaultFileName = "vera-agent.db"
+
+// StatusLine is printed by startup so the bootstrap status of this backend is
+// never mistaken for the PostgreSQL authority.
+const StatusLine = "bootstrap store: sqlite, single user, non-production; PostgreSQL remains the acceptance anchor"
+
+// SourceLabel is the persistence origin reported in receipts and lookup
+// evidence produced by this backend. It is deliberately not "agent-postgres".
+const SourceLabel = "agent-sqlite-bootstrap"
+
+// ErrNotConnected is returned when the backend has no open database handle.
+var ErrNotConnected = errors.New("sqlitestore: not connected")
+
+// Store implements store.Backend on a single SQLite file. It is safe for
+// concurrent use: the file is opened with one connection and a busy timeout so
+// writers serialize instead of failing with SQLITE_BUSY.
+type Store struct {
+	db   *sql.DB
+	path string
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+var _ store.Backend = (*Store)(nil)
+
+// Open opens (and, on first use, bootstraps) the SQLite file at path. An empty
+// path is replaced by DefaultFileName. Open performs the bootstrap DDL itself;
+// it does not depend on any external migration chain.
+func Open(path string) (*Store, error) {
+	if strings.TrimSpace(path) == "" {
+		path = DefaultFileName
+	}
+	dsn := path
+	if !strings.Contains(dsn, "?") {
+		dsn += "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)"
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("sqlitestore: open %q: %w", path, err)
+	}
+	// One connection serializes writers and keeps pragmas attached to the only
+	// connection. This is appropriate for the single-user bootstrap path; it is
+	// not a production pool.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := bootstrap(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Store{db: db, path: path}, nil
+}
+
+// Path returns the SQLite file this backend owns.
+func (s *Store) Path() string {
+	if s == nil {
+		return ""
+	}
+	return s.path
+}
+
+// bootstrapSchema is the complete bootstrap schema. It is created with
+// IF NOT EXISTS on every open and is deliberately independent of the
+// PostgreSQL migration chain (no schema_migrations table, no migration files).
+//
+// Timestamps are stored as UTC microseconds since the Unix epoch. That keeps
+// time values comparable in SQL, avoids driver-dependent time text formats, and
+// matches the microsecond precision of PostgreSQL timestamptz, which the shared
+// contract tests assert.
+var bootstrapSchema = []string{
+	`CREATE TABLE IF NOT EXISTS sessions (
+		session_id TEXT PRIMARY KEY,
+		original_operation_id TEXT NOT NULL UNIQUE,
+		scope TEXT,
+		title TEXT NOT NULL,
+		created_at INTEGER NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS sessions_scope_created_idx
+		ON sessions (scope, created_at DESC, session_id DESC)`,
+	`CREATE TABLE IF NOT EXISTS inputs (
+		original_operation_id TEXT PRIMARY KEY,
+		intent TEXT NOT NULL,
+		session_id TEXT NOT NULL REFERENCES sessions(session_id),
+		premise_shape INTEGER NOT NULL,
+		premise_basis TEXT NOT NULL,
+		content_kind INTEGER NOT NULL,
+		content_text TEXT,
+		content_ref TEXT,
+		accepted_at INTEGER NOT NULL,
+		expired_at INTEGER,
+		CHECK (intent IN ('new_session', 'existing')),
+		CHECK (premise_shape = 1 AND premise_basis <> ''),
+		CHECK (
+			content_kind IN (1, 2)
+			AND (
+				(content_kind = 1 AND content_text IS NOT NULL AND content_ref IS NULL)
+				OR (content_kind = 2 AND content_ref IS NOT NULL AND content_text IS NULL)
+			)
+		)
+	)`,
+	`CREATE INDEX IF NOT EXISTS inputs_unexpired_accepted_idx
+		ON inputs (accepted_at) WHERE expired_at IS NULL`,
+}
+
+func bootstrap(ctx context.Context, db *sql.DB) error {
+	for _, stmt := range bootstrapSchema {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("sqlitestore: bootstrap schema: %w", err)
+		}
+	}
+	return nil
+}
+
+// Check verifies that the database is reachable and that the bootstrap schema
+// exists. It creates nothing: Open performs the bootstrap.
+func (s *Store) Check(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return ErrNotConnected
+	}
+	if err := s.db.PingContext(ctx); err != nil {
+		return fmt.Errorf("sqlitestore: ping: %w", err)
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sessions', 'inputs')`).Scan(&count); err != nil {
+		return fmt.Errorf("sqlitestore: check schema: %w", err)
+	}
+	if count != 2 {
+		return fmt.Errorf("sqlitestore: bootstrap schema is incomplete (found %d of 2 tables)", count)
+	}
+	return nil
+}
+
+// SchemaVersion implements store.Backend.
+func (s *Store) SchemaVersion() int { return SchemaVersion }
+
+// Close closes the database handle. It is safe to call more than once and
+// concurrently: the handle is closed exactly once and every caller observes the
+// same result. The database field itself is never reassigned, so a Close racing
+// with a request cannot turn a live handle into a nil one.
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.closeOnce.Do(func() {
+		if s.db != nil {
+			s.closeErr = s.db.Close()
+		}
+	})
+	return s.closeErr
+}
+
+// Tx implements sessioninput.Store.Tx. It commits exactly when fn returns nil
+// and rolls back otherwise.
+func (s *Store) Tx(ctx context.Context, fn func(sessioninput.Tx) error) error {
+	if s == nil || s.db == nil {
+		return ErrNotConnected
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlitestore: begin: %w", err)
+	}
+	if err := fn(&storeTx{tx: tx}); err != nil {
+		// The caller's error is the deterministic "not admitted" outcome; a
+		// rollback failure cannot change it.
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		// A failed commit may or may not have become durable. Report the
+		// uncertain class rather than claiming "not admitted", and keep the
+		// driver error in the chain so busy/IO failures stay inspectable.
+		return fmt.Errorf("%w: commit: %w", sessioninput.ErrIndeterminate, err)
+	}
+	return nil
+}
+
+// Lookup implements sessioninput.Store.Lookup as a read-only snapshot.
+func (s *Store) Lookup(ctx context.Context, id sessioninput.Identity) (bool, sessioninput.Receipt, error) {
+	if s == nil || s.db == nil {
+		return false, sessioninput.Receipt{}, ErrNotConnected
+	}
+	row, found, err := findOne(ctx, s.db, store.EncodeIdentity(id))
+	if err != nil || !found {
+		return false, sessioninput.Receipt{}, err
+	}
+	receipt, err := row.receipt()
+	if err != nil {
+		return false, sessioninput.Receipt{}, err
+	}
+	return true, receipt, nil
+}
+
+// CreateEmptySession implements sessioninput.Store.CreateEmptySession.
+func (s *Store) CreateEmptySession(ctx context.Context, id sessioninput.Identity) (sessioninput.SessionEntry, bool, error) {
+	if s == nil || s.db == nil {
+		return sessioninput.SessionEntry{}, false, ErrNotConnected
+	}
+	raw, err := store.NewUUIDv4()
+	if err != nil {
+		return sessioninput.SessionEntry{}, false, fmt.Errorf("sqlitestore: generate session id: %w", err)
+	}
+	sessionID := store.FormatUUID(raw)
+	title := store.SessionTitle(raw)
+	createdAt := nowMicro()
+
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO sessions (session_id, original_operation_id, scope, title, created_at)
+		 VALUES (?, ?, ?, ?, ?) ON CONFLICT(original_operation_id) DO NOTHING`,
+		sessionID, store.EncodeIdentity(id), string(id.Scope), title, createdAt)
+	if err != nil {
+		return sessioninput.SessionEntry{}, false, fmt.Errorf("sqlitestore: create session: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 1 {
+		return sessioninput.SessionEntry{Session: sessioninput.SessionRef(sessionID), Title: title, CreatedAt: fromMicro(createdAt)}, false, nil
+	}
+
+	found, entry, err := scanSession(s.db.QueryRowContext(ctx, findSessionByOperationSQL,
+		store.EncodeIdentity(id), string(id.Scope)))
+	if err != nil {
+		return sessioninput.SessionEntry{}, false, err
+	}
+	if !found {
+		return sessioninput.SessionEntry{}, false, fmt.Errorf("sqlitestore: create session for %s: identity exists but its row is not visible", id)
+	}
+	return entry, true, nil
+}
+
+// FindSessionByOperation implements sessioninput.Store.FindSessionByOperation.
+func (s *Store) FindSessionByOperation(ctx context.Context, id sessioninput.Identity) (bool, sessioninput.SessionEntry, error) {
+	if s == nil || s.db == nil {
+		return false, sessioninput.SessionEntry{}, ErrNotConnected
+	}
+	return scanSession(s.db.QueryRowContext(ctx, findSessionByOperationSQL,
+		store.EncodeIdentity(id), string(id.Scope)))
+}
+
+// ListSessions implements sessioninput.Store.ListSessions.
+func (s *Store) ListSessions(ctx context.Context, scope sessioninput.Scope, after *sessioninput.SessionCursor, limit int) ([]sessioninput.SessionEntry, bool, error) {
+	if s == nil || s.db == nil {
+		return nil, false, ErrNotConnected
+	}
+	if limit < 1 || limit > sessioninput.MaxSessionListLimit {
+		return nil, false, fmt.Errorf("sqlitestore: invalid session list limit %d", limit)
+	}
+	fetch := limit + 1
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if after == nil {
+		rows, err = s.db.QueryContext(ctx, listSessionsFirstSQL, string(scope), fetch)
+	} else {
+		cutoff := toMicro(after.CreatedAt)
+		rows, err = s.db.QueryContext(ctx, listSessionsAfterSQL,
+			string(scope), cutoff, cutoff, string(after.Session), fetch)
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("sqlitestore: list sessions: %w", err)
+	}
+	defer rows.Close()
+
+	entries := make([]sessioninput.SessionEntry, 0, fetch)
+	for rows.Next() {
+		var (
+			sessionID string
+			createdAt int64
+			title     string
+		)
+		if err := rows.Scan(&sessionID, &createdAt, &title); err != nil {
+			return nil, false, fmt.Errorf("sqlitestore: scan session: %w", err)
+		}
+		entries = append(entries, sessioninput.SessionEntry{
+			Session:   sessioninput.SessionRef(sessionID),
+			Title:     title,
+			CreatedAt: fromMicro(createdAt),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("sqlitestore: list sessions: %w", err)
+	}
+
+	hasMore := len(entries) > limit
+	if hasMore {
+		entries = entries[:limit]
+	}
+	return entries, hasMore, nil
+}
+
+// GetSession implements sessioninput.Store.GetSession. A malformed reference is
+// reported as not found, exactly like an unknown one.
+func (s *Store) GetSession(ctx context.Context, ref sessioninput.SessionRef, scope sessioninput.Scope) (bool, sessioninput.SessionEntry, error) {
+	if s == nil || s.db == nil {
+		return false, sessioninput.SessionEntry{}, ErrNotConnected
+	}
+	if _, err := store.ParseSessionID(ref); err != nil {
+		return false, sessioninput.SessionEntry{}, nil
+	}
+	return scanSession(s.db.QueryRowContext(ctx, getSessionSQL, string(ref), string(scope)))
+}
+
+// ExpireInputs implements store.Backend. It tombstones old facts; it never
+// deletes one. An empty scope is the store-wide sweep; a non-empty scope only
+// touches inputs whose session belongs to that scope.
+func (s *Store) ExpireInputs(ctx context.Context, olderThan time.Duration, scope sessioninput.Scope) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, ErrNotConnected
+	}
+	if olderThan < 0 {
+		return 0, fmt.Errorf("sqlitestore: expire duration must not be negative")
+	}
+	cutoff := toMicro(time.Now().UTC().Add(-olderThan))
+	var (
+		res sql.Result
+		err error
+	)
+	if scope == "" {
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE inputs SET expired_at = ? WHERE accepted_at < ? AND expired_at IS NULL`,
+			nowMicro(), cutoff)
+	} else {
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE inputs SET expired_at = ? WHERE accepted_at < ? AND expired_at IS NULL
+			 AND session_id IN (SELECT session_id FROM sessions WHERE scope = ?)`,
+			nowMicro(), cutoff, string(scope))
+	}
+	if err != nil {
+		return 0, fmt.Errorf("sqlitestore: expire inputs: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("sqlitestore: expire inputs: %w", err)
+	}
+	return n, nil
+}
+
+// storeTx implements sessioninput.Tx inside Store.Tx.
+type storeTx struct {
+	tx *sql.Tx
+}
+
+// FindBinding implements sessioninput.Tx.FindBinding.
+func (tx *storeTx) FindBinding(ctx context.Context, id sessioninput.Identity) (bool, sessioninput.Receipt, error) {
+	row, found, err := findOne(ctx, tx.tx, store.EncodeIdentity(id))
+	if err != nil || !found {
+		return false, sessioninput.Receipt{}, err
+	}
+	receipt, err := row.receipt()
+	if err != nil {
+		return false, sessioninput.Receipt{}, err
+	}
+	return true, receipt, nil
+}
+
+// CreateSession implements sessioninput.Tx.CreateSession.
+func (tx *storeTx) CreateSession(ctx context.Context, id sessioninput.Identity, binding sessioninput.ContentBinding, acceptedAt time.Time) (sessioninput.Receipt, error) {
+	raw, err := store.NewUUIDv4()
+	if err != nil {
+		return sessioninput.Receipt{}, fmt.Errorf("sqlitestore: generate session id: %w", err)
+	}
+	sessionID := store.FormatUUID(raw)
+	title := store.SessionTitle(raw)
+	acceptedAt = acceptedAt.UTC().Truncate(time.Microsecond)
+	createdAt := nowMicro()
+
+	res, err := tx.tx.ExecContext(ctx,
+		`INSERT INTO sessions (session_id, original_operation_id, scope, title, created_at)
+		 VALUES (?, ?, ?, ?, ?) ON CONFLICT(original_operation_id) DO NOTHING`,
+		sessionID, store.EncodeIdentity(id), string(id.Scope), title, createdAt)
+	if err != nil {
+		return sessioninput.Receipt{}, fmt.Errorf("sqlitestore: create session: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return sessioninput.Receipt{}, fmt.Errorf("%w: %s", sessioninput.ErrIdentityExists, id)
+	}
+
+	if err := insertInput(ctx, tx.tx, id, "new_session", sessionID, binding, acceptedAt); err != nil {
+		return sessioninput.Receipt{}, err
+	}
+	return sessioninput.Receipt{
+		Identity:         id,
+		Binding:          binding,
+		Session:          sessioninput.SessionRef(sessionID),
+		SessionTitle:     title,
+		SessionCreatedAt: fromMicro(createdAt),
+		AcceptedAt:       acceptedAt,
+	}, nil
+}
+
+// BindSession implements sessioninput.Tx.BindSession.
+func (tx *storeTx) BindSession(ctx context.Context, id sessioninput.Identity, session sessioninput.SessionRef, binding sessioninput.ContentBinding, acceptedAt time.Time) (sessioninput.Receipt, error) {
+	if _, err := store.ParseSessionID(session); err != nil {
+		return sessioninput.Receipt{}, fmt.Errorf("sqlitestore: invalid session reference: %w", err)
+	}
+	acceptedAt = acceptedAt.UTC().Truncate(time.Microsecond)
+
+	var (
+		title     string
+		createdAt int64
+	)
+	err := tx.tx.QueryRowContext(ctx, sessionFactsSQL, string(session)).Scan(&title, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return sessioninput.Receipt{}, fmt.Errorf("sqlitestore: bind to missing session %s", session)
+	}
+	if err != nil {
+		return sessioninput.Receipt{}, fmt.Errorf("sqlitestore: read session facts: %w", err)
+	}
+
+	if err := insertInput(ctx, tx.tx, id, "existing", string(session), binding, acceptedAt); err != nil {
+		return sessioninput.Receipt{}, err
+	}
+	return sessioninput.Receipt{
+		Identity:         id,
+		Binding:          binding,
+		Session:          session,
+		SessionTitle:     title,
+		SessionCreatedAt: fromMicro(createdAt),
+		AcceptedAt:       acceptedAt,
+	}, nil
+}
+
+// SessionExists implements sessioninput.Tx.SessionExists.
+func (tx *storeTx) SessionExists(ctx context.Context, session sessioninput.SessionRef, scope sessioninput.Scope) (bool, error) {
+	if _, err := store.ParseSessionID(session); err != nil {
+		return false, nil
+	}
+	var encoded string
+	err := tx.tx.QueryRowContext(ctx, sessionExistsSQL, string(session)).Scan(&encoded)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("sqlitestore: read session owner: %w", err)
+	}
+	owner, err := store.DecodeIdentity(encoded)
+	if err != nil {
+		return false, nil
+	}
+	return owner.Scope == scope, nil
+}
+
+// inputRow is the scanned durable form of one inputs row.
+type inputRow struct {
+	originalOperationID string
+	intent              string
+	sessionID           string
+	premiseShape        int16
+	premiseBasis        string
+	contentKind         int16
+	contentText         sql.NullString
+	contentRef          sql.NullString
+	acceptedAt          int64
+	expiredAt           sql.NullInt64
+	sessionTitle        string
+	sessionCreatedAt    int64
+}
+
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func findOne(ctx context.Context, q rowQuerier, encoded string) (inputRow, bool, error) {
+	var row inputRow
+	err := q.QueryRowContext(ctx, findInputSQL, encoded).Scan(
+		&row.originalOperationID,
+		&row.intent,
+		&row.sessionID,
+		&row.premiseShape,
+		&row.premiseBasis,
+		&row.contentKind,
+		&row.contentText,
+		&row.contentRef,
+		&row.acceptedAt,
+		&row.expiredAt,
+		&row.sessionTitle,
+		&row.sessionCreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return inputRow{}, false, nil
+	}
+	if err != nil {
+		return inputRow{}, false, fmt.Errorf("sqlitestore: read input: %w", err)
+	}
+	return row, true, nil
+}
+
+func (r inputRow) receipt() (sessioninput.Receipt, error) {
+	id, err := store.DecodeIdentity(r.originalOperationID)
+	if err != nil {
+		return sessioninput.Receipt{}, err
+	}
+	target, err := targetFromIntent(r.intent, r.sessionID)
+	if err != nil {
+		return sessioninput.Receipt{}, err
+	}
+	if sessioninput.PremiseShape(r.premiseShape) != sessioninput.PremiseShapeFrozenBasis || r.premiseBasis == "" {
+		return sessioninput.Receipt{}, fmt.Errorf("sqlitestore: invalid premise in stored input row")
+	}
+	content, ok := contentFromRow(r.contentKind, r.contentText, r.contentRef)
+	if !ok {
+		return sessioninput.Receipt{}, fmt.Errorf("sqlitestore: invalid content in stored input row")
+	}
+
+	var expiredAt time.Time
+	if r.expiredAt.Valid {
+		expiredAt = fromMicro(r.expiredAt.Int64)
+	}
+	return sessioninput.Receipt{
+		Identity: id,
+		Binding: sessioninput.ContentBinding{
+			Target: target,
+			Premise: sessioninput.Premise{
+				Shape: sessioninput.PremiseShapeFrozenBasis,
+				Basis: sessioninput.BasisRef(r.premiseBasis),
+			},
+			Content: content,
+		},
+		Session:          sessioninput.SessionRef(r.sessionID),
+		SessionTitle:     r.sessionTitle,
+		SessionCreatedAt: fromMicro(r.sessionCreatedAt),
+		AcceptedAt:       fromMicro(r.acceptedAt),
+		ExpiredAt:        expiredAt,
+	}, nil
+}
+
+func targetFromIntent(intent, sessionID string) (sessioninput.Target, error) {
+	switch intent {
+	case "new_session":
+		return sessioninput.NewSessionTarget(), nil
+	case "existing":
+		if sessionID == "" {
+			return sessioninput.Target{}, errors.New("sqlitestore: existing intent with empty session id")
+		}
+		return sessioninput.Target{Session: sessioninput.SessionRef(sessionID)}, nil
+	default:
+		return sessioninput.Target{}, fmt.Errorf("sqlitestore: unknown intent %q", intent)
+	}
+}
+
+func contentFromRow(kind int16, text, ref sql.NullString) (sessioninput.Content, bool) {
+	c := sessioninput.Content{Kind: sessioninput.ContentKind(kind)}
+	switch sessioninput.ContentKind(kind) {
+	case sessioninput.ContentKindBody:
+		if !text.Valid || text.String == "" {
+			return c, false
+		}
+		c.Text = text.String
+		return c, true
+	case sessioninput.ContentKindReference:
+		if !ref.Valid || ref.String == "" {
+			return c, false
+		}
+		c.Ref = sessioninput.ContentRef(ref.String)
+		return c, true
+	default:
+		return c, false
+	}
+}
+
+func insertInput(ctx context.Context, tx *sql.Tx, id sessioninput.Identity, intent, sessionID string, binding sessioninput.ContentBinding, acceptedAt time.Time) error {
+	var contentText, contentRef any
+	switch binding.Content.Kind {
+	case sessioninput.ContentKindBody:
+		contentText = binding.Content.Text
+	case sessioninput.ContentKindReference:
+		contentRef = string(binding.Content.Ref)
+	}
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO inputs (original_operation_id, intent, session_id, premise_shape, premise_basis, content_kind, content_text, content_ref, accepted_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(original_operation_id) DO NOTHING`,
+		store.EncodeIdentity(id),
+		intent,
+		sessionID,
+		int16(binding.Premise.Shape),
+		string(binding.Premise.Basis),
+		int16(binding.Content.Kind),
+		contentText,
+		contentRef,
+		toMicro(acceptedAt),
+	)
+	if err != nil {
+		return fmt.Errorf("sqlitestore: create input: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("%w: %s", sessioninput.ErrIdentityExists, id)
+	}
+	return nil
+}
+
+// scanSession scans one (session_id, created_at, title) row. A missing row is
+// (found=false, nil).
+func scanSession(row *sql.Row) (bool, sessioninput.SessionEntry, error) {
+	var (
+		sessionID string
+		createdAt int64
+		title     string
+	)
+	if err := row.Scan(&sessionID, &createdAt, &title); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, sessioninput.SessionEntry{}, nil
+		}
+		return false, sessioninput.SessionEntry{}, fmt.Errorf("sqlitestore: scan session: %w", err)
+	}
+	return true, sessioninput.SessionEntry{
+		Session:   sessioninput.SessionRef(sessionID),
+		Title:     title,
+		CreatedAt: fromMicro(createdAt),
+	}, nil
+}
+
+func nowMicro() int64 { return time.Now().UTC().UnixMicro() }
+
+func toMicro(t time.Time) int64 { return t.UTC().UnixMicro() }
+
+func fromMicro(v int64) time.Time { return time.UnixMicro(v).UTC() }
+
+const (
+	findInputSQL = `SELECT i.original_operation_id, i.intent, i.session_id, i.premise_shape, i.premise_basis,
+		i.content_kind, i.content_text, i.content_ref, i.accepted_at, i.expired_at, s.title, s.created_at
+		FROM inputs i JOIN sessions s ON s.session_id = i.session_id
+		WHERE i.original_operation_id = ?`
+
+	sessionFactsSQL = `SELECT title, created_at FROM sessions WHERE session_id = ?`
+
+	sessionExistsSQL = `SELECT original_operation_id FROM sessions WHERE session_id = ?`
+
+	findSessionByOperationSQL = `SELECT session_id, created_at, title FROM sessions WHERE original_operation_id = ? AND scope = ?`
+
+	getSessionSQL = `SELECT session_id, created_at, title FROM sessions WHERE session_id = ? AND scope = ?`
+
+	listSessionsFirstSQL = `SELECT session_id, created_at, title FROM sessions
+		WHERE scope = ? ORDER BY created_at DESC, session_id DESC LIMIT ?`
+
+	listSessionsAfterSQL = `SELECT session_id, created_at, title FROM sessions
+		WHERE scope = ? AND (created_at < ? OR (created_at = ? AND session_id < ?))
+		ORDER BY created_at DESC, session_id DESC LIMIT ?`
+)

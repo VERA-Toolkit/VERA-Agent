@@ -26,6 +26,11 @@ import "errors"
 // expire.
 const SchemaVersion = 4
 
+// SourceLabel is the persistence origin reported in receipts and lookup evidence
+// produced by this backend. It mirrors sqlitestore.SourceLabel so that every
+// backend names its own origin and the development host never has to guess one.
+const SourceLabel = "agent-postgres"
+
 // Error identities returned by this package. Callers must classify failures
 // with errors.Is rather than by matching error text.
 var (

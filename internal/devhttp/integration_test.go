@@ -102,6 +102,7 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		Access:        devhttp.NewAccessFile(accessPath),
 		Counters:      devhttp.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
 		SchemaVersion: pgstore.SchemaVersion,
+		Source:        pgstore.SourceLabel,
 	})
 	if err != nil {
 		_ = listener.Close()
