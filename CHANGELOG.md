@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Sessions are now formed only together with their first input. `POST /sessions`
+  is withdrawn and always answers `422 unsupported/unsupported_kind` without
+  touching the store; the new `POST /inputs` creates the session and admits the
+  first input in one transaction and answers a `kind=session-input` receipt with
+  `target.mode=new` and the new `session.session_id`. Replaying the same
+  operation id returns the same session and receipt, and concurrent first inputs
+  with one operation id commit exactly one session through the unique identity
+  constraint. A failed first input leaves neither a session nor an input behind.
 - Add a single-user SQLite bootstrap backend (`internal/sqlitestore`) behind a
   dialect-neutral store seam (`internal/store`). Set `VERA_AGENT_SQLITE_PATH` to
   choose the file (default `./vera-agent.db`); the bootstrap schema is created on

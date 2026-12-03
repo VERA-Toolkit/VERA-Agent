@@ -23,7 +23,9 @@ import (
 // end: a real SQLite bootstrap store behind the real development handler. It
 // pins the label a consumer reads (acceptance.stored_in and lookup source) to
 // the SQLite origin, so a wiring that silently labelled bootstrap facts as
-// agent-postgres fails here. This is behavior evidence for the store x HTTP
+// agent-postgres fails here. It also pins the first-input session formation:
+// the withdrawn empty-session path writes nothing, and one input creates the
+// session it is bound to. This is behavior evidence for the store x HTTP
 // combination; it is not an acceptance anchor.
 func TestReceiptSourceLabelWithSQLiteStore(t *testing.T) {
 	ctx := t.Context()
@@ -73,23 +75,34 @@ func TestReceiptSourceLabelWithSQLiteStore(t *testing.T) {
 	client := srv.Client()
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	// The withdrawn empty-session creation path refuses without writing
+	// anything: no session and no input.
 	createID := "sqlite-create-" + suffix
 	status, body := call(t, client, http.MethodPost, srv.URL+"/sessions", map[string]any{
 		"contract_version": sessioninput.SupportedContractVersion,
 		"operation_id":     createID,
 	}, nil)
-	if status != http.StatusCreated || body["outcome"] != "created" {
-		t.Fatalf("POST /sessions = %d %v; want 201 created", status, body)
+	if status != http.StatusUnprocessableEntity {
+		t.Fatalf("POST /sessions = %d %v; want 422 unsupported", status, body)
 	}
-	createReceipt := mustObject(t, body, "receipt")
-	if storedIn := mustObject(t, createReceipt, "acceptance")["stored_in"]; storedIn != sqlitestore.SourceLabel {
-		t.Fatalf("create acceptance.stored_in = %v; want %q", storedIn, sqlitestore.SourceLabel)
+	if refusal := mustObject(t, body, "refusal"); refusal["code"] != "unsupported" || refusal["reason"] != "unsupported_kind" {
+		t.Fatalf("POST /sessions refusal = %v; want unsupported/unsupported_kind", refusal)
 	}
-	sessionID, _ := mustObject(t, createReceipt, "session")["session_id"].(string)
-	if sessionID == "" {
-		t.Fatalf("create receipt has no session_id: %v", createReceipt)
+	createIdentity := sessioninput.Identity{
+		Version: sessioninput.SupportedContractVersion,
+		Scope:   "dev:local",
+		Kind:    sessioninput.OperationKindSessionCreate,
+		ID:      sessioninput.OperationID(createID),
+	}
+	if found, _, err := store.FindSessionByOperation(ctx, createIdentity); err != nil || found {
+		t.Fatalf("FindSessionByOperation after refused create = (%v,%v); want a miss", found, err)
+	}
+	if entries, _, err := store.ListSessions(ctx, "dev:local", nil, 10); err != nil || len(entries) != 0 {
+		t.Fatalf("ListSessions after refused create = (%d,%v); want an empty page", len(entries), err)
 	}
 
+	// One first input creates the session it is bound to.
 	inputID := "sqlite-input-" + suffix
 	inputBody := map[string]any{
 		"contract_version": sessioninput.SupportedContractVersion,
@@ -97,14 +110,56 @@ func TestReceiptSourceLabelWithSQLiteStore(t *testing.T) {
 		"premise_basis":    "basis-" + suffix,
 		"content_text":     "hello from the bootstrap store",
 	}
-	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/"+sessionID+"/inputs", inputBody, nil)
+	status, body = call(t, client, http.MethodPost, srv.URL+"/inputs", inputBody, nil)
 	if status != http.StatusOK || body["outcome"] != "accepted" {
-		t.Fatalf("POST inputs = %d %v; want 200 accepted", status, body)
+		t.Fatalf("POST /inputs = %d %v; want 200 accepted", status, body)
 	}
 	admitReceipt := mustObject(t, body, "receipt")
 	admitAcceptance := mustObject(t, admitReceipt, "acceptance")
 	if storedIn := admitAcceptance["stored_in"]; storedIn != sqlitestore.SourceLabel {
 		t.Fatalf("admit acceptance.stored_in = %v; want %q", storedIn, sqlitestore.SourceLabel)
+	}
+	if kind := mustObject(t, admitReceipt, "operation")["kind"]; kind != "session-input" {
+		t.Fatalf("operation.kind = %v; want session-input", kind)
+	}
+	target := mustObject(t, admitReceipt, "target")
+	if target["mode"] != "new" {
+		t.Fatalf("target = %v; want mode new", target)
+	}
+	if _, ok := target["session_id"]; ok {
+		t.Fatalf("new-session receipt carries target.session_id: %v", target)
+	}
+	sessionID, _ := mustObject(t, admitReceipt, "session")["session_id"].(string)
+	if sessionID == "" {
+		t.Fatalf("first-input receipt has no session_id: %v", admitReceipt)
+	}
+
+	// The same operation id replays the same session and the same receipt.
+	status, body = call(t, client, http.MethodPost, srv.URL+"/inputs", inputBody, nil)
+	if status != http.StatusOK || body["outcome"] != "replayed" {
+		t.Fatalf("replayed POST /inputs = %d %v; want 200 replayed", status, body)
+	}
+	replayReceipt := mustObject(t, body, "receipt")
+	if got := mustObject(t, replayReceipt, "session")["session_id"]; got != sessionID {
+		t.Fatalf("replayed session = %v; want %s", got, sessionID)
+	}
+	if got := mustObject(t, replayReceipt, "acceptance")["accepted_at"]; got != admitAcceptance["accepted_at"] {
+		t.Fatalf("replayed accepted_at = %v; want the original %v", got, admitAcceptance["accepted_at"])
+	}
+
+	// A later input targets the existing session.
+	existingID := "sqlite-existing-" + suffix
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/"+sessionID+"/inputs", map[string]any{
+		"contract_version": sessioninput.SupportedContractVersion,
+		"operation_id":     existingID,
+		"premise_basis":    "basis-" + suffix,
+		"content_text":     "second input",
+	}, nil)
+	if status != http.StatusOK || body["outcome"] != "accepted" {
+		t.Fatalf("POST existing-session input = %d %v; want 200 accepted", status, body)
+	}
+	if mode := mustObject(t, mustObject(t, body, "receipt"), "target")["mode"]; mode != "existing" {
+		t.Fatalf("existing-session input target = %v; want existing", mode)
 	}
 
 	lookupTarget := srv.URL + "/lookup?" + url.Values{
@@ -132,6 +187,9 @@ func TestReceiptSourceLabelWithSQLiteStore(t *testing.T) {
 		t.Fatalf("lookup schema_version = %v; want the bootstrap version %d",
 			lookupAcceptance["schema_version"], got)
 	}
+	if got := mustObject(t, finding, "receipt"); mustObject(t, got, "session")["session_id"] != sessionID {
+		t.Fatalf("lookup session = %v; want %s", mustObject(t, got, "session")["session_id"], sessionID)
+	}
 
 	// The facts really are in the bootstrap store, not only in the response.
 	found, receipt, err := store.Lookup(ctx, sessioninput.Identity{
@@ -145,5 +203,8 @@ func TestReceiptSourceLabelWithSQLiteStore(t *testing.T) {
 	}
 	if receipt.Expired() {
 		t.Fatalf("fresh bootstrap fact is expired at %v", receipt.ExpiredAt)
+	}
+	if receipt.Session != sessioninput.SessionRef(sessionID) {
+		t.Fatalf("stored session = %q; want %q", receipt.Session, sessionID)
 	}
 }
