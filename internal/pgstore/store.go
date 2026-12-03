@@ -51,7 +51,18 @@ const (
 	// expireInputsSQL marks old admission facts expired; it never deletes a
 	// fact. $1 is a number of seconds fed to make_interval so Go duration text
 	// (for example "3m0s") is never parsed by PostgreSQL.
+	//
+	// expireInputsInScopeSQL is the same mark restricted to one session scope.
+	// Scoping is what makes the statement safe to run on a database shared with
+	// other tenants, test cases or processes: only rows whose session carries
+	// the given scope can be touched, and expired_at IS NULL keeps the
+	// operation idempotent.
 	expireInputsSQL = `UPDATE agent.inputs SET expired_at = now() WHERE accepted_at < now() - make_interval(secs => $1) AND expired_at IS NULL`
+
+	expireInputsInScopeSQL = `UPDATE agent.inputs i SET expired_at = now()
+		FROM agent.sessions s
+		WHERE s.session_id = i.session_id AND s.scope = $2
+		  AND i.accepted_at < now() - make_interval(secs => $1) AND i.expired_at IS NULL`
 )
 
 var _ sessioninput.Store = (*Store)(nil)

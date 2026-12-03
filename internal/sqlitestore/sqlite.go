@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	// The pure-Go SQLite driver: no CGO, matching the client's existing choice.
@@ -55,6 +56,9 @@ var ErrNotConnected = errors.New("sqlitestore: not connected")
 type Store struct {
 	db   *sql.DB
 	path string
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 var _ store.Backend = (*Store)(nil)
@@ -172,14 +176,20 @@ func (s *Store) Check(ctx context.Context) error {
 // SchemaVersion implements store.Backend.
 func (s *Store) SchemaVersion() int { return SchemaVersion }
 
-// Close closes the database handle. It is safe to call more than once.
+// Close closes the database handle. It is safe to call more than once and
+// concurrently: the handle is closed exactly once and every caller observes the
+// same result. The database field itself is never reassigned, so a Close racing
+// with a request cannot turn a live handle into a nil one.
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	err := s.db.Close()
-	s.db = nil
-	return err
+	s.closeOnce.Do(func() {
+		if s.db != nil {
+			s.closeErr = s.db.Close()
+		}
+	})
+	return s.closeErr
 }
 
 // Tx implements sessioninput.Store.Tx. It commits exactly when fn returns nil
@@ -200,8 +210,9 @@ func (s *Store) Tx(ctx context.Context, fn func(sessioninput.Tx) error) error {
 	}
 	if err := tx.Commit(); err != nil {
 		// A failed commit may or may not have become durable. Report the
-		// uncertain class rather than claiming "not admitted".
-		return fmt.Errorf("%w: commit: %v", sessioninput.ErrIndeterminate, err)
+		// uncertain class rather than claiming "not admitted", and keep the
+		// driver error in the chain so busy/IO failures stay inspectable.
+		return fmt.Errorf("%w: commit: %w", sessioninput.ErrIndeterminate, err)
 	}
 	return nil
 }
@@ -332,8 +343,9 @@ func (s *Store) GetSession(ctx context.Context, ref sessioninput.SessionRef, sco
 }
 
 // ExpireInputs implements store.Backend. It tombstones old facts; it never
-// deletes one.
-func (s *Store) ExpireInputs(ctx context.Context, olderThan time.Duration) (int64, error) {
+// deletes one. An empty scope is the store-wide sweep; a non-empty scope only
+// touches inputs whose session belongs to that scope.
+func (s *Store) ExpireInputs(ctx context.Context, olderThan time.Duration, scope sessioninput.Scope) (int64, error) {
 	if s == nil || s.db == nil {
 		return 0, ErrNotConnected
 	}
@@ -341,9 +353,20 @@ func (s *Store) ExpireInputs(ctx context.Context, olderThan time.Duration) (int6
 		return 0, fmt.Errorf("sqlitestore: expire duration must not be negative")
 	}
 	cutoff := toMicro(time.Now().UTC().Add(-olderThan))
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE inputs SET expired_at = ? WHERE accepted_at < ? AND expired_at IS NULL`,
-		nowMicro(), cutoff)
+	var (
+		res sql.Result
+		err error
+	)
+	if scope == "" {
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE inputs SET expired_at = ? WHERE accepted_at < ? AND expired_at IS NULL`,
+			nowMicro(), cutoff)
+	} else {
+		res, err = s.db.ExecContext(ctx,
+			`UPDATE inputs SET expired_at = ? WHERE accepted_at < ? AND expired_at IS NULL
+			 AND session_id IN (SELECT session_id FROM sessions WHERE scope = ?)`,
+			nowMicro(), cutoff, string(scope))
+	}
 	if err != nil {
 		return 0, fmt.Errorf("sqlitestore: expire inputs: %w", err)
 	}

@@ -4,8 +4,10 @@ Execution runtime and group coordination package.
 
 ## Status
 
-Local Go scaffold with a PostgreSQL persistence package (`internal/pgstore`):
-explicit schema maintenance (schema v4), a startup readiness check, and a real
+Local Go scaffold with a dialect-neutral session-input store seam
+(`internal/store`), a PostgreSQL persistence package (`internal/pgstore`) and a
+single-user SQLite bootstrap backend (`internal/sqlitestore`): explicit schema
+maintenance (schema v4), a startup readiness check, and a real
 `sessioninput.Store`/`Tx` adapter for dedicated session input admission and
 read-back. A **development-only, loopback-only, access-file-scoped** thin HTTP
 host (`cmd/vera-agent-dev`, `internal/devhttp`) exposes health, session creation,
@@ -29,8 +31,14 @@ for the verification and its evidence boundary.
 - Go 1.27.4.
 - PostgreSQL driver: `github.com/jackc/pgx/v5` v5.13.0 (MIT, pure Go, requires
   Go 1.25+).
-- Bootstrap SQLite driver: `modernc.org/sqlite` v1.63.0 (pure Go, no CGO), used
-  only by the zero-dependency path.
+- Bootstrap SQLite driver: `modernc.org/sqlite` v1.63.0 (BSD-3-Clause, pure Go,
+  no CGO), used only by the zero-dependency path. Its transitive modules
+  (`modernc.org/libc`, `modernc.org/memory`, `modernc.org/mathutil`,
+  `bigfft`, `go-humanize`, `go-isatty`, `go-strftime`, `google/uuid`,
+  `golang.org/x/sys`) are MIT or BSD-3-Clause and add roughly 240 MB of
+  extracted module cache on a clean machine. Because the driver is pure Go,
+  `check.sh` needs no C toolchain; the built `cmd/vera-agent-dev` binary is about
+  22 MB.
 - Module: `github.com/VERA-Toolkit/VERA-Agent` (repository path casing is
   intentional).
 - From MSYS2 UCRT64 or another Bash-capable development shell:
@@ -79,8 +87,10 @@ is created on open.
 > a request can never supply a subject, scope or role.
 
 The host is off unless `--dev-unauthenticated` is passed. It refuses a
-non-loopback listen address and never migrates the database at startup. The DSN
-is read from `VERA_AGENT_PG_DSN`.
+non-loopback listen address and never migrates the database at startup. The
+PostgreSQL DSN is read from `VERA_AGENT_PG_DSN`; it is not required: without it
+the host uses the SQLite bootstrap store described above, and the DSN is never
+hard-coded in product code.
 
 Required flags:
 
@@ -235,8 +245,10 @@ VERA_AGENT_PG_DSN='postgres://migrator@127.0.0.1:5432/vera_dev?sslmode=disable' 
 It runs one `UPDATE ... SET expired_at = now() WHERE accepted_at < now() -
 make_interval(secs => $1) AND expired_at IS NULL` and prints the number of rows
 newly marked (`0s` marks every current input). It never deletes a row. The
-command mutates `agent.inputs`, so it requires the migration/owner role; the
-runtime app role deliberately cannot run it.
+maintenance API can also restrict the sweep to one session scope (the command
+uses the store-wide form), so a caller that shares a database can expire only
+its own rows. The command mutates `agent.inputs`, so it requires the
+migration/owner role; the runtime app role deliberately cannot run it.
 
 ### Identity encoding and enum placeholders
 
@@ -320,8 +332,9 @@ VERA_AGENT_PG_DSN='postgres://migrator@127.0.0.1:5432/vera_dev?sslmode=disable' 
   go run ./cmd/vera-agent-maintain expire --older-than 3s
 ```
 
-The DSN is read from `VERA_AGENT_PG_DSN`; it is never hard-coded in product
-code.
+The DSN is read from `VERA_AGENT_PG_DSN`; when it is unset the maintenance
+command targets the SQLite bootstrap store instead. It is never hard-coded in
+product code.
 
 ## Package layout
 

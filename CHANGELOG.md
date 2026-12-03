@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Add a single-user SQLite bootstrap backend (`internal/sqlitestore`) behind a
+  dialect-neutral store seam (`internal/store`). Set `VERA_AGENT_SQLITE_PATH` to
+  choose the file (default `./vera-agent.db`); the bootstrap schema is created on
+  first open.
+- Startup no longer requires `VERA_AGENT_PG_DSN`. Without it, `vera-agent-dev`
+  and `vera-agent-maintain` use the SQLite bootstrap store instead of refusing to
+  start; with it, the PostgreSQL path is unchanged. The bootstrap store is
+  single-user, non-production and never an acceptance anchor.
+- Receipts and lookup evidence from the bootstrap backend carry
+  `acceptance.stored_in` / `source` = `agent-sqlite-bootstrap` with schema
+  version `1`. The PostgreSQL path keeps `agent-postgres` with schema version
+  `4`, so a consumer can always tell which backend produced a fact.
+- The session-input HTTP host now requires an explicit persistence source label;
+  it no longer defaults a missing label to `agent-postgres`.
+- The bootstrap store's `Close` is safe to call concurrently and more than once.
 - The session-input HTTP contract: L1 wire with `/health` (instance, schema version, zero-call counters),
   contract-shaped receipts with session titles, `created/replayed/listed/found/
   accepted/gap/refused/unknown` outcomes, 200 gaps instead of 404.

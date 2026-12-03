@@ -166,6 +166,7 @@ func validConfig(t *testing.T, gate Gate, accessPath string) Config {
 		HostAllowlist: []string{testHost},
 		Access:        NewAccessFile(accessPath),
 		SchemaVersion: testSchemaVersion,
+		Source:        "agent-postgres",
 	}
 }
 
@@ -285,6 +286,7 @@ func TestConfigRequiresExplicitDevMode(t *testing.T) {
 		{name: "no host allowlist", mutate: func(c *Config) { c.HostAllowlist = nil }},
 		{name: "no access file", mutate: func(c *Config) { c.Access = nil }},
 		{name: "no schema version", mutate: func(c *Config) { c.SchemaVersion = 0 }},
+		{name: "no source label", mutate: func(c *Config) { c.Source = "" }},
 		{name: "bad limit", mutate: func(c *Config) { c.MaxListLimit = sessioninput.MaxSessionListLimit + 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

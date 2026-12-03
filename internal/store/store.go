@@ -24,14 +24,18 @@ import (
 // concrete backend must offer.
 //
 // ExpireInputs marks admission facts older than olderThan as expired; it never
-// deletes a fact. Check verifies readiness without migrating. Close releases the
+// deletes a fact. A non-empty scope limits the sweep to facts admitted in that
+// scope. Check verifies readiness without migrating. Close releases the
 // resources owned by the backend.
 type Backend interface {
 	sessioninput.Store
 
 	// ExpireInputs tombstones admission facts accepted before now-olderThan
-	// and returns the number of rows newly marked.
-	ExpireInputs(ctx context.Context, olderThan time.Duration) (int64, error)
+	// and returns the number of rows newly marked. An empty scope is the
+	// store-wide maintenance sweep; a non-empty scope only touches facts whose
+	// session belongs to that scope, so a shared database can be maintained
+	// without expiring another tenant's or another test's rows.
+	ExpireInputs(ctx context.Context, olderThan time.Duration, scope sessioninput.Scope) (int64, error)
 
 	// Check verifies the backend is ready to serve without migrating it.
 	Check(ctx context.Context) error

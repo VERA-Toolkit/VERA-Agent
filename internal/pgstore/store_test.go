@@ -259,18 +259,28 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 
 // Expire must be a single UPDATE that marks expired_at; it must never delete an
 // admission fact (the P7 anti-replay semantics depend on the row surviving).
+// The scoped form must keep its scope predicate, otherwise a caller that asks
+// for one scope would silently sweep the whole table.
 func TestExpireStatementNeverDeletes(t *testing.T) {
-	upper := strings.ToUpper(expireInputsSQL)
-	if !strings.Contains(upper, "UPDATE AGENT.INPUTS") {
-		t.Fatalf("expire statement is not an UPDATE on agent.inputs: %s", expireInputsSQL)
-	}
-	if !strings.Contains(upper, "EXPIRED_AT") {
-		t.Fatalf("expire statement does not set expired_at: %s", expireInputsSQL)
-	}
-	for _, forbidden := range []string{"DELETE", "DROP", "TRUNCATE"} {
-		if strings.Contains(upper, forbidden) {
-			t.Fatalf("expire statement contains %s: %s", forbidden, expireInputsSQL)
+	for name, stmt := range map[string]string{
+		"expireInputsSQL":        expireInputsSQL,
+		"expireInputsInScopeSQL": expireInputsInScopeSQL,
+	} {
+		upper := strings.ToUpper(stmt)
+		if !strings.Contains(upper, "UPDATE AGENT.INPUTS") {
+			t.Fatalf("%s is not an UPDATE on agent.inputs: %s", name, stmt)
 		}
+		if !strings.Contains(upper, "EXPIRED_AT") {
+			t.Fatalf("%s does not set expired_at: %s", name, stmt)
+		}
+		for _, forbidden := range []string{"DELETE", "DROP", "TRUNCATE"} {
+			if strings.Contains(upper, forbidden) {
+				t.Fatalf("%s contains %s: %s", name, forbidden, stmt)
+			}
+		}
+	}
+	if upper := strings.ToUpper(expireInputsInScopeSQL); !strings.Contains(upper, "S.SCOPE = $2") {
+		t.Fatalf("scoped expire statement has no scope predicate: %s", expireInputsInScopeSQL)
 	}
 	for name, stmt := range map[string]string{
 		"findInputSQL":       findInputSQL,

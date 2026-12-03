@@ -6,6 +6,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
 )
 
@@ -18,11 +19,11 @@ var _ store.Backend = (*Store)(nil)
 // write path. The app role holds only SELECT/INSERT on agent.inputs, so an
 // app-role call fails with ErrPermissionDenied instead of silently doing
 // nothing.
-func (s *Store) ExpireInputs(ctx context.Context, olderThan time.Duration) (int64, error) {
+func (s *Store) ExpireInputs(ctx context.Context, olderThan time.Duration, scope sessioninput.Scope) (int64, error) {
 	if s == nil || s.pool == nil {
 		return 0, ErrNotConnected
 	}
-	return s.pool.ExpireInputs(ctx, olderThan)
+	return s.pool.ExpireInputs(ctx, olderThan, scope)
 }
 
 // Check implements store.Backend by delegating to the pool readiness check.

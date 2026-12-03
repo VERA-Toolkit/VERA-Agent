@@ -111,7 +111,7 @@ func runExpire(args []string) int {
 	}
 	defer handle.close()
 
-	expired, err := handle.backend.ExpireInputs(ctx, *olderThan)
+	expired, err := handle.backend.ExpireInputs(ctx, *olderThan, "")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "expire: %s\n", failureClass(err))
 		return 1

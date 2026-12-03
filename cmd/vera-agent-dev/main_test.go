@@ -46,7 +46,7 @@ func TestOpenBackendWithoutDSNUsesBootstrapStore(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "agent.db")
 	t.Setenv(sqlitePathEnv, path)
 
-	backend, source, err := openBackend(context.Background())
+	backend, source, statusLine, err := openBackend(context.Background())
 	if err != nil {
 		t.Fatalf("openBackend: %v", err)
 	}
@@ -57,6 +57,9 @@ func TestOpenBackendWithoutDSNUsesBootstrapStore(t *testing.T) {
 	}()
 	if source != sqlitestore.SourceLabel {
 		t.Fatalf("source = %q; want %q", source, sqlitestore.SourceLabel)
+	}
+	if statusLine != sqlitestore.StatusLine {
+		t.Fatalf("status line = %q; want the bootstrap status %q", statusLine, sqlitestore.StatusLine)
 	}
 	if got := backend.SchemaVersion(); got != sqlitestore.SchemaVersion {
 		t.Fatalf("schema version = %d; want %d (SQLite bootstrap)", got, sqlitestore.SchemaVersion)

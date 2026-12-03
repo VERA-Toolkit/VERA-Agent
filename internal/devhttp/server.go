@@ -91,10 +91,13 @@ type Config struct {
 	Counters Counters
 	// SchemaVersion is the persistence schema version reported by GET /health.
 	SchemaVersion int
-	// Source names the persistence backend reported as the origin of receipts
-	// and lookup evidence. Empty means the PostgreSQL authority (the production
-	// path); the single-user bootstrap store sets its own label so its facts can
-	// never be read as PostgreSQL acceptance.
+	// Source is the persistence backend reported as the origin of receipts and
+	// lookup evidence. It is required and never defaulted: a wiring that has not
+	// decided which backend it is talking to must fail instead of labelling its
+	// facts with another backend's origin. The PostgreSQL path passes
+	// pgstore.SourceLabel; the single-user bootstrap path passes
+	// sqlitestore.SourceLabel so its facts can never be read as PostgreSQL
+	// acceptance.
 	Source string
 	// MaxListLimit bounds one session page; zero means the domain maximum.
 	MaxListLimit int
@@ -122,6 +125,9 @@ func (c Config) Validate() error {
 	if c.SchemaVersion < 1 {
 		return errors.New("devhttp: schema version is required")
 	}
+	if c.Source == "" {
+		return errors.New("devhttp: persistence source label is required")
+	}
 	if c.MaxListLimit != 0 && (c.MaxListLimit < 1 || c.MaxListLimit > sessioninput.MaxSessionListLimit) {
 		return fmt.Errorf("devhttp: max list limit must be in [1,%d]", sessioninput.MaxSessionListLimit)
 	}
@@ -137,9 +143,6 @@ func NewHandler(c Config) (http.Handler, error) {
 	maxListLimit := c.MaxListLimit
 	if maxListLimit == 0 {
 		maxListLimit = sessioninput.MaxSessionListLimit
-	}
-	if c.Source == "" {
-		c.Source = sourcePostgres
 	}
 	h := &handler{cfg: c, maxListLimit: maxListLimit}
 
@@ -751,8 +754,6 @@ func validUUID(s string) bool {
 	}
 	return true
 }
-
-const sourcePostgres = "agent-postgres"
 
 // Wire shapes below are the session-input HTTP contract shapes. They are local
 // to this development host and are not a frozen public wire.

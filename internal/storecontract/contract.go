@@ -302,7 +302,13 @@ func Run(t *testing.T, open OpenFunc) {
 			return err
 		})
 
-		expired, err := b.ExpireInputs(ctx, time.Hour)
+		// The sweep is scoped to this subtest's scope. A store-wide expiry would
+		// tombstone unrelated rows on a shared database (and make the second
+		// assertion depend on what other writers did); this scope name is random,
+		// so no other test run, process or tenant can add a matching row while
+		// this subtest runs. The predicate also requires expired_at IS NULL, so
+		// the repeated call below cannot double-mark the same row.
+		expired, err := b.ExpireInputs(ctx, time.Hour, scope)
 		if err != nil {
 			t.Fatalf("ExpireInputs: %v", err)
 		}
@@ -319,7 +325,7 @@ func Run(t *testing.T, open OpenFunc) {
 		if !got.AcceptedAt.Equal(acceptedAt) {
 			t.Fatalf("accepted_at changed by maintenance: %v; want %v", got.AcceptedAt, acceptedAt)
 		}
-		again, err := b.ExpireInputs(ctx, time.Hour)
+		again, err := b.ExpireInputs(ctx, time.Hour, scope)
 		if err != nil {
 			t.Fatalf("second ExpireInputs: %v", err)
 		}

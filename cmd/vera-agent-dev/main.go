@@ -80,7 +80,7 @@ func run(args []string) int {
 	// Without one, the host falls back to the single-user SQLite bootstrap
 	// store so that one device can run with zero external services. The SQLite
 	// path is never an acceptance anchor.
-	backend, source, err := openBackend(ctx)
+	backend, source, statusLine, err := openBackend(ctx)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "store: %s\n", failureClass(err))
 		return 1
@@ -153,11 +153,11 @@ func run(args []string) int {
 	log.Printf("!!! DEVELOPMENT ONLY: loopback-only, access-file-scoped, no isolation !!!")
 	log.Printf("agent instance id: %s", instanceID)
 	log.Printf("access file: %s", *accessPath)
-	if schemaVersion := backend.SchemaVersion(); schemaVersion != pgstore.SchemaVersion {
-		log.Printf("store: %s (schema version %d)", sqlitestore.StatusLine, schemaVersion)
-	} else {
-		log.Printf("store: PostgreSQL (schema version %d)", schemaVersion)
-	}
+	// The status line is decided once, together with the backend, by
+	// openBackend. It is never inferred from the schema version: a bootstrap
+	// schema that happened to reach the PostgreSQL version number must not be
+	// logged as PostgreSQL.
+	log.Printf("store: %s (schema version %d)", statusLine, backend.SchemaVersion())
 	log.Printf("listening on http://%s", listener.Addr().String())
 	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, "serve failed")
@@ -166,11 +166,13 @@ func run(args []string) int {
 	return 0
 }
 
-// openBackend selects the persistence backend. With VERA_AGENT_PG_DSN set, the
-// PostgreSQL backend is connected and readiness-checked exactly as before. With
-// it unset, the single-user SQLite bootstrap store is opened (creating the file
-// and schema on first use), so the Agent runs with no external service.
-func openBackend(ctx context.Context) (store.Backend, string, error) {
+// openBackend selects the persistence backend and returns it together with the
+// origin label its receipts must carry and the startup status line that names
+// it. With VERA_AGENT_PG_DSN set, the PostgreSQL backend is connected and
+// readiness-checked exactly as before. With it unset, the single-user SQLite
+// bootstrap store is opened (creating the file and schema on first use), so the
+// Agent runs with no external service.
+func openBackend(ctx context.Context) (store.Backend, string, string, error) {
 	dsn := os.Getenv(dsnEnv)
 	if dsn == "" {
 		path := os.Getenv(sqlitePathEnv)
@@ -179,26 +181,26 @@ func openBackend(ctx context.Context) (store.Backend, string, error) {
 		}
 		b, err := sqlitestore.Open(path)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		log.Printf("%s", sqlitestore.StatusLine)
 		log.Printf("bootstrap store file: %s", b.Path())
-		return b, sqlitestore.SourceLabel, nil
+		return b, sqlitestore.SourceLabel, sqlitestore.StatusLine, nil
 	}
 
 	pool, err := pgstore.NewPool(dsn)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	if err := pool.Connect(ctx); err != nil {
 		pool.Close()
-		return nil, "", err
+		return nil, "", "", err
 	}
 	if err := pool.Check(ctx); err != nil {
 		pool.Close()
-		return nil, "", fmt.Errorf("%w (run the explicit maintenance command with -migrate before starting this host)", err)
+		return nil, "", "", fmt.Errorf("%w (run the explicit maintenance command with -migrate before starting this host)", err)
 	}
-	return pool.NewStore(), "", nil
+	return pool.NewStore(), pgstore.SourceLabel, "PostgreSQL", nil
 }
 
 // failureClass renders a store error with its PostgreSQL failure class when one

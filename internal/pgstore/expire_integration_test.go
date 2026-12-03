@@ -16,8 +16,8 @@ import (
 // reports gap/expired, and the same identity is refused as conflict with reason
 // identity_expired instead of being re-admitted.
 //
-// The test backdates only its own row and expires with an hour threshold so a
-// shared test database is not mass-expired mid-run.
+// The test uses its own scope and expires only that scope, so a shared test
+// database is never mass-expired by this case.
 func TestExpireInputsMarksFactAndBlocksReAdmission(t *testing.T) {
 	dsn := testDSN(t)
 	migrateForTest(t, dsn)
@@ -29,7 +29,13 @@ func TestExpireInputsMarksFactAndBlocksReAdmission(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	id := testIdentity(fmt.Sprintf("op-expire-%d", time.Now().UnixNano()))
+	scope := sessioninput.Scope(fmt.Sprintf("scope-expire-%d", time.Now().UnixNano()))
+	id := sessioninput.Identity{
+		Version: sessioninput.SupportedContractVersion,
+		Scope:   scope,
+		Kind:    sessioninput.OperationKindSessionInput,
+		ID:      sessioninput.OperationID("op-expire-1"),
+	}
 	binding := testBindingNew(t)
 	req := sessioninput.Request{Identity: id, Binding: binding}
 	access := sessioninput.Access{GrantedScope: id.Scope}
@@ -49,7 +55,7 @@ func TestExpireInputsMarksFactAndBlocksReAdmission(t *testing.T) {
 		t.Fatalf("backdate input: %v", err)
 	}
 
-	expired, err := admin.ExpireInputs(ctx, time.Hour)
+	expired, err := admin.ExpireInputs(ctx, time.Hour, scope)
 	if err != nil {
 		t.Fatalf("ExpireInputs: %v", err)
 	}
@@ -102,7 +108,7 @@ func TestExpireInputsRequiresMigratorRole(t *testing.T) {
 	t.Cleanup(func() { dropRestrictedRole(t, admin, context.Background(), dsn) })
 
 	restricted := connectPool(t, restrictedDSN(t, dsn, restrictedRole, password))
-	if _, err := restricted.ExpireInputs(ctx, 0); !errors.Is(err, ErrPermissionDenied) {
+	if _, err := restricted.ExpireInputs(ctx, 0, ""); !errors.Is(err, ErrPermissionDenied) {
 		t.Fatalf("ExpireInputs with restricted role = %v; want ErrPermissionDenied", err)
 	}
 }
