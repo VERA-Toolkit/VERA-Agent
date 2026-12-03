@@ -24,9 +24,15 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
 )
 
-const dsnEnv = "VERA_AGENT_PG_DSN"
+const (
+	dsnEnv        = "VERA_AGENT_PG_DSN"
+	sqlitePathEnv = "VERA_AGENT_SQLITE_PATH"
+)
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -59,12 +65,6 @@ func run(args []string) int {
 		return 2
 	}
 
-	dsn := os.Getenv(dsnEnv)
-	if dsn == "" {
-		fmt.Fprintf(os.Stderr, "%s is not set\n", dsnEnv)
-		return 2
-	}
-
 	// The access file must yield a current access basis at startup; otherwise
 	// the host would serve nothing but denials.
 	accessFile, err := devhttp.LoadAccessFile(*accessPath)
@@ -73,25 +73,19 @@ func run(args []string) int {
 		return 2
 	}
 
-	pool, err := pgstore.NewPool(dsn)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "invalid config (class=%s)\n", pgstore.FailureClass(err))
-		return 2
-	}
-	defer pool.Close()
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := pool.Connect(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "connect failed (class=%s)\n", pgstore.FailureClass(err))
+	// Store selection: an explicit PostgreSQL DSN is the authoritative path.
+	// Without one, the host falls back to the single-user SQLite bootstrap
+	// store so that one device can run with zero external services. The SQLite
+	// path is never an acceptance anchor.
+	backend, source, err := openBackend(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "store: %s\n", failureClass(err))
 		return 1
 	}
-	if err := pool.Check(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "check failed (class=%s)\n", pgstore.FailureClass(err))
-		fmt.Fprintln(os.Stderr, "run the explicit maintenance command with -migrate before starting this host")
-		return 1
-	}
+	defer func() { _ = backend.Close() }()
 
 	instanceID := *agentInstance
 	if instanceID == "" {
@@ -102,11 +96,7 @@ func run(args []string) int {
 		}
 	}
 
-	gate, err := pgstore.NewSessionInputGate(pool, nil, devhttp.AccessBasisVerifier)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "build gate: %v\n", err)
-		return 1
-	}
+	gate := sessioninput.NewGate(backend, nil, devhttp.AccessBasisVerifier)
 
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
@@ -137,7 +127,8 @@ func run(args []string) int {
 		HostAllowlist: hostAllowlist,
 		Access:        accessFile,
 		Counters:      devhttp.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
-		SchemaVersion: pgstore.SchemaVersion,
+		SchemaVersion: backend.SchemaVersion(),
+		Source:        source,
 	})
 	if err != nil {
 		_ = listener.Close()
@@ -162,10 +153,59 @@ func run(args []string) int {
 	log.Printf("!!! DEVELOPMENT ONLY: loopback-only, access-file-scoped, no isolation !!!")
 	log.Printf("agent instance id: %s", instanceID)
 	log.Printf("access file: %s", *accessPath)
+	if schemaVersion := backend.SchemaVersion(); schemaVersion != pgstore.SchemaVersion {
+		log.Printf("store: %s (schema version %d)", sqlitestore.StatusLine, schemaVersion)
+	} else {
+		log.Printf("store: PostgreSQL (schema version %d)", schemaVersion)
+	}
 	log.Printf("listening on http://%s", listener.Addr().String())
 	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, "serve failed")
 		return 1
 	}
 	return 0
+}
+
+// openBackend selects the persistence backend. With VERA_AGENT_PG_DSN set, the
+// PostgreSQL backend is connected and readiness-checked exactly as before. With
+// it unset, the single-user SQLite bootstrap store is opened (creating the file
+// and schema on first use), so the Agent runs with no external service.
+func openBackend(ctx context.Context) (store.Backend, string, error) {
+	dsn := os.Getenv(dsnEnv)
+	if dsn == "" {
+		path := os.Getenv(sqlitePathEnv)
+		if path == "" {
+			path = sqlitestore.DefaultFileName
+		}
+		b, err := sqlitestore.Open(path)
+		if err != nil {
+			return nil, "", err
+		}
+		log.Printf("%s", sqlitestore.StatusLine)
+		log.Printf("bootstrap store file: %s", b.Path())
+		return b, sqlitestore.SourceLabel, nil
+	}
+
+	pool, err := pgstore.NewPool(dsn)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := pool.Connect(ctx); err != nil {
+		pool.Close()
+		return nil, "", err
+	}
+	if err := pool.Check(ctx); err != nil {
+		pool.Close()
+		return nil, "", fmt.Errorf("%w (run the explicit maintenance command with -migrate before starting this host)", err)
+	}
+	return pool.NewStore(), "", nil
+}
+
+// failureClass renders a store error with its PostgreSQL failure class when one
+// applies, and as a plain error otherwise.
+func failureClass(err error) string {
+	if class := pgstore.FailureClass(err); class != "error" {
+		return class
+	}
+	return err.Error()
 }

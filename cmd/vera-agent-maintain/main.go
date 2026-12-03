@@ -1,24 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Command vera-agent-maintain is the explicit maintenance entry point for the
-// VERA-Agent PostgreSQL schema. Normal Agent startup must never migrate; run
+// VERA-Agent persistence schema. Normal Agent startup must never migrate; run
 // this command with -migrate before admitting sessions.
 //
-// The expire subcommand marks old session inputs expired. It mutates
-// agent.inputs and therefore requires the migration/owner role; the runtime app
-// role holds only SELECT/INSERT.
+// With VERA_AGENT_PG_DSN set it targets PostgreSQL, where the expire subcommand
+// mutates agent.inputs and therefore requires the migration/owner role (the
+// runtime app role holds only SELECT/INSERT). Without a DSN it targets the
+// single-user SQLite bootstrap store: the bootstrap schema is created on open,
+// so -migrate is a no-op and expire changes only the local file.
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
 )
 
-const dsnEnv = "VERA_AGENT_PG_DSN"
+const (
+	dsnEnv        = "VERA_AGENT_PG_DSN"
+	sqlitePathEnv = "VERA_AGENT_SQLITE_PATH"
+)
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -38,27 +46,31 @@ func run(args []string) int {
 	}
 	if !*migrate && !*check {
 		fmt.Fprintln(os.Stderr, "usage: vera-agent-maintain (-migrate|-check|expire --older-than <duration>)")
-		fmt.Fprintf(os.Stderr, "the PostgreSQL DSN is read from %s\n", dsnEnv)
+		fmt.Fprintf(os.Stderr, "the PostgreSQL DSN is read from %s; without it the SQLite bootstrap store is used\n", dsnEnv)
 		return 2
 	}
 
 	ctx := context.Background()
-	pool, code := connect(ctx)
-	if pool == nil {
+	handle, code := connect(ctx)
+	if handle == nil {
 		return code
 	}
-	defer pool.Close()
+	defer handle.close()
 
 	switch {
 	case *migrate:
-		if err := pool.Migrate(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "migrate: %s\n", pgstore.FailureClass(err))
+		if handle.sqlite {
+			fmt.Fprintln(os.Stdout, "sqlite bootstrap store: schema is created on open; nothing to migrate")
+			return 0
+		}
+		if err := handle.migrate(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "migrate: %s\n", failureClass(err))
 			return 1
 		}
 		fmt.Fprintln(os.Stdout, "schema is up to date")
 	case *check:
-		if err := pool.Check(ctx); err != nil {
-			fmt.Fprintf(os.Stderr, "check: %s\n", pgstore.FailureClass(err))
+		if err := handle.backend.Check(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "check: %s\n", failureClass(err))
 			return 1
 		}
 		fmt.Fprintln(os.Stdout, "ready: connection and schema version verified")
@@ -93,29 +105,52 @@ func runExpire(args []string) int {
 	}
 
 	ctx := context.Background()
-	pool, code := connect(ctx)
-	if pool == nil {
+	handle, code := connect(ctx)
+	if handle == nil {
 		return code
 	}
-	defer pool.Close()
+	defer handle.close()
 
-	expired, err := pool.ExpireInputs(ctx, *olderThan)
+	expired, err := handle.backend.ExpireInputs(ctx, *olderThan)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "expire: %s\n", pgstore.FailureClass(err))
+		fmt.Fprintf(os.Stderr, "expire: %s\n", failureClass(err))
 		return 1
 	}
 	fmt.Fprintf(os.Stdout, "expired inputs: %d\n", expired)
 	return 0
 }
 
-// connect builds and connects the pool, returning a nil pool and a process exit
-// code when it cannot.
-func connect(ctx context.Context) (*pgstore.Pool, int) {
+// handle is one connected backend plus the PostgreSQL-only migration action.
+type handle struct {
+	backend store.Backend
+	migrate func(context.Context) error
+	sqlite  bool
+}
+
+func (h *handle) close() {
+	if h != nil && h.backend != nil {
+		_ = h.backend.Close()
+	}
+}
+
+// connect opens the configured backend, returning a nil handle and a process
+// exit code when it cannot.
+func connect(ctx context.Context) (*handle, int) {
 	dsn := os.Getenv(dsnEnv)
 	if dsn == "" {
-		fmt.Fprintf(os.Stderr, "%s is not set\n", dsnEnv)
-		return nil, 2
+		path := os.Getenv(sqlitePathEnv)
+		if path == "" {
+			path = sqlitestore.DefaultFileName
+		}
+		b, err := sqlitestore.Open(path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "open bootstrap store: %v\n", err)
+			return nil, 1
+		}
+		fmt.Fprintf(os.Stdout, "%s (file: %s)\n", sqlitestore.StatusLine, b.Path())
+		return &handle{backend: b, sqlite: true}, 0
 	}
+
 	pool, err := pgstore.NewPool(dsn)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid config (class=%s)\n", pgstore.FailureClass(err))
@@ -126,5 +161,17 @@ func connect(ctx context.Context) (*pgstore.Pool, int) {
 		pool.Close()
 		return nil, 1
 	}
-	return pool, 0
+	return &handle{backend: pool.NewStore(), migrate: pool.Migrate}, 0
+}
+
+// failureClass renders a store error with its PostgreSQL failure class when one
+// applies, and as a plain error otherwise.
+func failureClass(err error) string {
+	if class := pgstore.FailureClass(err); class != "error" {
+		return class
+	}
+	if errors.Is(err, sqlitestore.ErrNotConnected) {
+		return "not-connected"
+	}
+	return err.Error()
 }

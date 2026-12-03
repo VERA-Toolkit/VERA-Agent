@@ -2,7 +2,10 @@
 
 package main
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestRunRequiresSubcommand(t *testing.T) {
 	if code := run(nil); code != 2 {
@@ -24,16 +27,28 @@ func TestExpireRejectsNegativeDuration(t *testing.T) {
 	}
 }
 
-func TestExpireRequiresDSN(t *testing.T) {
+// Without a PostgreSQL DSN the maintenance command targets the single-user
+// SQLite bootstrap store instead of requiring an external service.
+func TestExpireWithoutDSNUsesBootstrapStore(t *testing.T) {
 	t.Setenv(dsnEnv, "")
-	if code := run([]string{"expire", "--older-than", "3s"}); code != 2 {
-		t.Fatalf("run(expire without DSN) = %d; want 2", code)
+	t.Setenv(sqlitePathEnv, filepath.Join(t.TempDir(), "agent.db"))
+	if code := run([]string{"expire", "--older-than", "3s"}); code != 0 {
+		t.Fatalf("run(expire without DSN) = %d; want 0 (SQLite bootstrap store)", code)
 	}
 }
 
-func TestMigrateRequiresDSN(t *testing.T) {
+func TestMigrateWithoutDSNIsBootstrapNoop(t *testing.T) {
 	t.Setenv(dsnEnv, "")
-	if code := run([]string{"-migrate"}); code != 2 {
-		t.Fatalf("run(-migrate without DSN) = %d; want 2", code)
+	t.Setenv(sqlitePathEnv, filepath.Join(t.TempDir(), "agent.db"))
+	if code := run([]string{"-migrate"}); code != 0 {
+		t.Fatalf("run(-migrate without DSN) = %d; want 0 (bootstrap schema is created on open)", code)
+	}
+}
+
+func TestCheckWithoutDSNUsesBootstrapStore(t *testing.T) {
+	t.Setenv(dsnEnv, "")
+	t.Setenv(sqlitePathEnv, filepath.Join(t.TempDir(), "agent.db"))
+	if code := run([]string{"-check"}); code != 0 {
+		t.Fatalf("run(-check without DSN) = %d; want 0 (SQLite bootstrap store)", code)
 	}
 }

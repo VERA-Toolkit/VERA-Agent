@@ -29,6 +29,8 @@ for the verification and its evidence boundary.
 - Go 1.27.4.
 - PostgreSQL driver: `github.com/jackc/pgx/v5` v5.13.0 (MIT, pure Go, requires
   Go 1.25+).
+- Bootstrap SQLite driver: `modernc.org/sqlite` v1.63.0 (pure Go, no CGO), used
+  only by the zero-dependency path.
 - Module: `github.com/VERA-Toolkit/VERA-Agent` (repository path casing is
   intentional).
 - From MSYS2 UCRT64 or another Bash-capable development shell:
@@ -46,6 +48,26 @@ and `GOTOOLCHAIN=local`.
 > without those variables does not mean the PostgreSQL or HTTP paths were
 > exercised. The integration cases use fixed operation IDs in places, so they
 > require a **clean database** (reset the schema first) to be re-runnable.
+
+## Zero-dependency bootstrap (SQLite)
+
+A single device can run the Agent with no external service. When
+`VERA_AGENT_PG_DSN` is unset, `cmd/vera-agent-dev` opens a single-user SQLite
+file instead (default `./vera-agent.db`, override with
+`VERA_AGENT_SQLITE_PATH`) and creates its schema on first open:
+
+```sh
+VERA_AGENT_SQLITE_PATH=./vera-agent.db go run ./cmd/vera-agent-dev \
+  --dev-unauthenticated --access-file ./access.json
+```
+
+The SQLite backend is **single-user, bootstrap-only and non-production**; it is
+never an acceptance anchor. PostgreSQL remains the authority for every
+acceptance claim. Responses label their origin as `agent-sqlite-bootstrap`
+(`acceptance.stored_in`, lookup `source`), and startup prints the same status.
+`vera-agent-maintain -check` and `vera-agent-maintain expire` use the same
+environment selection; `-migrate` is a no-op there because the bootstrap schema
+is created on open.
 
 ## Development-only thin HTTP host
 

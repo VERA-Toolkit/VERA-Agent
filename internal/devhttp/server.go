@@ -91,6 +91,11 @@ type Config struct {
 	Counters Counters
 	// SchemaVersion is the persistence schema version reported by GET /health.
 	SchemaVersion int
+	// Source names the persistence backend reported as the origin of receipts
+	// and lookup evidence. Empty means the PostgreSQL authority (the production
+	// path); the single-user bootstrap store sets its own label so its facts can
+	// never be read as PostgreSQL acceptance.
+	Source string
 	// MaxListLimit bounds one session page; zero means the domain maximum.
 	MaxListLimit int
 	// Now is the clock used for lookup observed_at. Nil means time.Now.
@@ -132,6 +137,9 @@ func NewHandler(c Config) (http.Handler, error) {
 	maxListLimit := c.MaxListLimit
 	if maxListLimit == 0 {
 		maxListLimit = sessioninput.MaxSessionListLimit
+	}
+	if c.Source == "" {
+		c.Source = sourcePostgres
 	}
 	h := &handler{cfg: c, maxListLimit: maxListLimit}
 
@@ -325,7 +333,7 @@ func (h *handler) createSession(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, status, createSessionResponse{
 			Outcome: outcome,
-			Receipt: createReceipt(v.Identity, v.Entry, h.cfg.SchemaVersion),
+			Receipt: createReceipt(v.Identity, v.Entry, h.cfg.SchemaVersion, h.cfg.Source),
 		})
 	case sessioninput.Refused:
 		writeRefusedResult(w, v)
@@ -464,7 +472,7 @@ func (h *handler) admitInput(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, admitInputResponse{
 			Outcome: outcome,
-			Receipt: inputReceipt(v.Receipt, h.cfg.SchemaVersion),
+			Receipt: inputReceipt(v.Receipt, h.cfg.SchemaVersion, h.cfg.Source),
 		})
 	case sessioninput.Refused:
 		writeRefusedResult(w, v)
@@ -500,7 +508,7 @@ func (h *handler) lookup(w http.ResponseWriter, r *http.Request) {
 		}
 		switch v := result.(type) {
 		case sessioninput.Found:
-			receipt := inputReceipt(v.Receipt, h.cfg.SchemaVersion)
+			receipt := inputReceipt(v.Receipt, h.cfg.SchemaVersion, h.cfg.Source)
 			writeJSON(w, http.StatusOK, lookupFoundResponse{
 				Outcome: "found",
 				Kind:    kind,
@@ -508,11 +516,11 @@ func (h *handler) lookup(w http.ResponseWriter, r *http.Request) {
 					Receipt:    &receipt,
 					ObservedAt: formatTime(h.now()),
 					Coverage:   coverageFor(v.Receipt),
-					Source:     sourcePostgres,
+					Source:     h.cfg.Source,
 				},
 			})
 		case sessioninput.Gap:
-			writeGap(w, kind, v, formatTime(h.now()), sourcePostgres)
+			writeGap(w, kind, v, formatTime(h.now()), h.cfg.Source)
 		case sessioninput.Refused:
 			writeRefusedResult(w, v)
 		default:
@@ -527,7 +535,7 @@ func (h *handler) lookup(w http.ResponseWriter, r *http.Request) {
 		}
 		switch v := result.(type) {
 		case sessioninput.SessionFound:
-			receipt := createReceipt(identity, v.Entry, h.cfg.SchemaVersion)
+			receipt := createReceipt(identity, v.Entry, h.cfg.SchemaVersion, h.cfg.Source)
 			session := sessionJSONFrom(v.Entry)
 			writeJSON(w, http.StatusOK, lookupFoundResponse{
 				Outcome: "found",
@@ -537,11 +545,11 @@ func (h *handler) lookup(w http.ResponseWriter, r *http.Request) {
 					Session:    &session,
 					ObservedAt: formatTime(h.now()),
 					Coverage:   []string{"record"},
-					Source:     sourcePostgres,
+					Source:     h.cfg.Source,
 				},
 			})
 		case sessioninput.Gap:
-			writeGap(w, kind, v, formatTime(h.now()), sourcePostgres)
+			writeGap(w, kind, v, formatTime(h.now()), h.cfg.Source)
 		case sessioninput.Refused:
 			writeRefusedResult(w, v)
 		default:
@@ -900,12 +908,12 @@ func operationFrom(id sessioninput.Identity) operationJSON {
 // createReceipt synthesises the original session-creation receipt from a stored
 // session entry. It is used both for the create response and for lookup, so a
 // creation read-back returns the same receipt shape as the original response.
-func createReceipt(id sessioninput.Identity, entry sessioninput.SessionEntry, schemaVersion int) receiptJSON {
+func createReceipt(id sessioninput.Identity, entry sessioninput.SessionEntry, schemaVersion int, source string) receiptJSON {
 	return receiptJSON{
 		Operation: operationFrom(id),
 		Acceptance: acceptanceJSON{
 			Fact:          "accepted",
-			StoredIn:      sourcePostgres,
+			StoredIn:      source,
 			SchemaVersion: schemaVersion,
 			AcceptedAt:    formatTime(entry.CreatedAt),
 		},
@@ -916,7 +924,7 @@ func createReceipt(id sessioninput.Identity, entry sessioninput.SessionEntry, sc
 	}
 }
 
-func inputReceipt(receipt sessioninput.Receipt, schemaVersion int) receiptJSON {
+func inputReceipt(receipt sessioninput.Receipt, schemaVersion int, source string) receiptJSON {
 	target := targetJSON{Mode: "existing", SessionID: string(receipt.Session)}
 	if receipt.Binding.Target.New {
 		target = targetJSON{Mode: "new"}
@@ -925,7 +933,7 @@ func inputReceipt(receipt sessioninput.Receipt, schemaVersion int) receiptJSON {
 		Operation: operationFrom(receipt.Identity),
 		Acceptance: acceptanceJSON{
 			Fact:          "accepted",
-			StoredIn:      sourcePostgres,
+			StoredIn:      source,
 			SchemaVersion: schemaVersion,
 			AcceptedAt:    formatTime(receipt.AcceptedAt),
 		},

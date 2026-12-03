@@ -4,6 +4,9 @@
 /coverage.out
 *.test
 *.exe
+*.db
+*.db-wal
+*.db-shm
 /.cache/
 /.scratch/
 /.vscode/settings.json
