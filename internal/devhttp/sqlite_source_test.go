@@ -110,9 +110,9 @@ func TestReceiptSourceLabelWithSQLiteStore(t *testing.T) {
 		"premise_basis":    "basis-" + suffix,
 		"content_text":     "hello from the bootstrap store",
 	}
-	status, body = call(t, client, http.MethodPost, srv.URL+"/inputs", inputBody, nil)
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", inputBody, nil)
 	if status != http.StatusOK || body["outcome"] != "accepted" {
-		t.Fatalf("POST /inputs = %d %v; want 200 accepted", status, body)
+		t.Fatalf("POST /sessions/inputs = %d %v; want 200 accepted", status, body)
 	}
 	admitReceipt := mustObject(t, body, "receipt")
 	admitAcceptance := mustObject(t, admitReceipt, "acceptance")
@@ -135,9 +135,9 @@ func TestReceiptSourceLabelWithSQLiteStore(t *testing.T) {
 	}
 
 	// The same operation id replays the same session and the same receipt.
-	status, body = call(t, client, http.MethodPost, srv.URL+"/inputs", inputBody, nil)
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", inputBody, nil)
 	if status != http.StatusOK || body["outcome"] != "replayed" {
-		t.Fatalf("replayed POST /inputs = %d %v; want 200 replayed", status, body)
+		t.Fatalf("replayed POST /sessions/inputs = %d %v; want 200 replayed", status, body)
 	}
 	replayReceipt := mustObject(t, body, "receipt")
 	if got := mustObject(t, replayReceipt, "session")["session_id"]; got != sessionID {

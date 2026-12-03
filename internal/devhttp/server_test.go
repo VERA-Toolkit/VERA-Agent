@@ -572,7 +572,7 @@ func TestCreateSessionIsUnsupported(t *testing.T) {
 }
 
 func TestAdmitFirstInputRoutes(t *testing.T) {
-	const path = "/inputs"
+	const path = "/sessions/inputs"
 	validBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion)
 
 	t.Run("accepted with a new session target", func(t *testing.T) {
@@ -720,6 +720,42 @@ func TestAdmitFirstInputRoutes(t *testing.T) {
 			t.Fatalf("unknown operation = %v", op)
 		}
 	})
+}
+
+// TestInputRouteDispatch pins the routing of the two input paths. The literal
+// "/sessions/inputs" segment and the "/sessions/{id}/inputs" wildcard differ in
+// segment count, so they coexist; GET on the literal segment still falls
+// through to the single-session read, which rejects "inputs" as a session id.
+func TestInputRouteDispatch(t *testing.T) {
+	admitBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion)
+	createBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"create-1"}`, sessioninput.SupportedContractVersion)
+
+	var targets []sessioninput.Target
+	gate := &fakeGate{admitFn: func(_ context.Context, _ sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
+		targets = append(targets, req.Binding.Target)
+		return sessioninput.Accepted{Receipt: testNewSessionReceipt(t)}, nil
+	}}
+	h := newTestHandler(t, gate)
+
+	rec := do(t, h, http.MethodPost, "/sessions/inputs", admitBody)
+	assertStatus(t, rec, http.StatusOK)
+	if len(targets) != 1 || !targets[0].New || targets[0].Session != "" {
+		t.Fatalf("POST /sessions/inputs target = %+v; want the new-session branch", targets)
+	}
+
+	rec = do(t, h, http.MethodPost, "/sessions/"+string(testSession)+"/inputs", admitBody)
+	assertStatus(t, rec, http.StatusOK)
+	if len(targets) != 2 || targets[1].New || targets[1].Session != testSession {
+		t.Fatalf("POST /sessions/{id}/inputs target = %+v; want the existing-session branch", targets)
+	}
+
+	// GET on the literal segment is not an input route: it resolves to the
+	// single-session read as {id}="inputs" and is refused as an invalid id.
+	rec = do(t, h, http.MethodGet, "/sessions/inputs", "")
+	assertRefused(t, rec, http.StatusBadRequest, "invalid", "invalid_session_id")
+
+	rec = do(t, h, http.MethodPost, "/sessions", createBody)
+	assertRefused(t, rec, http.StatusUnprocessableEntity, "unsupported", "unsupported_kind")
 }
 
 func TestListSessionsRoutes(t *testing.T) {

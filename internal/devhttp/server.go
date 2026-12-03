@@ -156,7 +156,7 @@ func NewHandler(c Config) (http.Handler, error) {
 	mux.HandleFunc("GET /sessions", h.listSessions)
 	mux.HandleFunc("GET /sessions/{id}", h.getSession)
 	mux.HandleFunc("POST /sessions/{id}/inputs", h.admitInput)
-	mux.HandleFunc("POST /inputs", h.admitFirstInput)
+	mux.HandleFunc("POST /sessions/inputs", h.admitFirstInput)
 	mux.HandleFunc("GET /lookup", h.lookup)
 	return h.wrap(mux), nil
 }

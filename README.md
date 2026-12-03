@@ -121,7 +121,7 @@ rebinding defense). Every response carries
 | `POST /sessions` | **Withdrawn**: the Agent no longer creates a session without an input. Always `422 unsupported/unsupported_kind`; the request never reaches the store. |
 | `GET /sessions` | Bounded page of sessions in the access file's scope, ordered by `(created_at DESC, session_id DESC)` with an opaque cursor. |
 | `GET /sessions/{id}` | Read one session in the access file's scope. |
-| `POST /inputs` | Admit the first input of a new session: the request carries no session id, and the session and its input are created in one transaction. The receipt reports `kind=session-input`, `target.mode=new` and the new `session.session_id`. |
+| `POST /sessions/inputs` | Admit the first input of a new session: the request carries no session id, and the session and its input are created in one transaction. The receipt reports `kind=session-input`, `target.mode=new` and the new `session.session_id`. |
 | `POST /sessions/{id}/inputs` | Admit a session input for an existing session (`target.mode=existing`); idempotent replay returns the original receipt; a changed binding is a conflict. |
 | `GET /lookup` | Read back a session-input receipt (`kind=session-input`) by its original identity; a session-creation fact (`kind=session-create`) is still readable when it predates the withdrawal, but no new one can be produced. |
 
@@ -166,7 +166,7 @@ operation IDs below are internal placeholder values, not a frozen wire):
 curl -sS http://127.0.0.1:PORT/health
 
 # The first input creates its session; no session id is sent.
-curl -sS -X POST http://127.0.0.1:PORT/inputs \
+curl -sS -X POST http://127.0.0.1:PORT/sessions/inputs \
   -H 'Content-Type: application/json' \
   -H 'X-VERA-Agent-Instance: INSTANCE' \
   -d '{"contract_version":"agent-session-input-v1","operation_id":"dev-input-1","premise_basis":"dev-basis","content_text":"hello"}'
@@ -191,7 +191,7 @@ Limitations of this host:
   any local process that can read it can act within its scope while it is valid.
 - **Sessions are formed only by a first input.** `POST /sessions` is withdrawn
   and always refused (`422 unsupported/unsupported_kind`); the session and its
-  first input are written in one transaction by `POST /inputs`. The domain
+  first input are written in one transaction by `POST /sessions/inputs`. The domain
   package still contains an independent empty-session creation API, but no
   executable HTTP path reaches it, and no route can produce a session with zero
   inputs.

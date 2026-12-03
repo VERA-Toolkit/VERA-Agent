@@ -175,7 +175,7 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	// nor an input behind. PostgreSQL refuses NUL in text, so the INSERT into
 	// agent.inputs fails after the session INSERT, inside the same transaction.
 	failID := "atomic-fail-" + suffix
-	status, body = call(t, client, http.MethodPost, srv.URL+"/inputs", map[string]any{
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", map[string]any{
 		"contract_version": sessioninput.SupportedContractVersion,
 		"operation_id":     failID,
 		"premise_basis":    "basis-" + suffix,
@@ -200,9 +200,9 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		"premise_basis":    "basis-" + suffix,
 		"content_text":     "hello",
 	}
-	status, body = call(t, client, http.MethodPost, srv.URL+"/inputs", firstBody, nil)
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", firstBody, nil)
 	if status != http.StatusOK || body["outcome"] != "accepted" {
-		t.Fatalf("POST /inputs = %d %v; want 200 accepted", status, body)
+		t.Fatalf("POST /sessions/inputs = %d %v; want 200 accepted", status, body)
 	}
 	receipt := mustObject(t, body, "receipt")
 	if kind := mustObject(t, receipt, "operation")["kind"]; kind != "session-input" {
@@ -226,9 +226,9 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	}
 	acceptedAt := mustObject(t, receipt, "acceptance")["accepted_at"]
 
-	status, body = call(t, client, http.MethodPost, srv.URL+"/inputs", firstBody, nil)
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", firstBody, nil)
 	if status != http.StatusOK || body["outcome"] != "replayed" {
-		t.Fatalf("replayed POST /inputs = %d %v; want 200 replayed", status, body)
+		t.Fatalf("replayed POST /sessions/inputs = %d %v; want 200 replayed", status, body)
 	}
 	replayed := mustObject(t, body, "receipt")
 	if got := mustObject(t, replayed, "session")["session_id"]; got != sessionID {
@@ -385,7 +385,7 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	// Bounded pagination over three first-input sessions in the development
 	// scope.
 	for i := 0; i < 2; i++ {
-		status, body = call(t, client, http.MethodPost, srv.URL+"/inputs", map[string]any{
+		status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", map[string]any{
 			"contract_version": sessioninput.SupportedContractVersion,
 			"operation_id":     fmt.Sprintf("page-%s-%d", suffix, i),
 			"premise_basis":    "basis-" + suffix,
@@ -456,7 +456,7 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	t.Logf("sessions without an input across the whole test database: %d (rows written before this batch are out of scope)", wholeDatabase)
 
 	// Instance binding: a wrong instance is refused as denied/instance_mismatch.
-	status, body = call(t, client, http.MethodPost, srv.URL+"/inputs", firstBody, func(req *http.Request) {
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", firstBody, func(req *http.Request) {
 		req.Header.Set(devhttp.InstanceHeader, "wrong-instance")
 	})
 	if status != http.StatusForbidden || mustObject(t, body, "refusal")["reason"] != "instance_mismatch" {
@@ -489,7 +489,7 @@ func postFirstInput(client *http.Client, baseURL string, body map[string]any) fi
 	if err != nil {
 		return firstInputOutcome{err: err}
 	}
-	req, err := http.NewRequest(http.MethodPost, baseURL+"/inputs", bytes.NewReader(raw))
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/sessions/inputs", bytes.NewReader(raw))
 	if err != nil {
 		return firstInputOutcome{err: err}
 	}
