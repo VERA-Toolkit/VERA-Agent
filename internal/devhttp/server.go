@@ -388,7 +388,8 @@ func (h *handler) getSession(w http.ResponseWriter, r *http.Request) {
 }
 
 // admitInput admits an input for the existing session named in the request
-// path. The target mode is always "existing".
+// path. The target mode is always "existing"; a request body that names a
+// target is a structural error on this route, exactly as before.
 func (h *handler) admitInput(w http.ResponseWriter, r *http.Request) {
 	ref := r.PathValue("id")
 	if !validUUID(ref) {
@@ -400,24 +401,63 @@ func (h *handler) admitInput(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_target")
 		return
 	}
-	h.admit(w, r, target)
+	var req admitInputRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
+		return
+	}
+	h.admit(w, r, target, req)
 }
 
 // admitFirstInput admits the first input of a new session. The request carries
 // no session id: the Agent creates the session and admits the input in one
 // transaction, so a failure leaves neither a session nor an input behind. The
 // receipt reports target.mode="new" and the new session.
+//
+// The request may name the target branch explicitly, {"target":{"mode":"new"}},
+// which is the wire shape a host client sends; an omitted target means the same
+// thing because this route selects the branch. Any other mode is refused rather
+// than silently ignored.
 func (h *handler) admitFirstInput(w http.ResponseWriter, r *http.Request) {
-	h.admit(w, r, sessioninput.NewSessionTarget())
-}
-
-// admit decodes one input request and admits it against target.
-func (h *handler) admit(w http.ResponseWriter, r *http.Request, target sessioninput.Target) {
-	var req admitInputRequest
+	var req admitFirstInputRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
 		return
 	}
+	target, ok := firstInputTarget(w, req.Target)
+	if !ok {
+		return
+	}
+	h.admit(w, r, target, admitInputRequest{
+		ContractVersion: req.ContractVersion,
+		OperationID:     req.OperationID,
+		PremiseBasis:    req.PremiseBasis,
+		ContentText:     req.ContentText,
+	})
+}
+
+// firstInputTarget maps the optional request target to the new-session branch.
+// It reports false after writing the refusal when the target is not usable.
+func firstInputTarget(w http.ResponseWriter, target *admitTargetRequest) (sessioninput.Target, bool) {
+	if target == nil {
+		// A request without a target relies on the route's semantics.
+		return sessioninput.NewSessionTarget(), true
+	}
+	switch target.Mode {
+	case "new":
+		return sessioninput.NewSessionTarget(), true
+	case "":
+		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
+	default:
+		// "existing" belongs to POST /sessions/{id}/inputs, which names its
+		// session in the path; an unknown mode is refused the same way.
+		writeRefused(w, http.StatusBadRequest, "invalid", "target_mode_not_allowed")
+	}
+	return sessioninput.Target{}, false
+}
+
+// admit validates one decoded input request and admits it against target.
+func (h *handler) admit(w http.ResponseWriter, r *http.Request, target sessioninput.Target, req admitInputRequest) {
 	if req.ContractVersion == "" || req.OperationID == "" || req.PremiseBasis == "" {
 		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
 		return
@@ -745,11 +785,31 @@ func validUUID(s string) bool {
 
 // Wire shapes below are the session-input HTTP contract shapes. They are local
 // to this development host and are not a frozen public wire.
+// admitInputRequest is the body of POST /sessions/{id}/inputs. It has no target
+// field: the session is named in the path, so target is never a request field
+// on this route.
 type admitInputRequest struct {
 	ContractVersion string `json:"contract_version"`
 	OperationID     string `json:"operation_id"`
 	PremiseBasis    string `json:"premise_basis"`
 	ContentText     string `json:"content_text"`
+}
+
+// admitFirstInputRequest is the body of POST /sessions/inputs. target is the
+// optional explicit branch selector; only mode "new" is meaningful because the
+// route itself carries no session id. A target naming a session id is an
+// unknown field and is refused.
+type admitFirstInputRequest struct {
+	ContractVersion string              `json:"contract_version"`
+	OperationID     string              `json:"operation_id"`
+	Target          *admitTargetRequest `json:"target"`
+	PremiseBasis    string              `json:"premise_basis"`
+	ContentText     string              `json:"content_text"`
+}
+
+// admitTargetRequest is the target branch of a first-input request.
+type admitTargetRequest struct {
+	Mode string `json:"mode"`
 }
 
 type healthResponse struct {

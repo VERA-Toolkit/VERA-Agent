@@ -234,6 +234,11 @@ func (s *Store) Lookup(ctx context.Context, id sessioninput.Identity) (bool, ses
 }
 
 // CreateEmptySession implements sessioninput.Store.CreateEmptySession.
+//
+// Retained only for the shared store contract tests and pre-withdrawal
+// fixtures: no production entry point calls it and the HTTP host cannot reach
+// it. The host creates sessions only through a first input (Tx.CreateSession),
+// which writes the session and its input in one transaction.
 func (s *Store) CreateEmptySession(ctx context.Context, id sessioninput.Identity) (sessioninput.SessionEntry, bool, error) {
 	if s == nil || s.db == nil {
 		return sessioninput.SessionEntry{}, false, ErrNotConnected

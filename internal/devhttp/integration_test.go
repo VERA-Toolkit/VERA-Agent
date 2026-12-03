@@ -192,11 +192,13 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	}
 
 	// AC2/AC3: one first input creates its session in the same transaction, and
-	// the same operation id replays the same session and receipt.
+	// the same operation id replays the same session and receipt. The body is
+	// the host-client shape, which states the target branch explicitly.
 	firstID := "first-" + suffix
 	firstBody := map[string]any{
 		"contract_version": sessioninput.SupportedContractVersion,
 		"operation_id":     firstID,
+		"target":           map[string]any{"mode": "new"},
 		"premise_basis":    "basis-" + suffix,
 		"content_text":     "hello",
 	}
@@ -312,6 +314,69 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	}
 	if n := countRows(t, adminConn, `SELECT count(*) FROM agent.sessions WHERE original_operation_id LIKE '%' || $1 || '%'`, raceID); n != 1 {
 		t.Fatalf("sessions for the raced identity = %d; want exactly 1", n)
+	}
+
+	// AC3 second half: two different operation ids sending the same text are
+	// independent operations, so they form two sessions and are not merged by
+	// content. Both must be accepted once (never a replay of each other).
+	diffA := "diff-a-" + suffix
+	diffB := "diff-b-" + suffix
+	sameText := "same text from independent operations"
+	diffBodies := []map[string]any{
+		{
+			"contract_version": sessioninput.SupportedContractVersion,
+			"operation_id":     diffA,
+			"premise_basis":    "basis-" + suffix,
+			"content_text":     sameText,
+		},
+		{
+			"contract_version": sessioninput.SupportedContractVersion,
+			"operation_id":     diffB,
+			"premise_basis":    "basis-" + suffix,
+			"content_text":     sameText,
+		},
+	}
+	diffResults := make(chan namedOutcome, len(diffBodies))
+	diffStart := make(chan struct{})
+	for _, body := range diffBodies {
+		go func(id string, body map[string]any) {
+			<-diffStart
+			diffResults <- namedOutcome{id: id, outcome: postFirstInput(client, srv.URL, body)}
+		}(body["operation_id"].(string), body)
+	}
+	close(diffStart)
+	independent := map[string]firstInputOutcome{}
+	for range diffBodies {
+		result := <-diffResults
+		independent[result.id] = result.outcome
+	}
+	for id, r := range independent {
+		if r.err != nil {
+			t.Fatalf("independent first input %q: %v", id, r.err)
+		}
+		if r.status != http.StatusOK || r.outcome != "accepted" {
+			t.Fatalf("independent first input %q = %d %q; want 200 accepted", id, r.status, r.outcome)
+		}
+		if r.sessionID == "" {
+			t.Fatalf("independent first input %q carried no session id: %+v", id, r)
+		}
+	}
+	if independent[diffA].sessionID == independent[diffB].sessionID {
+		t.Fatalf("different operation ids with the same text shared session %s; want independent sessions", independent[diffA].sessionID)
+	}
+	for _, id := range []string{diffA, diffB} {
+		if n := countRows(t, adminConn, `SELECT count(*) FROM agent.sessions WHERE original_operation_id LIKE '%' || $1 || '%'`, id); n != 1 {
+			t.Fatalf("sessions for independent identity %q = %d; want exactly 1", id, n)
+		}
+	}
+	// Each identity keeps its own receipt: a replay of the first returns its own
+	// session, not the other one.
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", diffBodies[0], nil)
+	if status != http.StatusOK || body["outcome"] != "replayed" {
+		t.Fatalf("replay of the first independent identity = %d %v; want 200 replayed", status, body)
+	}
+	if got := mustObject(t, mustObject(t, body, "receipt"), "session")["session_id"]; got != independent[diffA].sessionID {
+		t.Fatalf("replay of %q session = %v; want its own %s", diffA, got, independent[diffA].sessionID)
 	}
 
 	lookupInput := srv.URL + "/lookup?" + url.Values{
@@ -437,14 +502,15 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		t.Fatalf("cursor page repeated session %v", firstEntry)
 	}
 
-	// AC4: no session reachable through this host lacks an input. The query is
-	// over the whole development scope, not a single response path, so any
-	// session created without an input would fail here.
+	// AC4: no session created through this host lacks an input. The query is
+	// restricted to the sessions this run created (every operation id carries
+	// the run's suffix), so external rows in the same scope cannot mask or fake
+	// the result.
 	if n := countRows(t, adminConn,
 		`SELECT count(*) FROM agent.sessions s
 		 LEFT JOIN agent.inputs i ON i.session_id = s.session_id
-		 WHERE s.scope = $1 AND i.session_id IS NULL`, devScope); n != 0 {
-		t.Fatalf("sessions without an input in scope %q = %d; want 0", devScope, n)
+		 WHERE s.original_operation_id LIKE '%' || $1 || '%' AND i.session_id IS NULL`, suffix); n != 0 {
+		t.Fatalf("sessions created by this run without an input = %d; want 0", n)
 	}
 	var wholeDatabase int
 	if err := adminConn.QueryRow(ctx,
@@ -453,7 +519,7 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		 WHERE i.session_id IS NULL`).Scan(&wholeDatabase); err != nil {
 		t.Fatalf("count sessions without input: %v", err)
 	}
-	t.Logf("sessions without an input across the whole test database: %d (rows written before this batch are out of scope)", wholeDatabase)
+	t.Logf("sessions without an input elsewhere in the database: %d (store-contract fixtures such as CreateEmptySession write these; outside the AC4 scope)", wholeDatabase)
 
 	// Instance binding: a wrong instance is refused as denied/instance_mismatch.
 	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", firstBody, func(req *http.Request) {
@@ -480,6 +546,13 @@ type firstInputOutcome struct {
 	outcome   string
 	sessionID string
 	err       error
+}
+
+// namedOutcome pairs a concurrent first-input response with the operation id
+// that produced it.
+type namedOutcome struct {
+	id      string
+	outcome firstInputOutcome
 }
 
 // postFirstInput sends one first-input request without touching *testing.T, so

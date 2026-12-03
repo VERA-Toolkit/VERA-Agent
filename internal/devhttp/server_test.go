@@ -622,6 +622,67 @@ func TestAdmitFirstInputRoutes(t *testing.T) {
 		}
 	})
 
+	t.Run("client body shape with target mode new", func(t *testing.T) {
+		// The exact body a host client sends for a first input: the target
+		// branch is an explicit request field, not only a route inference.
+		clientBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{"mode":"new"},"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion)
+		gate := &fakeGate{admitFn: func(_ context.Context, access sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
+			if access.GrantedScope != testScope || req.Identity.Scope != testScope {
+				t.Fatalf("access/identity = %+v / %+v", access, req.Identity)
+			}
+			if !req.Binding.Target.New || req.Binding.Target.Session != "" {
+				t.Fatalf("target = %+v; want the new-session branch", req.Binding.Target)
+			}
+			return sessioninput.Accepted{Receipt: testNewSessionReceipt(t)}, nil
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodPost, path, clientBody)
+		assertStatus(t, rec, http.StatusOK)
+		if body := decodeBody(t, rec); body["outcome"] != "accepted" {
+			t.Fatalf("outcome = %v; want accepted", body["outcome"])
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		body   string
+		codeID string
+		reason string
+	}{
+		{
+			name:   "target mode existing",
+			body:   fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{"mode":"existing"},"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion),
+			codeID: "invalid",
+			reason: "target_mode_not_allowed",
+		},
+		{
+			name:   "target mode unknown",
+			body:   fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{"mode":"other"},"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion),
+			codeID: "invalid",
+			reason: "target_mode_not_allowed",
+		},
+		{
+			name:   "target without mode",
+			body:   fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{},"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion),
+			codeID: "invalid",
+			reason: "missing_field",
+		},
+		{
+			name:   "target with session id",
+			body:   fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{"mode":"new","session_id":%q},"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion, testSession),
+			codeID: "invalid",
+			reason: "unknown_field",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := &fakeGate{}
+			rec := do(t, newTestHandler(t, gate), http.MethodPost, path, tc.body)
+			assertRefused(t, rec, http.StatusBadRequest, tc.codeID, tc.reason)
+			if gate.calls != 0 {
+				t.Fatalf("gate calls = %d; want 0", gate.calls)
+			}
+		})
+	}
+
 	t.Run("replay returns the same session", func(t *testing.T) {
 		gate := &fakeGate{admitFn: func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error) {
 			return sessioninput.Accepted{Receipt: testNewSessionReceipt(t), Replayed: true}, nil
@@ -976,6 +1037,7 @@ func TestAdmitInputRoutes(t *testing.T) {
 		{name: "empty content", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":""}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "invalid_content"},
 		{name: "unknown field scope", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello","scope":"other"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "unknown_field"},
 		{name: "unknown field content_ref", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello","content_ref":"c1"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "unknown_field"},
+		{name: "unknown field target", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello","target":{"mode":"new"}}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "unknown_field"},
 		{name: "unsupported version", body: `{"contract_version":"other","operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, code: 422, codeID: "unsupported", reason: "unsupported_version"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

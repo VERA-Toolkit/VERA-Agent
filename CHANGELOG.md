@@ -6,7 +6,9 @@
   is withdrawn and always answers `422 unsupported/unsupported_kind` without
   touching the store; the new `POST /sessions/inputs` creates the session and
   admits the first input in one transaction and answers a `kind=session-input`
-  receipt with `target.mode=new` and the new `session.session_id`. Replaying the
+  receipt with `target.mode=new` and the new `session.session_id`. The request
+  may state `target: {"mode": "new"}` explicitly; an omitted target means the
+  same, and any other mode is refused with `400 invalid`. Replaying the
   same operation id returns the same session and receipt, and concurrent first
   inputs with one operation id commit exactly one session through the unique
   identity constraint. A failed first input leaves neither a session nor an

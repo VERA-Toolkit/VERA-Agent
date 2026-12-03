@@ -121,13 +121,16 @@ rebinding defense). Every response carries
 | `POST /sessions` | **Withdrawn**: the Agent no longer creates a session without an input. Always `422 unsupported/unsupported_kind`; the request never reaches the store. |
 | `GET /sessions` | Bounded page of sessions in the access file's scope, ordered by `(created_at DESC, session_id DESC)` with an opaque cursor. |
 | `GET /sessions/{id}` | Read one session in the access file's scope. |
-| `POST /sessions/inputs` | Admit the first input of a new session: the request carries no session id, and the session and its input are created in one transaction. The receipt reports `kind=session-input`, `target.mode=new` and the new `session.session_id`. |
+| `POST /sessions/inputs` | Admit the first input of a new session: the request carries no session id, and the session and its input are created in one transaction. The optional `target` field may state `{"mode":"new"}` explicitly; an omitted target means the same because the route selects the branch, and any other mode is refused. The receipt reports `kind=session-input`, `target.mode=new` and the new `session.session_id`. |
 | `POST /sessions/{id}/inputs` | Admit a session input for an existing session (`target.mode=existing`); idempotent replay returns the original receipt; a changed binding is a conflict. |
 | `GET /lookup` | Read back a session-input receipt (`kind=session-input`) by its original identity; a session-creation fact (`kind=session-create`) is still readable when it predates the withdrawal, but no new one can be produced. |
 
-A session therefore always has at least one input: no route creates an empty
-session, and the first-input branch writes both rows in the same transaction
-(a failure leaves neither behind).
+Any session created **through this host** has at least one input: no route
+creates an empty session, and the first-input branch writes both rows in the
+same transaction (a failure leaves neither behind). This is a property of the
+HTTP surface, not of the database schema: the domain package retains an
+independent creation API that no production entry point calls (see the next
+section).
 
 Wire status mapping (the session-input HTTP contract): `201 created`, `200
 replayed|listed|found|accepted|gap`, `202 unknown/commit`, `400 invalid`, `403
@@ -191,10 +194,18 @@ Limitations of this host:
   any local process that can read it can act within its scope while it is valid.
 - **Sessions are formed only by a first input.** `POST /sessions` is withdrawn
   and always refused (`422 unsupported/unsupported_kind`); the session and its
-  first input are written in one transaction by `POST /sessions/inputs`. The domain
-  package still contains an independent empty-session creation API, but no
+  first input are written in one transaction by `POST /sessions/inputs`. The
+  domain package still contains an independent empty-session creation API, but no
   executable HTTP path reaches it, and no route can produce a session with zero
-  inputs.
+  inputs. The store implementations of that API are annotated as retained for the
+  store contract tests only; no production call site exists:
+  `git grep -n 'CreateEmptySession' -- '*.go' ':!*_test.go'` lists only the two
+  backend implementations, the domain interface, the `Gate.CreateSession`
+  wrapper -- which has no caller anywhere -- and the shared store contract
+  fixture, which is imported only from test files. `git grep -n '.CreateSession('`
+  lists the method declarations, the first-input `tx.CreateSession` call and the
+  same fixture; it contains no call of `Gate.CreateSession`. The only production
+  session write is `tx.CreateSession` on the first-input path.
 - Content references are rejected (`content_ref` is not a wire field); the host
   has no reference resolver.
 - No model/provider call, no task/execution/delivery projection, no Web UI. The
@@ -343,6 +354,27 @@ VERA_AGENT_PG_DSN='postgres://migrator@127.0.0.1:5432/vera_dev?sslmode=disable' 
 The DSN is read from `VERA_AGENT_PG_DSN`; when it is unset the maintenance
 command targets the SQLite bootstrap store instead. It is never hard-coded in
 product code.
+
+### Resetting the test database (idempotent)
+
+The conformance profile requires a clean schema (see the P00-01 contract
+§11.3). `DROP SCHEMA` also drops the app role's grants, so the reset is
+**drop → migrate → re-grant**; skipping the last step makes the app-role check
+fail with `permission denied for schema agent` (SQLSTATE 42501). Run this with
+the admin DSN before a PostgreSQL test leg:
+
+```sh
+psql "$VERA_TEST_PG_DSN" -v ON_ERROR_STOP=1 -c 'DROP SCHEMA IF EXISTS agent CASCADE'
+VERA_AGENT_PG_DSN="$VERA_TEST_PG_DSN" go run ./cmd/vera-agent-maintain -migrate
+psql "$VERA_TEST_PG_DSN" -v ON_ERROR_STOP=1 \
+  -c "GRANT USAGE ON SCHEMA agent TO $APP_ROLE" \
+  -c "GRANT SELECT, INSERT ON agent.sessions, agent.inputs TO $APP_ROLE" \
+  -c "GRANT SELECT ON agent.schema_migrations TO $APP_ROLE"
+```
+
+`$APP_ROLE` is the restricted runtime role; `$VERA_TEST_PG_APP_DSN` must then
+connect as that role. The steps are idempotent and can be repeated between test
+runs.
 
 ## Package layout
 
