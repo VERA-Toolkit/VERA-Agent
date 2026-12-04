@@ -1,0 +1,654 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package runflow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	storeutil "github.com/VERA-Toolkit/VERA-Agent/internal/store"
+)
+
+// Counters is the injectable zero-call counter set the run increments for model
+// calls. Tool calls stay at zero in M1 (no tools exist); the counter is carried
+// so a read-only path can prove it never triggers either.
+type Counters struct {
+	ModelCalls *atomic.Int64
+	ToolCalls  *atomic.Int64
+}
+
+func (c Counters) addModel() {
+	if c.ModelCalls != nil {
+		c.ModelCalls.Add(1)
+	}
+}
+
+// Config is the run service configuration.
+type Config struct {
+	// Store is required: durable turn/message/event facts.
+	Store Store
+	// Model is required: the only provider seam M1-A1 exercises (deterministic
+	// fake).
+	Model Model
+	// Router is optional. When nil no managed-call start/finish is recorded.
+	Router Router
+	// Counters is exposed through the development host's GET /health.
+	Counters Counters
+	// Now is the clock. Nil means time.Now.
+	Now func() time.Time
+	// ReplayLimit bounds how many events a resuming consumer may lag behind
+	// before it is told to read the history snapshot instead. Zero means
+	// DefaultReplayLimit.
+	ReplayLimit int
+}
+
+// Service owns the turn/run state machine, the live event fan-out and the
+// bounded replay window. It is safe for concurrent use.
+type Service struct {
+	cfg         Config
+	now         func() time.Time
+	replayLimit int
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu   sync.Mutex
+	live map[RunID]*liveRun
+
+	// clockMu serializes start-time assignment so consecutive turns get strictly
+	// increasing CreatedAt values. History orders by (created_at, turn_id); with
+	// equal timestamps that order could differ from start order, so the start
+	// clock is monotonic at the database's microsecond precision.
+	clockMu       sync.Mutex
+	lastTurnStart time.Time
+}
+
+// NewService validates cfg and returns a run service. It starts no goroutines.
+func NewService(cfg Config) (*Service, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("%w: store is required", ErrInvalid)
+	}
+	if cfg.Model == nil {
+		return nil, fmt.Errorf("%w: model is required", ErrInvalid)
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	replayLimit := cfg.ReplayLimit
+	if replayLimit == 0 {
+		replayLimit = DefaultReplayLimit
+	}
+	if replayLimit < 1 {
+		return nil, fmt.Errorf("%w: replay limit must be positive", ErrInvalid)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Service{
+		cfg:         cfg,
+		now:         func() time.Time { return now().UTC() },
+		replayLimit: replayLimit,
+		ctx:         ctx,
+		cancel:      cancel,
+		live:        make(map[RunID]*liveRun),
+	}, nil
+}
+
+// Close stops in-flight runs and waits for their goroutines. A run that was
+// interrupted this way is left non-terminal; a later Recover call (in the same
+// or a new process) marks it unknown.
+func (s *Service) Close() {
+	s.cancel()
+	s.wg.Wait()
+	s.mu.Lock()
+	for _, live := range s.live {
+		live.closeAll()
+	}
+	s.live = make(map[RunID]*liveRun)
+	s.mu.Unlock()
+}
+
+// StartTurn starts one explicit turn that references an already-admitted input
+// operation. It is idempotent: a replay returns the original turn, creates no
+// second turn and does not call the model again.
+//
+// The caller (the HTTP host) is responsible for verifying that
+// inputOperationID was actually admitted for session; this service never
+// re-admits or re-sends content.
+func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef, requestOperationID, inputOperationID string) (StartResult, error) {
+	if scope == "" || session == "" || requestOperationID == "" || inputOperationID == "" {
+		return StartResult{}, fmt.Errorf("%w: scope, session and both operation ids are required", ErrInvalid)
+	}
+	if _, err := storeutil.ParseSessionID(session); err != nil {
+		return StartResult{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	turnID, runID, messageID, err := newTurnIDs()
+	if err != nil {
+		return StartResult{}, err
+	}
+	now := s.nextTurnStart()
+	turn := Turn{
+		TurnID:             turnID,
+		RunID:              runID,
+		SessionID:          session,
+		Scope:              scope,
+		InputOperationID:   inputOperationID,
+		RequestOperationID: requestOperationID,
+		State:              StateTurnStarted,
+		MessageID:          messageID,
+		CreatedAt:          now,
+		StartedAt:          now,
+	}
+	started := EventDraft{
+		Type: EventTurnStarted,
+		At:   now,
+		Payload: map[string]string{
+			"turn_id":            string(turnID),
+			"run_id":             string(runID),
+			"session_id":         string(session),
+			"input_operation_id": inputOperationID,
+		},
+	}
+
+	// Register the live run before persisting so a Stop accepted immediately
+	// after creation always finds the signal channel.
+	live := newLiveRun(s.replayLimit)
+	s.mu.Lock()
+	s.live[runID] = live
+	s.mu.Unlock()
+
+	created, firstEvent, replayed, err := s.cfg.Store.CreateTurn(ctx, turn, started)
+	if err != nil {
+		s.removeLive(runID)
+		return StartResult{}, err
+	}
+	if replayed {
+		s.removeLive(runID)
+		return StartResult{Turn: created, Replayed: true}, nil
+	}
+	live.prime(firstEvent)
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.execute(created, live)
+	}()
+	return StartResult{Turn: created}, nil
+}
+
+// nextTurnStart returns a strictly increasing start time at microsecond
+// precision, so the persisted history order (created_at ASC, turn_id ASC) is
+// always the start order even when several turns start back to back.
+func (s *Service) nextTurnStart() time.Time {
+	s.clockMu.Lock()
+	defer s.clockMu.Unlock()
+	now := s.now().Truncate(time.Microsecond)
+	if !now.After(s.lastTurnStart) {
+		now = s.lastTurnStart.Add(time.Microsecond)
+	}
+	s.lastTurnStart = now
+	return now
+}
+
+// execute runs one turn to a terminal state.
+func (s *Service) execute(turn Turn, live *liveRun) {
+	defer s.finishLive(turn.RunID)
+
+	outcome := OutcomeFailed
+	var call RouterCall
+	routerStarted := false
+	if s.cfg.Router != nil {
+		var err error
+		call, err = s.cfg.Router.Start(s.ctx, RouterRequest{RunID: turn.RunID, TurnID: turn.TurnID, SessionID: turn.SessionID})
+		if err != nil {
+			s.terminate(turn, live, EventTurnFailed, StateFailed, OutcomeFailed, "router_unavailable", "")
+			return
+		}
+		routerStarted = true
+		defer func() {
+			if routerStarted {
+				_ = s.cfg.Router.Finish(context.Background(), call, outcome)
+			}
+		}()
+	}
+
+	if s.stopRequested(turn.RunID) {
+		outcome = OutcomeStopped
+		s.terminate(turn, live, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", "")
+		return
+	}
+
+	startedAt := s.now()
+	msg := Message{
+		MessageID: turn.MessageID,
+		RunID:     turn.RunID,
+		Role:      MessageRoleAssistant,
+		State:     MessageStateStreaming,
+		CreatedAt: startedAt,
+	}
+	messageStarted := EventDraft{
+		Type:    EventMessageStarted,
+		At:      startedAt,
+		Payload: map[string]string{"message_id": string(msg.MessageID)},
+	}
+	if _, err := s.appendAndPublish(turn, live, messageStarted, &Transition{State: StateStreaming, Message: &msg}); err != nil {
+		log.Printf("runflow: cannot publish message.started (class=storage)")
+		return
+	}
+
+	s.cfg.Counters.addModel()
+	var text strings.Builder
+	result, genErr := s.cfg.Model.Generate(s.ctx, GenerateRequest{
+		SessionID:        turn.SessionID,
+		TurnID:           turn.TurnID,
+		RunID:            turn.RunID,
+		InputOperationID: turn.InputOperationID,
+	}, func(delta string) error {
+		if s.stopRequested(turn.RunID) {
+			return ErrStopRequested
+		}
+		text.WriteString(delta)
+		ev := EventDraft{
+			Type:    EventMessageDelta,
+			At:      s.now(),
+			Payload: map[string]string{"message_id": string(msg.MessageID), "text": delta},
+		}
+		_, err := s.appendAndPublish(turn, live, ev, nil)
+		return err
+	})
+
+	finalText := result.Text
+	if finalText == "" {
+		finalText = text.String()
+	}
+	if finalText != "" {
+		completed := Message{
+			MessageID:   msg.MessageID,
+			RunID:       turn.RunID,
+			Role:        MessageRoleAssistant,
+			State:       MessageStateCompleted,
+			Text:        finalText,
+			Digest:      DigestText(finalText),
+			Length:      len(finalText),
+			CreatedAt:   msg.CreatedAt,
+			CompletedAt: s.now(),
+		}
+		ev := EventDraft{
+			Type: EventMessageCompleted,
+			At:   completed.CompletedAt,
+			Payload: map[string]any{
+				"message_id": string(completed.MessageID),
+				"digest":     completed.Digest,
+				"length":     completed.Length,
+			},
+		}
+		if _, err := s.appendAndPublish(turn, live, ev, &Transition{Message: &completed}); err != nil {
+			log.Printf("runflow: cannot publish message.completed (class=storage)")
+			return
+		}
+	}
+
+	switch {
+	case s.stopRequested(turn.RunID) || errors.Is(genErr, ErrStopRequested):
+		outcome = OutcomeStopped
+		s.terminate(turn, live, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", finalText)
+	case genErr != nil:
+		outcome = OutcomeFailed
+		s.terminate(turn, live, EventTurnFailed, StateFailed, OutcomeFailed, "model_failure", "")
+	default:
+		outcome = OutcomeCompleted
+		s.terminate(turn, live, EventTurnCompleted, StateCompleted, OutcomeCompleted, "completed", finalText)
+	}
+}
+
+// terminate appends the single terminal event and applies the terminal state in
+// one commit, so a consumer that reads the turn and the event never sees them
+// disagree.
+func (s *Service) terminate(turn Turn, live *liveRun, eventType EventType, state State, outcome TurnOutcome, reason, summary string) {
+	now := s.now()
+	payload := map[string]string{"outcome": string(outcome)}
+	if reason != "" {
+		payload["reason"] = reason
+	}
+	draft := EventDraft{Type: eventType, At: now, Payload: payload}
+	transition := &Transition{State: state, EndedAt: now, Summary: summary}
+	if _, err := s.appendAndPublish(turn, live, draft, transition); err != nil {
+		log.Printf("runflow: cannot publish terminal event (class=storage)")
+		return
+	}
+}
+
+// appendAndPublish persists an event and its transition, then fans the event out
+// to live subscribers.
+func (s *Service) appendAndPublish(turn Turn, live *liveRun, draft EventDraft, transition *Transition) (Event, error) {
+	ev, err := s.cfg.Store.AppendEvent(s.ctx, turn.Scope, turn.RunID, draft, transition)
+	if err != nil {
+		return Event{}, err
+	}
+	live.publish(ev)
+	return ev, nil
+}
+
+// GetRun reads one run's durable facts. It never starts or resumes execution.
+func (s *Service) GetRun(ctx context.Context, scope sessioninput.Scope, runID RunID) (TurnView, error) {
+	if scope == "" || runID == "" {
+		return TurnView{}, fmt.Errorf("%w: scope and run id are required", ErrInvalid)
+	}
+	view, found, err := s.cfg.Store.GetTurn(ctx, scope, runID)
+	if err != nil {
+		return TurnView{}, err
+	}
+	if !found {
+		return TurnView{}, fmt.Errorf("%w: run %s", ErrNotFound, runID)
+	}
+	return view, nil
+}
+
+// ListTurns reads one bounded page of a session's durable turn history. It never
+// generates or completes anything.
+func (s *Service) ListTurns(ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef, after *Cursor, limit int) ([]TurnView, bool, error) {
+	if scope == "" || session == "" {
+		return nil, false, fmt.Errorf("%w: scope and session are required", ErrInvalid)
+	}
+	if limit == 0 {
+		limit = DefaultPageLimit
+	}
+	if limit < 1 || limit > MaxPageLimit {
+		return nil, false, fmt.Errorf("%w: limit must be in [1,%d]", ErrInvalid, MaxPageLimit)
+	}
+	return s.cfg.Store.ListTurns(ctx, scope, session, after, limit)
+}
+
+// Stop requests that a run stop. The operation id is idempotent; a replay
+// returns the recorded outcome and appends nothing. The returned outcome never
+// claims more than is known.
+func (s *Service) Stop(ctx context.Context, scope sessioninput.Scope, runID RunID, operationID string) (StopReceipt, error) {
+	if scope == "" || runID == "" || operationID == "" {
+		return StopReceipt{}, fmt.Errorf("%w: scope, run id and operation id are required", ErrInvalid)
+	}
+	receipt, event, _, err := s.cfg.Store.RecordStop(ctx, scope, runID, operationID, s.now())
+	if err != nil {
+		return StopReceipt{}, err
+	}
+	if event != nil {
+		s.broadcast(scope, *event)
+	}
+	if receipt.Outcome == StopRequested {
+		s.signalStop(runID)
+	}
+	return receipt, nil
+}
+
+// Recover marks non-terminal runs in scope as unknown, appending turn.unknown to
+// each. Startup calls it once per trusted scope so a restart never leaves a run
+// silently streaming.
+func (s *Service) Recover(ctx context.Context, scope sessioninput.Scope) (int, error) {
+	if scope == "" {
+		return 0, fmt.Errorf("%w: scope is required", ErrInvalid)
+	}
+	events, err := s.cfg.Store.RecoverOpenRuns(ctx, scope, s.now())
+	if err != nil {
+		return 0, err
+	}
+	return len(events), nil
+}
+
+// OpenStream returns the replay snapshot and, for a live run, the continuation
+// channel. afterSeq is the last seq the caller already has. resume means the
+// caller is reconnecting with an explicit resume point; it then triggers the
+// bounded-replay rule. A stream over a finished run is a static replay of
+// persisted events and ends immediately. No read path calls the model, Router or
+// a tool.
+func (s *Service) OpenStream(ctx context.Context, scope sessioninput.Scope, runID RunID, afterSeq int64, resume bool) (Stream, error) {
+	if scope == "" || runID == "" {
+		return Stream{}, fmt.Errorf("%w: scope and run id are required", ErrInvalid)
+	}
+	if afterSeq < 0 {
+		return Stream{}, fmt.Errorf("%w: after seq must not be negative", ErrInvalid)
+	}
+	view, found, err := s.cfg.Store.GetTurn(ctx, scope, runID)
+	if err != nil {
+		return Stream{}, err
+	}
+	if !found {
+		return Stream{}, fmt.Errorf("%w: run %s", ErrNotFound, runID)
+	}
+
+	s.mu.Lock()
+	live := s.live[runID]
+	s.mu.Unlock()
+	// A terminal turn is a static replay even if its live entry has not been
+	// removed yet, so a consumer never waits on a stream that already ended.
+	if live == nil || view.Turn.Terminal() {
+		live = nil
+	}
+	if live == nil {
+		events, err := s.cfg.Store.Events(ctx, scope, runID, afterSeq)
+		if err != nil {
+			return Stream{}, err
+		}
+		return Stream{Events: events, Cancel: func() {}}, nil
+	}
+	return s.openLiveStream(ctx, scope, runID, live, afterSeq, resume)
+}
+
+// openLiveStream subscribes to a live run, merging the bounded in-memory window
+// with persisted events that predate it.
+func (s *Service) openLiveStream(ctx context.Context, scope sessioninput.Scope, runID RunID, live *liveRun, afterSeq int64, resume bool) (Stream, error) {
+	if resume && live.lag(afterSeq) > int64(s.replayLimit) {
+		return Stream{}, ErrResumeUnavailable
+	}
+	window, oldest, ch := live.subscribe(afterSeq)
+	replay := window
+	if oldest > 0 && afterSeq+1 < oldest {
+		persisted, err := s.cfg.Store.Events(ctx, scope, runID, afterSeq)
+		if err != nil {
+			live.unsubscribe(ch)
+			return Stream{}, err
+		}
+		merged := make([]Event, 0, len(persisted))
+		for _, ev := range persisted {
+			if ev.Seq < oldest {
+				merged = append(merged, ev)
+			}
+		}
+		replay = append(merged, window...)
+	}
+	return Stream{Events: replay, C: ch, Cancel: func() { live.unsubscribe(ch) }}, nil
+}
+
+func (s *Service) broadcast(scope sessioninput.Scope, event Event) {
+	s.mu.Lock()
+	live := s.live[event.RunID]
+	s.mu.Unlock()
+	if live == nil {
+		return
+	}
+	_ = scope
+	live.publish(event)
+}
+
+func (s *Service) removeLive(runID RunID) {
+	s.mu.Lock()
+	delete(s.live, runID)
+	s.mu.Unlock()
+}
+
+// finishLive closes every subscriber and removes the run from the live map.
+func (s *Service) finishLive(runID RunID) {
+	s.mu.Lock()
+	live := s.live[runID]
+	delete(s.live, runID)
+	s.mu.Unlock()
+	if live != nil {
+		live.closeAll()
+	}
+}
+
+func (s *Service) signalStop(runID RunID) {
+	s.mu.Lock()
+	live := s.live[runID]
+	s.mu.Unlock()
+	if live != nil {
+		live.signalStop()
+	}
+}
+
+// newTurnIDs generates the three UUID identities of one turn.
+func newTurnIDs() (TurnID, RunID, MessageID, error) {
+	turnRaw, err := storeutil.NewUUIDv4()
+	if err != nil {
+		return "", "", "", fmt.Errorf("runflow: generate turn id: %w", err)
+	}
+	runRaw, err := storeutil.NewUUIDv4()
+	if err != nil {
+		return "", "", "", fmt.Errorf("runflow: generate run id: %w", err)
+	}
+	msgRaw, err := storeutil.NewUUIDv4()
+	if err != nil {
+		return "", "", "", fmt.Errorf("runflow: generate message id: %w", err)
+	}
+	return TurnID(storeutil.FormatUUID(turnRaw)), RunID(storeutil.FormatUUID(runRaw)), MessageID(storeutil.FormatUUID(msgRaw)), nil
+}
+
+// liveRun is the in-memory live state of one run: a bounded replay window, the
+// subscriber set and the stop signal.
+type liveRun struct {
+	mu          sync.Mutex
+	events      []Event
+	lastSeq     int64
+	subs        map[chan Event]struct{}
+	stop        chan struct{}
+	stopOnce    sync.Once
+	replayLimit int
+}
+
+func newLiveRun(replayLimit int) *liveRun {
+	return &liveRun{
+		subs:        make(map[chan Event]struct{}),
+		stop:        make(chan struct{}),
+		replayLimit: replayLimit,
+	}
+}
+
+// prime seeds the buffer with the thread's first persisted event.
+func (l *liveRun) prime(ev Event) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.appendLocked(ev)
+}
+
+// publish appends one persisted event and fans it out. A slow subscriber that
+// cannot keep up is disconnected instead of stalling the run; it can reconnect
+// and will be told to snapshot if it lagged beyond the window.
+func (l *liveRun) publish(ev Event) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.appendLocked(ev)
+	for ch := range l.subs {
+		select {
+		case ch <- ev:
+		default:
+			close(ch)
+			delete(l.subs, ch)
+		}
+	}
+	if ev.Type.Terminal() {
+		for ch := range l.subs {
+			close(ch)
+			delete(l.subs, ch)
+		}
+	}
+}
+
+func (l *liveRun) appendLocked(ev Event) {
+	l.events = append(l.events, ev)
+	l.lastSeq = ev.Seq
+	if len(l.events) > l.replayLimit {
+		l.events = l.events[len(l.events)-l.replayLimit:]
+	}
+}
+
+// lag reports how many events a resume point is behind the newest event.
+func (l *liveRun) lag(afterSeq int64) int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lastSeq <= afterSeq {
+		return 0
+	}
+	return l.lastSeq - afterSeq
+}
+
+// subscribe atomically snapshots the replay window and registers a subscriber.
+func (l *liveRun) subscribe(afterSeq int64) ([]Event, int64, chan Event) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var window []Event
+	for _, ev := range l.events {
+		if ev.Seq > afterSeq {
+			window = append(window, ev)
+		}
+	}
+	oldest := int64(0)
+	if len(l.events) > 0 {
+		oldest = l.events[0].Seq
+	}
+	ch := make(chan Event, 256)
+	if l.terminalLocked() {
+		// The stream is already over: hand back the window and a closed
+		// continuation instead of registering a subscriber that would never be
+		// signalled.
+		close(ch)
+	} else {
+		l.subs[ch] = struct{}{}
+	}
+	return window, oldest, ch
+}
+
+// terminalLocked reports whether a terminal event was already published.
+func (l *liveRun) terminalLocked() bool {
+	return len(l.events) > 0 && l.events[len(l.events)-1].Type.Terminal()
+}
+
+func (l *liveRun) unsubscribe(ch chan Event) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.subs[ch]; ok {
+		delete(l.subs, ch)
+		close(ch)
+	}
+}
+
+// closeAll closes every subscriber channel. It is safe to call repeatedly.
+func (l *liveRun) closeAll() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for ch := range l.subs {
+		close(ch)
+		delete(l.subs, ch)
+	}
+}
+
+func (l *liveRun) signalStop() { l.stopOnce.Do(func() { close(l.stop) }) }
+
+func (s *Service) stopRequested(runID RunID) bool {
+	s.mu.Lock()
+	live := s.live[runID]
+	s.mu.Unlock()
+	if live == nil {
+		return false
+	}
+	select {
+	case <-live.stop:
+		return true
+	default:
+		return false
+	}
+}

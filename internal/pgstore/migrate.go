@@ -79,6 +79,78 @@ var migrations = []migration{
 			`CREATE INDEX agent_inputs_unexpired_accepted_idx ON agent.inputs (accepted_at) WHERE expired_at IS NULL`,
 		},
 	},
+	{
+		version: 5,
+		statements: []string{
+			// agent.turns is the durable conversation fact: one explicit turn of
+			// one session that references one already-admitted input operation.
+			// The 1:1 run is the execution fact; run_id is unique here.
+			`CREATE TABLE IF NOT EXISTS agent.turns (
+				turn_id uuid PRIMARY KEY,
+				run_id uuid NOT NULL UNIQUE,
+				session_id uuid NOT NULL REFERENCES agent.sessions(session_id),
+				scope text NOT NULL,
+				input_operation_id text NOT NULL,
+				request_operation_id text NOT NULL,
+				state text NOT NULL,
+				message_id uuid NOT NULL,
+				last_seq bigint NOT NULL DEFAULT 0,
+				summary text NOT NULL DEFAULT '',
+				created_at timestamptz NOT NULL,
+				started_at timestamptz NOT NULL,
+				ended_at timestamptz,
+				CONSTRAINT agent_turns_state_chk CHECK (state IN ('turn-started','streaming','stopping','completed','stopped','failed','unknown')),
+				CONSTRAINT agent_turns_seq_chk CHECK (last_seq >= 0),
+				CONSTRAINT agent_turns_input_uq UNIQUE (session_id, input_operation_id),
+				CONSTRAINT agent_turns_request_uq UNIQUE (scope, request_operation_id)
+			)`,
+			`CREATE INDEX IF NOT EXISTS agent_turns_session_idx ON agent.turns (session_id, created_at ASC, turn_id ASC)`,
+			`COMMENT ON COLUMN agent.turns.last_seq IS 'Last assigned event seq of this run. The event log and the run state transition commit together, so the terminal event and the terminal state cannot disagree.'`,
+			`COMMENT ON COLUMN agent.turns.input_operation_id IS 'Already-admitted session input operation this turn references. A turn never re-admits content; the unique (session_id, input_operation_id) constraint is the one-turn-per-input invariant.'`,
+			// agent.messages holds the assistant message fact. A streaming message
+			// carries no final text; completion fills text/digest/length atomically.
+			`CREATE TABLE IF NOT EXISTS agent.messages (
+				message_id uuid PRIMARY KEY,
+				run_id uuid NOT NULL REFERENCES agent.turns(run_id),
+				role text NOT NULL,
+				state text NOT NULL,
+				text text,
+				digest text,
+				length integer,
+				created_at timestamptz NOT NULL,
+				completed_at timestamptz,
+				CONSTRAINT agent_messages_state_chk CHECK (state IN ('streaming','completed')),
+				CONSTRAINT agent_messages_content_chk CHECK (
+					(state = 'streaming' AND text IS NULL AND digest IS NULL AND length IS NULL AND completed_at IS NULL)
+					OR (state = 'completed' AND text IS NOT NULL AND digest IS NOT NULL AND digest <> '' AND length IS NOT NULL AND length >= 0 AND completed_at IS NOT NULL)
+				)
+			)`,
+			// agent.run_events is the per-run event log. seq is per run, starts
+			// at 1 and the timeline only moves forward.
+			`CREATE TABLE IF NOT EXISTS agent.run_events (
+				run_id uuid NOT NULL REFERENCES agent.turns(run_id),
+				scope text NOT NULL,
+				seq bigint NOT NULL,
+				event_id text NOT NULL,
+				type text NOT NULL,
+				at timestamptz NOT NULL,
+				payload jsonb NOT NULL,
+				PRIMARY KEY (run_id, seq),
+				CONSTRAINT agent_run_events_seq_chk CHECK (seq >= 1)
+			)`,
+			`CREATE INDEX IF NOT EXISTS agent_run_events_at_idx ON agent.run_events (run_id, at ASC)`,
+			// agent.run_stops records one idempotent Stop operation per run.
+			`CREATE TABLE IF NOT EXISTS agent.run_stops (
+				run_id uuid NOT NULL REFERENCES agent.turns(run_id),
+				scope text NOT NULL,
+				operation_id text NOT NULL,
+				outcome text NOT NULL,
+				requested_at timestamptz NOT NULL,
+				PRIMARY KEY (run_id, operation_id),
+				CONSTRAINT agent_run_stops_outcome_chk CHECK (outcome IN ('stop-requested','already-finished','stopped','stop-unknown'))
+			)`,
+		},
+	},
 }
 
 // Migrate applies pending schema migrations under an advisory lock and records

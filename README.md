@@ -15,8 +15,10 @@ session formation, a bounded session directory, single-session read,
 existing-session input admission and original-identity lookup. It is disabled by
 default and loops back
 only. It still has no production service loop, no isolation, no multi-user
-support, no model calls and no UI. Expiry is written by the separate
-`vera-agent-maintain expire` command, not over HTTP.
+support, no UI and no real model/provider call: the M1 turn/run skeleton runs a
+deterministic fake model only. Schema v5 adds durable turn/message/event facts.
+Expiry is written by the separate `vera-agent-maintain expire` command, not over
+HTTP.
 
 ## Assembly criteria consumption
 
@@ -124,6 +126,11 @@ rebinding defense). Every response carries
 | `POST /sessions/inputs` | Admit the first input of a new session: the request carries no session id, and the session and its input are created in one transaction. The optional `target` field may state `{"mode":"new"}` explicitly; an omitted target means the same because the route selects the branch, and any other mode is refused. The receipt reports `kind=session-input`, `target.mode=new` and the new `session.session_id`. |
 | `POST /sessions/{id}/inputs` | Admit a session input for an existing session (`target.mode=existing`); idempotent replay returns the original receipt; a changed binding is a conflict. |
 | `GET /lookup` | Read back a session-input receipt (`kind=session-input`) by its original identity; a session-creation fact (`kind=session-create`) is still readable when it predates the withdrawal, but no new one can be produced. |
+| `POST /sessions/{id}/turns` | Start a turn that references an already-admitted input operation. `201 started` / `200 replayed`; the same input never starts a second turn and a replay never calls the model again. The body is `{"operation_id","input_operation_id"}` and never carries content. |
+| `GET /sessions/{id}/turns` | Bounded turn history with messages, ordered `(created_at ASC, turn_id ASC)`. Zero model/tool calls; it never generates or completes anything. |
+| `GET /runs/{id}` | Read one run's durable turn/message facts. It never triggers execution. A missing run is `200 gap` (`scope=run`). |
+| `GET /runs/{id}/events` | SSE event stream (`id` = seq; envelope in `data`). Replay is bounded; a resume point beyond the window is `409 resume_unavailable` with `snapshot_required`, never a synthesized terminal. |
+| `POST /runs/{id}/stop` | Idempotent Stop operation: `202 stop-requested` / `200 stopped` / `200 already-finished` / `202 stop-unknown`. A request is never reported as a proven stop. |
 
 Any session created **through this host** has at least one input: no route
 creates an empty session, and the first-input branch writes both rows in the
@@ -151,7 +158,7 @@ cat > /tmp/vera-agent-access.json <<'JSON'
 {"subject":"dev:local","scope":"dev:local","expires_at":"2099-01-01T00:00:00Z"}
 JSON
 
-# 1. Explicit maintenance: apply the schema (v4) before starting the host.
+# 1. Explicit maintenance: apply the schema (v5) before starting the host.
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
   go run ./cmd/vera-agent-maintain -migrate
 
@@ -185,6 +192,14 @@ curl -sS -X POST http://127.0.0.1:PORT/sessions/SESSION_ID/inputs \
 
 curl -sS -H 'X-VERA-Agent-Instance: INSTANCE' \
   'http://127.0.0.1:PORT/lookup?version=agent-session-input-v1&kind=session-input&id=dev-input-1'
+
+# Start a turn for an already-admitted input, read the run, stream its events.
+curl -sS -X POST http://127.0.0.1:PORT/sessions/SESSION_ID/turns \
+  -H 'Content-Type: application/json' \
+  -H 'X-VERA-Agent-Instance: INSTANCE' \
+  -d '{"operation_id":"dev-turn-1","input_operation_id":"dev-input-1"}'
+curl -sS -H 'X-VERA-Agent-Instance: INSTANCE' http://127.0.0.1:PORT/runs/RUN_ID
+curl -sS -N -H 'X-VERA-Agent-Instance: INSTANCE' http://127.0.0.1:PORT/runs/RUN_ID/events
 ```
 
 Limitations of this host:
@@ -208,9 +223,10 @@ Limitations of this host:
   session write is `tx.CreateSession` on the first-input path.
 - Content references are rejected (`content_ref` is not a wire field); the host
   has no reference resolver.
-- No model/provider call, no task/execution/delivery projection, no Web UI. The
-  injected `model_calls`/`tool_calls` counters exist only to prove they stay at
-  zero.
+- No real model/provider call and no Router contact: M1-A1 runs a deterministic
+  fake model and fake Router, so `model_calls` counts fake turns while
+  `tool_calls` stays at zero. Reads (run, history, event replay) never touch
+  either. No task/execution/delivery projection and no Web UI.
 - A session is a real persistent fact created by its first input, but that does
   not start any work and does not imply a task or an answer exists.
 
@@ -245,7 +261,13 @@ existing rows, `NOT NULL` with `CHECK (title <> '')`) and
 `agent.inputs.expired_at` (`timestamptz`, `NULL` = live) with a partial
 `accepted_at` index over live rows. Expiry is a **mark, never a delete**: lookup
 reports `gap/expired` for a marked fact, and the same identity is refused as
-`conflict/identity_expired` instead of being re-admitted.
+`conflict/identity_expired` instead of being re-admitted. Version 5 adds the M1
+turn/run facts: `agent.turns` (one explicit turn per admitted input, unique
+`(session_id, input_operation_id)`, 1:1 run, per-run `last_seq`), `agent.messages`
+(the assistant message; a streaming row carries no final text), `agent.run_events`
+(per-run event log with `PRIMARY KEY (run_id, seq)`) and `agent.run_stops`
+(idempotent Stop facts). A terminal event and its terminal run state commit
+together, so history and events cannot disagree.
 
 ### Session title and expiry maintenance
 
@@ -337,6 +359,14 @@ grants.
   add `UPDATE`/`DELETE` on `agent.inputs` to the app grant set.
 - `CREATE SCHEMA` uses the database-level `CREATE`; creating objects inside
 `agent` uses the schema-level `CREATE`. The migrator needs both.
+- The v5 tables (`agent.turns`, `agent.messages`, `agent.run_events`,
+`agent.run_stops`) are created and owned by the migrator, so its schema-level
+`CREATE` already covers `CREATE TABLE`/`CREATE INDEX` inside `agent`. The runtime
+needs `SELECT`, `INSERT` and `UPDATE` on `agent.turns` and `agent.messages` (turn
+state, sequence counter and message completion) and `SELECT`/`INSERT` on
+`agent.run_events` and `agent.run_stops`; no `UPDATE` or `DELETE` is needed on
+the event or stop log. Deployment grants are operator-managed and are not
+encoded in this repository.
 - `pg_advisory_xact_lock(...)` is a public function; no explicit grant is
 needed.
 
@@ -369,6 +399,8 @@ VERA_AGENT_PG_DSN="$VERA_TEST_PG_DSN" go run ./cmd/vera-agent-maintain -migrate
 psql "$VERA_TEST_PG_DSN" -v ON_ERROR_STOP=1 \
   -c "GRANT USAGE ON SCHEMA agent TO $APP_ROLE" \
   -c "GRANT SELECT, INSERT ON agent.sessions, agent.inputs TO $APP_ROLE" \
+  -c "GRANT SELECT, INSERT, UPDATE ON agent.turns, agent.messages TO $APP_ROLE" \
+  -c "GRANT SELECT, INSERT ON agent.run_events, agent.run_stops TO $APP_ROLE" \
   -c "GRANT SELECT ON agent.schema_migrations TO $APP_ROLE"
 ```
 
@@ -385,12 +417,18 @@ runs.
   (optionally) `--agent-instance` flags and a loopback address.
 - `internal/devhttp/`: the development handler (health, withdrawn empty-session
   creation, first-input session formation, the session directory, single-session
-  read, existing-session input admission and lookup), Host allowlist, instance
-  binding, per-request access-file reading and local JSON mapping.
-- `internal/pgstore/`: PostgreSQL pool ownership, migration, startup check, the
-  `sessioninput.Store`/`Tx` implementation (`Pool.NewStore`, wired into a
-  `sessioninput.Gate` by `NewSessionInputGate`), and the expiry maintenance
-  statement.
+  read, existing-session input admission, lookup, and the M1 turn/history/SSE
+  routes), Host allowlist, instance binding, per-request access-file reading and
+  local JSON mapping.
+- `internal/pgstore/`: PostgreSQL pool ownership, migration (v5), startup check,
+  the `sessioninput.Store`/`Tx` implementation (`Pool.NewStore`, wired into a
+  `sessioninput.Gate` by `NewSessionInputGate`), the `runflow.Store`
+  implementation for durable turn/message/event/stop facts, and the expiry
+  maintenance statement.
+- `internal/runflow/`: the M1 turn/run seam: explicit turn start, the run state
+  machine, bounded live replay plus durable event reads, idempotent Stop, and the
+  provider seams (`Model`, `Router`) with deterministic fakes. It contains no
+  HTTP and no PostgreSQL code.
 - `internal/sessioninput/`: domain logic for dedicated session input admission
   (`Admit`), read-back (`Lookup`), independent empty-session creation, bounded
   session list, single-session read and creation-identity lookup; no PostgreSQL

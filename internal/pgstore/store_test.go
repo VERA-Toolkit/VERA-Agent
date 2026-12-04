@@ -168,10 +168,10 @@ func TestSessionTitleFormat(t *testing.T) {
 }
 
 func TestSchemaVersionAndMigrations(t *testing.T) {
-	if SchemaVersion != 4 {
-		t.Fatalf("SchemaVersion = %d; want 4", SchemaVersion)
+	if SchemaVersion != 5 {
+		t.Fatalf("SchemaVersion = %d; want 5", SchemaVersion)
 	}
-	var v2, v3, v4 *migration
+	var v2, v3, v4, v5 *migration
 	for i := range migrations {
 		switch migrations[i].version {
 		case 2:
@@ -180,6 +180,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 			v3 = &migrations[i]
 		case 4:
 			v4 = &migrations[i]
+		case 5:
+			v5 = &migrations[i]
 		}
 	}
 	if v2 == nil {
@@ -191,8 +193,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	if v4 == nil {
 		t.Fatal("v4 migration not found")
 	}
-	if migrations[len(migrations)-1].version != 4 {
-		t.Fatalf("last migration version = %d; want 4", migrations[len(migrations)-1].version)
+	if migrations[len(migrations)-1].version != 5 {
+		t.Fatalf("last migration version = %d; want 5", migrations[len(migrations)-1].version)
 	}
 
 	joinedV2 := strings.Join(v2.statements, "\n")
@@ -253,6 +255,31 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	for _, forbidden := range []string{"DELETE ", "DROP TABLE", "DROP COLUMN", "CREATE TABLE"} {
 		if strings.Contains(strings.ToUpper(joinedV4), forbidden) {
 			t.Fatalf("v4 migration contains %q:\n%s", forbidden, joinedV4)
+		}
+	}
+
+	if v5 == nil {
+		t.Fatal("v5 migration not found")
+	}
+	joinedV5 := strings.Join(v5.statements, "\n")
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS agent.turns",
+		"CREATE TABLE IF NOT EXISTS agent.messages",
+		"CREATE TABLE IF NOT EXISTS agent.run_events",
+		"CREATE TABLE IF NOT EXISTS agent.run_stops",
+		"agent_turns_input_uq UNIQUE (session_id, input_operation_id)",
+		"agent_turns_request_uq UNIQUE (scope, request_operation_id)",
+		"PRIMARY KEY (run_id, seq)",
+	} {
+		if !strings.Contains(joinedV5, want) {
+			t.Fatalf("v5 migration missing %q:\n%s", want, joinedV5)
+		}
+	}
+	// v5 is append-only: it creates new tables and touches nothing that existed
+	// before it.
+	for _, forbidden := range []string{"DELETE ", "DROP ", "ALTER TABLE AGENT.SESSIONS", "ALTER TABLE AGENT.INPUTS", "TRUNCATE"} {
+		if strings.Contains(strings.ToUpper(joinedV5), forbidden) {
+			t.Fatalf("v5 migration contains %q:\n%s", forbidden, joinedV5)
 		}
 	}
 }

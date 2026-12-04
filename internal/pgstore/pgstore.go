@@ -23,8 +23,9 @@ import "errors"
 // are not included in development directory queries. Version 4 adds the
 // server-generated session title (backfilled, NOT NULL, with a non-empty title
 // CHECK) and the agent.inputs.expired_at tombstone column used by maintenance
-// expire.
-const SchemaVersion = 4
+// expire. Version 5 adds the M1 turn/run facts: agent.turns, agent.messages,
+// agent.run_events and agent.run_stops.
+const SchemaVersion = 5
 
 // SourceLabel is the persistence origin reported in receipts and lookup evidence
 // produced by this backend. It mirrors sqlitestore.SourceLabel so that every
