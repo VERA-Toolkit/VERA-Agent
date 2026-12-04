@@ -112,7 +112,9 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		HostAllowlist: devhttp.HostAllowlistFromAddr(listener.Addr()),
 		Access:        devhttp.NewAccessFile(accessPath),
 		Counters:      devhttp.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
-		SchemaVersion: pgstore.SchemaVersion,
+		// The wire value is the frozen contract value, mapped from the internal
+		// migration version; it is not pgstore.SchemaVersion.
+		SchemaVersion: pgstore.WireSchemaVersionFor(pgstore.SchemaVersion),
 		Source:        pgstore.SourceLabel,
 	})
 	if err != nil {
@@ -129,7 +131,7 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("GET /health = %d %v; want 200", status, body)
 	}
-	if body["instance_id"] != instanceID || body["schema_version"] != float64(pgstore.SchemaVersion) ||
+	if body["instance_id"] != instanceID || body["schema_version"] != float64(pgstore.WireSchemaVersion) ||
 		body["model_calls"] != float64(1) || body["tool_calls"] != float64(0) {
 		t.Fatalf("health body = %v; want model_calls=1 tool_calls=0", body)
 	}
@@ -178,6 +180,7 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", map[string]any{
 		"contract_version": sessioninput.SupportedContractVersion,
 		"operation_id":     failID,
+		"target":           map[string]any{"mode": "new"},
 		"premise_basis":    "basis-" + suffix,
 		"content_text":     "inadmissible\x00content",
 	}, nil)
@@ -282,6 +285,7 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	raceBody := map[string]any{
 		"contract_version": sessioninput.SupportedContractVersion,
 		"operation_id":     raceID,
+		"target":           map[string]any{"mode": "new"},
 		"premise_basis":    "basis-" + suffix,
 		"content_text":     "concurrent first input",
 	}
@@ -326,12 +330,14 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		{
 			"contract_version": sessioninput.SupportedContractVersion,
 			"operation_id":     diffA,
+			"target":           map[string]any{"mode": "new"},
 			"premise_basis":    "basis-" + suffix,
 			"content_text":     sameText,
 		},
 		{
 			"contract_version": sessioninput.SupportedContractVersion,
 			"operation_id":     diffB,
+			"target":           map[string]any{"mode": "new"},
 			"premise_basis":    "basis-" + suffix,
 			"content_text":     sameText,
 		},
@@ -453,6 +459,7 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		status, body = call(t, client, http.MethodPost, srv.URL+"/sessions/inputs", map[string]any{
 			"contract_version": sessioninput.SupportedContractVersion,
 			"operation_id":     fmt.Sprintf("page-%s-%d", suffix, i),
+			"target":           map[string]any{"mode": "new"},
 			"premise_basis":    "basis-" + suffix,
 			"content_text":     fmt.Sprintf("page %d", i),
 		}, nil)

@@ -27,6 +27,20 @@ import "errors"
 // agent.run_events and agent.run_stops.
 const SchemaVersion = 5
 
+// WireSchemaVersion is the schema_version the P00-01 HTTP contract reserves for
+// the agent-postgres backend. It is frozen by docs/contracts/p00-01 (receipts and
+// /health carry 4) and is deliberately independent of SchemaVersion: internal
+// migrations may keep advancing while the wire value stays put. Never pass
+// SchemaVersion itself to a wire field.
+const WireSchemaVersion = 4
+
+// WireSchemaVersionFor maps an internal migration version to the value the
+// P00-01 wire reports. This is the single mapping point: every internal version
+// reports the frozen contract value, so an internal migration cannot leak into a
+// receipt, a lookup finding or /health and force a contract/fixture change. A
+// contract revision is the only reason to edit it.
+func WireSchemaVersionFor(_ int) int { return WireSchemaVersion }
+
 // SourceLabel is the persistence origin reported in receipts and lookup evidence
 // produced by this backend. It mirrors sqlitestore.SourceLabel so that every
 // backend names its own origin and the development host never has to guess one.

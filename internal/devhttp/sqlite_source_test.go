@@ -107,6 +107,7 @@ func TestReceiptSourceLabelWithSQLiteStore(t *testing.T) {
 	inputBody := map[string]any{
 		"contract_version": sessioninput.SupportedContractVersion,
 		"operation_id":     inputID,
+		"target":           map[string]any{"mode": "new"},
 		"premise_basis":    "basis-" + suffix,
 		"content_text":     "hello from the bootstrap store",
 	}

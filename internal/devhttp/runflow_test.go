@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -43,11 +44,18 @@ func newRunFlowEnv(t *testing.T, model runflow.Model, replayLimit int) *runFlowE
 
 func newRunFlowEnvWithGate(t *testing.T, model runflow.Model, replayLimit int, gate Gate) *runFlowEnv {
 	t.Helper()
-	store := runflow.NewMemoryStore()
+	memory := runflow.NewMemoryStore()
+	return newRunFlowEnvWithStore(t, memory, memory, model, replayLimit, gate)
+}
+
+// newRunFlowEnvWithStore is newRunFlowEnvWithGate with an injectable runflow.Store
+// seam. memory stays the plain store used by the test's own read assertions.
+func newRunFlowEnvWithStore(t *testing.T, durable runflow.Store, memory *runflow.MemoryStore, model runflow.Model, replayLimit int, gate Gate) *runFlowEnv {
+	t.Helper()
 	modelCalls := &atomic.Int64{}
 	toolCalls := &atomic.Int64{}
 	svc, err := runflow.NewService(runflow.Config{
-		Store:       store,
+		Store:       durable,
 		Model:       model,
 		Router:      runflow.NewFakeRouter(),
 		Counters:    runflow.Counters{ModelCalls: modelCalls, ToolCalls: toolCalls},
@@ -78,7 +86,7 @@ func newRunFlowEnvWithGate(t *testing.T, model runflow.Model, replayLimit int, g
 		srv.Close()
 		svc.Close()
 	})
-	return &runFlowEnv{t: t, srv: srv, svc: svc, store: store, modelCalls: modelCalls, toolCalls: toolCalls}
+	return &runFlowEnv{t: t, srv: srv, svc: svc, store: memory, modelCalls: modelCalls, toolCalls: toolCalls}
 }
 
 // request sends one request with the instance header and returns the response.
@@ -523,6 +531,192 @@ func TestSSEResumeUnavailableHTTP(t *testing.T) {
 	}
 	if body["after_seq"] != float64(1) {
 		t.Fatalf("resume after_seq = %v; want 1", body["after_seq"])
+	}
+}
+
+// fakeRunFlow is a RunFlow seam whose StartTurn result is injected. It is used to
+// pin the HTTP classification of a storage failure without a real backend.
+type fakeRunFlow struct {
+	startErr error
+}
+
+func (f *fakeRunFlow) StartTurn(context.Context, sessioninput.Scope, sessioninput.SessionRef, string, string) (runflow.StartResult, error) {
+	if f.startErr != nil {
+		return runflow.StartResult{}, f.startErr
+	}
+	return runflow.StartResult{Turn: runflow.Turn{State: runflow.StateTurnStarted}}, nil
+}
+
+func (f *fakeRunFlow) GetRun(context.Context, sessioninput.Scope, runflow.RunID) (runflow.TurnView, error) {
+	return runflow.TurnView{}, runflow.ErrNotFound
+}
+
+func (f *fakeRunFlow) ListTurns(context.Context, sessioninput.Scope, sessioninput.SessionRef, *runflow.Cursor, int) ([]runflow.TurnView, bool, error) {
+	return nil, false, nil
+}
+
+func (f *fakeRunFlow) Stop(context.Context, sessioninput.Scope, runflow.RunID, string) (runflow.StopReceipt, error) {
+	return runflow.StopReceipt{}, runflow.ErrNotFound
+}
+
+func (f *fakeRunFlow) OpenStream(context.Context, sessioninput.Scope, runflow.RunID, int64, bool) (runflow.Stream, error) {
+	return runflow.Stream{}, runflow.ErrNotFound
+}
+
+func newFakeRunHandler(t *testing.T, runs RunFlow) http.Handler {
+	t.Helper()
+	cfg := validConfig(t, &fakeGate{lookupFn: func(_ context.Context, _ sessioninput.Access, q sessioninput.Query) (sessioninput.LookupResult, error) {
+		return sessioninput.Found{Receipt: sessioninput.Receipt{Identity: q.Identity, Session: testSession}}, nil
+	}}, writeAccessFile(t, testScope, time.Now().Add(time.Hour)))
+	cfg.Runs = runs
+	h, err := NewHandler(cfg)
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	return h
+}
+
+// TestStartTurnFailureClassification is the HTTP-side regression for #253: a
+// turn-start commit/storage failure is a 503 unknown/storage, never a 409
+// operation_mismatch; only a genuine turn-start operation reuse is a 409.
+func TestStartTurnFailureClassification(t *testing.T) {
+	const path = "/sessions/" + string(testSession) + "/turns"
+	const body = `{"operation_id":"request-1","input_operation_id":"input-1"}`
+
+	t.Run("commit failure is storage unknown", func(t *testing.T) {
+		h := newFakeRunHandler(t, &fakeRunFlow{startErr: fmt.Errorf("pgstore: commit turn outcome unknown: connection reset")})
+		rec := do(t, h, http.MethodPost, path, body)
+		assertUnknown(t, rec, http.StatusServiceUnavailable, "storage")
+	})
+
+	t.Run("genuine operation reuse is conflict", func(t *testing.T) {
+		h := newFakeRunHandler(t, &fakeRunFlow{startErr: fmt.Errorf("%w: turn-start operation already used for another input", runflow.ErrConflict)})
+		rec := do(t, h, http.MethodPost, path, body)
+		assertRefused(t, rec, http.StatusConflict, "conflict", "operation_mismatch")
+	})
+}
+
+// delayedEventStore parks the first message.delta after it is committed but
+// before the runflow service can publish it. The SSE handler then receives a
+// concurrent Stop's later event while the delta is still undelivered, which is
+// exactly the commit/publish window #256 closes.
+type delayedEventStore struct {
+	*runflow.MemoryStore
+	deltaCommitted chan struct{}
+	releaseDelta   chan struct{}
+	once           sync.Once
+}
+
+func newDelayedEventStore() *delayedEventStore {
+	return &delayedEventStore{
+		MemoryStore:    runflow.NewMemoryStore(),
+		deltaCommitted: make(chan struct{}),
+		releaseDelta:   make(chan struct{}),
+	}
+}
+
+func (s *delayedEventStore) AppendEvent(ctx context.Context, scope sessioninput.Scope, runID runflow.RunID, draft runflow.EventDraft, transition *runflow.Transition) (runflow.Event, error) {
+	ev, err := s.MemoryStore.AppendEvent(ctx, scope, runID, draft, transition)
+	if err == nil && ev.Type == runflow.EventMessageDelta {
+		s.once.Do(func() {
+			close(s.deltaCommitted)
+			<-s.releaseDelta
+		})
+	}
+	return ev, err
+}
+
+func assertSSEOrder(t *testing.T, events []sseEvent) {
+	t.Helper()
+	if len(events) == 0 {
+		t.Fatal("no SSE frames")
+	}
+	var last int64
+	terminals := 0
+	for i, ev := range events {
+		if ev.ID <= last {
+			t.Fatalf("SSE frame[%d] id = %d after %d; real-time delivery must be strictly increasing", i, ev.ID, last)
+		}
+		last = ev.ID
+		if runflow.EventType(ev.Type).Terminal() {
+			terminals++
+		}
+	}
+	if terminals != 1 {
+		t.Fatalf("terminal SSE frames = %d; want exactly 1", terminals)
+	}
+	if !runflow.EventType(events[len(events)-1].Type).Terminal() {
+		t.Fatalf("last SSE frame = %s; want the terminal event", events[len(events)-1].Type)
+	}
+}
+
+// TestSSEOrderAcrossCommitAndStop is the end-to-end regression for #256: the SSE
+// frames of a live run stay strictly increasing and the terminal event is last
+// even when a Stop commits while a delta is between commit and publish.
+func TestSSEOrderAcrossCommitAndStop(t *testing.T) {
+	durable := newDelayedEventStore()
+	env := newRunFlowEnvWithStore(t, durable, durable.MemoryStore, runflow.NewFakeModel(), 0, &fakeGate{
+		lookupFn: func(_ context.Context, _ sessioninput.Access, q sessioninput.Query) (sessioninput.LookupResult, error) {
+			return sessioninput.Found{Receipt: sessioninput.Receipt{Identity: q.Identity, Session: testSession}}, nil
+		},
+	})
+	runID := env.startTurn("input-1")
+
+	resp := env.request(http.MethodGet, "/runs/"+runID+"/events", "")
+	select {
+	case <-durable.deltaCommitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first message.delta was never committed")
+	}
+
+	stopDone := make(chan int)
+	go func() {
+		req, err := http.NewRequest(http.MethodPost, env.srv.URL+"/runs/"+runID+"/stop", strings.NewReader(`{"operation_id":"stop-1"}`))
+		if err != nil {
+			stopDone <- 0
+			return
+		}
+		req.Header.Set(InstanceHeader, testInstance)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := env.srv.Client().Do(req)
+		if err != nil {
+			stopDone <- 0
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		stopDone <- resp.StatusCode
+	}()
+	// The fixed service blocks the Stop's commit on the per-run publish lock; the
+	// broken one lets it commit and stream turn.stopping while the delta is parked.
+	select {
+	case <-stopDone:
+	case <-time.After(250 * time.Millisecond):
+	}
+	close(durable.releaseDelta)
+	var stopStatus int
+	select {
+	case stopStatus = <-stopDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return after the parked delta was released")
+	}
+	if stopStatus != http.StatusAccepted && stopStatus != http.StatusOK {
+		t.Fatalf("Stop status = %d; want 202 stop-requested or 200 already-finished", stopStatus)
+	}
+
+	// Reading to completion also proves the terminal event closes the stream.
+	events := readSSE(t, resp)
+	assertSSEOrder(t, events)
+
+	persisted, err := durable.MemoryStore.Events(context.Background(), testScope, runflow.RunID(runID), 0)
+	if err != nil {
+		t.Fatalf("Events: %v", err)
+	}
+	if len(persisted) == 0 || !persisted[len(persisted)-1].Type.Terminal() {
+		t.Fatalf("durable log does not end in a terminal event: %v", persisted)
+	}
+	if want, got := persisted[len(persisted)-1].Type, runflow.EventType(events[len(events)-1].Type); got != want {
+		t.Fatalf("SSE terminal = %s; durable terminal = %s", got, want)
 	}
 }
 

@@ -7,7 +7,9 @@ Execution runtime and group coordination package.
 Local Go scaffold with a dialect-neutral session-input store seam
 (`internal/store`), a PostgreSQL persistence package (`internal/pgstore`) and a
 single-user SQLite bootstrap backend (`internal/sqlitestore`): explicit schema
-maintenance (schema v4), a startup readiness check, and a real
+maintenance (internal schema v5; the P00-01 wire `schema_version` stays the
+contract value 4 and is not the internal migration version), a startup readiness
+check, and a real
 `sessioninput.Store`/`Tx` adapter for dedicated session input admission and
 read-back. A **development-only, loopback-only, access-file-scoped** thin HTTP
 host (`cmd/vera-agent-dev`, `internal/devhttp`) exposes health, first-input
@@ -119,18 +121,24 @@ rebinding defense). Every response carries
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /health` | Report `instance_id`, `schema_version`, `contract_version`, `model_calls`, `tool_calls` and `development_only`. Needs neither the instance header nor a current access file. |
+| `GET /health` | Report `instance_id`, `schema_version`, `contract_version`, `model_calls`, `tool_calls` and `development_only`. Needs neither the instance header nor a current access file. For the PostgreSQL backend `schema_version` is the frozen P00-01 contract value (4), not the internal migration version (5); the same wire value is used in receipts and lookup findings. |
 | `POST /sessions` | **Withdrawn**: the Agent no longer creates a session without an input. Always `422 unsupported/unsupported_kind`; the request never reaches the store. |
 | `GET /sessions` | Bounded page of sessions in the access file's scope, ordered by `(created_at DESC, session_id DESC)` with an opaque cursor. |
 | `GET /sessions/{id}` | Read one session in the access file's scope. |
-| `POST /sessions/inputs` | Admit the first input of a new session: the request carries no session id, and the session and its input are created in one transaction. The optional `target` field may state `{"mode":"new"}` explicitly; an omitted target means the same because the route selects the branch, and any other mode is refused. The receipt reports `kind=session-input`, `target.mode=new` and the new `session.session_id`. |
+| `POST /sessions/inputs` | Admit the first input of a new session: the request carries no session id, and the session and its input are created in one transaction. The request must carry `target` with `mode="new"`; a missing target, `"target":null` or an empty mode is `400 invalid/missing_field`, and any other mode is refused. The route never infers "new" from an absent target. The receipt reports `kind=session-input`, `target.mode=new` and the new `session.session_id`. |
 | `POST /sessions/{id}/inputs` | Admit a session input for an existing session (`target.mode=existing`); idempotent replay returns the original receipt; a changed binding is a conflict. |
 | `GET /lookup` | Read back a session-input receipt (`kind=session-input`) by its original identity; a session-creation fact (`kind=session-create`) is still readable when it predates the withdrawal, but no new one can be produced. |
 | `POST /sessions/{id}/turns` | Start a turn that references an already-admitted input operation. `201 started` / `200 replayed`; the same input never starts a second turn and a replay never calls the model again. The body is `{"operation_id","input_operation_id"}` and never carries content. |
 | `GET /sessions/{id}/turns` | Bounded turn history with messages, ordered `(created_at ASC, turn_id ASC)`. Zero model/tool calls; it never generates or completes anything. |
 | `GET /runs/{id}` | Read one run's durable turn/message facts. It never triggers execution. A missing run is `200 gap` (`scope=run`). |
-| `GET /runs/{id}/events` | SSE event stream (`id` = seq; envelope in `data`). Replay is bounded; a resume point beyond the window is `409 resume_unavailable` with `snapshot_required`, never a synthesized terminal. |
+| `GET /runs/{id}/events` | SSE event stream (`id` = seq; envelope in `data`). The **live resume window** is bounded: an explicit resume (`Last-Event-ID` or `after_seq`) that lags beyond it gets `409 resume_unavailable` with `snapshot_required`, never a synthesized terminal. That bound applies only while the run is live in this process. A terminal run, or a run with no live in-memory entry (for example after a restart), is a static replay of the durable event log: it is not subject to the in-memory window bound and ends after the last persisted event. Real-time delivery is strictly increasing in seq with the terminal event last, matching the durable order. |
 | `POST /runs/{id}/stop` | Idempotent Stop operation: `202 stop-requested` / `200 stopped` / `200 already-finished` / `202 stop-unknown`. A request is never reported as a proven stop. |
+
+A failed turn-start commit is a technical storage outcome: it is `503
+unknown/storage`, never `409 operation_mismatch`. Only a genuine turn-start
+operation reuse (the same operation id already owning a turn for another input) is
+a `409`; the PostgreSQL store recovers that decision after a unique-violation
+savepoint rollback instead of reading an aborted transaction.
 
 Any session created **through this host** has at least one input: no route
 creates an empty session, and the first-input branch writes both rows in the
@@ -179,7 +187,7 @@ curl -sS http://127.0.0.1:PORT/health
 curl -sS -X POST http://127.0.0.1:PORT/sessions/inputs \
   -H 'Content-Type: application/json' \
   -H 'X-VERA-Agent-Instance: INSTANCE' \
-  -d '{"contract_version":"agent-session-input-v1","operation_id":"dev-input-1","premise_basis":"dev-basis","content_text":"hello"}'
+  -d '{"contract_version":"agent-session-input-v1","operation_id":"dev-input-1","target":{"mode":"new"},"premise_basis":"dev-basis","content_text":"hello"}'
 
 curl -sS -H 'X-VERA-Agent-Instance: INSTANCE' 'http://127.0.0.1:PORT/sessions?limit=20'
 curl -sS -H 'X-VERA-Agent-Instance: INSTANCE' http://127.0.0.1:PORT/sessions/SESSION_ID

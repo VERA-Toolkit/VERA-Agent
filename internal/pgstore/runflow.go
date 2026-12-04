@@ -202,7 +202,17 @@ func (s *Store) CreateTurn(ctx context.Context, turn runflow.Turn, started runfl
 		return runflow.Turn{}, runflow.Event{}, false, fmt.Errorf("pgstore: read turn by request: %w", err)
 	}
 
-	tag, err := tx.Exec(ctx, insertTurnSQL,
+	// Wrap the INSERT in a savepoint. The table has two unique constraints and
+	// ON CONFLICT only arbitrates the input one, so a concurrent insert that
+	// conflicts on agent_turns_request_uq raises 23505 and aborts the transaction.
+	// Rolling back to the savepoint restores the transaction, and the winner is
+	// then read with a new statement/snapshot instead of failing with 25P02
+	// ("current transaction is aborted") on the aborted transaction.
+	insertSP, err := tx.Begin(ctx)
+	if err != nil {
+		return runflow.Turn{}, runflow.Event{}, false, fmt.Errorf("pgstore: begin turn insert savepoint: %w", err)
+	}
+	tag, err := insertSP.Exec(ctx, insertTurnSQL,
 		pgtype.UUID{Bytes: turnUUID, Valid: true},
 		pgtype.UUID{Bytes: runUUID, Valid: true},
 		pgtype.UUID{Bytes: sessionUUID, Valid: true},
@@ -215,21 +225,20 @@ func (s *Store) CreateTurn(ctx context.Context, turn runflow.Turn, started runfl
 		turn.StartedAt,
 	)
 	if err != nil {
-		// A concurrent insert of the same input or the same request operation
-		// is resolved by re-reading the committed winner in a new statement.
+		if rbErr := insertSP.Rollback(ctx); rbErr != nil {
+			return runflow.Turn{}, runflow.Event{}, false, fmt.Errorf("pgstore: rollback turn insert savepoint: %w", rbErr)
+		}
 		if isUniqueViolation(err) {
-			view, found, readErr := readTurnByInputTx(ctx, tx, turn)
-			if readErr != nil {
-				return runflow.Turn{}, runflow.Event{}, false, readErr
-			}
-			if found {
-				return view.Turn, runflow.Event{}, true, nil
-			}
-			return runflow.Turn{}, runflow.Event{}, false, fmt.Errorf("%w: turn-start operation already used for another input", runflow.ErrConflict)
+			return recoverTurnConflictTx(ctx, tx, turn)
 		}
 		return runflow.Turn{}, runflow.Event{}, false, fmt.Errorf("pgstore: insert turn: %w", err)
 	}
+	if err := insertSP.Commit(ctx); err != nil {
+		return runflow.Turn{}, runflow.Event{}, false, fmt.Errorf("pgstore: release turn insert savepoint: %w", err)
+	}
 	if tag.RowsAffected() == 0 {
+		// ON CONFLICT arbitrated on the input key: the committed winner is the
+		// same turn and this call is its replay.
 		view, found, err := readTurnByInputTx(ctx, tx, turn)
 		if err != nil {
 			return runflow.Turn{}, runflow.Event{}, false, err
@@ -245,7 +254,11 @@ func (s *Store) CreateTurn(ctx context.Context, turn runflow.Turn, started runfl
 		return runflow.Turn{}, runflow.Event{}, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return runflow.Turn{}, runflow.Event{}, false, fmt.Errorf("%w: commit turn: %v", runflow.ErrConflict, err)
+		// A failed commit is a technical/unknown storage outcome, never a domain
+		// conflict: it says nothing about the turn-start operation being reused.
+		// Wrapping it as ErrConflict made the HTTP host answer 409
+		// operation_mismatch for a storage failure.
+		return runflow.Turn{}, runflow.Event{}, false, turnCommitError(err)
 	}
 	return turn, event, false, nil
 }
@@ -264,6 +277,58 @@ func readTurnByInputTx(ctx context.Context, tx pgx.Tx, turn runflow.Turn) (runfl
 		return runflow.TurnView{}, false, fmt.Errorf("pgstore: read turn by input: %w", err)
 	}
 	return readTurnTx(ctx, tx, runflow.RunID(formatUUID(runID.Bytes)), turn.Scope)
+}
+
+// readTurnByRequestTx reads the committed winner of a turn-start operation. It is
+// only used after a savepoint rollback on the turned transaction, so it sees the
+// concurrent winner's committed row without seeing its own aborted insert.
+func readTurnByRequestTx(ctx context.Context, tx pgx.Tx, turn runflow.Turn) (runflow.TurnView, bool, error) {
+	var runID pgtype.UUID
+	var inputOperationID string
+	err := tx.QueryRow(ctx, selectTurnIDByRequestSQL, string(turn.Scope), turn.RequestOperationID).Scan(&runID, &inputOperationID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return runflow.TurnView{}, false, nil
+	}
+	if err != nil {
+		return runflow.TurnView{}, false, fmt.Errorf("pgstore: read turn by request: %w", err)
+	}
+	return readTurnTx(ctx, tx, runflow.RunID(formatUUID(runID.Bytes)), turn.Scope)
+}
+
+// recoverTurnConflictTx resolves a 23505 on the turn INSERT after the insert
+// savepoint was rolled back. The restored transaction re-reads the committed
+// winner in a new statement (and therefore a fresh READ COMMITTED snapshot):
+// the same input means a replay, a reused turn-start operation with another input
+// is the only genuine conflict, and anything else is a technical failure.
+func recoverTurnConflictTx(ctx context.Context, tx pgx.Tx, turn runflow.Turn) (runflow.Turn, runflow.Event, bool, error) {
+	view, found, err := readTurnByInputTx(ctx, tx, turn)
+	if err != nil {
+		return runflow.Turn{}, runflow.Event{}, false, err
+	}
+	if found {
+		return view.Turn, runflow.Event{}, true, nil
+	}
+	winner, found, err := readTurnByRequestTx(ctx, tx, turn)
+	if err != nil {
+		return runflow.Turn{}, runflow.Event{}, false, err
+	}
+	if !found {
+		return runflow.Turn{}, runflow.Event{}, false, fmt.Errorf("pgstore: turn insert conflicted but no committed winner is visible")
+	}
+	if winner.Turn.InputOperationID != turn.InputOperationID {
+		return runflow.Turn{}, runflow.Event{}, false, fmt.Errorf("%w: turn-start operation already used for another input", runflow.ErrConflict)
+	}
+	return winner.Turn, runflow.Event{}, true, nil
+}
+
+// turnCommitError classifies a failed turn-start commit. It must never be a
+// domain conflict: a technical commit failure says nothing about operation
+// reuse, and mapping it to runflow.ErrConflict made the HTTP host answer 409
+// operation_mismatch for a storage failure. The store-wide classifier separates a
+// deterministic "not committed" from an indeterminate outcome whose
+// acknowledgement was lost.
+func turnCommitError(err error) error {
+	return classifyCommitError(err)
 }
 
 // GetTurn implements runflow.Store.
