@@ -81,6 +81,10 @@ type Config struct {
 	// Enabled must be set by an explicit development opt-in.
 	Enabled bool
 	Gate    Gate
+	// Runs is the optional M1 turn/run seam. When nil the turn/run routes answer
+	// with a storage unknown instead of pretending to run. The development
+	// command always injects it; session-input-only tests leave it nil.
+	Runs RunFlow
 	// InstanceID is the running Agent process-instance identity (it changes when
 	// the process restarts). The logical Agent instance is a separate, stable
 	// name and is not represented by this field. GET /health returns exactly this
@@ -158,6 +162,8 @@ func NewHandler(c Config) (http.Handler, error) {
 	mux.HandleFunc("POST /sessions/{id}/inputs", h.admitInput)
 	mux.HandleFunc("POST /sessions/inputs", h.admitFirstInput)
 	mux.HandleFunc("GET /lookup", h.lookup)
+	h.registerRunFlowRoutes(mux, "")
+	h.registerRunFlowRoutes(mux, "/api")
 	return h.wrap(mux), nil
 }
 

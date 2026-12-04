@@ -24,6 +24,7 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
@@ -98,6 +99,35 @@ func run(args []string) int {
 
 	gate := sessioninput.NewGate(backend, nil, devhttp.AccessBasisVerifier)
 
+	// M1-A1 runs a deterministic fake model and a fake Router: no provider or
+	// Router is contacted, and the model/tool counters stay truthful. Turn/run
+	// facts go to the durable PostgreSQL authority whenever that backend is the
+	// selected one; on the SQLite bootstrap path they are process-local.
+	runStore, durableRuns := openRunFlowStore(backend)
+	var modelCalls, toolCalls atomic.Int64
+	runService, err := runflow.NewService(runflow.Config{
+		Store:    runStore,
+		Model:    runflow.NewFakeModel(),
+		Router:   runflow.NewFakeRouter(),
+		Counters: runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "build turn/run service: %v\n", err)
+		return 1
+	}
+	defer runService.Close()
+	startupGrant, err := accessFile.Read()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "access file is not usable: %v\n", err)
+		return 2
+	}
+	if recovered, err := runService.Recover(ctx, startupGrant.Scope); err != nil {
+		fmt.Fprintf(os.Stderr, "recover open runs: %v\n", err)
+		return 1
+	} else if recovered > 0 {
+		log.Printf("recovered %d open run(s) as unknown after restart", recovered)
+	}
+
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "listen: %v\n", err)
@@ -116,13 +146,10 @@ func run(args []string) int {
 		return 1
 	}
 
-	// This batch has no model or tool adapter; the injected counters exist so
-	// GET /health can prove both stay at zero.
-	var modelCalls, toolCalls atomic.Int64
-
 	handler, err := devhttp.NewHandler(devhttp.Config{
 		Enabled:       true,
 		Gate:          gate,
+		Runs:          runService,
 		InstanceID:    instanceID,
 		HostAllowlist: hostAllowlist,
 		Access:        accessFile,
@@ -158,6 +185,12 @@ func run(args []string) int {
 	// schema that happened to reach the PostgreSQL version number must not be
 	// logged as PostgreSQL.
 	log.Printf("store: %s (schema version %d)", statusLine, backend.SchemaVersion())
+	if durableRuns {
+		log.Printf("turn/run facts: durable (PostgreSQL authority)")
+	} else {
+		log.Printf("turn/run facts: process-local in-memory (durable PostgreSQL is the acceptance authority)")
+	}
+	log.Printf("M1-A1 model: deterministic fake model; no provider or Router is contacted")
 	log.Printf("listening on http://%s", listener.Addr().String())
 	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, "serve failed")
@@ -201,6 +234,17 @@ func openBackend(ctx context.Context) (store.Backend, string, string, error) {
 		return nil, "", "", fmt.Errorf("%w (run the explicit maintenance command with -migrate before starting this host)", err)
 	}
 	return pool.NewStore(), pgstore.SourceLabel, "PostgreSQL", nil
+}
+
+// openRunFlowStore selects the runflow.Store for the chosen persistence backend.
+// PostgreSQL is the durable authority and implements the seam directly; any other
+// backend (the single-user SQLite bootstrap) gets a process-local store, and the
+// caller logs that the facts do not survive a restart.
+func openRunFlowStore(backend store.Backend) (runflow.Store, bool) {
+	if durable, ok := backend.(runflow.Store); ok {
+		return durable, true
+	}
+	return runflow.NewMemoryStore(), false
 }
 
 // failureClass renders a store error with its PostgreSQL failure class when one
