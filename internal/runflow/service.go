@@ -164,16 +164,22 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 	s.live[runID] = live
 	s.mu.Unlock()
 
+	// Seeding the live window is part of the same "persist then publish" step as
+	// every other event, so take the per-run publish lock before the first commit.
+	live.publishMu.Lock()
 	created, firstEvent, replayed, err := s.cfg.Store.CreateTurn(ctx, turn, started)
 	if err != nil {
+		live.publishMu.Unlock()
 		s.removeLive(runID)
 		return StartResult{}, err
 	}
 	if replayed {
+		live.publishMu.Unlock()
 		s.removeLive(runID)
 		return StartResult{Turn: created, Replayed: true}, nil
 	}
 	live.prime(firstEvent)
+	live.publishMu.Unlock()
 
 	s.wg.Add(1)
 	go func() {
@@ -326,8 +332,14 @@ func (s *Service) terminate(turn Turn, live *liveRun, eventType EventType, state
 }
 
 // appendAndPublish persists an event and its transition, then fans the event out
-// to live subscribers.
+// to live subscribers. The per-run publish lock spans both steps: the store
+// commits events in seq order, and holding the lock across commit+publish makes
+// the live delivery order equal the committed seq order. Stop takes the same lock
+// around its own commit+publish, so a delta and a turn.stopping can never be
+// published in the opposite order from the one they were committed in.
 func (s *Service) appendAndPublish(turn Turn, live *liveRun, draft EventDraft, transition *Transition) (Event, error) {
+	live.publishMu.Lock()
+	defer live.publishMu.Unlock()
 	ev, err := s.cfg.Store.AppendEvent(s.ctx, turn.Scope, turn.RunID, draft, transition)
 	if err != nil {
 		return Event{}, err
@@ -373,12 +385,25 @@ func (s *Service) Stop(ctx context.Context, scope sessioninput.Scope, runID RunI
 	if scope == "" || runID == "" || operationID == "" {
 		return StopReceipt{}, fmt.Errorf("%w: scope, run id and operation id are required", ErrInvalid)
 	}
+	// Stop commits its own seq, so it must share the per-run "commit then
+	// publish" lock with appendAndPublish. Without it, a concurrently committed
+	// delta could be published after the turn.stopping event that followed it.
+	live := s.liveRun(runID)
+	if live != nil {
+		live.publishMu.Lock()
+	}
 	receipt, event, _, err := s.cfg.Store.RecordStop(ctx, scope, runID, operationID, s.now())
 	if err != nil {
+		if live != nil {
+			live.publishMu.Unlock()
+		}
 		return StopReceipt{}, err
 	}
-	if event != nil {
-		s.broadcast(scope, *event)
+	if live != nil {
+		if event != nil {
+			live.publish(*event)
+		}
+		live.publishMu.Unlock()
 	}
 	if receipt.Outcome == StopRequested {
 		s.signalStop(runID)
@@ -464,15 +489,12 @@ func (s *Service) openLiveStream(ctx context.Context, scope sessioninput.Scope, 
 	return Stream{Events: replay, C: ch, Cancel: func() { live.unsubscribe(ch) }}, nil
 }
 
-func (s *Service) broadcast(scope sessioninput.Scope, event Event) {
+// liveRun returns the live entry of one run, or nil when the run has no live
+// in-memory state (finished, removed, or created by another process).
+func (s *Service) liveRun(runID RunID) *liveRun {
 	s.mu.Lock()
-	live := s.live[event.RunID]
-	s.mu.Unlock()
-	if live == nil {
-		return
-	}
-	_ = scope
-	live.publish(event)
+	defer s.mu.Unlock()
+	return s.live[runID]
 }
 
 func (s *Service) removeLive(runID RunID) {
@@ -521,6 +543,13 @@ func newTurnIDs() (TurnID, RunID, MessageID, error) {
 // liveRun is the in-memory live state of one run: a bounded replay window, the
 // subscriber set and the stop signal.
 type liveRun struct {
+	// publishMu serializes "commit then publish" for this run. Every producer
+	// (the executor's appendAndPublish, Stop's RecordStop and the initial prime)
+	// holds it across its store commit and its fan-out, so published seq order is
+	// always committed seq order.
+	publishMu sync.Mutex
+
+	// mu guards the replay window and the subscriber set.
 	mu          sync.Mutex
 	events      []Event
 	lastSeq     int64
@@ -551,6 +580,11 @@ func (l *liveRun) prime(ev Event) {
 func (l *liveRun) publish(ev Event) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if ev.Seq <= l.lastSeq {
+		// Defensive seq gate: a stale or duplicate event must never move the
+		// live window (or a resuming consumer's after_seq) backwards.
+		return
+	}
 	l.appendLocked(ev)
 	for ch := range l.subs {
 		select {
@@ -612,7 +646,9 @@ func (l *liveRun) subscribe(afterSeq int64) ([]Event, int64, chan Event) {
 	return window, oldest, ch
 }
 
-// terminalLocked reports whether a terminal event was already published.
+// terminalLocked reports whether a terminal event was already published. The
+// seq gate in publish keeps the window in strictly increasing seq order, so the
+// last element is also the highest seq.
 func (l *liveRun) terminalLocked() bool {
 	return len(l.events) > 0 && l.events[len(l.events)-1].Type.Terminal()
 }

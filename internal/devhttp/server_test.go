@@ -573,7 +573,7 @@ func TestCreateSessionIsUnsupported(t *testing.T) {
 
 func TestAdmitFirstInputRoutes(t *testing.T) {
 	const path = "/sessions/inputs"
-	validBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion)
+	validBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{"mode":"new"},"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion)
 
 	t.Run("accepted with a new session target", func(t *testing.T) {
 		gate := &fakeGate{admitFn: func(_ context.Context, access sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
@@ -648,6 +648,18 @@ func TestAdmitFirstInputRoutes(t *testing.T) {
 		codeID string
 		reason string
 	}{
+		{
+			name:   "missing target",
+			body:   fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion),
+			codeID: "invalid",
+			reason: "missing_field",
+		},
+		{
+			name:   "null target",
+			body:   fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":null,"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion),
+			codeID: "invalid",
+			reason: "missing_field",
+		},
 		{
 			name:   "target mode existing",
 			body:   fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{"mode":"existing"},"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion),
@@ -729,11 +741,11 @@ func TestAdmitFirstInputRoutes(t *testing.T) {
 		reason string
 	}{
 		{name: "invalid json", body: "{", code: 400, codeID: "invalid", reason: "invalid_json"},
-		{name: "missing operation id", body: fmt.Sprintf(`{"contract_version":%q,"content_text":"hello","premise_basis":"basis-1"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "missing_field"},
-		{name: "missing premise", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","content_text":"hello"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "missing_field"},
-		{name: "empty content", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":""}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "invalid_content"},
-		{name: "unknown field session_id", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello","session_id":%q}`, sessioninput.SupportedContractVersion, testSession), code: 400, codeID: "invalid", reason: "unknown_field"},
-		{name: "unsupported version", body: `{"contract_version":"other","operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, code: 422, codeID: "unsupported", reason: "unsupported_version"},
+		{name: "missing operation id", body: fmt.Sprintf(`{"contract_version":%q,"target":{"mode":"new"},"content_text":"hello","premise_basis":"basis-1"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "missing_field"},
+		{name: "missing premise", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{"mode":"new"},"content_text":"hello"}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "missing_field"},
+		{name: "empty content", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{"mode":"new"},"premise_basis":"basis-1","content_text":""}`, sessioninput.SupportedContractVersion), code: 400, codeID: "invalid", reason: "invalid_content"},
+		{name: "unknown field session_id", body: fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{"mode":"new"},"premise_basis":"basis-1","content_text":"hello","session_id":%q}`, sessioninput.SupportedContractVersion, testSession), code: 400, codeID: "invalid", reason: "unknown_field"},
+		{name: "unsupported version", body: `{"contract_version":"other","operation_id":"op-1","target":{"mode":"new"},"premise_basis":"basis-1","content_text":"hello"}`, code: 422, codeID: "unsupported", reason: "unsupported_version"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := do(t, newTestHandler(t, &fakeGate{}), http.MethodPost, path, tc.body)
@@ -783,12 +795,68 @@ func TestAdmitFirstInputRoutes(t *testing.T) {
 	})
 }
 
+// TestFirstInputRequiresExplicitNewTarget is the regression for the first-input
+// target requirement: a missing target, "target":null and an empty mode are all
+// 400 invalid/missing_field, while an explicit {"mode":"new"} is still accepted.
+// The route must never infer the new-session branch from an absent target.
+func TestFirstInputRequiresExplicitNewTarget(t *testing.T) {
+	const path = "/sessions/inputs"
+	baseBody := func(target string) string {
+		if target == "" {
+			return fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion)
+		}
+		return fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":%s,"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion, target)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "missing target", body: baseBody("")},
+		{name: "null target", body: baseBody("null")},
+		{name: "empty mode", body: baseBody(`{"mode":""}`)},
+		{name: "no mode field", body: baseBody(`{}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := &fakeGate{}
+			rec := do(t, newTestHandler(t, gate), http.MethodPost, path, tc.body)
+			assertRefused(t, rec, http.StatusBadRequest, "invalid", "missing_field")
+			if gate.calls != 0 {
+				t.Fatalf("gate calls = %d; want 0 (no store access)", gate.calls)
+			}
+		})
+	}
+
+	t.Run("explicit new", func(t *testing.T) {
+		var gotTarget sessioninput.Target
+		gate := &fakeGate{admitFn: func(_ context.Context, _ sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
+			gotTarget = req.Binding.Target
+			return sessioninput.Accepted{Receipt: testNewSessionReceipt(t)}, nil
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodPost, path, baseBody(`{"mode":"new"}`))
+		assertStatus(t, rec, http.StatusOK)
+		if !gotTarget.New || gotTarget.Session != "" {
+			t.Fatalf("target = %+v; want the new-session branch", gotTarget)
+		}
+	})
+
+	t.Run("existing mode still refused", func(t *testing.T) {
+		gate := &fakeGate{}
+		rec := do(t, newTestHandler(t, gate), http.MethodPost, path, baseBody(`{"mode":"existing"}`))
+		assertRefused(t, rec, http.StatusBadRequest, "invalid", "target_mode_not_allowed")
+		if gate.calls != 0 {
+			t.Fatalf("gate calls = %d; want 0", gate.calls)
+		}
+	})
+}
+
 // TestInputRouteDispatch pins the routing of the two input paths. The literal
 // "/sessions/inputs" segment and the "/sessions/{id}/inputs" wildcard differ in
 // segment count, so they coexist; GET on the literal segment still falls
 // through to the single-session read, which rejects "inputs" as a session id.
 func TestInputRouteDispatch(t *testing.T) {
-	admitBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion)
+	admitBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","target":{"mode":"new"},"premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion)
+	existingBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"op-1","premise_basis":"basis-1","content_text":"hello"}`, sessioninput.SupportedContractVersion)
 	createBody := fmt.Sprintf(`{"contract_version":%q,"operation_id":"create-1"}`, sessioninput.SupportedContractVersion)
 
 	var targets []sessioninput.Target
@@ -804,7 +872,7 @@ func TestInputRouteDispatch(t *testing.T) {
 		t.Fatalf("POST /sessions/inputs target = %+v; want the new-session branch", targets)
 	}
 
-	rec = do(t, h, http.MethodPost, "/sessions/"+string(testSession)+"/inputs", admitBody)
+	rec = do(t, h, http.MethodPost, "/sessions/"+string(testSession)+"/inputs", existingBody)
 	assertStatus(t, rec, http.StatusOK)
 	if len(targets) != 2 || targets[1].New || targets[1].Session != testSession {
 		t.Fatalf("POST /sessions/{id}/inputs target = %+v; want the existing-session branch", targets)

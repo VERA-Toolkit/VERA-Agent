@@ -4,9 +4,14 @@ package pgstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
@@ -306,5 +311,207 @@ func TestRunFlowPostgresStopAndRecovery(t *testing.T) {
 	}
 	if events[len(events)-1].Type != runflow.EventTurnUnknown {
 		t.Fatalf("last event = %s; want turn.unknown", events[len(events)-1].Type)
+	}
+}
+
+// insertUncommittedWinner opens a transaction and inserts one turn row directly,
+// without the store's pre-reads. The row is invisible to other connections until
+// the returned transaction commits; that is what forces a concurrent CreateTurn
+// past its pre-reads and onto the turn INSERT's unique indexes.
+func insertUncommittedWinner(t *testing.T, pool *Pool, session sessioninput.SessionRef, scope sessioninput.Scope, requestOp, inputOp string) (pgx.Tx, runflow.Turn) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := pool.pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin winner transaction: %v", err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	turn := runflow.Turn{
+		TurnID:             runflow.TurnID(uuidString(t)),
+		RunID:              runflow.RunID(uuidString(t)),
+		SessionID:          session,
+		Scope:              scope,
+		InputOperationID:   inputOp,
+		RequestOperationID: requestOp,
+		State:              runflow.StateTurnStarted,
+		MessageID:          runflow.MessageID(uuidString(t)),
+		CreatedAt:          now,
+		StartedAt:          now,
+	}
+	turnUUID, err := parseUUID(string(turn.TurnID))
+	if err != nil {
+		t.Fatalf("parse turn id: %v", err)
+	}
+	runUUID, err := parseUUID(string(turn.RunID))
+	if err != nil {
+		t.Fatalf("parse run id: %v", err)
+	}
+	sessionUUID, err := parseSessionID(session)
+	if err != nil {
+		t.Fatalf("parse session id: %v", err)
+	}
+	messageUUID, err := parseUUID(string(turn.MessageID))
+	if err != nil {
+		t.Fatalf("parse message id: %v", err)
+	}
+	if _, err := tx.Exec(ctx, insertTurnSQL,
+		pgtype.UUID{Bytes: turnUUID, Valid: true},
+		pgtype.UUID{Bytes: runUUID, Valid: true},
+		pgtype.UUID{Bytes: sessionUUID, Valid: true},
+		string(turn.Scope),
+		turn.InputOperationID,
+		turn.RequestOperationID,
+		string(turn.State),
+		pgtype.UUID{Bytes: messageUUID, Valid: true},
+		turn.CreatedAt,
+		turn.StartedAt,
+	); err != nil {
+		t.Fatalf("insert uncommitted winner: %v", err)
+	}
+	return tx, turn
+}
+
+// waitForBlockedTurnInsert waits until some connection is blocked on the turn
+// INSERT's unique index. Only the uncommitted winner row can block it, so a
+// positive reading proves the loser reached the INSERT and is not simply using
+// its pre-read path.
+func waitForBlockedTurnInsert(t *testing.T, pool *Pool) {
+	t.Helper()
+	ctx := context.Background()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var blocked int
+		err := pool.pool.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%INSERT INTO agent.turns%'").Scan(&blocked)
+		if err != nil {
+			t.Fatalf("read pg_stat_activity: %v", err)
+		}
+		if blocked > 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("concurrent CreateTurn never blocked on the agent.turns unique index")
+}
+
+func countTurnsForRequest(t *testing.T, pool *Pool, scope sessioninput.Scope, requestOp string) int {
+	t.Helper()
+	var n int
+	if err := pool.pool.QueryRow(context.Background(),
+		"SELECT count(*) FROM agent.turns WHERE scope = $1 AND request_operation_id = $2",
+		string(scope), requestOp).Scan(&n); err != nil {
+		t.Fatalf("count turns for request: %v", err)
+	}
+	return n
+}
+
+type createTurnResult struct {
+	turn     runflow.Turn
+	replayed bool
+	err      error
+}
+
+// startCreateTurn runs one CreateTurn in a goroutine so the test can hold the
+// winner's transaction open and commit it only once the loser is provably
+// blocked on the unique index.
+func startCreateTurn(store *Store, turn runflow.Turn) <-chan createTurnResult {
+	done := make(chan createTurnResult, 1)
+	go func() {
+		started := runflow.EventDraft{
+			Type:    runflow.EventTurnStarted,
+			At:      turn.StartedAt,
+			Payload: map[string]string{"turn_id": string(turn.TurnID), "run_id": string(turn.RunID)},
+		}
+		created, _, replayed, err := store.CreateTurn(context.Background(), turn, started)
+		done <- createTurnResult{turn: created, replayed: replayed, err: err}
+	}()
+	return done
+}
+
+// TestRunFlowPostgresConflictRecovery is the PG integration regression for #257:
+// after a 23505 on the turn INSERT, the store rolls back to the insert savepoint
+// and re-reads the committed winner in the restored transaction. Without the
+// savepoint the transaction is aborted, the re-read fails with 25P02 and the
+// genuine conflict branch is unreachable. It skips (does not fake a pass) when
+// VERA_TEST_PG_DSN is unset.
+func TestRunFlowPostgresConflictRecovery(t *testing.T) {
+	dsn := testDSN(t)
+	migrateForTest(t, dsn)
+	pool := connectPool(t, dsn)
+	store := pool.NewStore()
+
+	t.Run("reused request with another input is a conflict", func(t *testing.T) {
+		scope := runflowScope(t)
+		session := createRunflowSession(t, store, scope)
+		requestOp := "request-conflict-" + uuidString(t)
+
+		winnerTx, _ := insertUncommittedWinner(t, pool, session, scope, requestOp, "input-winner-"+uuidString(t))
+		loser := newTurnForTest(t, session, scope, requestOp, "input-loser-"+uuidString(t))
+		done := startCreateTurn(store, loser)
+		waitForBlockedTurnInsert(t, pool)
+		if err := winnerTx.Commit(context.Background()); err != nil {
+			t.Fatalf("commit winner: %v", err)
+		}
+
+		result := <-done
+		if result.err == nil {
+			t.Fatalf("loser CreateTurn succeeded; want ErrConflict")
+		}
+		if strings.Contains(result.err.Error(), "current transaction is aborted") {
+			t.Fatalf("loser read an aborted transaction (25P02): %v", result.err)
+		}
+		if !errors.Is(result.err, runflow.ErrConflict) {
+			t.Fatalf("loser CreateTurn = %v; want runflow.ErrConflict (HTTP 409), not a 503 storage failure", result.err)
+		}
+		if n := countTurnsForRequest(t, pool, scope, requestOp); n != 1 {
+			t.Fatalf("turns for the raced request = %d; want exactly 1", n)
+		}
+	})
+
+	t.Run("same request and input replays the winner", func(t *testing.T) {
+		scope := runflowScope(t)
+		session := createRunflowSession(t, store, scope)
+		requestOp := "request-replay-" + uuidString(t)
+		inputOp := "input-replay-" + uuidString(t)
+
+		winnerTx, winner := insertUncommittedWinner(t, pool, session, scope, requestOp, inputOp)
+		loser := newTurnForTest(t, session, scope, requestOp, inputOp)
+		done := startCreateTurn(store, loser)
+		waitForBlockedTurnInsert(t, pool)
+		if err := winnerTx.Commit(context.Background()); err != nil {
+			t.Fatalf("commit winner: %v", err)
+		}
+
+		result := <-done
+		if result.err != nil {
+			t.Fatalf("replay CreateTurn = %v; want nil", result.err)
+		}
+		if !result.replayed {
+			t.Fatalf("replayed = false; want true (the same input has exactly one turn)")
+		}
+		if result.turn.RunID != winner.RunID {
+			t.Fatalf("replayed run = %s; want the winner %s", result.turn.RunID, winner.RunID)
+		}
+		if n := countTurnsForRequest(t, pool, scope, requestOp); n != 1 {
+			t.Fatalf("turns for the raced request = %d; want exactly 1", n)
+		}
+	})
+}
+
+func newTurnForTest(t *testing.T, session sessioninput.SessionRef, scope sessioninput.Scope, requestOp, inputOp string) runflow.Turn {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	return runflow.Turn{
+		TurnID:             runflow.TurnID(uuidString(t)),
+		RunID:              runflow.RunID(uuidString(t)),
+		SessionID:          session,
+		Scope:              scope,
+		InputOperationID:   inputOp,
+		RequestOperationID: requestOp,
+		State:              runflow.StateTurnStarted,
+		MessageID:          runflow.MessageID(uuidString(t)),
+		CreatedAt:          now,
+		StartedAt:          now,
 	}
 }

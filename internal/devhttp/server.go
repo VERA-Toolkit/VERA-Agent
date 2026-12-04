@@ -97,7 +97,10 @@ type Config struct {
 	Access *AccessFile
 	// Counters is exposed by GET /health.
 	Counters Counters
-	// SchemaVersion is the persistence schema version reported by GET /health.
+	// SchemaVersion is the wire schema_version reported by GET /health and by
+	// receipts/lookup findings. It is a contract value, not the backend's internal
+	// migration version: PostgreSQL reports its frozen P00-01 value (4), which a
+	// migration must never change.
 	SchemaVersion int
 	// Source is the persistence backend reported as the origin of receipts and
 	// lookup evidence. It is required and never defaulted: a wiring that has not
@@ -420,10 +423,11 @@ func (h *handler) admitInput(w http.ResponseWriter, r *http.Request) {
 // transaction, so a failure leaves neither a session nor an input behind. The
 // receipt reports target.mode="new" and the new session.
 //
-// The request may name the target branch explicitly, {"target":{"mode":"new"}},
-// which is the wire shape a host client sends; an omitted target means the same
-// thing because this route selects the branch. Any other mode is refused rather
-// than silently ignored.
+// The request must name the target branch explicitly, {"target":{"mode":"new"}}.
+// A missing target, "target":null or an empty mode is a structural error
+// (400 invalid/missing_field); the route never infers "new" from an absent
+// target, because the target is a real part of the input binding. Any other mode
+// is refused rather than silently ignored.
 func (h *handler) admitFirstInput(w http.ResponseWriter, r *http.Request) {
 	var req admitFirstInputRequest
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -442,18 +446,18 @@ func (h *handler) admitFirstInput(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// firstInputTarget maps the optional request target to the new-session branch.
-// It reports false after writing the refusal when the target is not usable.
+// firstInputTarget maps the explicitly required request target to the
+// new-session branch. It reports false after writing the refusal when the target
+// is absent, null, empty or not the allowed "new" mode. An absent target is
+// never treated as "new": target is part of the input binding and must be stated.
 func firstInputTarget(w http.ResponseWriter, target *admitTargetRequest) (sessioninput.Target, bool) {
-	if target == nil {
-		// A request without a target relies on the route's semantics.
-		return sessioninput.NewSessionTarget(), true
+	if target == nil || target.Mode == "" {
+		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
+		return sessioninput.Target{}, false
 	}
 	switch target.Mode {
 	case "new":
 		return sessioninput.NewSessionTarget(), true
-	case "":
-		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
 	default:
 		// "existing" belongs to POST /sessions/{id}/inputs, which names its
 		// session in the path; an unknown mode is refused the same way.
@@ -801,8 +805,8 @@ type admitInputRequest struct {
 	ContentText     string `json:"content_text"`
 }
 
-// admitFirstInputRequest is the body of POST /sessions/inputs. target is the
-// optional explicit branch selector; only mode "new" is meaningful because the
+// admitFirstInputRequest is the body of POST /sessions/inputs. target is a
+// required explicit branch selector; only mode "new" is meaningful because the
 // route itself carries no session id. A target naming a session id is an
 // unknown field and is refused.
 type admitFirstInputRequest struct {

@@ -154,7 +154,10 @@ func run(args []string) int {
 		HostAllowlist: hostAllowlist,
 		Access:        accessFile,
 		Counters:      devhttp.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
-		SchemaVersion: backend.SchemaVersion(),
+		// The wire schema_version is not the internal migration version: for the
+		// PostgreSQL backend it is the frozen P00-01 contract value (see
+		// reportedSchemaVersion). Internal versions stay on the diagnostics log.
+		SchemaVersion: reportedSchemaVersion(source, backend.SchemaVersion()),
 		Source:        source,
 	})
 	if err != nil {
@@ -184,7 +187,8 @@ func run(args []string) int {
 	// openBackend. It is never inferred from the schema version: a bootstrap
 	// schema that happened to reach the PostgreSQL version number must not be
 	// logged as PostgreSQL.
-	log.Printf("store: %s (schema version %d)", statusLine, backend.SchemaVersion())
+	log.Printf("store: %s (internal schema version %d; wire schema_version %d)",
+		statusLine, backend.SchemaVersion(), reportedSchemaVersion(source, backend.SchemaVersion()))
 	if durableRuns {
 		log.Printf("turn/run facts: durable (PostgreSQL authority)")
 	} else {
@@ -245,6 +249,18 @@ func openRunFlowStore(backend store.Backend) (runflow.Store, bool) {
 		return durable, true
 	}
 	return runflow.NewMemoryStore(), false
+}
+
+// reportedSchemaVersion maps the selected backend's internal schema version to
+// the schema_version the P00-01 wire reports. PostgreSQL's wire value is the
+// frozen contract value and deliberately does not follow internal migrations; the
+// SQLite bootstrap backend, which no contract freezes and which is never an
+// acceptance anchor, reports its own bootstrap version.
+func reportedSchemaVersion(source string, internal int) int {
+	if source == pgstore.SourceLabel {
+		return pgstore.WireSchemaVersionFor(internal)
+	}
+	return internal
 }
 
 // failureClass renders a store error with its PostgreSQL failure class when one

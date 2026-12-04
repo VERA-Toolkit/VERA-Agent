@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
 )
 
@@ -69,5 +70,25 @@ func TestOpenBackendWithoutDSNUsesBootstrapStore(t *testing.T) {
 	}
 	if b, ok := backend.(*sqlitestore.Store); !ok || b.Path() != path {
 		t.Fatalf("backend = %T; want the SQLite store at %q", backend, path)
+	}
+}
+
+// The reported wire schema_version is the P00-01 contract value for PostgreSQL,
+// never the internal migration version; an internal migration must not force a
+// contract/fixture change. The SQLite bootstrap backend keeps its own version.
+func TestReportedSchemaVersionKeepsInternalVersionOffWire(t *testing.T) {
+	if got := reportedSchemaVersion(pgstore.SourceLabel, pgstore.SchemaVersion); got != pgstore.WireSchemaVersion {
+		t.Fatalf("PostgreSQL wire schema_version = %d; want contract value %d", got, pgstore.WireSchemaVersion)
+	}
+	if reportedSchemaVersion(pgstore.SourceLabel, pgstore.SchemaVersion) == pgstore.SchemaVersion {
+		t.Fatalf("internal pgstore.SchemaVersion %d leaked to the wire", pgstore.SchemaVersion)
+	}
+	for _, internal := range []int{pgstore.SchemaVersion, pgstore.SchemaVersion + 1, pgstore.SchemaVersion + 42} {
+		if got := reportedSchemaVersion(pgstore.SourceLabel, internal); got != pgstore.WireSchemaVersion {
+			t.Fatalf("wire schema_version for internal %d = %d; want the frozen contract value %d", internal, got, pgstore.WireSchemaVersion)
+		}
+	}
+	if got := reportedSchemaVersion(sqlitestore.SourceLabel, sqlitestore.SchemaVersion); got != sqlitestore.SchemaVersion {
+		t.Fatalf("SQLite bootstrap schema_version = %d; want %d", got, sqlitestore.SchemaVersion)
 	}
 }

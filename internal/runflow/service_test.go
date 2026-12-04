@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,7 +21,7 @@ var (
 
 type harness struct {
 	svc        *Service
-	store      *MemoryStore
+	store      Store
 	router     *FakeRouter
 	modelCalls *atomic.Int64
 	toolCalls  *atomic.Int64
@@ -28,7 +29,13 @@ type harness struct {
 
 func newHarness(t *testing.T, model Model, replayLimit int) *harness {
 	t.Helper()
-	store := NewMemoryStore()
+	return newHarnessWithStore(t, NewMemoryStore(), model, replayLimit)
+}
+
+// newHarnessWithStore is newHarness with an injectable Store seam: a test can
+// wrap MemoryStore to pause the service between a commit and its publish.
+func newHarnessWithStore(t *testing.T, store Store, model Model, replayLimit int) *harness {
+	t.Helper()
 	router := NewFakeRouter()
 	modelCalls := &atomic.Int64{}
 	toolCalls := &atomic.Int64{}
@@ -597,6 +604,226 @@ func TestStartTurnValidation(t *testing.T) {
 				t.Fatalf("StartTurn = %v; want ErrInvalid", err)
 			}
 		})
+	}
+}
+
+// pausingStore wraps MemoryStore and parks the first message.delta after it is
+// committed, before AppendEvent returns. In the "commit then publish" design this
+// is exactly the window where a concurrent Stop could publish a later seq first;
+// the test uses it to make that interleaving deterministic instead of hoping for
+// a scheduler race.
+type pausingStore struct {
+	*MemoryStore
+	deltaCommitted chan struct{}
+	releaseDelta   chan struct{}
+	once           sync.Once
+}
+
+func newPausingStore() *pausingStore {
+	return &pausingStore{
+		MemoryStore:    NewMemoryStore(),
+		deltaCommitted: make(chan struct{}),
+		releaseDelta:   make(chan struct{}),
+	}
+}
+
+func (s *pausingStore) AppendEvent(ctx context.Context, scope sessioninput.Scope, runID RunID, draft EventDraft, transition *Transition) (Event, error) {
+	ev, err := s.MemoryStore.AppendEvent(ctx, scope, runID, draft, transition)
+	if err == nil && ev.Type == EventMessageDelta {
+		s.once.Do(func() {
+			close(s.deltaCommitted)
+			<-s.releaseDelta
+		})
+	}
+	return ev, err
+}
+
+// collectStream drains the window and then the live continuation of a stream.
+func collectStream(t *testing.T, stream Stream) []Event {
+	t.Helper()
+	events := append([]Event(nil), stream.Events...)
+	if stream.C == nil {
+		stream.Cancel()
+		return events
+	}
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for ch := stream.C; ch != nil; {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				ch = nil
+				continue
+			}
+			events = append(events, ev)
+		case <-deadline.C:
+			stream.Cancel()
+			t.Fatal("live stream did not close after the terminal event")
+		}
+	}
+	stream.Cancel()
+	return events
+}
+
+// assertEventOrder asserts the delivered stream is strictly increasing in seq,
+// has exactly one terminal event, and that terminal is last.
+func assertEventOrder(t *testing.T, events []Event) {
+	t.Helper()
+	if len(events) == 0 {
+		t.Fatal("no events delivered")
+	}
+	var last int64
+	terminals := 0
+	for i, ev := range events {
+		if ev.Seq <= last {
+			t.Fatalf("event[%d] seq = %d after %d; live delivery must be strictly increasing", i, ev.Seq, last)
+		}
+		last = ev.Seq
+		if ev.Type.Terminal() {
+			terminals++
+		}
+	}
+	if terminals != 1 {
+		t.Fatalf("terminal events = %d; want exactly 1", terminals)
+	}
+	if !events[len(events)-1].Type.Terminal() {
+		t.Fatalf("last delivered event = %s; want the terminal event", events[len(events)-1].Type)
+	}
+}
+
+// TestPublishOrderIsCommitOrder pins the fix for #256: a Stop committed between a
+// delta's commit and its publish must not be delivered before that delta. The
+// old code published both after their own commits without a shared lock, so the
+// parked delta was fanned out after turn.stopping.
+func TestPublishOrderIsCommitOrder(t *testing.T) {
+	store := newPausingStore()
+	h := newHarnessWithStore(t, store, NewFakeModel(), 0)
+	turn := h.start(t, testSession, "request-1", "input-1")
+
+	stream, err := h.svc.OpenStream(context.Background(), testScope, turn.RunID, 0, false)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	select {
+	case <-store.deltaCommitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first message.delta was never committed")
+	}
+
+	stopDone := make(chan error, 1)
+	go func() {
+		_, err := h.svc.Stop(context.Background(), testScope, turn.RunID, "stop-1")
+		stopDone <- err
+	}()
+	// The fixed service blocks the Stop on the per-run publish lock. The broken
+	// one commits and publishes turn.stopping while the delta is still parked.
+	select {
+	case <-stopDone:
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(store.releaseDelta)
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return after the parked delta was released")
+	}
+
+	delivered := collectStream(t, stream)
+	assertEventOrder(t, delivered)
+
+	// The live delivery must agree with the durable event log: same seq order and
+	// the same types. A regression where the window moves backwards would show up
+	// as a mismatch here even if the channel were drained monotonically.
+	persisted := h.events(t, turn.RunID)
+	if len(delivered) != len(persisted) {
+		t.Fatalf("delivered %d live events; durable log has %d", len(delivered), len(persisted))
+	}
+	var stoppingSeen bool
+	for i := range delivered {
+		if delivered[i].Seq != persisted[i].Seq || delivered[i].Type != persisted[i].Type {
+			t.Fatalf("event[%d] live = %d/%s; durable = %d/%s", i, delivered[i].Seq, delivered[i].Type, persisted[i].Seq, persisted[i].Type)
+		}
+		switch delivered[i].Type {
+		case EventTurnStopping:
+			stoppingSeen = true
+		case EventTurnStopped:
+			if !stoppingSeen {
+				t.Fatal("turn.stopped was delivered before turn.stopping")
+			}
+		}
+	}
+}
+
+// TestConcurrentStopKeepsStreamMonotonic runs concurrent Stop operations against a
+// streaming run and asserts the live SSE delivery stays strictly increasing with
+// a single terminal event last. It is the -race companion of
+// TestPublishOrderIsCommitOrder.
+func TestConcurrentStopKeepsStreamMonotonic(t *testing.T) {
+	model := &FakeModel{ChunkDelay: 20 * time.Millisecond}
+	h := newHarness(t, model, 0)
+	turn := h.start(t, testSession, "request-1", "input-1")
+	h.waitState(t, turn.RunID, StateStreaming)
+
+	stream, err := h.svc.OpenStream(context.Background(), testScope, turn.RunID, 0, false)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			// Stops racing the delta commits: all but the first append nothing.
+			_, _ = h.svc.Stop(context.Background(), testScope, turn.RunID, "stop-concurrent-"+string(rune('a'+i)))
+		}(i)
+	}
+	delivered := collectStream(t, stream)
+	wg.Wait()
+	assertEventOrder(t, delivered)
+
+	persisted := h.events(t, turn.RunID)
+	if len(delivered) != len(persisted) {
+		t.Fatalf("delivered %d live events; durable log has %d", len(delivered), len(persisted))
+	}
+	for i := range persisted {
+		if delivered[i].Seq != persisted[i].Seq || delivered[i].Type != persisted[i].Type {
+			t.Fatalf("event[%d] live = %d/%s; durable = %d/%s", i, delivered[i].Seq, delivered[i].Type, persisted[i].Seq, persisted[i].Type)
+		}
+	}
+	if got := countEvents(persisted, EventTurnStopping); got != 1 {
+		t.Fatalf("turn.stopping count = %d; want exactly 1", got)
+	}
+}
+
+// failingCreateTurnStore injects a Store failure at the CreateTurn commit point.
+type failingCreateTurnStore struct {
+	*MemoryStore
+	err error
+}
+
+func (s *failingCreateTurnStore) CreateTurn(context.Context, Turn, EventDraft) (Turn, Event, bool, error) {
+	return Turn{}, Event{}, false, s.err
+}
+
+// TestStartTurnCommitFailureIsNotConflict is the service-side regression for
+// #253: a technical store failure is passed through unchanged and never becomes a
+// domain ErrConflict.
+func TestStartTurnCommitFailureIsNotConflict(t *testing.T) {
+	commitErr := errors.New("pgstore: commit turn outcome unknown: connection reset")
+	h := newHarnessWithStore(t, &failingCreateTurnStore{MemoryStore: NewMemoryStore(), err: commitErr}, NewFakeModel(), 0)
+	_, err := h.svc.StartTurn(context.Background(), testScope, testSession, "request-1", "input-1")
+	if err == nil {
+		t.Fatal("StartTurn = nil error; want the injected commit failure")
+	}
+	if errors.Is(err, ErrConflict) {
+		t.Fatalf("StartTurn commit failure = %v; must not be ErrConflict (HTTP 409)", err)
+	}
+	if !errors.Is(err, commitErr) {
+		t.Fatalf("StartTurn commit failure = %v; want the injected error preserved", err)
 	}
 }
 
