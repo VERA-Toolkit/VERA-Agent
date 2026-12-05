@@ -24,4 +24,33 @@
 //   - Stop only reports what is known: a reliably accepted request is
 //     stop-requested, never "stopped"; an already terminal run is reported as
 //     already-finished and its history is not rewritten.
+//
+// M2-B tool lifecycle (model tool calls, approval, disposition, supplementary
+// input fence and Stop ordering) lives here too, on top of the M2-A read-only
+// execution seam (internal/tools):
+//
+//   - GenerateResult may carry complete tool proposals; a result with no tool
+//     calls keeps the M1 text path unchanged;
+//   - the host injects a ToolExecutor and a ToolPermit. A permit-covered
+//     read-only call inside the fixed root is admitted automatically; a call
+//     outside the root is unavailable, never an interactive approval;
+//   - every proposal carries a version and a content fingerprint covering the
+//     tool, its compiled version, canonical arguments, permit version/root and
+//     input epoch. An approval is bound to the fingerprint and version, so a
+//     changed proposal or a new input invalidates it instead of riding an old
+//     "approved" boolean;
+//   - the whole proposal set is prechecked first, then each admitted call is
+//     executed serially at its own action admission point. Stop before that
+//     point cancels without executing; a Stop accepted while a call is in
+//     flight lets the call settle honestly (a completed read stays executed,
+//     never a fake stopped/cancelled);
+//   - a new admitted input for the same session fences every prechecked but not
+//     yet executed proposal (expired/input_superseded); the model must
+//     re-propose against the new input epoch;
+//   - every proposal is closed by exactly one tool_call.settled event carrying
+//     tool_call_id/tool/fingerprint/tool_disposition/reason/output reference and
+//     the paired synthetic result, plus one tool_batch.settled event carrying
+//     the batch-level partial fact. Denied/cancelled/unavailable/expired/unknown
+//     results never carry a success field; partial is never a per-call
+//     disposition.
 package runflow

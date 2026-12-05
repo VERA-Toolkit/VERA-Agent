@@ -41,12 +41,22 @@ type GenerateRequest struct {
 	// model may watch it to cancel an in-flight request; the run still decides
 	// the terminal event and never claims the provider stopped.
 	Stop <-chan struct{}
+	// ToolBatches are the paired synthetic results of the earlier tool rounds
+	// of this run, in settlement order. A model adapter that proposes tool
+	// calls uses them to continue the ReAct turn; an adapter that only produces
+	// text ignores them. The field is empty on the first round and on the M1
+	// text path.
+	ToolBatches []ToolBatchSummary
 }
 
-// GenerateResult is the final text a model produced. The run persists it as the
-// assistant message's final text.
+// GenerateResult is what one model call produced. Text is the final assistant
+// text; the run persists it as the assistant message's final text. ToolCalls
+// are the complete tool proposals of this round: a non-empty ToolCalls turns
+// the run into a tool round. Returning no tool calls keeps the M1 text path
+// byte-for-byte compatible.
 type GenerateResult struct {
-	Text string
+	Text      string
+	ToolCalls []ToolCall
 }
 
 // Model is the model transport seam. Generate streams text deltas through emit;

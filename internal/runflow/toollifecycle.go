@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package runflow
+
+import (
+	"fmt"
+)
+
+// This file wires the M2-B tool lifecycle into the run loop. A model call may
+// return a complete set of tool proposals. The run prechecks the whole set
+// first, then admits each call at its own action point and closes it with one
+// durable record and one paired synthetic result before the model is called
+// again with the results.
+
+// pendingToolCall is one prechecked proposal waiting for its action admission
+// point. precheck.Admitted=false already carries the final refusal.
+type pendingToolCall struct {
+	proposal ToolProposal
+	precheck ToolPrecheck
+}
+
+// executeToolRound runs one model tool round: precheck the complete proposal
+// set, serially execute each admitted call at its action point, and persist one
+// tool_call.settled record per call plus one tool_batch.settled record. It
+// returns the batch summary the next model call receives.
+func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, calls []ToolCall) ([]ToolBatchSummary, error) {
+	batchID := fmt.Sprintf("%s:tool:%d", turn.RunID, round+1)
+	inputEpoch := live.inputEpochValue()
+
+	pending := make([]pendingToolCall, 0, len(calls))
+	for index, call := range calls {
+		proposal, precheck := PrecheckToolCall(call, s.cfg.ToolExecutor, s.permit, turn.Scope, inputEpoch, live.nextProposalVersion())
+		if index >= maxToolCallsPerProposal {
+			// The bound is a precheck refusal: the call is never executed, but
+			// it still gets a record so no proposed call disappears.
+			precheck = ToolPrecheck{Disposition: ToolDenied, Reason: ToolReasonTooManyCalls}
+		} else if precheck.Admitted && !RangeApproval(proposal).Binds(proposal) {
+			// Defensive: the range approval is produced from the same proposal,
+			// but a binding check here is what makes "approved=true" impossible
+			// to substitute for a proposal-bound decision.
+			precheck = ToolPrecheck{Disposition: ToolExpired, Reason: ToolReasonApprovalStale}
+		}
+		pending = append(pending, pendingToolCall{proposal: proposal, precheck: precheck})
+	}
+
+	records := make([]toolCallRecord, 0, len(pending))
+	executed := 0
+	for _, call := range pending {
+		record := s.settleToolCall(turn, live, batchID, inputEpoch, call)
+		if record.ToolDisposition == ToolExecuted {
+			executed++
+		}
+		records = append(records, record)
+	}
+
+	// partial is a batch-level fact only: a multi-call batch that executed some
+	// calls and did not execute others (or could not confirm one) is partial. A
+	// single call is never partial, and an all-refused batch is not partial.
+	partial := len(records) > 1 && executed > 0 && executed < len(records)
+	dispositions := make(map[string]int, len(records))
+	results := make([]ToolCallResult, 0, len(records))
+	for index := range records {
+		records[index].Partial = partial
+		dispositions[string(records[index].ToolDisposition)]++
+		results = append(results, records[index].Result)
+	}
+
+	for _, record := range records {
+		draft := EventDraft{Type: EventToolCallSettled, At: s.now(), Payload: record}
+		if _, err := s.appendAndPublish(turn, live, draft, nil); err != nil {
+			return nil, fmt.Errorf("runflow: persist tool call record: %w", err)
+		}
+	}
+	batchRecord := toolBatchRecord{
+		BatchID:      batchID,
+		Round:        round + 1,
+		Calls:        len(records),
+		Executed:     executed,
+		Partial:      partial,
+		Dispositions: dispositions,
+	}
+	draft := EventDraft{Type: EventToolBatchSettled, At: s.now(), Payload: batchRecord}
+	if _, err := s.appendAndPublish(turn, live, draft, nil); err != nil {
+		return nil, fmt.Errorf("runflow: persist tool batch record: %w", err)
+	}
+	return []ToolBatchSummary{{BatchID: batchID, Partial: partial, Results: results}}, nil
+}
+
+// settleToolCall closes one prechecked proposal. The order of the checks is the
+// action admission ordering point: precheck outcome, Stop, supplementary input,
+// replay, then execution. A call that reaches execution is allowed to settle
+// honestly; a Stop arriving while it is in flight never rewrites it as
+// cancelled.
+func (s *Service) settleToolCall(turn Turn, live *liveRun, batchID string, inputEpoch int64, call pendingToolCall) toolCallRecord {
+	proposal := call.proposal
+	var (
+		disposition ToolDisposition
+		reason      string
+		result      ToolCallResult
+	)
+	switch {
+	case !call.precheck.Admitted:
+		disposition, reason = call.precheck.Disposition, call.precheck.Reason
+		result = SettleRefused(proposal, disposition, reason)
+	case s.stopRequested(turn.RunID):
+		// Stop won the race to the action admission point: the call never runs.
+		disposition, reason = ToolCancelled, ToolReasonStopBeforeAction
+		result = SettleRefused(proposal, disposition, reason)
+	case live.inputEpochValue() != inputEpoch:
+		// A new input arrived after precheck: the old proposal is never
+		// admitted, and its old approval/fingerprint no longer binds.
+		disposition, reason = ToolExpired, ToolReasonInputSuperseded
+		result = SettleRefused(proposal, disposition, reason)
+	case !live.markProposalSettled(proposal.Fingerprint):
+		disposition, reason = ToolExpired, ToolReasonProposalSettled
+		result = SettleRefused(proposal, disposition, reason)
+	default:
+		// The action admission point was crossed: the read-only call runs to
+		// completion. A Stop accepted from here on lets this call settle
+		// honestly and is reported by the turn terminal, never by rewriting
+		// this call.
+		s.cfg.Counters.addTool()
+		execution := s.cfg.ToolExecutor.Execute(proposal.Tool, proposal.Arguments)
+		disposition, reason, result = SettleExecution(proposal, execution)
+	}
+	record := toolCallRecord{
+		ToolCallID:      proposal.ToolCallID,
+		Tool:            proposal.Tool,
+		ToolVersion:     proposal.ToolVersion,
+		Fingerprint:     proposal.Fingerprint,
+		ProposalVersion: proposal.Version,
+		PermitVersion:   proposal.PermitVersion,
+		ToolDisposition: disposition,
+		Reason:          reason,
+		BatchID:         batchID,
+		Result:          result,
+	}
+	if disposition == ToolExecuted && len(result.Output) > 0 {
+		record.OutputRef = DigestText(string(result.Output))
+		record.OutputBytes = len(result.Output)
+	}
+	return record
+}

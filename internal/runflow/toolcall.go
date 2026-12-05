@@ -1,0 +1,600 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package runflow
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
+)
+
+// This file defines the M2-B tool lifecycle vocabulary on top of the M2-A
+// read-only execution seam (internal/tools): the model-facing tool-call
+// proposal, the host range permit, the precheck/approval binding, the per-call
+// dispositions and the synthetic tool result that closes every call.
+//
+// The contract follows the 2026-12-05 M2 grill decisions D5-D8:
+//
+//   - approval is a range permit for read-only calls inside the fixed root;
+//     every proposal still carries a version and a fingerprint, so a changed
+//     proposal can never ride an old decision;
+//   - denied, unavailable and expired are distinct outcomes; a call outside the
+//     fixed root is unavailable, never an interactive approval;
+//   - every call is closed by exactly one durable disposition record and one
+//     paired synthetic result; partial is a batch-level fact only;
+//   - supplementary input invalidates proposals prechecked but not yet
+//     executed; Stop before the action admission point cancels, Stop after it
+//     lets the in-flight call settle honestly.
+
+// Bounds for model-supplied tool call fields. They are Go-side limits, not
+// frozen wire values: a call beyond a bound is refused, never truncated into a
+// half-shaped proposal.
+const (
+	// DefaultMaxToolRounds bounds how many model tool rounds one run may take.
+	// The zero Config value means this default.
+	DefaultMaxToolRounds = 4
+	// maxToolCallsPerProposal bounds one model turn's tool calls. A call beyond
+	// the bound is closed as denied, so every proposed call still gets a record.
+	maxToolCallsPerProposal = 8
+	// maxToolCallIDBytes bounds the model-supplied tool call id.
+	maxToolCallIDBytes = 128
+	// maxToolArgumentsBytes bounds the raw argument JSON of one proposal.
+	maxToolArgumentsBytes = 16 << 10
+	// maxToolToolNameBytes bounds a model-supplied tool name.
+	maxToolToolNameBytes = 64
+	// maxToolFailureMessageBytes bounds a synthetic result error message.
+	maxToolFailureMessageBytes = 200
+)
+
+// ToolCall is one complete tool proposal the model made. Arguments is the raw
+// JSON object the model produced; it is validated against the compiled tool
+// schema before any execution.
+type ToolCall struct {
+	ToolCallID string
+	Tool       string
+	Arguments  json.RawMessage
+}
+
+// ToolDisposition is the durable disposition of exactly one tool call. partial
+// is intentionally not a per-call disposition: it is a batch-level fact, so a
+// single call never claims to be partial.
+type ToolDisposition string
+
+const (
+	// ToolExecuted means the call actually ran and produced a canonical result.
+	ToolExecuted ToolDisposition = "executed"
+	// ToolDenied means precheck, permit or policy refused the call; it never
+	// ran and no success field is filled in.
+	ToolDenied ToolDisposition = "denied"
+	// ToolCancelled means Stop or cancellation arrived before the action
+	// admission point; the call never ran.
+	ToolCancelled ToolDisposition = "cancelled"
+	// ToolUnknown means the execution or its result cannot be confirmed. It is
+	// never rewritten as executed or cancelled.
+	ToolUnknown ToolDisposition = "unknown"
+	// ToolUnavailable means the call cannot be made available in this scope:
+	// the executor is missing, the tool is not registered, the permit is absent
+	// or the target is outside the fixed root. It never ran.
+	ToolUnavailable ToolDisposition = "unavailable"
+	// ToolExpired means the proposal was prechecked but its lifecycle context
+	// changed before the action: a new supplementary input arrived, the
+	// approval/fingerprint no longer binds, or the proposal was already
+	// settled. It never ran again.
+	ToolExpired ToolDisposition = "expired"
+	// ToolPartial is a batch-level marker only. It is never set as the
+	// disposition of one call.
+	ToolPartial ToolDisposition = "partial"
+)
+
+// Valid reports whether d is one of the per-call dispositions. partial is not a
+// per-call disposition.
+func (d ToolDisposition) Valid() bool {
+	switch d {
+	case ToolExecuted, ToolDenied, ToolCancelled, ToolUnknown, ToolUnavailable, ToolExpired:
+		return true
+	default:
+		return false
+	}
+}
+
+// Reason codes carried by a tool call record and its synthetic result. Callers
+// switch on these values, never on error text.
+const (
+	ToolReasonExecutorUnavailable = "tool_executor_unavailable"
+	ToolReasonPermitUnavailable   = "permit_unavailable"
+	ToolReasonPermitScope         = "permit_scope_mismatch"
+	ToolReasonToolUnregistered    = "tool_unregistered"
+	ToolReasonToolNotPermitted    = "tool_not_permitted"
+	ToolReasonInvalidArguments    = "invalid_arguments"
+	ToolReasonInvalidToolCallID   = "invalid_tool_call_id"
+	ToolReasonTooManyCalls        = "too_many_tool_calls"
+	ToolReasonStopBeforeAction    = "stop_before_action"
+	ToolReasonInputSuperseded     = "input_superseded"
+	ToolReasonProposalSettled     = "proposal_already_settled"
+	ToolReasonApprovalStale       = "approval_stale"
+	ToolReasonRoundLimit          = "tool_round_limit"
+	ToolReasonResultUnknown       = "result_unknown"
+	ToolReasonRootOutside         = "root_outside"
+	ToolReasonTargetUnavailable   = "target_unavailable"
+)
+
+// ToolPermit is the host-injected read-only range permit: the tools a trusted
+// scope may call without a per-call human approval, and the permit version that
+// binds each approval. The root itself is structural in the M2-A executor
+// (tools.Table); RootRef is a non-secret host reference that is part of the
+// proposal fingerprint, so changing the permitted root invalidates old
+// approvals. A model never supplies or extends a permit.
+type ToolPermit struct {
+	// Scope is the trusted scope this permit covers.
+	Scope sessioninput.Scope
+	// Version versions the permit. A changed permit version invalidates every
+	// approval bound to the old one.
+	Version int
+	// RootRef is an opaque, non-secret host reference to the permitted root.
+	RootRef string
+	// Tools is the set of read-only tool names this permit covers.
+	Tools []string
+}
+
+func (p ToolPermit) allows(tool string) bool {
+	for _, allowed := range p.Tools {
+		if allowed == tool {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *ToolPermit) clone() *ToolPermit {
+	if p == nil {
+		return nil
+	}
+	out := *p
+	out.Tools = append([]string(nil), p.Tools...)
+	return &out
+}
+
+// ToolProposal is one model tool call after precheck. It identifies the exact
+// proposal a decision binds to: the tool, its compiled version, the canonical
+// arguments, the permit version, the input epoch and the run-assigned proposal
+// version. Fingerprint covers the content; Version covers the occurrence.
+type ToolProposal struct {
+	ToolCallID    string
+	Tool          string
+	ToolVersion   int
+	Arguments     json.RawMessage
+	Fingerprint   string
+	Version       int
+	PermitVersion int
+	InputEpoch    int64
+}
+
+// ToolPrecheck is the precheck outcome of one proposal. Admitted=true means the
+// call may proceed to the action admission point. Otherwise Disposition is
+// denied or unavailable and Reason is the machine-readable cause; the call is
+// never executed.
+type ToolPrecheck struct {
+	Admitted    bool
+	Disposition ToolDisposition
+	Reason      string
+}
+
+// ToolApprovalDecision is the decision bound to one proposal.
+type ToolApprovalDecision string
+
+const (
+	// ToolApprovalAllowed lets the bound proposal proceed to the action point.
+	ToolApprovalAllowed ToolApprovalDecision = "allowed"
+	// ToolApprovalDenied refuses the bound proposal.
+	ToolApprovalDenied ToolApprovalDecision = "denied"
+)
+
+// ToolApproval is one decision bound to a specific proposal fingerprint and
+// version. It is never a bare approved=true: a changed fingerprint, version or
+// permit version means the approval no longer binds and the proposal must be
+// re-prechecked.
+type ToolApproval struct {
+	ToolCallID      string
+	Fingerprint     string
+	ProposalVersion int
+	PermitVersion   int
+	Decision        ToolApprovalDecision
+}
+
+// RangeApproval returns the automatic allow decision for a permit-covered
+// read-only proposal. It still carries the fingerprint and version, so it is a
+// binding, not a global boolean.
+func RangeApproval(proposal ToolProposal) ToolApproval {
+	return ToolApproval{
+		ToolCallID:      proposal.ToolCallID,
+		Fingerprint:     proposal.Fingerprint,
+		ProposalVersion: proposal.Version,
+		PermitVersion:   proposal.PermitVersion,
+		Decision:        ToolApprovalAllowed,
+	}
+}
+
+// Binds reports whether the approval still binds the given proposal. A changed
+// proposal (fingerprint or version) or a changed permit makes it stale.
+func (a ToolApproval) Binds(proposal ToolProposal) bool {
+	return a.Decision == ToolApprovalAllowed &&
+		a.ToolCallID == proposal.ToolCallID &&
+		a.Fingerprint == proposal.Fingerprint &&
+		a.ProposalVersion == proposal.Version &&
+		a.PermitVersion == proposal.PermitVersion
+}
+
+// ToolExecution is the canonical outcome of one executor invocation. Unknown
+// means the executor cannot confirm the outcome; it is never reported as
+// executed or cancelled.
+type ToolExecution struct {
+	Tool         string
+	ToolVersion  int
+	OK           bool
+	Output       json.RawMessage
+	ErrorCode    string
+	ErrorMessage string
+	Unknown      bool
+}
+
+// ToolExecutor is the read-only execution seam supplied by M2-A
+// (internal/tools). It never offers a write, create or patch operation.
+type ToolExecutor interface {
+	// Lookup reports the compiled version of a registered tool.
+	Lookup(tool string) (version int, ok bool)
+	// Validate checks the raw arguments against the tool's narrow parameter
+	// schema without executing anything.
+	Validate(tool string, arguments json.RawMessage) bool
+	// Execute runs one already-validated call. A read-only tool has no external
+	// side effect, so a failed call is a known non-execution unless Unknown is
+	// set.
+	Execute(tool string, arguments json.RawMessage) ToolExecution
+}
+
+// ToolCallResult is the structured synthetic tool result paired with one
+// proposal. Exactly one of Output (executed) and Error (not executed) is set; a
+// non-executed result never carries a success field.
+type ToolCallResult struct {
+	ToolCallID      string          `json:"tool_call_id"`
+	Tool            string          `json:"tool"`
+	ToolVersion     int             `json:"tool_version,omitempty"`
+	ToolDisposition ToolDisposition `json:"tool_disposition"`
+	Reason          string          `json:"reason,omitempty"`
+	Output          json.RawMessage `json:"output,omitempty"`
+	Error           *ToolCallError  `json:"error,omitempty"`
+}
+
+// ToolCallError is the structured, bounded error half of a synthetic tool
+// result. It never carries provider or operating-system text.
+type ToolCallError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// ToolBatchSummary is the paired result of one model tool round. Partial is the
+// batch-level fact: true only when a multi-call batch both executed and did not
+// execute at least one call (or returned an unconfirmed result). A single call
+// never makes a batch partial.
+type ToolBatchSummary struct {
+	BatchID string           `json:"batch_id"`
+	Partial bool             `json:"partial"`
+	Results []ToolCallResult `json:"results"`
+}
+
+// toolCallRecord is the durable per-call record persisted as a
+// tool_call.settled event. It carries every D6 field: tool_call_id, tool, the
+// proposal fingerprint/version, tool_disposition, reason, output reference and
+// the batch-level partial fact, plus the paired synthetic result.
+type toolCallRecord struct {
+	ToolCallID      string          `json:"tool_call_id"`
+	Tool            string          `json:"tool"`
+	ToolVersion     int             `json:"tool_version,omitempty"`
+	Fingerprint     string          `json:"fingerprint,omitempty"`
+	ProposalVersion int             `json:"proposal_version,omitempty"`
+	PermitVersion   int             `json:"permit_version,omitempty"`
+	ToolDisposition ToolDisposition `json:"tool_disposition"`
+	Reason          string          `json:"reason,omitempty"`
+	OutputRef       string          `json:"output_ref,omitempty"`
+	OutputBytes     int             `json:"output_bytes,omitempty"`
+	BatchID         string          `json:"batch_id"`
+	Partial         bool            `json:"partial"`
+	Result          ToolCallResult  `json:"result"`
+}
+
+// toolBatchRecord is the durable per-batch record persisted as a
+// tool_batch.settled event. Partial lives only here and on the call records of
+// the same batch; no call disposition is ever partial.
+type toolBatchRecord struct {
+	BatchID      string         `json:"batch_id"`
+	Round        int            `json:"round"`
+	Calls        int            `json:"calls"`
+	Executed     int            `json:"executed"`
+	Partial      bool           `json:"partial"`
+	Dispositions map[string]int `json:"dispositions"`
+}
+
+// PrecheckToolCall validates one model tool call against the compiled tool
+// table and the host range permit without executing it. It always returns a
+// proposal carrying a stable fingerprint, including for a refused call, so the
+// durable record can name the exact proposal that was refused.
+func PrecheckToolCall(call ToolCall, executor ToolExecutor, permit *ToolPermit, scope sessioninput.Scope, inputEpoch int64, proposalVersion int) (ToolProposal, ToolPrecheck) {
+	proposal := ToolProposal{
+		ToolCallID: boundField(call.ToolCallID, maxToolCallIDBytes),
+		Tool:       boundField(call.Tool, maxToolToolNameBytes),
+		Version:    proposalVersion,
+		InputEpoch: inputEpoch,
+	}
+	arguments, canonical := canonicalToolArguments(call.Arguments)
+	proposal.Arguments = arguments
+
+	refuse := func(disposition ToolDisposition, reason string) (ToolProposal, ToolPrecheck) {
+		proposal.Fingerprint = toolFingerprint(proposal, permit)
+		return proposal, ToolPrecheck{Disposition: disposition, Reason: reason}
+	}
+
+	if !validToolCallID(call.ToolCallID) {
+		return refuse(ToolDenied, ToolReasonInvalidToolCallID)
+	}
+	if executor == nil {
+		return refuse(ToolUnavailable, ToolReasonExecutorUnavailable)
+	}
+	if permit == nil {
+		return refuse(ToolUnavailable, ToolReasonPermitUnavailable)
+	}
+	proposal.PermitVersion = permit.Version
+	if permit.Scope != scope {
+		return refuse(ToolDenied, ToolReasonPermitScope)
+	}
+	version, registered := executor.Lookup(proposal.Tool)
+	if !registered {
+		return refuse(ToolUnavailable, ToolReasonToolUnregistered)
+	}
+	proposal.ToolVersion = version
+	if !canonical {
+		return refuse(ToolDenied, ToolReasonInvalidArguments)
+	}
+	if !permit.allows(proposal.Tool) {
+		return refuse(ToolDenied, ToolReasonToolNotPermitted)
+	}
+	if !executor.Validate(proposal.Tool, proposal.Arguments) {
+		return refuse(ToolDenied, ToolReasonInvalidArguments)
+	}
+	proposal.Fingerprint = toolFingerprint(proposal, permit)
+	return proposal, ToolPrecheck{Admitted: true}
+}
+
+// SettleExecuted closes an admitted proposal that actually ran. The canonical
+// output is the only success payload; no error is attached.
+func SettleExecuted(proposal ToolProposal, output json.RawMessage) ToolCallResult {
+	return ToolCallResult{
+		ToolCallID:      proposal.ToolCallID,
+		Tool:            proposal.Tool,
+		ToolVersion:     proposal.ToolVersion,
+		ToolDisposition: ToolExecuted,
+		Output:          output,
+	}
+}
+
+// SettleRefused closes a proposal that never ran. The synthetic result carries
+// only the disposition, a reason and a bounded structured error; it never
+// carries an output or any success field.
+func SettleRefused(proposal ToolProposal, disposition ToolDisposition, reason string) ToolCallResult {
+	return ToolCallResult{
+		ToolCallID:      proposal.ToolCallID,
+		Tool:            proposal.Tool,
+		ToolVersion:     proposal.ToolVersion,
+		ToolDisposition: disposition,
+		Reason:          reason,
+		Error:           &ToolCallError{Code: reason, Message: dispositionMessage(disposition)},
+	}
+}
+
+// SettleExecution classifies one executor invocation into a disposition and its
+// paired synthetic result. A result the executor cannot confirm is unknown; a
+// policy/argument refusal is denied; a missing or unreadable target is
+// unavailable; only a confirmed canonical output is executed.
+func SettleExecution(proposal ToolProposal, execution ToolExecution) (ToolDisposition, string, ToolCallResult) {
+	if execution.Unknown {
+		result := refusedExecutionResult(proposal, ToolUnknown, ToolReasonResultUnknown, "", "")
+		return ToolUnknown, ToolReasonResultUnknown, result
+	}
+	if execution.OK {
+		return ToolExecuted, "", SettleExecuted(proposal, execution.Output)
+	}
+	disposition, reason := classifyToolFailure(execution.ErrorCode)
+	result := refusedExecutionResult(proposal, disposition, reason, execution.ErrorCode, execution.ErrorMessage)
+	return disposition, reason, result
+}
+
+func refusedExecutionResult(proposal ToolProposal, disposition ToolDisposition, reason, code, message string) ToolCallResult {
+	if code == "" {
+		code = reason
+	}
+	if message == "" {
+		message = dispositionMessage(disposition)
+	}
+	return ToolCallResult{
+		ToolCallID:      proposal.ToolCallID,
+		Tool:            proposal.Tool,
+		ToolVersion:     proposal.ToolVersion,
+		ToolDisposition: disposition,
+		Reason:          reason,
+		Error:           &ToolCallError{Code: code, Message: boundField(message, maxToolFailureMessageBytes)},
+	}
+}
+
+func dispositionMessage(disposition ToolDisposition) string {
+	switch disposition {
+	case ToolDenied:
+		return "tool call was denied by the host policy"
+	case ToolUnavailable:
+		return "tool call is unavailable in the current scope"
+	case ToolCancelled:
+		return "tool call was cancelled before execution"
+	case ToolExpired:
+		return "tool call proposal expired before execution"
+	case ToolUnknown:
+		return "tool call outcome is unknown"
+	default:
+		return "tool call was not executed"
+	}
+}
+
+// classifyToolFailure maps the M2-A canonical error code to the honest
+// disposition. The mapping is a policy decision of this lifecycle layer, not a
+// tool-table change: the M2-A codes are stable.
+func classifyToolFailure(code string) (ToolDisposition, string) {
+	switch code {
+	case "invalid_arguments", "secret_path", "ignored_path":
+		return ToolDenied, code
+	case "path_outside_root", "symlink_escape":
+		return ToolUnavailable, ToolReasonRootOutside
+	case "not_found", "not_a_file", "not_a_directory", "not_text", "read_failed":
+		return ToolUnavailable, ToolReasonTargetUnavailable
+	case "unknown_tool", "output_not_canonical":
+		return ToolUnavailable, ToolReasonToolUnregistered
+	default:
+		return ToolUnavailable, ToolReasonTargetUnavailable
+	}
+}
+
+// toolFingerprint binds a proposal to its exact content and lifecycle context:
+// the tool name and compiled version, the canonical arguments, the permit
+// version and root reference, and the input epoch. A changed proposal or a new
+// supplementary input therefore yields a different fingerprint, so an old
+// approval cannot bind the new proposal.
+func toolFingerprint(proposal ToolProposal, permit *ToolPermit) string {
+	permitVersion := 0
+	rootRef := ""
+	if permit != nil {
+		permitVersion = permit.Version
+		rootRef = permit.RootRef
+	}
+	payload := struct {
+		Tool        string          `json:"tool"`
+		ToolVersion int             `json:"tool_version"`
+		Arguments   json.RawMessage `json:"arguments"`
+		Permit      int             `json:"permit_version"`
+		Root        string          `json:"root_ref"`
+		InputEpoch  int64           `json:"input_epoch"`
+	}{
+		Tool:        proposal.Tool,
+		ToolVersion: proposal.ToolVersion,
+		Arguments:   proposal.Arguments,
+		Permit:      permitVersion,
+		Root:        rootRef,
+		InputEpoch:  proposal.InputEpoch,
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		// Marshaling a struct of plain values cannot fail; keep a defensive
+		// fallback that is still deterministic.
+		encoded = []byte(proposal.Tool)
+	}
+	sum := sha256.Sum256(encoded)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// canonicalToolArguments returns one canonical JSON value for the model-supplied
+// arguments: object keys are sorted and numbers keep their literal form, so the
+// same logical arguments always fingerprint identically. canonical=false means
+// the arguments are not one complete JSON value (or exceed the bound) and the
+// proposal must be denied.
+func canonicalToolArguments(raw json.RawMessage) (json.RawMessage, bool) {
+	if len(raw) == 0 {
+		return json.RawMessage("{}"), true
+	}
+	if len(raw) > maxToolArgumentsBytes {
+		return raw, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return raw, false
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return raw, false
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return raw, false
+	}
+	return encoded, true
+}
+
+// validToolCallID reports whether a model-supplied call id is present, bounded
+// and printable enough to become a durable pairing key.
+func validToolCallID(id string) bool {
+	if id == "" || len(id) > maxToolCallIDBytes {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// boundField bounds a model-supplied token that becomes a canonical field.
+func boundField(text string, maxBytes int) string {
+	if len(text) <= maxBytes {
+		return text
+	}
+	return text[:maxBytes]
+}
+
+// toolsExecutor adapts the compiled M2-A tool table to ToolExecutor. It is the
+// only production adapter; a test may inject a scripted executor to exercise
+// unknown, blocking and failing outcomes.
+type toolsExecutor struct {
+	table *tools.Table
+}
+
+// NewToolsExecutor binds a compiled M2-A read-only table as the lifecycle
+// executor. table must be non-nil; the returned executor offers no write path
+// because the underlying table has none.
+func NewToolsExecutor(table *tools.Table) ToolExecutor {
+	if table == nil {
+		return nil
+	}
+	return &toolsExecutor{table: table}
+}
+
+func (e *toolsExecutor) Lookup(tool string) (int, bool) {
+	info, found := e.table.Tool(tool)
+	if !found {
+		return 0, false
+	}
+	return info.Version, true
+}
+
+func (e *toolsExecutor) Validate(tool string, arguments json.RawMessage) bool {
+	info, found := e.table.Tool(tool)
+	if !found {
+		return false
+	}
+	return info.Params.ValidateRaw(arguments) == nil
+}
+
+func (e *toolsExecutor) Execute(tool string, arguments json.RawMessage) ToolExecution {
+	result := e.table.Execute(tool, arguments)
+	execution := ToolExecution{Tool: result.Tool, ToolVersion: result.ToolVersion, OK: result.OK}
+	if result.OK {
+		execution.Output = result.Output
+		return execution
+	}
+	if result.Error != nil {
+		execution.ErrorCode = string(result.Error.Code)
+		execution.ErrorMessage = result.Error.Message
+	}
+	return execution
+}
