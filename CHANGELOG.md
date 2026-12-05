@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Add the M2-B tool lifecycle to `internal/runflow` (#272) on top of the M2-A
+  read-only tool seam: the model seam may return complete tool proposals and the
+  next model call receives the paired synthetic results. A host-injected
+  `ToolExecutor` + `ToolPermit` admits permit-covered read-only calls inside the
+  fixed root automatically; each proposal carries a fingerprint/version binding
+  so a changed proposal or a new supplementary input invalidates an old approval,
+  while a call outside the root is unavailable rather than an interactive
+  approval. Every call is closed with a durable `tool_call.settled` record
+  (tool_call_id/tool/fingerprint/tool_disposition/reason/output ref) plus a
+  paired synthetic result that never fills a success field for denied /
+  cancelled / unavailable / expired / unknown; each round records a
+  `tool_batch.settled` event with the batch-level `partial` fact only.
+  `Service.NoteAdmittedInput` fences prechecked-but-unexecuted proposals when a
+  new input arrives, and Stop before the action admission point cancels without
+  executing while an in-flight read settles honestly. The development host does
+  not inject a root/permit yet and the managed-call adapter does not project
+  provider tool calls; wiring the real ReAct loop belongs to the parent #131
+  assembly.
 - Add the Agent-side managed-call adapter (`internal/managedcall`, M1-A2): it
   P1-admits, dispatches and stops the Router's development-only minimal real
   model chain (#262) over the managed-call surface only, reuses the exact

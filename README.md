@@ -246,11 +246,53 @@ Limitations of this host:
   has no reference resolver.
 - Turn execution goes through the managed-call adapter described below. Without
   a complete `VERA_AGENT_ROUTER_*` configuration every turn fails closed before
-  any Router request; `model_calls` counts attempted managed turns while
-  `tool_calls` stays at zero. Reads (run, history, event replay) never call a
-  model or the Router. No task/execution/delivery projection and no Web UI.
+  any Router request; `model_calls` counts attempted managed turns. The
+  development host does not configure a workspace root or a tool permit yet, so
+  every tool proposal is closed as unavailable and `tool_calls` stays at zero.
+  The M2-B lifecycle seam is implemented and tested in `internal/runflow` with
+  an injected executor/permit (see below). Reads (run, history, event replay)
+  never call a model, a Router or a tool. No task/execution/delivery projection
+  and no Web UI.
 - A session is a real persistent fact created by its first input, but that does
   not start any work and does not imply a task or an answer exists.
+
+## M2 tool lifecycle (M2-B, #272)
+
+`internal/runflow` carries the M2-B lifecycle on top of the M2-A read-only
+execution seam in `internal/tools`. It is inactive unless the host injects a
+`ToolExecutor` (built with `runflow.NewToolsExecutor` over a compiled
+`tools.Table`) and a `ToolPermit` (trusted scope, permit version, root
+reference and the permitted read-only tool names). With either missing, a tool
+proposal is closed as unavailable and the M1 text path is unchanged.
+
+- The model seam may return complete tool proposals (`GenerateResult.ToolCalls`);
+  the next model call receives the paired synthetic results
+  (`GenerateRequest.ToolBatches`). An adapter that only produces text is
+  unaffected.
+- The whole proposal set is prechecked before any action. A permit-covered
+  read-only call in the fixed root is admitted automatically. Each proposal has
+  a content fingerprint (tool, compiled version, canonical arguments, permit
+  version/root, input epoch) and an occurrence version; a decision binds both, so
+  a changed proposal or a new input cannot reuse an old approval. A call outside
+  the fixed root is `unavailable`, not an interactive approval.
+- Each call gets exactly one durable `tool_call.settled` event
+  (`tool_call_id`/`tool`/`fingerprint`/`tool_disposition`/`reason`/
+  `output_ref`/paired synthetic result) and each round one
+  `tool_batch.settled` event with the batch-level `partial` fact. Denied /
+  cancelled / unavailable / expired / unknown results carry no success field;
+  partial is never a per-call disposition.
+- Supplementary input: `Service.NoteAdmittedInput` fences prechecked but not
+  yet executed proposals of live runs of that session. They close as
+  expired/input_superseded and the model must re-propose; old approvals and
+  fingerprints no longer bind.
+- Stop ordering: Stop before the action admission point closes every remaining
+  proposal as cancelled without executing. A Stop accepted while a call is in
+  flight lets that call settle honestly (executed/completed or unknown); the turn
+  terminal is stopped but no tool disposition is rewritten.
+
+The development HTTP host does not yet inject a root/permit and the managed-call
+adapter does not project provider tool calls; wiring the real ReAct loop is part
+of the parent #131 assembly, not this slice.
 
 ## Managed call adapter (M1-A2)
 

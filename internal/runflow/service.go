@@ -30,6 +30,12 @@ func (c Counters) addModel() {
 	}
 }
 
+func (c Counters) addTool() {
+	if c.ToolCalls != nil {
+		c.ToolCalls.Add(1)
+	}
+}
+
 // Config is the run service configuration.
 type Config struct {
 	// Store is required: durable turn/message/event facts.
@@ -47,6 +53,16 @@ type Config struct {
 	// before it is told to read the history snapshot instead. Zero means
 	// DefaultReplayLimit.
 	ReplayLimit int
+	// ToolExecutor is the M2-A read-only execution seam. When nil no tool call
+	// can execute and every proposal is closed as unavailable; the M1 text
+	// path is unchanged.
+	ToolExecutor ToolExecutor
+	// ToolPermit is the host-injected read-only range permit. It is required
+	// for a tool call to be admitted; a model never supplies one.
+	ToolPermit *ToolPermit
+	// MaxToolRounds bounds how many model tool rounds one run may take. Zero
+	// means DefaultMaxToolRounds.
+	MaxToolRounds int
 }
 
 // Service owns the turn/run state machine, the live event fan-out and the
@@ -69,6 +85,12 @@ type Service struct {
 	// clock is monotonic at the database's microsecond precision.
 	clockMu       sync.Mutex
 	lastTurnStart time.Time
+
+	// maxToolRounds bounds one run's ReAct tool rounds.
+	maxToolRounds int
+	// permit is the host range permit, cloned at construction so a caller
+	// cannot mutate it after the service starts.
+	permit *ToolPermit
 }
 
 // NewService validates cfg and returns a run service. It starts no goroutines.
@@ -90,14 +112,29 @@ func NewService(cfg Config) (*Service, error) {
 	if replayLimit < 1 {
 		return nil, fmt.Errorf("%w: replay limit must be positive", ErrInvalid)
 	}
+	maxToolRounds := cfg.MaxToolRounds
+	if maxToolRounds == 0 {
+		maxToolRounds = DefaultMaxToolRounds
+	}
+	if maxToolRounds < 1 {
+		return nil, fmt.Errorf("%w: max tool rounds must be positive", ErrInvalid)
+	}
+	permit := cfg.ToolPermit.clone()
+	if permit != nil {
+		if permit.Scope == "" || permit.Version < 1 {
+			return nil, fmt.Errorf("%w: tool permit needs a scope and a positive version", ErrInvalid)
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
-		cfg:         cfg,
-		now:         func() time.Time { return now().UTC() },
-		replayLimit: replayLimit,
-		ctx:         ctx,
-		cancel:      cancel,
-		live:        make(map[RunID]*liveRun),
+		cfg:           cfg,
+		now:           func() time.Time { return now().UTC() },
+		replayLimit:   replayLimit,
+		maxToolRounds: maxToolRounds,
+		permit:        permit,
+		ctx:           ctx,
+		cancel:        cancel,
+		live:          make(map[RunID]*liveRun),
 	}, nil
 }
 
@@ -170,6 +207,9 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 	// Register the live run before persisting so a Stop accepted immediately
 	// after creation always finds the signal channel.
 	live := newLiveRun(s.replayLimit)
+	live.scope = turn.Scope
+	live.session = turn.SessionID
+	live.inputOperationID = turn.InputOperationID
 	s.mu.Lock()
 	s.live[runID] = live
 	s.mu.Unlock()
@@ -260,28 +300,58 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput) {
 		return
 	}
 
-	s.cfg.Counters.addModel()
-	var text strings.Builder
-	result, genErr := s.cfg.Model.Generate(s.ctx, GenerateRequest{
-		SessionID:        turn.SessionID,
-		TurnID:           turn.TurnID,
-		RunID:            turn.RunID,
-		InputOperationID: turn.InputOperationID,
-		Input:            input,
-		Stop:             live.stopSignal(),
-	}, func(delta string) error {
+	var (
+		text        strings.Builder
+		result      GenerateResult
+		genErr      error
+		toolBatches []ToolBatchSummary
+	)
+	for round := 0; ; round++ {
+		s.cfg.Counters.addModel()
+		result, genErr = s.cfg.Model.Generate(s.ctx, GenerateRequest{
+			SessionID:        turn.SessionID,
+			TurnID:           turn.TurnID,
+			RunID:            turn.RunID,
+			InputOperationID: turn.InputOperationID,
+			Input:            input,
+			Stop:             live.stopSignal(),
+			ToolBatches:      toolBatches,
+		}, func(delta string) error {
+			if s.stopRequested(turn.RunID) {
+				return ErrStopRequested
+			}
+			text.WriteString(delta)
+			ev := EventDraft{
+				Type:    EventMessageDelta,
+				At:      s.now(),
+				Payload: map[string]string{"message_id": string(msg.MessageID), "text": delta},
+			}
+			_, err := s.appendAndPublish(turn, live, ev, nil)
+			return err
+		})
+		// A model that returns no tool calls keeps the M1 text path exactly:
+		// one model call, no tool round.
+		if genErr != nil || len(result.ToolCalls) == 0 {
+			break
+		}
+		batches, err := s.executeToolRound(turn, live, round, result.ToolCalls)
+		if err != nil {
+			// A tool call whose durable record cannot be written must not be
+			// reported to the model as executable. Fail closed; the read-only
+			// tool has no external side effect to compensate.
+			genErr = NewModelFailure("tool_record_storage", err)
+			break
+		}
+		toolBatches = append(toolBatches, batches...)
 		if s.stopRequested(turn.RunID) {
-			return ErrStopRequested
+			genErr = ErrStopRequested
+			break
 		}
-		text.WriteString(delta)
-		ev := EventDraft{
-			Type:    EventMessageDelta,
-			At:      s.now(),
-			Payload: map[string]string{"message_id": string(msg.MessageID), "text": delta},
+		if round+1 >= s.maxToolRounds {
+			genErr = NewModelFailure(ToolReasonRoundLimit, nil)
+			break
 		}
-		_, err := s.appendAndPublish(turn, live, ev, nil)
-		return err
-	})
+	}
 
 	finalText := result.Text
 	if finalText == "" {
@@ -433,6 +503,32 @@ func (s *Service) Stop(ctx context.Context, scope sessioninput.Scope, runID RunI
 	return receipt, nil
 }
 
+// NoteAdmittedInput records that an input operation was admitted for a session.
+// Every live run of that session whose turn references a different input is
+// fenced: proposals already prechecked against the old input epoch can no longer
+// reach the action admission point and are closed as expired. The model must
+// re-propose against the new input; an old approval/fingerprint no longer binds.
+// It returns how many live runs were fenced. This is the service seam the host
+// calls once its input-admission path is wired to a tool-enabled run (#131);
+// reads never call it.
+func (s *Service) NoteAdmittedInput(scope sessioninput.Scope, session sessioninput.SessionRef, operationID string) int {
+	if scope == "" || session == "" || operationID == "" {
+		return 0
+	}
+	s.mu.Lock()
+	fenced := make([]*liveRun, 0)
+	for _, live := range s.live {
+		if live.scope == scope && live.session == session && live.inputOperationID != operationID {
+			fenced = append(fenced, live)
+		}
+	}
+	s.mu.Unlock()
+	for _, live := range fenced {
+		live.inputEpoch.Add(1)
+	}
+	return len(fenced)
+}
+
 // Recover marks non-terminal runs in scope as unknown, appending turn.unknown to
 // each. Startup calls it once per trusted scope so a restart never leaves a run
 // silently streaming.
@@ -579,6 +675,24 @@ type liveRun struct {
 	stop        chan struct{}
 	stopOnce    sync.Once
 	replayLimit int
+
+	// scope/session/inputOperationID identify the run for the
+	// supplementary-input fence. They are set before the run goroutine starts
+	// and never change afterwards.
+	scope            sessioninput.Scope
+	session          sessioninput.SessionRef
+	inputOperationID string
+
+	// inputEpoch is bumped when a new input is admitted for the same session
+	// while this run is live. A proposal prechecked against an older epoch is
+	// expired before its action admission point.
+	inputEpoch atomic.Int64
+
+	// toolMu guards the per-run settled proposal fingerprints and the proposal
+	// version counter.
+	toolMu          sync.Mutex
+	settled         map[string]struct{}
+	proposalVersion int
 }
 
 func newLiveRun(replayLimit int) *liveRun {
@@ -586,6 +700,7 @@ func newLiveRun(replayLimit int) *liveRun {
 		subs:        make(map[chan Event]struct{}),
 		stop:        make(chan struct{}),
 		replayLimit: replayLimit,
+		settled:     make(map[string]struct{}),
 	}
 }
 
@@ -695,6 +810,32 @@ func (l *liveRun) closeAll() {
 }
 
 func (l *liveRun) signalStop() { l.stopOnce.Do(func() { close(l.stop) }) }
+
+// inputEpochValue returns the current supplementary-input epoch of the run.
+func (l *liveRun) inputEpochValue() int64 { return l.inputEpoch.Load() }
+
+// nextProposalVersion assigns the next run-scoped occurrence version of a
+// proposal. The version is part of the approval binding; the fingerprint covers
+// the content.
+func (l *liveRun) nextProposalVersion() int {
+	l.toolMu.Lock()
+	defer l.toolMu.Unlock()
+	l.proposalVersion++
+	return l.proposalVersion
+}
+
+// markProposalSettled claims a proposal fingerprint for execution. It returns
+// false when the same proposal content was already settled in this run, so a
+// replayed/duplicated proposal is never re-executed.
+func (l *liveRun) markProposalSettled(fingerprint string) bool {
+	l.toolMu.Lock()
+	defer l.toolMu.Unlock()
+	if _, settled := l.settled[fingerprint]; settled {
+		return false
+	}
+	l.settled[fingerprint] = struct{}{}
+	return true
+}
 
 // stopSignal exposes the accepted-Stop signal to the model seam. Reading it
 // never changes run state; the run still decides the terminal event.

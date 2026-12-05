@@ -75,13 +75,22 @@ const (
 	EventTurnStopped      EventType = "turn.stopped"
 	EventTurnFailed       EventType = "turn.failed"
 	EventTurnUnknown      EventType = "turn.unknown"
+	// EventToolCallSettled is the durable per-call disposition record: one
+	// event per model tool call, carrying its fingerprint, tool_disposition,
+	// reason, output reference and the batch-level partial fact.
+	EventToolCallSettled EventType = "tool_call.settled"
+	// EventToolBatchSettled is the durable per-batch record: one event per
+	// model tool round, carrying the batch-level partial fact and disposition
+	// counts.
+	EventToolBatchSettled EventType = "tool_batch.settled"
 )
 
 // Valid reports whether t is one of the defined event types.
 func (t EventType) Valid() bool {
 	switch t {
 	case EventTurnStarted, EventMessageStarted, EventMessageDelta, EventMessageCompleted,
-		EventTurnStopping, EventTurnCompleted, EventTurnStopped, EventTurnFailed, EventTurnUnknown:
+		EventTurnStopping, EventTurnCompleted, EventTurnStopped, EventTurnFailed, EventTurnUnknown,
+		EventToolCallSettled, EventToolBatchSettled:
 		return true
 	default:
 		return false
