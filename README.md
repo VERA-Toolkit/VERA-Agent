@@ -17,8 +17,14 @@ session formation, a bounded session directory, single-session read,
 existing-session input admission and original-identity lookup. It is disabled by
 default and loops back
 only. It still has no production service loop, no isolation, no multi-user
-support, no UI and no real model/provider call: the M1 turn/run skeleton runs a
-deterministic fake model only. Schema v5 adds durable turn/message/event facts.
+support and no UI. Turn execution now goes through the real managed-call adapter
+(`internal/managedcall`): the Agent performs P1 admission, dispatch and Stop on
+the Router's managed-call surface (#262) and consumes its VERA-owned SSE
+projection, without ever calling `/chat/completions` or holding a provider
+credential. A real provider round trip still requires an owner-injected DeepSeek
+credential and Router configuration (#265); when that configuration is absent at
+startup the host fails closed and never falls back to a fake model. Schema v5
+adds durable turn/message/event facts.
 Expiry is written by the separate `vera-agent-maintain expire` command, not over
 HTTP.
 
@@ -171,7 +177,14 @@ VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
   go run ./cmd/vera-agent-maintain -migrate
 
 # 2. Start the development host. Without --dev-unauthenticated it refuses.
+#    Turn execution also needs a running Router (#262) and these three
+#    environment variables. They are examples, not committed values: without
+#    them the host still starts, but every turn fails closed before any Router
+#    request. The credential value is never logged.
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
+VERA_AGENT_ROUTER_BASE_URL='http://127.0.0.1:8080' \
+VERA_AGENT_ROUTER_CREDENTIAL='dev-credential-id' \
+VERA_AGENT_ROUTER_MODEL='deepseek-flash' \
   go run ./cmd/vera-agent-dev --dev-unauthenticated --addr 127.0.0.1:0 \
     --agent-instance agent-dev-1 --access-file /tmp/vera-agent-access.json
 ```
@@ -231,12 +244,64 @@ Limitations of this host:
   session write is `tx.CreateSession` on the first-input path.
 - Content references are rejected (`content_ref` is not a wire field); the host
   has no reference resolver.
-- No real model/provider call and no Router contact: M1-A1 runs a deterministic
-  fake model and fake Router, so `model_calls` counts fake turns while
-  `tool_calls` stays at zero. Reads (run, history, event replay) never touch
-  either. No task/execution/delivery projection and no Web UI.
+- Turn execution goes through the managed-call adapter described below. Without
+  a complete `VERA_AGENT_ROUTER_*` configuration every turn fails closed before
+  any Router request; `model_calls` counts attempted managed turns while
+  `tool_calls` stays at zero. Reads (run, history, event replay) never call a
+  model or the Router. No task/execution/delivery projection and no Web UI.
 - A session is a real persistent fact created by its first input, but that does
   not start any work and does not imply a task or an answer exists.
+
+## Managed call adapter (M1-A2)
+
+`internal/managedcall` is the Agent side of the Router's development-only
+minimal real model chain (#262). It is the only code path that speaks HTTP to the
+Router and it speaks only the managed-call surface:
+
+| Operation | Router path | Purpose |
+| --- | --- | --- |
+| P1 admission | `POST /vera/managed/v1/calls` | Admit the logical call with the exact start envelope |
+| dispatch | `POST /vera/managed/v1/calls/dispatch` | Re-submit those exact admitted bytes and consume the SSE projection |
+| stop | `POST /vera/managed/v1/calls/stop` | Cancel an in-flight upstream dispatch |
+
+A turn reuses the admitted input value carried from the admission read-back: the
+Agent builds the OpenAI Chat Completions request and the managed-call start
+envelope once, and the same envelope bytes are used for P1 admission and
+dispatch (the Router rejects a mismatching digest before any provider send). One
+turn is one logical call (namespace = trusted scope, call id = run id, fixed
+development-only generation) and the adapter enforces one dispatch per call; a
+second dispatch is refused locally with no Router request.
+
+The dispatch SSE projection (`call.started`, `content.delta`, then exactly one
+`call.completed` / `call.failed` / `call.interrupted`) is consumed strictly: one
+start first, deltas between start and terminal, one terminal last, no data after
+it. The adapter projects the text deltas into the runflow model seam as
+`message.delta` and maps the terminal to `turn.completed`, `turn.stopped`,
+`turn.failed` or `turn.unknown`. Provider SSE frames, usage facts and provider
+error envelopes are never forwarded to the Client; only a bounded failure class
+reaches the turn event. Stop is propagated to `/calls/stop`, and a completed call
+racing a Stop is never rewritten as stopped. A dispatch that loses its
+connection before a terminal event is reported as `turn.unknown`, never success;
+a deadline is reported as `turn.failed` with `deadline_exceeded`.
+
+The connection configuration is read from environment variables only and never
+logged by value:
+
+| Variable | Meaning |
+| --- | --- |
+| `VERA_AGENT_ROUTER_BASE_URL` | Router root (http/https, no userinfo/query/fragment) |
+| `VERA_AGENT_ROUTER_CREDENTIAL` | Credential identifier sent on the controlled authentication channel |
+| `VERA_AGENT_ROUTER_MODEL` | Fixed model id the Agent requests through the Router; must match the Router's fixed local model |
+
+A missing or invalid item makes every turn fail closed (`turn.failed` reason
+`model_unavailable`) with zero Router contact; there is no default URL,
+in-repository credential or fake-model fallback. The #262 development entry
+point authenticates a fixed development principal and ignores the credential
+header, so this proves no real authentication. A real DeepSeek round trip is still
+**blocked on an owner-injected credential** (#265) and is not claimed by the
+test suite: the repeatable evidence is the fake Router HTTP server under
+`internal/managedcall/managedtest`, exercised end-to-end through the run service
+and the development HTTP host.
 
 ## PostgreSQL hosting
 
@@ -428,15 +493,22 @@ runs.
   read, existing-session input admission, lookup, and the M1 turn/history/SSE
   routes), Host allowlist, instance binding, per-request access-file reading and
   local JSON mapping.
+- `internal/managedcall/`: the Agent-side managed-call adapter: environment-only
+  Router configuration (fail-closed), P1 admission, dispatch SSE projection and
+  Stop, plus the runflow model implementation and its single-flight guard. Its
+  `managedtest/` subpackage is a deterministic fake Router HTTP server used only
+  by tests (no product entry point imports it).
 - `internal/pgstore/`: PostgreSQL pool ownership, migration (v5), startup check,
   the `sessioninput.Store`/`Tx` implementation (`Pool.NewStore`, wired into a
   `sessioninput.Gate` by `NewSessionInputGate`), the `runflow.Store`
   implementation for durable turn/message/event/stop facts, and the expiry
   maintenance statement.
-- `internal/runflow/`: the M1 turn/run seam: explicit turn start, the run state
-  machine, bounded live replay plus durable event reads, idempotent Stop, and the
-  provider seams (`Model`, `Router`) with deterministic fakes. It contains no
-  HTTP and no PostgreSQL code.
+- `internal/runflow/`: the M1 turn/run seam: explicit turn start that carries
+  the admitted input value, the run state machine, bounded live replay plus
+  durable event reads, idempotent Stop, and the classified model seam (`Model`,
+  with `ModelError` failure/unknown classes). M1-A1 tests use deterministic
+  fakes; the real transport lives in `internal/managedcall`. It contains no HTTP
+  and no PostgreSQL code.
 - `internal/sessioninput/`: domain logic for dedicated session input admission
   (`Admit`), read-back (`Lookup`), independent empty-session creation, bounded
   session list, single-session read and creation-identity lookup; no PostgreSQL

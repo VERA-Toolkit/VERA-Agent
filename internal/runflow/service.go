@@ -115,19 +115,29 @@ func (s *Service) Close() {
 	s.mu.Unlock()
 }
 
-// StartTurn starts one explicit turn that references an already-admitted input
-// operation. It is idempotent: a replay returns the original turn, creates no
-// second turn and does not call the model again.
+// StartTurn starts one explicit turn that references an already-admitted input.
+// It is idempotent: a replay returns the original turn, creates no second turn
+// and does not call the model again.
 //
-// The caller (the HTTP host) is responsible for verifying that
-// inputOperationID was actually admitted for session; this service never
-// re-admits or re-sends content.
-func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef, requestOperationID, inputOperationID string) (StartResult, error) {
-	if scope == "" || session == "" || requestOperationID == "" || inputOperationID == "" {
+// The caller (the HTTP host) is responsible for obtaining the admitted input
+// value from the admission read-back; this service only checks that the carried
+// value structurally belongs to the requested scope and session. It never
+// re-admits or re-encodes the content.
+func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef, requestOperationID string, input AdmittedInput) (StartResult, error) {
+	if scope == "" || session == "" || requestOperationID == "" || input.OperationID == "" {
 		return StartResult{}, fmt.Errorf("%w: scope, session and both operation ids are required", ErrInvalid)
 	}
 	if _, err := storeutil.ParseSessionID(session); err != nil {
 		return StartResult{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if input.Session != "" && input.Session != session {
+		return StartResult{}, fmt.Errorf("%w: the admitted input belongs to a different session", ErrInvalid)
+	}
+	if input.Scope != "" && input.Scope != scope {
+		return StartResult{}, fmt.Errorf("%w: the admitted input belongs to a different scope", ErrInvalid)
+	}
+	if !input.Content.Valid() {
+		return StartResult{}, fmt.Errorf("%w: the admitted input value is not structurally valid", ErrInvalid)
 	}
 	turnID, runID, messageID, err := newTurnIDs()
 	if err != nil {
@@ -139,7 +149,7 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 		RunID:              runID,
 		SessionID:          session,
 		Scope:              scope,
-		InputOperationID:   inputOperationID,
+		InputOperationID:   input.OperationID,
 		RequestOperationID: requestOperationID,
 		State:              StateTurnStarted,
 		MessageID:          messageID,
@@ -153,7 +163,7 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 			"turn_id":            string(turnID),
 			"run_id":             string(runID),
 			"session_id":         string(session),
-			"input_operation_id": inputOperationID,
+			"input_operation_id": input.OperationID,
 		},
 	}
 
@@ -184,7 +194,7 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.execute(created, live)
+		s.execute(created, live, input)
 	}()
 	return StartResult{Turn: created}, nil
 }
@@ -203,8 +213,9 @@ func (s *Service) nextTurnStart() time.Time {
 	return now
 }
 
-// execute runs one turn to a terminal state.
-func (s *Service) execute(turn Turn, live *liveRun) {
+// execute runs one turn to a terminal state. input is the admitted value the
+// turn reuses; it is passed to the model adapter verbatim.
+func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput) {
 	defer s.finishLive(turn.RunID)
 
 	outcome := OutcomeFailed
@@ -256,6 +267,8 @@ func (s *Service) execute(turn Turn, live *liveRun) {
 		TurnID:           turn.TurnID,
 		RunID:            turn.RunID,
 		InputOperationID: turn.InputOperationID,
+		Input:            input,
+		Stop:             live.stopSignal(),
 	}, func(delta string) error {
 		if s.stopRequested(turn.RunID) {
 			return ErrStopRequested
@@ -301,16 +314,25 @@ func (s *Service) execute(turn Turn, live *liveRun) {
 		}
 	}
 
+	// Completed wins a Stop race: a stream that actually finished is never
+	// rewritten as stopped, and a late Stop is reported as already-finished. An
+	// unconfirmed outcome is never washed into success or a confirmed failure.
 	switch {
-	case s.stopRequested(turn.RunID) || errors.Is(genErr, ErrStopRequested):
-		outcome = OutcomeStopped
-		s.terminate(turn, live, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", finalText)
-	case genErr != nil:
-		outcome = OutcomeFailed
-		s.terminate(turn, live, EventTurnFailed, StateFailed, OutcomeFailed, "model_failure", "")
-	default:
+	case genErr == nil:
 		outcome = OutcomeCompleted
 		s.terminate(turn, live, EventTurnCompleted, StateCompleted, OutcomeCompleted, "completed", finalText)
+	case errors.Is(genErr, ErrStopRequested):
+		outcome = OutcomeStopped
+		s.terminate(turn, live, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", finalText)
+	case errors.Is(genErr, ErrModelUnknown):
+		outcome = OutcomeUnknown
+		s.terminate(turn, live, EventTurnUnknown, StateUnknown, OutcomeUnknown, ModelErrorReason(genErr), "")
+	case s.stopRequested(turn.RunID):
+		outcome = OutcomeStopped
+		s.terminate(turn, live, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", finalText)
+	default:
+		outcome = OutcomeFailed
+		s.terminate(turn, live, EventTurnFailed, StateFailed, OutcomeFailed, ModelErrorReason(genErr), "")
 	}
 }
 
@@ -673,6 +695,10 @@ func (l *liveRun) closeAll() {
 }
 
 func (l *liveRun) signalStop() { l.stopOnce.Do(func() { close(l.stop) }) }
+
+// stopSignal exposes the accepted-Stop signal to the model seam. Reading it
+// never changes run state; the run still decides the terminal event.
+func (l *liveRun) stopSignal() <-chan struct{} { return l.stop }
 
 func (s *Service) stopRequested(runID RunID) bool {
 	s.mu.Lock()

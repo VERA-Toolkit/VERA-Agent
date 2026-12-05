@@ -19,6 +19,21 @@ var (
 	testSession = sessioninput.SessionRef("11111111-1111-4111-8111-111111111111")
 )
 
+// testAdmittedInput builds the already-admitted input value a turn reuses. The
+// content is the original admitted text, never a re-admission.
+func testAdmittedInput(op string) AdmittedInput {
+	content, err := sessioninput.BodyContent("hello")
+	if err != nil {
+		panic(err)
+	}
+	return AdmittedInput{
+		OperationID: op,
+		Scope:       testScope,
+		Session:     testSession,
+		Content:     content,
+	}
+}
+
 type harness struct {
 	svc        *Service
 	store      Store
@@ -57,7 +72,7 @@ func (h *harness) start(t *testing.T, session sessioninput.SessionRef, requestOp
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	result, err := h.svc.StartTurn(ctx, testScope, session, requestOp, inputOp)
+	result, err := h.svc.StartTurn(ctx, testScope, session, requestOp, testAdmittedInput(inputOp))
 	if err != nil {
 		t.Fatalf("StartTurn: %v", err)
 	}
@@ -158,7 +173,7 @@ func TestStartTurnIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	// Replaying the same input operation (with a new request operation id) must
 	// return the original turn and must not call the model again.
-	replayed, err := h.svc.StartTurn(ctx, testScope, testSession, "request-2", "input-1")
+	replayed, err := h.svc.StartTurn(ctx, testScope, testSession, "request-2", testAdmittedInput("input-1"))
 	if err != nil {
 		t.Fatalf("replay by input: %v", err)
 	}
@@ -166,7 +181,7 @@ func TestStartTurnIsIdempotent(t *testing.T) {
 		t.Fatalf("replay by input = %+v; want replayed original run %s", replayed, first.RunID)
 	}
 	// Replaying the original request operation id is idempotent too.
-	replayedAgain, err := h.svc.StartTurn(ctx, testScope, testSession, "request-1", "input-1")
+	replayedAgain, err := h.svc.StartTurn(ctx, testScope, testSession, "request-1", testAdmittedInput("input-1"))
 	if err != nil {
 		t.Fatalf("replay by request: %v", err)
 	}
@@ -183,7 +198,7 @@ func TestStartTurnConflictWhenOperationReused(t *testing.T) {
 	h.start(t, testSession, "request-1", "input-1")
 	h.waitTerminal(t, h.start(t, testSession, "request-2", "input-2").RunID)
 
-	_, err := h.svc.StartTurn(context.Background(), testScope, testSession, "request-1", "input-3")
+	_, err := h.svc.StartTurn(context.Background(), testScope, testSession, "request-1", testAdmittedInput("input-3"))
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("StartTurn(reused request) = %v; want ErrConflict", err)
 	}
@@ -599,7 +614,10 @@ func TestStartTurnValidation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := h.svc.StartTurn(context.Background(), tc.scope, tc.session, tc.request, tc.input)
+			input := testAdmittedInput(tc.input)
+			input.Scope = tc.scope
+			input.Session = tc.session
+			_, err := h.svc.StartTurn(context.Background(), tc.scope, tc.session, tc.request, input)
 			if !errors.Is(err, ErrInvalid) {
 				t.Fatalf("StartTurn = %v; want ErrInvalid", err)
 			}
@@ -815,7 +833,7 @@ func (s *failingCreateTurnStore) CreateTurn(context.Context, Turn, EventDraft) (
 func TestStartTurnCommitFailureIsNotConflict(t *testing.T) {
 	commitErr := errors.New("pgstore: commit turn outcome unknown: connection reset")
 	h := newHarnessWithStore(t, &failingCreateTurnStore{MemoryStore: NewMemoryStore(), err: commitErr}, NewFakeModel(), 0)
-	_, err := h.svc.StartTurn(context.Background(), testScope, testSession, "request-1", "input-1")
+	_, err := h.svc.StartTurn(context.Background(), testScope, testSession, "request-1", testAdmittedInput("input-1"))
 	if err == nil {
 		t.Fatal("StartTurn = nil error; want the injected commit failure")
 	}
@@ -838,5 +856,137 @@ func TestReadUnknownRun(t *testing.T) {
 	}
 	if _, err := h.svc.Stop(context.Background(), testScope, missing, "stop-1"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Stop(unknown) = %v; want ErrNotFound", err)
+	}
+}
+
+// unknownModel delivers one delta and then reports an unconfirmed outcome.
+type unknownModel struct{ emit string }
+
+func (m *unknownModel) Generate(_ context.Context, _ GenerateRequest, emit func(string) error) (GenerateResult, error) {
+	if m.emit != "" {
+		if err := emit(m.emit); err != nil {
+			return GenerateResult{Text: m.emit}, err
+		}
+	}
+	return GenerateResult{Text: m.emit}, NewModelUnknown("stream_lost", nil)
+}
+
+func TestUnknownOutcomeIsNeverSuccess(t *testing.T) {
+	h := newHarness(t, &unknownModel{emit: "partial"}, 0)
+	turn := h.start(t, testSession, "request-1", "input-1")
+	view := h.waitTerminal(t, turn.RunID)
+	if view.Turn.State != StateUnknown {
+		t.Fatalf("state = %s; want unknown", view.Turn.State)
+	}
+	events := h.events(t, turn.RunID)
+	terminal := terminalTypes(events)
+	if len(terminal) != 1 || terminal[0] != EventTurnUnknown {
+		t.Fatalf("terminal events = %v; want [%s]", terminal, EventTurnUnknown)
+	}
+	if hasEvent(events, EventTurnCompleted) {
+		t.Fatal("unknown outcome synthesized turn.completed")
+	}
+	if payload := string(events[len(events)-1].Payload); !strings.Contains(payload, "stream_lost") {
+		t.Fatalf("turn.unknown payload = %s; want a readable reason", payload)
+	}
+}
+
+// lateCompleteModel emits a delta, blocks until released and then completes
+// normally. A Stop accepted while it is blocked must not rewrite the completion.
+type lateCompleteModel struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (m *lateCompleteModel) Generate(_ context.Context, _ GenerateRequest, emit func(string) error) (GenerateResult, error) {
+	if err := emit("late"); err != nil {
+		return GenerateResult{Text: "late"}, err
+	}
+	close(m.started)
+	<-m.release
+	return GenerateResult{Text: "late"}, nil
+}
+
+func TestCompletedWinsStopRace(t *testing.T) {
+	model := &lateCompleteModel{started: make(chan struct{}), release: make(chan struct{})}
+	h := newHarness(t, model, 0)
+	turn := h.start(t, testSession, "request-1", "input-1")
+	select {
+	case <-model.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("model did not start")
+	}
+	receipt, err := h.svc.Stop(context.Background(), testScope, turn.RunID, "stop-1")
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if receipt.Outcome != StopRequested {
+		t.Fatalf("stop outcome = %s; want stop-requested while the run is active", receipt.Outcome)
+	}
+	close(model.release)
+
+	view := h.waitTerminal(t, turn.RunID)
+	if view.Turn.State != StateCompleted {
+		t.Fatalf("state = %s; want completed: a completed call is never rewritten as stopped", view.Turn.State)
+	}
+	events := h.events(t, turn.RunID)
+	if hasEvent(events, EventTurnStopped) {
+		t.Fatal("completed run synthesized turn.stopped")
+	}
+	if !hasEvent(events, EventTurnCompleted) {
+		t.Fatal("completed run has no turn.completed event")
+	}
+}
+
+// reasonFailureModel reports a classified failure with a bounded reason.
+type reasonFailureModel struct{ reason string }
+
+func (m *reasonFailureModel) Generate(context.Context, GenerateRequest, func(string) error) (GenerateResult, error) {
+	return GenerateResult{}, NewModelFailure(m.reason, nil)
+}
+
+func TestModelFailureReasonIsCarried(t *testing.T) {
+	h := newHarness(t, &reasonFailureModel{reason: "provider_error"}, 0)
+	turn := h.start(t, testSession, "request-1", "input-1")
+	view := h.waitTerminal(t, turn.RunID)
+	if view.Turn.State != StateFailed {
+		t.Fatalf("state = %s; want failed", view.Turn.State)
+	}
+	events := h.events(t, turn.RunID)
+	if payload := string(events[len(events)-1].Payload); !strings.Contains(payload, "provider_error") {
+		t.Fatalf("turn.failed payload = %s; want the classified reason", payload)
+	}
+}
+
+// inputCaptureModel records the request the run hands it.
+type inputCaptureModel struct {
+	mu  sync.Mutex
+	req GenerateRequest
+}
+
+func (m *inputCaptureModel) Generate(_ context.Context, req GenerateRequest, _ func(string) error) (GenerateResult, error) {
+	m.mu.Lock()
+	m.req = req
+	m.mu.Unlock()
+	return GenerateResult{Text: "ok"}, nil
+}
+
+func TestModelReceivesAdmittedInputAndStopSignal(t *testing.T) {
+	model := &inputCaptureModel{}
+	h := newHarness(t, model, 0)
+	turn := h.start(t, testSession, "request-1", "input-1")
+	h.waitTerminal(t, turn.RunID)
+
+	model.mu.Lock()
+	req := model.req
+	model.mu.Unlock()
+	if req.Input.OperationID != "input-1" || req.Input.Content.Text != "hello" {
+		t.Fatalf("carried admitted input = %+v; want input-1 with its admitted text", req.Input)
+	}
+	if req.Input.Scope != testScope || req.Input.Session != testSession {
+		t.Fatalf("carried input scope/session = %s/%s; want %s/%s", req.Input.Scope, req.Input.Session, testScope, testSession)
+	}
+	if req.Stop == nil {
+		t.Fatal("model did not receive the accepted-Stop signal")
 	}
 }

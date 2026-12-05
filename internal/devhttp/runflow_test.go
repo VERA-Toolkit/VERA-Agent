@@ -33,11 +33,30 @@ type runFlowEnv struct {
 	toolCalls  *atomic.Int64
 }
 
+// testAdmittedReceipt returns the admission read-back the turn-start route
+// consumes. The turn carries the admitted input value verbatim from this receipt
+// and never re-admits the content.
+func testAdmittedReceipt(t *testing.T, q sessioninput.Query) sessioninput.LookupResult {
+	t.Helper()
+	content, err := sessioninput.BodyContent("admitted input text")
+	if err != nil {
+		t.Fatalf("BodyContent: %v", err)
+	}
+	return sessioninput.Found{Receipt: sessioninput.Receipt{
+		Identity: q.Identity,
+		Session:  testSession,
+		Binding: sessioninput.ContentBinding{
+			Target:  sessioninput.NewSessionTarget(),
+			Content: content,
+		},
+	}}
+}
+
 func newRunFlowEnv(t *testing.T, model runflow.Model, replayLimit int) *runFlowEnv {
 	t.Helper()
 	return newRunFlowEnvWithGate(t, model, replayLimit, &fakeGate{
 		lookupFn: func(_ context.Context, _ sessioninput.Access, q sessioninput.Query) (sessioninput.LookupResult, error) {
-			return sessioninput.Found{Receipt: sessioninput.Receipt{Identity: q.Identity, Session: testSession}}, nil
+			return testAdmittedReceipt(t, q), nil
 		},
 	})
 }
@@ -535,12 +554,15 @@ func TestSSEResumeUnavailableHTTP(t *testing.T) {
 }
 
 // fakeRunFlow is a RunFlow seam whose StartTurn result is injected. It is used to
-// pin the HTTP classification of a storage failure without a real backend.
+// pin the HTTP classification of a storage failure without a real backend and to
+// observe the admitted input value the route carries into the turn.
 type fakeRunFlow struct {
-	startErr error
+	startErr   error
+	startInput runflow.AdmittedInput
 }
 
-func (f *fakeRunFlow) StartTurn(context.Context, sessioninput.Scope, sessioninput.SessionRef, string, string) (runflow.StartResult, error) {
+func (f *fakeRunFlow) StartTurn(_ context.Context, _ sessioninput.Scope, _ sessioninput.SessionRef, _ string, input runflow.AdmittedInput) (runflow.StartResult, error) {
+	f.startInput = input
 	if f.startErr != nil {
 		return runflow.StartResult{}, f.startErr
 	}
@@ -566,7 +588,7 @@ func (f *fakeRunFlow) OpenStream(context.Context, sessioninput.Scope, runflow.Ru
 func newFakeRunHandler(t *testing.T, runs RunFlow) http.Handler {
 	t.Helper()
 	cfg := validConfig(t, &fakeGate{lookupFn: func(_ context.Context, _ sessioninput.Access, q sessioninput.Query) (sessioninput.LookupResult, error) {
-		return sessioninput.Found{Receipt: sessioninput.Receipt{Identity: q.Identity, Session: testSession}}, nil
+		return testAdmittedReceipt(t, q), nil
 	}}, writeAccessFile(t, testScope, time.Now().Add(time.Hour)))
 	cfg.Runs = runs
 	h, err := NewHandler(cfg)
@@ -594,6 +616,31 @@ func TestStartTurnFailureClassification(t *testing.T) {
 		rec := do(t, h, http.MethodPost, path, body)
 		assertRefused(t, rec, http.StatusConflict, "conflict", "operation_mismatch")
 	})
+}
+
+// TestStartTurnCarriesAdmittedInputValue pins that the turn-start route takes
+// the admitted input value from the admission read-back, never from the request
+// body, and that the body cannot replace the admitted content.
+func TestStartTurnCarriesAdmittedInputValue(t *testing.T) {
+	const path = "/sessions/" + string(testSession) + "/turns"
+	runs := &fakeRunFlow{}
+	h := newFakeRunHandler(t, runs)
+
+	rec := do(t, h, http.MethodPost, path, `{"operation_id":"request-1","input_operation_id":"input-1"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("start turn = %d; want 201", rec.Code)
+	}
+	if runs.startInput.OperationID != "input-1" || runs.startInput.Session != testSession {
+		t.Fatalf("carried admitted input = %+v; want input-1 of %s", runs.startInput, testSession)
+	}
+	if runs.startInput.Content.Kind != sessioninput.ContentKindBody || runs.startInput.Content.Text != "admitted input text" {
+		t.Fatalf("carried admitted content = %+v; want the admission read-back body", runs.startInput.Content)
+	}
+
+	// The request body cannot smuggle replacement content into the turn: any
+	// extra field is rejected before the run seam is reached.
+	rec = do(t, h, http.MethodPost, path, `{"operation_id":"request-2","input_operation_id":"input-1","content_text":"forged"}`)
+	assertRefused(t, rec, http.StatusBadRequest, "invalid", "unknown_field")
 }
 
 // delayedEventStore parks the first message.delta after it is committed but
@@ -657,7 +704,7 @@ func TestSSEOrderAcrossCommitAndStop(t *testing.T) {
 	durable := newDelayedEventStore()
 	env := newRunFlowEnvWithStore(t, durable, durable.MemoryStore, runflow.NewFakeModel(), 0, &fakeGate{
 		lookupFn: func(_ context.Context, _ sessioninput.Access, q sessioninput.Query) (sessioninput.LookupResult, error) {
-			return sessioninput.Found{Receipt: sessioninput.Receipt{Identity: q.Identity, Session: testSession}}, nil
+			return testAdmittedReceipt(t, q), nil
 		},
 	})
 	runID := env.startTurn("input-1")

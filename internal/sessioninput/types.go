@@ -220,7 +220,13 @@ func ReferenceContent(ref ContentRef) (Content, error) {
 }
 
 // valid reports whether exactly one content branch is set.
-func (c Content) valid() bool {
+func (c Content) valid() bool { return c.Valid() }
+
+// Valid reports whether exactly one content branch is set. It exposes the same
+// structural rule the admission path enforces so a consumer that only carries
+// the content value (for example the turn-start seam) can validate it without
+// re-implementing the enum branch rule.
+func (c Content) Valid() bool {
 	return (c.Kind == ContentKindBody && c.Text != "") ||
 		(c.Kind == ContentKindReference && c.Ref != "")
 }

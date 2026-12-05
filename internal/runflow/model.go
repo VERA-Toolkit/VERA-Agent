@@ -13,14 +13,34 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 )
 
-// GenerateRequest is what the run hands to a model provider. It deliberately
-// carries no admitted body text: a turn references an already-admitted input
-// operation and never re-admits or re-sends the content through this seam.
+// AdmittedInput is the already-admitted session input a turn reuses. The value
+// is taken verbatim from the admission receipt by the caller: the turn never
+// re-admits, re-parses or re-encodes the content, it only carries the admitted
+// value to the model adapter so the adapter can build the provider request from
+// the original admitted text.
+type AdmittedInput struct {
+	OperationID string
+	Scope       sessioninput.Scope
+	Session     sessioninput.SessionRef
+	Content     sessioninput.Content
+}
+
+// GenerateRequest is what the run hands to a model provider. It carries the
+// already-admitted input value (not a new body submission) and a Stop signal so
+// a real adapter can cancel its in-flight managed call when the run accepts a
+// Stop.
 type GenerateRequest struct {
 	SessionID        sessioninput.SessionRef
 	TurnID           TurnID
 	RunID            RunID
 	InputOperationID string
+	// Input is the already-admitted input this turn references. It is the
+	// original admitted value, never a re-admission of the content.
+	Input AdmittedInput
+	// Stop is closed when a Stop has been reliably accepted for the run. A
+	// model may watch it to cancel an in-flight request; the run still decides
+	// the terminal event and never claims the provider stopped.
+	Stop <-chan struct{}
 }
 
 // GenerateResult is the final text a model produced. The run persists it as the
@@ -39,6 +59,83 @@ type Model interface {
 // ErrModelFailure is the sentinel a model reports for a provider-side failure.
 // The run maps it to a terminal turn.failed event with a readable reason.
 var ErrModelFailure = errors.New("runflow: model failure")
+
+// ErrModelUnknown is the sentinel a model reports when it cannot confirm the
+// outcome of a call that may already have reached the provider. The run maps it
+// to a terminal turn.unknown event, never to success and never to a retry.
+var ErrModelUnknown = errors.New("runflow: model outcome unknown")
+
+// maxModelReasonLen bounds the reason code carried into a client-visible event
+// payload. A model supplies a short class code, never free-form provider text.
+const maxModelReasonLen = 48
+
+// ModelError is a classified model failure or unknown outcome. It carries a
+// bounded reason code that is safe for the client-facing event payload; the
+// underlying cause stays internal and is never forwarded.
+type ModelError struct {
+	reason  string
+	unknown bool
+	cause   error
+}
+
+// NewModelFailure returns a classified failure. The reason is sanitized to a
+// short lowercase code; anything else becomes "model_failure".
+func NewModelFailure(reason string, cause error) error {
+	return &ModelError{reason: sanitizeModelReason(reason, "model_failure"), cause: cause}
+}
+
+// NewModelUnknown returns an unconfirmed model outcome. The reason is sanitized
+// to a short lowercase code; anything else becomes "model_unknown".
+func NewModelUnknown(reason string, cause error) error {
+	return &ModelError{reason: sanitizeModelReason(reason, "model_unknown"), unknown: true, cause: cause}
+}
+
+// Error implements error without including the cause: a cause may contain
+// transport detail that must not reach a client payload or a log line.
+func (e *ModelError) Error() string { return e.reason }
+
+// Unwrap exposes the internal cause to errors.Is/As for local classification.
+func (e *ModelError) Unwrap() error { return e.cause }
+
+// Is lets errors.Is classify a *ModelError against the model error sentinels.
+func (e *ModelError) Is(target error) bool {
+	if e.unknown {
+		return target == ErrModelFailure || target == ErrModelUnknown
+	}
+	return target == ErrModelFailure
+}
+
+// Reason returns the bounded reason code.
+func (e *ModelError) Reason() string { return e.reason }
+
+// ModelErrorReason returns the bounded reason code carried by err, or the
+// generic failure/unknown code when err carries no ModelError.
+func ModelErrorReason(err error) string {
+	var me *ModelError
+	if errors.As(err, &me) {
+		return me.reason
+	}
+	if errors.Is(err, ErrModelUnknown) {
+		return "model_unknown"
+	}
+	return "model_failure"
+}
+
+// sanitizeModelReason keeps a client-visible reason bounded and boring: a short
+// lowercase identifier, never provider text, credentials or transport detail.
+func sanitizeModelReason(reason, fallback string) string {
+	if reason == "" || len(reason) > maxModelReasonLen {
+		return fallback
+	}
+	for i := 0; i < len(reason); i++ {
+		c := reason[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+			continue
+		}
+		return fallback
+	}
+	return reason
+}
 
 // ErrStopRequested is returned by the run's emit callback when Stop has been
 // accepted. A model only needs to propagate it; the run decides the terminal
@@ -122,10 +219,13 @@ const (
 	OutcomeStopped TurnOutcome = "stopped"
 	// OutcomeFailed reports a failed turn.
 	OutcomeFailed TurnOutcome = "failed"
+	// OutcomeUnknown reports a turn whose outcome could not be confirmed.
+	OutcomeUnknown TurnOutcome = "unknown"
 )
 
-// Router is the Agent-to-Router seam. M1-A1 only needs to start and finish a
-// managed call; the real start/lookup/observe/ack mapping is M1-A2.
+// Router is the optional Agent-to-Router start/finish seam used by the M1-A1
+// fake Router. The real managed transport (P1 admission, dispatch, Stop) lives
+// in internal/managedcall and is reached through Model, not through this seam.
 type Router interface {
 	Start(ctx context.Context, req RouterRequest) (RouterCall, error)
 	Finish(ctx context.Context, call RouterCall, outcome TurnOutcome) error
