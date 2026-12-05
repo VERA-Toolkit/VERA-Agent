@@ -84,6 +84,9 @@ func TestGenerateReusesTheAdmittedInputAndOneEnvelope(t *testing.T) {
 	if strings.Join(deltas, "") != "Hello" {
 		t.Fatalf("deltas = %v; want Hello", deltas)
 	}
+	if len(result.ToolCalls) != 0 {
+		t.Fatalf("tool calls = %+v; the text path must not invent calls", result.ToolCalls)
+	}
 
 	admit, dispatch, stop := router.Counts()
 	if admit != 1 || dispatch != 1 || stop != 0 {
@@ -268,5 +271,70 @@ func TestGenerateRefusesStopBeforeAnyRouterContact(t *testing.T) {
 	}
 	if admit, dispatch, stopCount := router.Counts(); admit != 0 || dispatch != 0 || stopCount != 0 {
 		t.Fatalf("router counts = %d/%d/%d; want no contact", admit, dispatch, stopCount)
+	}
+}
+
+// TestGenerateAggregatesProjectedToolCallsFromTheRouter is the fake-Router
+// end-to-end path: the Router projects interleaved tool-call fragments, and the
+// adapter returns complete GenerateResult.ToolCalls in index order.
+func TestGenerateAggregatesProjectedToolCallsFromTheRouter(t *testing.T) {
+	router := managedtest.New()
+	defer router.Close()
+	router.Configure(managedtest.Scenario{
+		Deltas: []string{"Let me look."},
+		ToolCalls: []managedtest.ToolCallDelta{
+			{Index: 1, ToolCallID: "call_b", Name: "read_file"},
+			{Index: 0, ToolCallID: "call_a", Name: "read_file"},
+			{Index: 1, Arguments: `{"path":"b`},
+			{Index: 0, Arguments: `{"path":"a`},
+			{Index: 1, Arguments: `.txt"}`},
+			{Index: 0, Arguments: `.txt"}`},
+		},
+	})
+	a := newTestAdapter(t, router.URL, 5*time.Second)
+
+	result, err := a.Generate(context.Background(), testGenerateRequest(testRunID, "the admitted input"), nil)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if result.Text != "Let me look." {
+		t.Fatalf("text = %q; want the content fragment", result.Text)
+	}
+	if len(result.ToolCalls) != 2 {
+		t.Fatalf("tool calls = %+v; want two complete proposals", result.ToolCalls)
+	}
+	if result.ToolCalls[0].ToolCallID != "call_a" || result.ToolCalls[0].Tool != "read_file" ||
+		string(result.ToolCalls[0].Arguments) != `{"path":"a.txt"}` {
+		t.Fatalf("call 0 = %+v", result.ToolCalls[0])
+	}
+	if result.ToolCalls[1].ToolCallID != "call_b" || string(result.ToolCalls[1].Arguments) != `{"path":"b.txt"}` {
+		t.Fatalf("call 1 = %+v", result.ToolCalls[1])
+	}
+	if admit, dispatch, stop := router.Counts(); admit != 1 || dispatch != 1 || stop != 0 {
+		t.Fatalf("router counts = admit %d dispatch %d stop %d; want 1/1/0", admit, dispatch, stop)
+	}
+}
+
+// TestGenerateHalfToolArgumentsStaysUnknownPartial covers the half-argument
+// case end to end: the adapter never returns a fabricated complete call.
+func TestGenerateHalfToolArgumentsStaysUnknownPartial(t *testing.T) {
+	router := managedtest.New()
+	defer router.Close()
+	router.Configure(managedtest.Scenario{
+		ToolCalls: []managedtest.ToolCallDelta{
+			{Index: 0, ToolCallID: "call_a", Name: "read_file", Arguments: `{"path":"a`},
+		},
+	})
+	a := newTestAdapter(t, router.URL, 5*time.Second)
+
+	result, err := a.Generate(context.Background(), testGenerateRequest(testRunID, "the admitted input"), nil)
+	if !errors.Is(err, runflow.ErrModelUnknown) {
+		t.Fatalf("err = %v; want an unconfirmed outcome", err)
+	}
+	if got := runflow.ModelErrorReason(err); got != reasonToolCallsPartial {
+		t.Fatalf("reason = %q; want %q", got, reasonToolCallsPartial)
+	}
+	if len(result.ToolCalls) != 0 {
+		t.Fatalf("tool calls = %+v; a half argument must not become a complete call", result.ToolCalls)
 	}
 }

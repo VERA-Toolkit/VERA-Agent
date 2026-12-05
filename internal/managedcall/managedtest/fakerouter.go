@@ -34,6 +34,13 @@ type Scenario struct {
 	// Deltas are the assistant text fragments sent between call.started and the
 	// terminal event.
 	Deltas []string
+	// ToolCalls are projected tool-call fragments sent after the text deltas, in
+	// stream order. Index may interleave. Empty fields are omitted from the
+	// frame, mirroring the Router projection.
+	ToolCalls []ToolCallDelta
+	// FinishReason overrides the completed finish_reason. It defaults to
+	// tool_calls when ToolCalls is non-empty and stop otherwise.
+	FinishReason string
 	// DeltaDelay is inserted before each delta; a dispatch that is stopped or
 	// canceled during the delay returns early.
 	DeltaDelay time.Duration
@@ -56,6 +63,15 @@ type Scenario struct {
 	// DispatchStatus, when non-zero, rejects dispatch with that HTTP status.
 	DispatchStatus int
 	DispatchCode   string
+}
+
+// ToolCallDelta is one tool-call fragment the fake Router projects. It is a
+// fragment, not a complete proposal: the Agent must aggregate by index.
+type ToolCallDelta struct {
+	Index      int
+	ToolCallID string
+	Name       string
+	Arguments  string
 }
 
 // Router is a running fake Router server. Configure Scenario before making the
@@ -299,13 +315,36 @@ func (r *Router) handleDispatch(w http.ResponseWriter, rq *http.Request) {
 		}
 		writeSSEFrame(w, fl, "content.delta", eventData(call, "content.delta", knowledge("committed", "started", "open", "unknown"), map[string]any{"delta": delta}))
 	}
+	for _, toolCall := range sc.ToolCalls {
+		if !r.waitDelta(rq, sc.DeltaDelay) {
+			return
+		}
+		payload := map[string]any{"index": toolCall.Index}
+		if toolCall.ToolCallID != "" {
+			payload["tool_call_id"] = toolCall.ToolCallID
+		}
+		if toolCall.Name != "" {
+			payload["name"] = toolCall.Name
+		}
+		if toolCall.Arguments != "" {
+			payload["arguments"] = toolCall.Arguments
+		}
+		writeSSEFrame(w, fl, "tool_call.delta", eventData(call, "tool_call.delta", knowledge("committed", "started", "open", "unknown"), map[string]any{"tool_call": payload}))
+	}
 	if sc.DropAfterDeltas {
 		return
 	}
 	switch sc.Terminal {
 	case "", "completed":
+		finishReason := sc.FinishReason
+		if finishReason == "" {
+			finishReason = "stop"
+			if len(sc.ToolCalls) > 0 {
+				finishReason = "tool_calls"
+			}
+		}
 		writeSSEFrame(w, fl, "call.completed", eventData(call, "call.completed", knowledge("committed", "started", "ended", "unknown"), map[string]any{
-			"finish_reason": "stop",
+			"finish_reason": finishReason,
 			"usage":         map[string]any{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
 			"local_price_estimate": map[string]any{
 				"currency": "USD", "unit": "micro-USD", "input_tokens": 3, "output_tokens": 5,

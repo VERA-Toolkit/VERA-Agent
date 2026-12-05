@@ -4,22 +4,35 @@ package managedcall
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
+
+	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 )
 
 // Event types of the VERA-owned projection. They are not the provider's SSE
 // events: the provider stream, its usage facts and its error envelopes are
 // consumed by the Router and never forwarded to this adapter or the Client.
 const (
-	eventCallStarted     = "call.started"
-	eventContentDelta    = "content.delta"
+	eventCallStarted  = "call.started"
+	eventContentDelta = "content.delta"
+	// eventToolCallDelta is one Router-projected provider tool-call fragment.
+	// It is not a complete proposal: this adapter aggregates fragments by index
+	// and only returns complete proposals for a completed stream.
+	eventToolCallDelta   = "tool_call.delta"
 	eventCallCompleted   = "call.completed"
 	eventCallFailed      = "call.failed"
 	eventCallInterrupted = "call.interrupted"
 )
+
+// reasonToolCallsPartial is the bounded reason reported when a completed stream
+// carried tool-call fragments that cannot be proven to be complete proposals.
+// It is an unknown outcome, never a fabricated complete call and never success.
+const reasonToolCallsPartial = "tool_calls_partial"
 
 const (
 	// maxSSELineBytes bounds one SSE line; maxStreamBytes bounds the accumulated
@@ -27,6 +40,12 @@ const (
 	// success.
 	maxSSELineBytes = 1 << 20
 	maxStreamBytes  = 32 << 20
+	// maxProjectedToolCalls mirrors the Router's per-choice tool-call index
+	// bound: an index outside it can never be a legal projection.
+	maxProjectedToolCalls = 256
+	// maxToolArgumentsBytes bounds the raw arguments of one accumulated
+	// proposal; the runflow proposal bound is 16 KiB.
+	maxToolArgumentsBytes = 16 << 10
 )
 
 // errStreamLost reports a dispatch stream that ended without the one terminal
@@ -115,12 +134,23 @@ type dispatchEventJSON struct {
 	Type               string             `json:"type"`
 	Call               callJSON           `json:"call"`
 	Delta              string             `json:"delta,omitempty"`
+	ToolCall           *toolCallJSON      `json:"tool_call,omitempty"`
 	FinishReason       string             `json:"finish_reason,omitempty"`
 	Usage              *eventUsageJSON    `json:"usage,omitempty"`
 	Knowledge          wireKnowledgeJSON  `json:"knowledge"`
 	Reason             string             `json:"reason,omitempty"`
 	Error              *wireErrorJSON     `json:"error,omitempty"`
 	LocalPriceEstimate *eventEstimateJSON `json:"local_price_estimate,omitempty"`
+}
+
+// toolCallJSON is one tool-call fragment of the Router projection. ID, name and
+// arguments are raw fragments; index is always present. This adapter never
+// executes a tool and never treats one fragment as a complete proposal.
+type toolCallJSON struct {
+	Index      int    `json:"index"`
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Arguments  string `json:"arguments,omitempty"`
 }
 
 // eventUsageJSON mirrors the provider usage the Router may report. The Agent
@@ -172,6 +202,16 @@ func decodeDispatchEvent(frame sseFrame, want callIdentity) (*dispatchEventJSON,
 	}
 	switch ev.Type {
 	case eventCallStarted, eventContentDelta, eventCallCompleted, eventCallFailed, eventCallInterrupted:
+		if ev.ToolCall != nil {
+			return nil, fmt.Errorf("event type %q carries a tool_call payload", ev.Type)
+		}
+	case eventToolCallDelta:
+		if ev.ToolCall == nil {
+			return nil, errors.New("tool_call.delta event has no tool_call payload")
+		}
+		if ev.ToolCall.Index < 0 || ev.ToolCall.Index >= maxProjectedToolCalls {
+			return nil, fmt.Errorf("tool call index %d is out of range", ev.ToolCall.Index)
+		}
 	default:
 		return nil, fmt.Errorf("unknown event type %q", ev.Type)
 	}
@@ -222,74 +262,199 @@ func newSSEScanner(r io.Reader) *bufio.Scanner {
 	return sc
 }
 
+// dispatchProjection is the decoded result of one completed dispatch stream:
+// the assistant text and the complete tool proposals, in index order. ToolCalls
+// is empty unless the terminal event proved a complete set of proposals; a
+// half-argument, truncated or interrupted stream never yields a tool call.
+type dispatchProjection struct {
+	Text      string
+	ToolCalls []runflow.ToolCall
+}
+
 // readDispatchStream consumes one dispatch SSE stream and returns the assistant
-// text that arrived. It enforces the event order: exactly one call.started
-// first, content.delta only between the start and the terminal, exactly one
-// terminal event last, and nothing after it. Any deviation is a protocol
-// failure, never a synthesized success.
-func readDispatchStream(r io.Reader, want callIdentity, emit func(string) error) (string, error) {
+// text and any complete tool proposals that arrived. It enforces the event
+// order: exactly one call.started first, content.delta and tool_call.delta only
+// between the start and the terminal, exactly one terminal event last, and
+// nothing after it. Any deviation is a protocol failure, never a synthesized
+// success.
+//
+// Tool-call fragments are aggregated by index. A completed stream returns a
+// call only when its id, name and JSON-object arguments are all present and the
+// terminal finish_reason is tool_calls; otherwise the outcome is reported as
+// unknown(partial) and no call is fabricated.
+func readDispatchStream(r io.Reader, want callIdentity, emit func(string) error) (dispatchProjection, error) {
 	sc := newSSEScanner(r)
 	var text strings.Builder
+	toolCalls := newToolCallSet()
 	started := false
 	total := 0
+	fail := func(err error) (dispatchProjection, error) {
+		return dispatchProjection{Text: text.String()}, err
+	}
 	for {
 		frame, err := readSSEFrame(sc)
 		if errors.Is(err, io.EOF) {
-			return text.String(), errStreamLost
+			return fail(errStreamLost)
 		}
 		if err != nil {
-			return text.String(), err
+			return fail(err)
 		}
 		ev, err := decodeDispatchEvent(frame, want)
 		if err != nil {
-			return text.String(), fmt.Errorf("protocol error: %w", err)
+			return fail(fmt.Errorf("protocol error: %w", err))
 		}
 		switch ev.Type {
 		case eventCallStarted:
 			if started {
-				return text.String(), errors.New("protocol error: duplicate call.started")
+				return fail(errors.New("protocol error: duplicate call.started"))
 			}
 			started = true
 		case eventContentDelta:
 			if !started {
-				return text.String(), errors.New("protocol error: content.delta before call.started")
+				return fail(errors.New("protocol error: content.delta before call.started"))
 			}
 			total += len(ev.Delta)
 			if total > maxStreamBytes {
-				return text.String(), errors.New("protocol error: stream exceeds the text bound")
+				return fail(errors.New("protocol error: stream exceeds the text bound"))
 			}
 			text.WriteString(ev.Delta)
 			if emit != nil {
 				if err := emit(ev.Delta); err != nil {
-					return text.String(), &emitFailure{err: err}
+					return fail(&emitFailure{err: err})
 				}
+			}
+		case eventToolCallDelta:
+			if !started {
+				return fail(errors.New("protocol error: tool_call.delta before call.started"))
+			}
+			if err := toolCalls.add(ev.ToolCall); err != nil {
+				return fail(fmt.Errorf("protocol error: %w", err))
 			}
 		case eventCallCompleted:
 			if !started {
-				return text.String(), errors.New("protocol error: call.completed before call.started")
+				return fail(errors.New("protocol error: call.completed before call.started"))
 			}
 			if err := ensureStreamEnd(sc); err != nil {
-				return text.String(), err
+				return fail(err)
 			}
-			return text.String(), nil
+			proposals, err := toolCalls.complete(ev.FinishReason)
+			if err != nil {
+				// The provider stream finished but the proposals cannot be
+				// proven complete: report an unconfirmed outcome, never a
+				// fabricated complete call.
+				return fail(err)
+			}
+			return dispatchProjection{Text: text.String(), ToolCalls: proposals}, nil
 		case eventCallFailed:
 			if !started {
-				return text.String(), errors.New("protocol error: call.failed before call.started")
+				return fail(errors.New("protocol error: call.failed before call.started"))
 			}
-			return text.String(), modelFailure(terminalFailureReason(ev), nil)
+			return fail(modelFailure(terminalFailureReason(ev), nil))
 		case eventCallInterrupted:
 			if !started {
-				return text.String(), errors.New("protocol error: call.interrupted before call.started")
+				return fail(errors.New("protocol error: call.interrupted before call.started"))
 			}
 			switch ev.Reason {
 			case "stop_requested":
-				return text.String(), errStoppedByRouter
+				return fail(errStoppedByRouter)
 			case "request_canceled":
-				return text.String(), errCanceledStream
+				return fail(errCanceledStream)
 			}
-			return text.String(), modelFailure(terminalFailureReason(ev), nil)
+			return fail(modelFailure(terminalFailureReason(ev), nil))
 		}
 	}
+}
+
+// toolCallSet accumulates Router tool-call fragments by index. A fragment is
+// never a proposal; only complete() may turn an aggregate into a ToolCall.
+type toolCallSet struct {
+	byIndex map[int]*toolCallAggregate
+}
+
+type toolCallAggregate struct {
+	id   string
+	name string
+	args strings.Builder
+}
+
+func newToolCallSet() *toolCallSet {
+	return &toolCallSet{byIndex: make(map[int]*toolCallAggregate)}
+}
+
+// add merges one fragment. A call id or name that changes mid-stream is a
+// protocol failure; repeated identical values are accepted because the Router
+// may project the same provider fragment more than once.
+func (s *toolCallSet) add(fragment *toolCallJSON) error {
+	if fragment == nil {
+		return errors.New("tool_call.delta has no tool call")
+	}
+	call, ok := s.byIndex[fragment.Index]
+	if !ok {
+		call = &toolCallAggregate{}
+		s.byIndex[fragment.Index] = call
+	}
+	if fragment.ToolCallID != "" {
+		if call.id == "" {
+			call.id = fragment.ToolCallID
+		} else if call.id != fragment.ToolCallID {
+			return fmt.Errorf("tool call %d changed its id mid-stream", fragment.Index)
+		}
+	}
+	if fragment.Name != "" {
+		if call.name == "" {
+			call.name = fragment.Name
+		} else if call.name != fragment.Name {
+			return fmt.Errorf("tool call %d changed its name mid-stream", fragment.Index)
+		}
+	}
+	if fragment.Arguments != "" {
+		if call.args.Len()+len(fragment.Arguments) > maxToolArgumentsBytes {
+			return fmt.Errorf("tool call %d arguments exceed %d bytes", fragment.Index, maxToolArgumentsBytes)
+		}
+		call.args.WriteString(fragment.Arguments)
+	}
+	return nil
+}
+
+// complete turns the accumulated fragments into complete proposals, in index
+// order, but only when the terminal event proves them complete. Any missing id,
+// name or JSON-object arguments returns an unknown(partial) outcome.
+func (s *toolCallSet) complete(finishReason string) ([]runflow.ToolCall, error) {
+	if len(s.byIndex) == 0 {
+		if finishReason == "tool_calls" {
+			return nil, errors.New("protocol error: call.completed reports tool_calls without tool call fragments")
+		}
+		return nil, nil
+	}
+	if finishReason != "tool_calls" {
+		return nil, modelUnknown(reasonToolCallsPartial,
+			fmt.Errorf("finish_reason %q does not complete %d projected tool calls", finishReason, len(s.byIndex)))
+	}
+	indexes := make([]int, 0, len(s.byIndex))
+	for index := range s.byIndex {
+		indexes = append(indexes, index)
+	}
+	sort.Ints(indexes)
+	proposals := make([]runflow.ToolCall, 0, len(indexes))
+	for _, index := range indexes {
+		call := s.byIndex[index]
+		raw := call.args.String()
+		if call.id == "" || call.name == "" {
+			return nil, modelUnknown(reasonToolCallsPartial,
+				fmt.Errorf("tool call %d is missing its id or name", index))
+		}
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(raw), &object); err != nil || object == nil {
+			return nil, modelUnknown(reasonToolCallsPartial,
+				fmt.Errorf("tool call %d arguments are not a complete JSON object", index))
+		}
+		proposals = append(proposals, runflow.ToolCall{
+			ToolCallID: call.id,
+			Tool:       call.name,
+			Arguments:  json.RawMessage(raw),
+		})
+	}
+	return proposals, nil
 }
 
 // ensureStreamEnd rejects data after the terminal event. The Router closes the
