@@ -10,4 +10,11 @@
 // file on every request; the host never takes a scope from the request body or
 // query string. The Agent process-instance identity is fixed at startup and
 // every request except GET /health must present it.
+//
+// The host also assembles the M2 read-only tool seam from owner-injected
+// workspace-root configuration (see BuildToolSeam) and binds the range permit to
+// the trusted access scope. When that configuration is absent the seam stays
+// disabled and the run service closes every tool proposal as unavailable, so the
+// M1 text path is unchanged; a partial configuration is a startup error rather
+// than a half-enabled seam.
 package devhttp

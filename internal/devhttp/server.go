@@ -510,6 +510,12 @@ func (h *handler) admit(w http.ResponseWriter, r *http.Request, target sessionin
 		outcome := "accepted"
 		if v.Replayed {
 			outcome = "replayed"
+		} else {
+			// A freshly accepted input is a new input epoch. Tell the run seam
+			// after the admission is committed, so a live run's old tool
+			// proposals can no longer reach their action admission point. A
+			// replay is not a second input and never invalidates a proposal.
+			h.noteAdmittedInput(r, v.Receipt.Session, req.OperationID)
 		}
 		writeJSON(w, http.StatusOK, admitInputResponse{
 			Outcome: outcome,
@@ -521,6 +527,18 @@ func (h *handler) admit(w http.ResponseWriter, r *http.Request, target sessionin
 		log.Print("devhttp: unexpected admission result type")
 		writeUnknown(w, http.StatusInternalServerError, "storage", string(sessioninput.OperationKindSessionInput), formatTime(h.now()), nil)
 	}
+}
+
+// noteAdmittedInput advances the run seam's input epoch after a freshly
+// accepted input admission. The scope comes from the trusted access basis, never
+// from the request; the session and operation id come from the committed
+// admission, so a request cannot fence another session by naming it. A replayed
+// admission is not a new input and is never noted.
+func (h *handler) noteAdmittedInput(r *http.Request, session sessioninput.SessionRef, operationID string) {
+	if h.cfg.Runs == nil || session == "" || operationID == "" {
+		return
+	}
+	h.cfg.Runs.NoteAdmittedInput(h.access(r).GrantedScope, session, operationID)
 }
 
 func (h *handler) lookup(w http.ResponseWriter, r *http.Request) {
