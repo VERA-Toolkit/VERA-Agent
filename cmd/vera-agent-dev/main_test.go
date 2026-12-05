@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -125,5 +126,35 @@ func TestReportedSchemaVersionKeepsInternalVersionOffWire(t *testing.T) {
 	}
 	if got := reportedSchemaVersion(sqlitestore.SourceLabel, sqlitestore.SchemaVersion); got != sqlitestore.SchemaVersion {
 		t.Fatalf("SQLite bootstrap schema_version = %d; want %d", got, sqlitestore.SchemaVersion)
+	}
+}
+
+// TestRunRefusesUnusableWorkspaceRoot pins the tool-seam startup fail-closed
+// behaviour: a configured but unusable workspace root refuses the host instead
+// of starting with a half-enabled (or silently disabled) tool seam.
+func TestRunRefusesUnusableWorkspaceRoot(t *testing.T) {
+	t.Setenv(dsnEnv, "")
+	t.Setenv(sqlitePathEnv, filepath.Join(t.TempDir(), "agent.db"))
+	accessPath := filepath.Join(t.TempDir(), "access.json")
+	access := `{"subject":"dev:local","scope":"dev:local","expires_at":"2099-01-01T00:00:00Z"}`
+	if err := os.WriteFile(accessPath, []byte(access), 0o600); err != nil {
+		t.Fatalf("write access file: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "relative root", args: []string{"--workspace-root", "relative/dir"}},
+		{name: "missing root", args: []string{"--workspace-root", filepath.Join(t.TempDir(), "absent")}},
+		{name: "permit without root", args: []string{"--tool-permit-version", "2"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--dev-unauthenticated", "--addr", "127.0.0.1:0", "--access-file", accessPath}, tc.args...)
+			if code := run(args); code != 2 {
+				t.Fatalf("run(%v) = %d; want 2 (unusable tool seam refuses startup)", tc.args, code)
+			}
+		})
 	}
 }

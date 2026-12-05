@@ -6,6 +6,12 @@
 // (#262) when its environment configuration is complete and fails closed
 // otherwise; the host never falls back to a deterministic fake model.
 //
+// The M2 read-only tool seam (list_files/search_text/read_file) is injected by
+// host configuration only: --workspace-root binds the fixed root and the same
+// startup assembles the range permit for the trusted access scope. Without it
+// the seam is disabled and every tool proposal is closed as unavailable; the M1
+// text path is unchanged.
+//
 // It is not a production entry point. It starts only with an explicit
 // --dev-unauthenticated flag, binds only to loopback, reads its trusted access
 // basis from --access-file on every request, and never isolates callers.
@@ -53,6 +59,12 @@ func run(args []string) int {
 		"agent instance id reported by GET /health; generated and logged when empty")
 	accessPath := fs.String("access-file", "",
 		"path to the owner-injected access file: {\"subject\",\"scope\",\"expires_at\"}")
+	workspaceRoot := fs.String("workspace-root", "",
+		"absolute workspace directory for the M2 read-only tool seam; empty disables the tool seam")
+	toolPermitVersion := fs.Int("tool-permit-version", 0,
+		"read-only range permit version; zero means 1 when --workspace-root is set")
+	toolRootRef := fs.String("tool-root-ref", "",
+		"opaque, non-secret root reference for the tool permit; empty means dev-workspace")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -103,6 +115,24 @@ func run(args []string) int {
 
 	gate := sessioninput.NewGate(backend, nil, devhttp.AccessBasisVerifier)
 
+	// The startup access read binds the tool permit to the trusted scope. The
+	// HTTP host re-reads the file on every request, so a rotated/expired basis
+	// still fails closed at request time rather than widening the permit.
+	startupGrant, err := accessFile.Read()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "access file is not usable: %v\n", err)
+		return 2
+	}
+	toolSeam, err := devhttp.BuildToolSeam(devhttp.ToolHostConfig{
+		WorkspaceRoot: *workspaceRoot,
+		PermitVersion: *toolPermitVersion,
+		RootRef:       *toolRootRef,
+	}, startupGrant.Scope)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tool seam: %v\n", err)
+		return 2
+	}
+
 	// M1-A2: the managed call adapter is the only model path. It is configured
 	// exclusively from environment variables and fails closed when the Router
 	// connection configuration is absent; there is no silent fake-model fallback
@@ -113,20 +143,17 @@ func run(args []string) int {
 	runStore, durableRuns := openRunFlowStore(backend)
 	var modelCalls, toolCalls atomic.Int64
 	runService, err := runflow.NewService(runflow.Config{
-		Store:    runStore,
-		Model:    model,
-		Counters: runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
+		Store:        runStore,
+		Model:        model,
+		Counters:     runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
+		ToolExecutor: toolSeam.Executor,
+		ToolPermit:   toolSeam.Permit,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "build turn/run service: %v\n", err)
 		return 1
 	}
 	defer runService.Close()
-	startupGrant, err := accessFile.Read()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "access file is not usable: %v\n", err)
-		return 2
-	}
 	if recovered, err := runService.Recover(ctx, startupGrant.Scope); err != nil {
 		fmt.Fprintf(os.Stderr, "recover open runs: %v\n", err)
 		return 1
@@ -201,6 +228,7 @@ func run(args []string) int {
 		log.Printf("turn/run facts: process-local in-memory (durable PostgreSQL is the acceptance authority)")
 	}
 	log.Printf("%s", modelLine)
+	log.Printf("%s", toolSeam.StatusLine())
 	log.Printf("listening on http://%s", listener.Addr().String())
 	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, "serve failed")

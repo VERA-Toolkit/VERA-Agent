@@ -559,6 +559,30 @@ func TestSSEResumeUnavailableHTTP(t *testing.T) {
 type fakeRunFlow struct {
 	startErr   error
 	startInput runflow.AdmittedInput
+
+	mu    sync.Mutex
+	noted []admittedNote
+}
+
+// admittedNote records one NoteAdmittedInput call the host made.
+type admittedNote struct {
+	scope       sessioninput.Scope
+	session     sessioninput.SessionRef
+	operationID string
+}
+
+func (f *fakeRunFlow) NoteAdmittedInput(scope sessioninput.Scope, session sessioninput.SessionRef, operationID string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.noted = append(f.noted, admittedNote{scope: scope, session: session, operationID: operationID})
+	return 0
+}
+
+// notes returns a copy of the recorded epoch notes.
+func (f *fakeRunFlow) notes() []admittedNote {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]admittedNote(nil), f.noted...)
 }
 
 func (f *fakeRunFlow) StartTurn(_ context.Context, _ sessioninput.Scope, _ sessioninput.SessionRef, _ string, input runflow.AdmittedInput) (runflow.StartResult, error) {
@@ -779,4 +803,66 @@ func recorderFromBody(t *testing.T, status int, body map[string]any) *httptest.R
 	rec.Code = status
 	rec.Body.Write(raw)
 	return rec
+}
+
+// TestAdmitInputNotesNewEpochToRunFlow pins the host wiring for D7: after a
+// freshly accepted input admission the host advances the run seam's input epoch,
+// so a live run's already-prechecked tool proposals are fenced. A replayed
+// admission is not a new input and never fences a live run.
+func TestAdmitInputNotesNewEpochToRunFlow(t *testing.T) {
+	const opID = "input-2"
+	receiptOf := func(req sessioninput.Request) sessioninput.Accepted {
+		receipt := testReceipt(t)
+		receipt.Identity = req.Identity
+		receipt.Binding = req.Binding
+		return sessioninput.Accepted{Receipt: receipt}
+	}
+	body := fmt.Sprintf(`{"contract_version":%q,"operation_id":%q,"premise_basis":"basis-1","content_text":"later input"}`,
+		sessioninput.SupportedContractVersion, opID)
+
+	t.Run("fresh admission notes the epoch", func(t *testing.T) {
+		gate := &fakeGate{admitFn: func(_ context.Context, _ sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
+			return receiptOf(req), nil
+		}}
+		runs := &fakeRunFlow{}
+		cfg := validConfig(t, gate, writeAccessFile(t, testScope, time.Now().Add(time.Hour)))
+		cfg.Runs = runs
+		h, err := NewHandler(cfg)
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+		rec := do(t, h, http.MethodPost, "/sessions/"+string(testSession)+"/inputs", body)
+		if rec.Code != http.StatusOK || decodeBody(t, rec)["outcome"] != "accepted" {
+			t.Fatalf("admit = %d %s; want 200 accepted", rec.Code, rec.Body.String())
+		}
+		notes := runs.notes()
+		if len(notes) != 1 {
+			t.Fatalf("epoch notes = %+v; want exactly 1", notes)
+		}
+		if notes[0].scope != testScope || notes[0].session != testSession || notes[0].operationID != opID {
+			t.Fatalf("epoch note = %+v; want scope=%s session=%s operation=%s", notes[0], testScope, testSession, opID)
+		}
+	})
+
+	t.Run("replayed admission does not note", func(t *testing.T) {
+		gate := &fakeGate{admitFn: func(_ context.Context, _ sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
+			accepted := receiptOf(req)
+			accepted.Replayed = true
+			return accepted, nil
+		}}
+		runs := &fakeRunFlow{}
+		cfg := validConfig(t, gate, writeAccessFile(t, testScope, time.Now().Add(time.Hour)))
+		cfg.Runs = runs
+		h, err := NewHandler(cfg)
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+		rec := do(t, h, http.MethodPost, "/sessions/"+string(testSession)+"/inputs", body)
+		if rec.Code != http.StatusOK || decodeBody(t, rec)["outcome"] != "replayed" {
+			t.Fatalf("admit = %d %s; want 200 replayed", rec.Code, rec.Body.String())
+		}
+		if notes := runs.notes(); len(notes) != 0 {
+			t.Fatalf("replayed admission noted an epoch: %+v", notes)
+		}
+	})
 }

@@ -23,6 +23,13 @@ type RunFlow interface {
 	ListTurns(ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef, after *runflow.Cursor, limit int) ([]runflow.TurnView, bool, error)
 	Stop(ctx context.Context, scope sessioninput.Scope, runID runflow.RunID, operationID string) (runflow.StopReceipt, error)
 	OpenStream(ctx context.Context, scope sessioninput.Scope, runID runflow.RunID, afterSeq int64, resume bool) (runflow.Stream, error)
+	// NoteAdmittedInput tells the run seam that a fresh input was admitted for
+	// the session. Every live run of that session whose turn references another
+	// input is fenced: tool proposals already prechecked against the old input
+	// epoch can no longer reach their action admission point and are closed as
+	// expired. It returns how many live runs were fenced. A replayed admission
+	// is not a new input and must never be noted; reads never call it.
+	NoteAdmittedInput(scope sessioninput.Scope, session sessioninput.SessionRef, operationID string) int
 }
 
 var _ RunFlow = (*runflow.Service)(nil)
