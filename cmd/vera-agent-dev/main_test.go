@@ -5,13 +5,48 @@ package main
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
 )
 
 const parseableDSN = "postgres://nobody@127.0.0.1:1/nope?sslmode=disable"
+
+// TestSelectModelFailsClosedWithoutRouterConfiguration pins the fail-closed
+// model selection: without the Router environment the host still starts, but
+// every turn fails without contacting a Router, and the log line names only the
+// configuration state.
+func TestSelectModelFailsClosedWithoutRouterConfiguration(t *testing.T) {
+	for _, key := range []string{managedcall.EnvBaseURL, managedcall.EnvCredential, managedcall.EnvModel} {
+		t.Setenv(key, "")
+	}
+	model, line := selectModel()
+	if _, ok := model.(*managedcall.Unavailable); !ok {
+		t.Fatalf("selected model = %T; want the fail-closed model", model)
+	}
+	if !strings.Contains(line, "fail-closed") || !strings.Contains(line, managedcall.EnvBaseURL) {
+		t.Fatalf("model log line = %q; want the fail-closed state and the missing variable name", line)
+	}
+}
+
+// TestSelectModelUsesManagedAdapterWithoutLeakingValues pins that a complete
+// configuration selects the managed-call adapter and that neither the URL nor
+// the credential value appears in the log line.
+func TestSelectModelUsesManagedAdapterWithoutLeakingValues(t *testing.T) {
+	t.Setenv(managedcall.EnvBaseURL, "http://127.0.0.1:1")
+	t.Setenv(managedcall.EnvCredential, "do-not-log-this-credential")
+	t.Setenv(managedcall.EnvModel, "deepseek-flash")
+	model, line := selectModel()
+	if _, ok := model.(*managedcall.Adapter); !ok {
+		t.Fatalf("selected model = %T; want the managed-call adapter", model)
+	}
+	if strings.Contains(line, "do-not-log-this-credential") || strings.Contains(line, "http://127.0.0.1:1") {
+		t.Fatalf("model log line leaked a configured value: %q", line)
+	}
+}
 
 func TestRunRefusesWithoutExplicitDevMode(t *testing.T) {
 	if code := run(nil); code != 2 {

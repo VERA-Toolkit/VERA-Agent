@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package managedtest is a deterministic fake Router HTTP server for the
+// development-only managed model chain (#262). It is test support only: no
+// product entry point imports it, it contacts no provider and it holds no
+// credential. It implements exactly the three managed-call operations the Agent
+// adapter consumes so a managed turn can be exercised repeatably without a
+// Router, PostgreSQL or a real DeepSeek credential.
+package managedtest
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"time"
+)
+
+// The managed-call operations of Router #262.
+const (
+	PathAdmit    = "/vera/managed/v1/calls"
+	PathDispatch = "/vera/managed/v1/calls/dispatch"
+	PathStop     = "/vera/managed/v1/calls/stop"
+)
+
+// lineFeed separates SSE lines without embeddiing a control-character escape
+// in the source.
+var lineFeed = string(rune(10))
+
+// Scenario scripts one fake Router. The zero values are a normal completed
+// stream, a new P1 admission, a stop_requested stop result and no delays.
+type Scenario struct {
+	// Deltas are the assistant text fragments sent between call.started and the
+	// terminal event.
+	Deltas []string
+	// DeltaDelay is inserted before each delta; a dispatch that is stopped or
+	// canceled during the delay returns early.
+	DeltaDelay time.Duration
+	// Terminal selects the terminal event: "completed" (default), "failed" or
+	// "interrupted".
+	Terminal string
+	// FailureCode is the call.failed error code; it defaults to provider_error.
+	FailureCode string
+	// InterruptReason is the call.interrupted reason; it defaults to
+	// stop_requested.
+	InterruptReason string
+	// DropAfterDeltas closes the response after the deltas without a terminal
+	// event, which models a lost stream.
+	DropAfterDeltas bool
+	// StopResult is the stop operation result; it defaults to stop_requested.
+	StopResult string
+	// AdmissionStatus, when non-zero, rejects P1 admission with that HTTP status.
+	AdmissionStatus int
+	AdmissionCode   string
+	// DispatchStatus, when non-zero, rejects dispatch with that HTTP status.
+	DispatchStatus int
+	DispatchCode   string
+}
+
+// Router is a running fake Router server. Configure Scenario before making the
+// first request; a scenario is snapshotted per request.
+type Router struct {
+	*httptest.Server
+
+	mu       sync.Mutex
+	scenario Scenario
+	admins   [][]byte
+	disps    [][]byte
+	stops    [][]byte
+	auths    []string
+	paths    []string
+	stopCh   chan struct{}
+	stopOnce sync.Once
+}
+
+// New starts a fake Router over an httptest server. Call Close when done.
+func New() *Router {
+	r := &Router{stopCh: make(chan struct{})}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+PathAdmit, r.handleAdmission)
+	mux.HandleFunc("POST "+PathDispatch, r.handleDispatch)
+	mux.HandleFunc("POST "+PathStop, r.handleStop)
+	mux.HandleFunc("/", r.handleUnknown)
+	r.Server = httptest.NewServer(mux)
+	return r
+}
+
+// Configure replaces the scenario. It must be called before the first request.
+func (r *Router) Configure(s Scenario) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.scenario = s
+}
+
+func (r *Router) snapshot() Scenario {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.scenario
+}
+
+func (r *Router) record(rq *http.Request, kind string, body []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.paths = append(r.paths, rq.URL.Path)
+	r.auths = append(r.auths, rq.Header.Get("Authorization"))
+	switch kind {
+	case "admit":
+		r.admins = append(r.admins, append([]byte(nil), body...))
+	case "dispatch":
+		r.disps = append(r.disps, append([]byte(nil), body...))
+	case "stop":
+		r.stops = append(r.stops, append([]byte(nil), body...))
+	}
+}
+
+// Counts reports how many admit/dispatch/stop operations were received.
+func (r *Router) Counts() (admit, dispatch, stop int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.admins), len(r.disps), len(r.stops)
+}
+
+// AdmissionBodies returns a copy of every P1 admission body.
+func (r *Router) AdmissionBodies() [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([][]byte, len(r.admins))
+	for i := range r.admins {
+		out[i] = append([]byte(nil), r.admins[i]...)
+	}
+	return out
+}
+
+// DispatchBodies returns a copy of every dispatch body.
+func (r *Router) DispatchBodies() [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([][]byte, len(r.disps))
+	for i := range r.disps {
+		out[i] = append([]byte(nil), r.disps[i]...)
+	}
+	return out
+}
+
+// StopBodies returns a copy of every stop body.
+func (r *Router) StopBodies() [][]byte {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([][]byte, len(r.stops))
+	for i := range r.stops {
+		out[i] = append([]byte(nil), r.stops[i]...)
+	}
+	return out
+}
+
+// AuthHeaders returns every recorded Authorization header.
+func (r *Router) AuthHeaders() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.auths...)
+}
+
+// Paths returns every request path in arrival order, including the paths of
+// refused or unknown requests.
+func (r *Router) Paths() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.paths...)
+}
+
+// SameEnvelope reports whether the only admission body and the only dispatch
+// body are byte-identical, which is the managed-call original-bytes invariant.
+func (r *Router) SameEnvelope() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.admins) != 1 || len(r.disps) != 1 {
+		return false
+	}
+	return string(r.admins[0]) == string(r.disps[0])
+}
+
+// callFromBody extracts the call identity of a request envelope. This is test
+// support: a malformed fake request yields an empty identity rather than a
+// panic.
+func callFromBody(body []byte) map[string]string {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return map[string]string{}
+	}
+	var call map[string]string
+	if err := json.Unmarshal(doc["call"], &call); err != nil {
+		return map[string]string{}
+	}
+	return call
+}
+
+func knowledge(p1, dispatch, content, cost string) map[string]string {
+	return map[string]string{"p1": p1, "dispatch": dispatch, "content": content, "cost": cost}
+}
+
+func eventData(call map[string]string, typ string, knowledge map[string]string, extra map[string]any) []byte {
+	doc := map[string]any{
+		"version":   1,
+		"type":      typ,
+		"call":      call,
+		"knowledge": knowledge,
+	}
+	for k, v := range extra {
+		doc[k] = v
+	}
+	data, err := json.Marshal(doc)
+	if err != nil {
+		return []byte("{}")
+	}
+	return data
+}
+
+func writeSSEFrame(w http.ResponseWriter, fl http.Flusher, typ string, data []byte) {
+	_, _ = w.Write([]byte("event: " + typ + lineFeed + "data: " + string(data) + lineFeed + lineFeed))
+	if fl != nil {
+		fl.Flush()
+	}
+}
+
+func writeJSONBody(w http.ResponseWriter, status int, doc map[string]any) {
+	data, _ := json.Marshal(doc)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
+func (r *Router) handleUnknown(w http.ResponseWriter, rq *http.Request) {
+	r.record(rq, "unknown", nil)
+	http.NotFound(w, rq)
+}
+
+func (r *Router) handleAdmission(w http.ResponseWriter, rq *http.Request) {
+	body := readBody(w, rq)
+	if body == nil {
+		return
+	}
+	r.record(rq, "admit", body)
+	sc := r.snapshot()
+	call := callFromBody(body)
+	if sc.AdmissionStatus != 0 {
+		code := sc.AdmissionCode
+		if code == "" {
+			code = "recording_unavailable"
+		}
+		writeJSONBody(w, sc.AdmissionStatus, map[string]any{
+			"version": 1, "call": call, "result": "error",
+			"knowledge": map[string]string{"p1": "unknown", "dispatch": "unknown", "content": "unknown", "cost": "unknown"},
+			"receipt":   nil, "availability": "unknown", "ack": nil,
+			"error": map[string]string{"code": code, "message": "fake router rejection"},
+		})
+		return
+	}
+	admittedAt := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	writeJSONBody(w, http.StatusCreated, map[string]any{
+		"version": 1, "call": call, "result": "accepted",
+		"knowledge":    map[string]string{"p1": "committed", "dispatch": "not_started", "content": "not_started", "cost": "not_started"},
+		"receipt":      map[string]string{"receipt_id": "3f0e4a7c-1c2b-4c3d-8e9f-0000000000aa", "admitted_at": admittedAt, "admission": "new"},
+		"availability": "available", "ack": nil, "error": nil,
+	})
+}
+
+func (r *Router) handleDispatch(w http.ResponseWriter, rq *http.Request) {
+	body := readBody(w, rq)
+	if body == nil {
+		return
+	}
+	r.record(rq, "dispatch", body)
+	sc := r.snapshot()
+	call := callFromBody(body)
+	if sc.DispatchStatus != 0 {
+		code := sc.DispatchCode
+		if code == "" {
+			code = "configuration_unavailable"
+		}
+		writeJSONBody(w, sc.DispatchStatus, map[string]any{
+			"version": 1, "call": call, "result": "error",
+			"knowledge": map[string]string{"p1": "committed", "dispatch": "unknown", "content": "unknown", "cost": "unknown"},
+			"receipt":   nil, "availability": "unknown", "ack": nil,
+			"error": map[string]string{"code": code, "message": "fake router rejection"},
+		})
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	fl, _ := w.(http.Flusher)
+	writeSSEFrame(w, fl, "call.started", eventData(call, "call.started", knowledge("committed", "started", "open", "unknown"), nil))
+
+	for _, delta := range sc.Deltas {
+		if !r.waitDelta(rq, sc.DeltaDelay) {
+			return
+		}
+		writeSSEFrame(w, fl, "content.delta", eventData(call, "content.delta", knowledge("committed", "started", "open", "unknown"), map[string]any{"delta": delta}))
+	}
+	if sc.DropAfterDeltas {
+		return
+	}
+	switch sc.Terminal {
+	case "", "completed":
+		writeSSEFrame(w, fl, "call.completed", eventData(call, "call.completed", knowledge("committed", "started", "ended", "unknown"), map[string]any{
+			"finish_reason": "stop",
+			"usage":         map[string]any{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+			"local_price_estimate": map[string]any{
+				"currency": "USD", "unit": "micro-USD", "input_tokens": 3, "output_tokens": 5,
+				"input_micro_usd": 1, "output_micro_usd": 2, "total_micro_usd": 3,
+				"basis": "fixed-local-price, not a provider bill", "settled": false,
+			},
+		}))
+	case "failed":
+		code := sc.FailureCode
+		if code == "" {
+			code = "provider_error"
+		}
+		writeSSEFrame(w, fl, "call.failed", eventData(call, "call.failed", knowledge("committed", "started", "unknown", "unknown"), map[string]any{
+			"error": map[string]string{"code": code, "message": "fake provider failure detail"},
+		}))
+	case "interrupted":
+		reason := sc.InterruptReason
+		if reason == "" {
+			reason = "stop_requested"
+		}
+		writeSSEFrame(w, fl, "call.interrupted", eventData(call, "call.interrupted", knowledge("committed", "started", "interrupted", "unknown"), map[string]any{
+			"reason": reason,
+		}))
+	}
+}
+
+// waitDelta waits before one delta. It reports false when the dispatch should
+// stop: a stop was accepted by the fake Router or the request was canceled.
+func (r *Router) waitDelta(rq *http.Request, delay time.Duration) bool {
+	if delay <= 0 {
+		select {
+		case <-r.stopCh:
+			return false
+		case <-rq.Context().Done():
+			return false
+		default:
+			return true
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-r.stopCh:
+		return false
+	case <-rq.Context().Done():
+		return false
+	}
+}
+
+func (r *Router) handleStop(w http.ResponseWriter, rq *http.Request) {
+	body := readBody(w, rq)
+	if body == nil {
+		return
+	}
+	r.record(rq, "stop", body)
+	sc := r.snapshot()
+	call := callFromBody(body)
+	result := sc.StopResult
+	if result == "" {
+		result = "stop_requested"
+	}
+	if result == "stop_requested" {
+		r.stopOnce.Do(func() { close(r.stopCh) })
+	}
+	status := http.StatusOK
+	if result == "stop_requested" {
+		status = http.StatusAccepted
+	}
+	writeJSONBody(w, status, map[string]any{
+		"version": 1, "call": call, "result": result,
+		"knowledge": map[string]string{"p1": "committed", "dispatch": "started", "content": "open", "cost": "unknown"},
+		"receipt":   nil, "availability": "available", "ack": nil, "error": nil,
+	})
+}
+
+func readBody(w http.ResponseWriter, rq *http.Request) []byte {
+	body, err := io.ReadAll(io.LimitReader(rq.Body, 1<<20))
+	if err != nil {
+		http.Error(w, "fake router: request body could not be read", http.StatusBadRequest)
+		return nil
+	}
+	return body
+}

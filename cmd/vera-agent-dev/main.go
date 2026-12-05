@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Command vera-agent-dev runs the loopback-only, access-file-scoped development
-// HTTP host for the session directory and session-input admission.
+// HTTP host for the session directory, session-input admission and the M1
+// turn/run routes. Turn execution uses the managed-call adapter over the Router
+// (#262) when its environment configuration is complete and fails closed
+// otherwise; the host never falls back to a deterministic fake model.
 //
 // It is not a production entry point. It starts only with an explicit
 // --dev-unauthenticated flag, binds only to loopback, reads its trusted access
@@ -23,6 +26,7 @@ import (
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
@@ -99,16 +103,18 @@ func run(args []string) int {
 
 	gate := sessioninput.NewGate(backend, nil, devhttp.AccessBasisVerifier)
 
-	// M1-A1 runs a deterministic fake model and a fake Router: no provider or
-	// Router is contacted, and the model/tool counters stay truthful. Turn/run
-	// facts go to the durable PostgreSQL authority whenever that backend is the
-	// selected one; on the SQLite bootstrap path they are process-local.
+	// M1-A2: the managed call adapter is the only model path. It is configured
+	// exclusively from environment variables and fails closed when the Router
+	// connection configuration is absent; there is no silent fake-model fallback
+	// in the development host. Turn/run facts go to the durable PostgreSQL
+	// authority whenever that backend is the selected one; on the SQLite
+	// bootstrap path they are process-local.
+	model, modelLine := selectModel()
 	runStore, durableRuns := openRunFlowStore(backend)
 	var modelCalls, toolCalls atomic.Int64
 	runService, err := runflow.NewService(runflow.Config{
 		Store:    runStore,
-		Model:    runflow.NewFakeModel(),
-		Router:   runflow.NewFakeRouter(),
+		Model:    model,
 		Counters: runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
 	})
 	if err != nil {
@@ -194,13 +200,35 @@ func run(args []string) int {
 	} else {
 		log.Printf("turn/run facts: process-local in-memory (durable PostgreSQL is the acceptance authority)")
 	}
-	log.Printf("M1-A1 model: deterministic fake model; no provider or Router is contacted")
+	log.Printf("%s", modelLine)
 	log.Printf("listening on http://%s", listener.Addr().String())
 	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, "serve failed")
 		return 1
 	}
 	return 0
+}
+
+// selectModel returns the one model path of the development host. With a
+// complete Router connection configuration it returns the managed call adapter;
+// otherwise it returns a fail-closed model that performs no I/O. The returned
+// log line names the selected path and never a configured value.
+func selectModel() (runflow.Model, string) {
+	cfg, err := managedcall.LoadConfig(os.Getenv)
+	if err != nil {
+		// The error names only missing/invalid environment variables. A turn on
+		// this path fails closed before any Router request is sent.
+		return managedcall.NewUnavailable(err), fmt.Sprintf(
+			"M1-A2 model: fail-closed, Router configuration unavailable (%v); managed turns fail without contacting a Router", err)
+	}
+	adapter, err := managedcall.NewAdapter(cfg)
+	if err != nil {
+		// NewAdapter repeats the same value-free validation; reaching this branch
+		// would mean a configuration bug, so fail closed as well.
+		return managedcall.NewUnavailable(err), fmt.Sprintf(
+			"M1-A2 model: fail-closed, Router configuration unusable (%v)", err)
+	}
+	return adapter, "M1-A2 model: managed call adapter over the configured Router (Router URL and credential values are not logged)"
 }
 
 // openBackend selects the persistence backend and returns it together with the

@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Add the Agent-side managed-call adapter (`internal/managedcall`, M1-A2): it
+  P1-admits, dispatches and stops the Router's development-only minimal real
+  model chain (#262) over the managed-call surface only, reuses the exact
+  admitted start-envelope bytes for admission and dispatch, enforces one
+  dispatch per call, consumes the VERA-owned SSE projection strictly, and maps
+  it to turn.completed/stopped/failed/unknown without forwarding provider
+  frames, usage or error envelopes. Connection configuration is read only from
+  `VERA_AGENT_ROUTER_BASE_URL` / `VERA_AGENT_ROUTER_CREDENTIAL` /
+  `VERA_AGENT_ROUTER_MODEL` and fails closed when absent; there is no
+  `/chat/completions` bypass and no provider credential in the Agent.
+- Turn start now carries the admitted input value (the admission read-back body)
+  to the model seam instead of only its operation id; the run never re-admits
+  or re-encodes the content. A classified `ModelError` distinguishes confirmed
+  failures from unconfirmed outcomes, Stop is propagated to the model seam, and
+  a completed call racing a Stop is never rewritten as stopped.
+- The development host no longer falls back to a deterministic fake model: with
+  a complete Router configuration it uses the managed-call adapter, otherwise
+  every turn fails closed before any Router request. Repeatable managed-turn
+  evidence uses the fake Router HTTP server under
+  `internal/managedcall/managedtest`; a real DeepSeek call remains blocked on an
+  owner-injected credential (#265) and is not claimed here.
 - Add the M1 turn/run skeleton (`internal/runflow`): explicit turn start that
   references an already-admitted input operation (idempotent; one turn per
   input), a run state machine (turn-started/streaming/stopping/completed/

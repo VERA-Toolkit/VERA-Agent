@@ -18,7 +18,7 @@ import (
 // RunFlow is the minimal turn/run seam the development host consumes.
 // *runflow.Service implements it; tests may use a fake.
 type RunFlow interface {
-	StartTurn(ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef, requestOperationID, inputOperationID string) (runflow.StartResult, error)
+	StartTurn(ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef, requestOperationID string, input runflow.AdmittedInput) (runflow.StartResult, error)
 	GetRun(ctx context.Context, scope sessioninput.Scope, runID runflow.RunID) (runflow.TurnView, error)
 	ListTurns(ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef, after *runflow.Cursor, limit int) ([]runflow.TurnView, bool, error)
 	Stop(ctx context.Context, scope sessioninput.Scope, runID runflow.RunID, operationID string) (runflow.StopReceipt, error)
@@ -71,6 +71,7 @@ func (h *handler) startTurn(w http.ResponseWriter, r *http.Request) {
 		h.writeTechnicalError(w, identity, string(sessioninput.OperationKindSessionInput), err)
 		return
 	}
+	var admittedContent sessioninput.Content
 	switch v := result.(type) {
 	case sessioninput.Found:
 		if string(v.Receipt.Session) != session {
@@ -79,6 +80,7 @@ func (h *handler) startTurn(w http.ResponseWriter, r *http.Request) {
 			writeRefused(w, http.StatusConflict, "conflict", "input_not_admitted")
 			return
 		}
+		admittedContent = v.Receipt.Binding.Content
 	case sessioninput.Gap:
 		writeRefused(w, http.StatusConflict, "conflict", "input_not_admitted")
 		return
@@ -90,7 +92,15 @@ func (h *handler) startTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	started, err := h.cfg.Runs.StartTurn(r.Context(), h.access(r).GrantedScope, sessioninput.SessionRef(session), req.OperationID, req.InputOperationID)
+	// The admitted input value is carried verbatim from the admission receipt:
+	// the turn-start seam never re-admits, re-parses or re-encodes the content.
+	input := runflow.AdmittedInput{
+		OperationID: req.InputOperationID,
+		Scope:       h.access(r).GrantedScope,
+		Session:     sessioninput.SessionRef(session),
+		Content:     admittedContent,
+	}
+	started, err := h.cfg.Runs.StartTurn(r.Context(), h.access(r).GrantedScope, sessioninput.SessionRef(session), req.OperationID, input)
 	if err != nil {
 		h.writeRunFlowError(w, err)
 		return

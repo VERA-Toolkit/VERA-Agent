@@ -9,7 +9,9 @@
 // The package is deliberately independent of HTTP and of any model or Router
 // provider. The development host consumes it through the Service interface; the
 // PostgreSQL adapter in internal/pgstore implements Store for durable facts.
-// Model and Router are provider seams: M1-A1 uses deterministic fakes only.
+// Model is the provider seam: M1-A1 tests use deterministic fakes and M1-A2
+// supplies the managed-call adapter (internal/managedcall). Router is the
+// optional M1-A1 start/finish seam and is not used by the real managed path.
 //
 // Invariants owned here:
 //   - one turn per (session, admitted input operation); a replay never starts a

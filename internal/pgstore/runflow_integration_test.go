@@ -20,6 +20,16 @@ import (
 func requestOp(i int) string { return fmt.Sprintf("request-%d", i) }
 func inputOp(i int) string   { return fmt.Sprintf("input-%d", i) }
 
+// admittedInput builds the already-admitted input value a turn reuses.
+func admittedInput(t *testing.T, scope sessioninput.Scope, session sessioninput.SessionRef, op string) runflow.AdmittedInput {
+	t.Helper()
+	content, err := sessioninput.BodyContent("hello")
+	if err != nil {
+		t.Fatalf("BodyContent: %v", err)
+	}
+	return runflow.AdmittedInput{OperationID: op, Scope: scope, Session: session, Content: content}
+}
+
 func uuidString(t *testing.T) string {
 	t.Helper()
 	raw, err := newUUIDv4()
@@ -140,7 +150,7 @@ func TestRunFlowPostgresDurability(t *testing.T) {
 	svc := newRunflowService(t, store, runflow.NewFakeModel())
 	runs := make([]runflow.RunID, 0, 3)
 	for i := 1; i <= 3; i++ {
-		started, err := svc.StartTurn(ctx, scope, session, requestOp(i), inputOp(i))
+		started, err := svc.StartTurn(ctx, scope, session, requestOp(i), admittedInput(t, scope, session, inputOp(i)))
 		if err != nil {
 			t.Fatalf("StartTurn %d: %v", i, err)
 		}
@@ -206,7 +216,7 @@ func TestRunFlowPostgresDurability(t *testing.T) {
 	}
 
 	// The one-turn-per-input invariant also survives the restart.
-	replayed, err := fresh.StartTurn(ctx, scope, session, "request-after-restart", inputOp(1))
+	replayed, err := fresh.StartTurn(ctx, scope, session, "request-after-restart", admittedInput(t, scope, session, inputOp(1)))
 	if err != nil {
 		t.Fatalf("replay turn after restart: %v", err)
 	}
@@ -227,7 +237,7 @@ func TestRunFlowPostgresStopAndRecovery(t *testing.T) {
 	ctx := context.Background()
 
 	svc := newRunflowService(t, store, &runflow.FakeModel{ChunkDelay: 20 * time.Millisecond})
-	started, err := svc.StartTurn(ctx, scope, session, "request-1", "input-1")
+	started, err := svc.StartTurn(ctx, scope, session, "request-1", admittedInput(t, scope, session, "input-1"))
 	if err != nil {
 		t.Fatalf("StartTurn: %v", err)
 	}
