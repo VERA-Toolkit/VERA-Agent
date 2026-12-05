@@ -8,7 +8,10 @@
 //   - POST /vera/managed/v1/calls admits one logical call (P1 admission);
 //   - POST /vera/managed/v1/calls/dispatch re-submits that exact start envelope
 //     and streams the VERA-owned projection call.started -> content.delta* ->
-//     one terminal event;
+//     tool_call.delta* -> one terminal event. Tool-call fragments are aggregated
+//     by index into GenerateResult.ToolCalls only when the completed stream proves
+//     a complete proposal; a partial, truncated or interrupted stream is reported
+//     as an unconfirmed outcome instead;
 //   - POST /vera/managed/v1/calls/stop cancels an in-flight upstream dispatch.
 //
 // There is no /chat/completions bypass and no provider credential in the Agent:

@@ -118,8 +118,11 @@ func (a *Adapter) Generate(ctx context.Context, req runflow.GenerateRequest, emi
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	text, streamErr := readDispatchStream(resp.Body, prepared.call, emit)
-	result := runflow.GenerateResult{Text: text}
+	projection, streamErr := readDispatchStream(resp.Body, prepared.call, emit)
+	// ToolCalls is non-empty only when the completed stream proved complete
+	// proposals. A partial, truncated or interrupted stream keeps the slice
+	// empty and classifyStream reports the unconfirmed outcome instead.
+	result := runflow.GenerateResult{Text: projection.Text, ToolCalls: projection.ToolCalls}
 	return result, a.classifyStream(ctx, prepared.call, req.Stop, progress, streamErr)
 }
 

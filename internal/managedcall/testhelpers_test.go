@@ -178,3 +178,21 @@ func testFailedFrame(call callIdentity, code string) string {
 func testInterruptedFrame(call callIdentity, reason string) string {
 	return testFrame("call.interrupted", testEventData(call, "call.interrupted", map[string]any{"reason": reason}))
 }
+
+func testToolCallFrame(call callIdentity, index int, id, name, args string) string {
+	toolCall := map[string]any{"index": index}
+	if id != "" {
+		toolCall["tool_call_id"] = id
+	}
+	if name != "" {
+		toolCall["name"] = name
+	}
+	if args != "" {
+		toolCall["arguments"] = args
+	}
+	return testFrame("tool_call.delta", testEventData(call, "tool_call.delta", map[string]any{"tool_call": toolCall}))
+}
+
+func testCompletedReasonFrame(call callIdentity, reason string) string {
+	return testFrame("call.completed", testEventData(call, "call.completed", map[string]any{"finish_reason": reason}))
+}
