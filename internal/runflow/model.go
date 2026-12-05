@@ -41,12 +41,25 @@ type GenerateRequest struct {
 	// model may watch it to cancel an in-flight request; the run still decides
 	// the terminal event and never claims the provider stopped.
 	Stop <-chan struct{}
+	// Round is the zero-based model round of the turn: 0 is the first model
+	// call and every executed tool round increments it. A model adapter that
+	// makes one managed call per round uses it to derive a per-round managed
+	// call identity, so a later round is a new admission/dispatch while a
+	// replay of the same round keeps the same identity. The M1 text path never
+	// leaves round 0.
+	Round int
 	// ToolBatches are the paired synthetic results of the earlier tool rounds
 	// of this run, in settlement order. A model adapter that proposes tool
 	// calls uses them to continue the ReAct turn; an adapter that only produces
 	// text ignores them. The field is empty on the first round and on the M1
 	// text path.
 	ToolBatches []ToolBatchSummary
+	// ToolDefinitions are the provider-ready declarations of the tools the host
+	// permits in this run. They are empty when the host has no tool seam (the
+	// M1 text path), so a text-only adapter builds exactly its M1 request. A
+	// model adapter that continues a tool round replays them with the tool
+	// results so the model can propose a further call.
+	ToolDefinitions []ToolDefinition
 }
 
 // GenerateResult is what one model call produced. Text is the final assistant

@@ -46,14 +46,20 @@ func (c ToolHostConfig) Enabled() bool {
 }
 
 // ToolSeam is the assembled host tool seam: one compiled read-only tool table
-// behind the runflow lifecycle executor, and the range permit that admits
-// permit-covered read-only calls for the trusted scope.
+// behind the runflow lifecycle executor, the range permit that admits
+// permit-covered read-only calls for the trusted scope, and the provider-ready
+// declarations of the same table's tools.
 type ToolSeam struct {
 	// Executor is the read-only execution seam injected into runflow.Config.
 	// It has no write path because the underlying table has none.
 	Executor runflow.ToolExecutor
 	// Permit is the host range permit injected into runflow.Config.
 	Permit *runflow.ToolPermit
+	// Definitions are the provider-ready declarations projected from the same
+	// compiled table, injected into runflow.Config so a continued tool round
+	// can replay the Chat tool declarations with the paired tool results. They
+	// are built from the table, never from request input.
+	Definitions []runflow.ToolDefinition
 }
 
 // Enabled reports whether the seam is fully assembled.
@@ -120,5 +126,9 @@ func BuildToolSeam(cfg ToolHostConfig, scope sessioninput.Scope) (ToolSeam, erro
 		RootRef: rootRef,
 		Tools:   names,
 	}
-	return ToolSeam{Executor: runflow.NewToolsExecutor(table), Permit: permit}, nil
+	definitions, err := runflow.ToolDefinitions(compiled)
+	if err != nil {
+		return ToolSeam{}, fmt.Errorf("devhttp: project the read-only tool declarations: %w", err)
+	}
+	return ToolSeam{Executor: runflow.NewToolsExecutor(table), Permit: permit, Definitions: definitions}, nil
 }

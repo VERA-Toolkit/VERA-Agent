@@ -143,11 +143,12 @@ func run(args []string) int {
 	runStore, durableRuns := openRunFlowStore(backend)
 	var modelCalls, toolCalls atomic.Int64
 	runService, err := runflow.NewService(runflow.Config{
-		Store:        runStore,
-		Model:        model,
-		Counters:     runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
-		ToolExecutor: toolSeam.Executor,
-		ToolPermit:   toolSeam.Permit,
+		Store:           runStore,
+		Model:           model,
+		Counters:        runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
+		ToolExecutor:    toolSeam.Executor,
+		ToolPermit:      toolSeam.Permit,
+		ToolDefinitions: toolSeam.Definitions,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "build turn/run service: %v\n", err)

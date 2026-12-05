@@ -74,13 +74,17 @@ type ToolCallDelta struct {
 	Arguments  string
 }
 
-// Router is a running fake Router server. Configure Scenario before making the
-// first request; a scenario is snapshotted per request.
+// Router is a running fake Router server. Configure Scenario (or a per-round
+// sequence) before making the first request; the scenario of a call is chosen
+// at admission and reused for that call's dispatch and stop.
 type Router struct {
 	*httptest.Server
 
 	mu       sync.Mutex
 	scenario Scenario
+	sequence []Scenario
+	byCall   map[string]Scenario
+	admits   int
 	admins   [][]byte
 	disps    [][]byte
 	stops    [][]byte
@@ -92,7 +96,7 @@ type Router struct {
 
 // New starts a fake Router over an httptest server. Call Close when done.
 func New() *Router {
-	r := &Router{stopCh: make(chan struct{})}
+	r := &Router{stopCh: make(chan struct{}), byCall: make(map[string]Scenario)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+PathAdmit, r.handleAdmission)
 	mux.HandleFunc("POST "+PathDispatch, r.handleDispatch)
@@ -107,11 +111,50 @@ func (r *Router) Configure(s Scenario) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.scenario = s
+	r.sequence = nil
+	r.byCall = make(map[string]Scenario)
 }
 
-func (r *Router) snapshot() Scenario {
+// ConfigureSequence scripts a different scenario per admission, in order: the
+// first admitted call gets sequence[0], the second sequence[1], and so on. A
+// call beyond the sequence keeps the last scenario. It models the M2 multi-round
+// path where one Agent turn makes one managed call per model round.
+func (r *Router) ConfigureSequence(sequence []Scenario) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.sequence = append([]Scenario(nil), sequence...)
+	r.scenario = Scenario{}
+	r.byCall = make(map[string]Scenario)
+}
+
+// assignScenario picks the scenario of the next admitted call and remembers it
+// under the call id for the dispatch/stop of that same call.
+func (r *Router) assignScenario(callID string) Scenario {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sc := r.scenario
+	if len(r.sequence) > 0 {
+		index := r.admits
+		if index >= len(r.sequence) {
+			index = len(r.sequence) - 1
+		}
+		sc = r.sequence[index]
+	}
+	r.admits++
+	if callID != "" {
+		r.byCall[callID] = sc
+	}
+	return sc
+}
+
+// scenarioFor returns the scenario assigned to one call at admission, falling
+// back to the configured scenario for a call the fake never admitted.
+func (r *Router) scenarioFor(callID string) Scenario {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if sc, ok := r.byCall[callID]; ok {
+		return sc
+	}
 	return r.scenario
 }
 
@@ -257,8 +300,8 @@ func (r *Router) handleAdmission(w http.ResponseWriter, rq *http.Request) {
 		return
 	}
 	r.record(rq, "admit", body)
-	sc := r.snapshot()
 	call := callFromBody(body)
+	sc := r.assignScenario(call["call_id"])
 	if sc.AdmissionStatus != 0 {
 		code := sc.AdmissionCode
 		if code == "" {
@@ -287,8 +330,8 @@ func (r *Router) handleDispatch(w http.ResponseWriter, rq *http.Request) {
 		return
 	}
 	r.record(rq, "dispatch", body)
-	sc := r.snapshot()
 	call := callFromBody(body)
+	sc := r.scenarioFor(call["call_id"])
 	if sc.DispatchStatus != 0 {
 		code := sc.DispatchCode
 		if code == "" {
@@ -402,8 +445,8 @@ func (r *Router) handleStop(w http.ResponseWriter, rq *http.Request) {
 		return
 	}
 	r.record(rq, "stop", body)
-	sc := r.snapshot()
 	call := callFromBody(body)
+	sc := r.scenarioFor(call["call_id"])
 	result := sc.StopResult
 	if result == "" {
 		result = "stop_requested"

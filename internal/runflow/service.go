@@ -60,6 +60,12 @@ type Config struct {
 	// ToolPermit is the host-injected read-only range permit. It is required
 	// for a tool call to be admitted; a model never supplies one.
 	ToolPermit *ToolPermit
+	// ToolDefinitions are the provider-ready declarations of the permit-covered
+	// tools, built once by the host from the compiled tool table. They are
+	// carried to every model round so a continuing adapter can replay the Chat
+	// tool declarations with the paired tool results. Nil keeps the M1 text
+	// request byte-for-byte unchanged.
+	ToolDefinitions []ToolDefinition
 	// MaxToolRounds bounds how many model tool rounds one run may take. Zero
 	// means DefaultMaxToolRounds.
 	MaxToolRounds int
@@ -315,7 +321,9 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput) {
 			InputOperationID: turn.InputOperationID,
 			Input:            input,
 			Stop:             live.stopSignal(),
+			Round:            round,
 			ToolBatches:      toolBatches,
+			ToolDefinitions:  s.cfg.ToolDefinitions,
 		}, func(delta string) error {
 			if s.stopRequested(turn.RunID) {
 				return ErrStopRequested
@@ -334,7 +342,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput) {
 		if genErr != nil || len(result.ToolCalls) == 0 {
 			break
 		}
-		batches, err := s.executeToolRound(turn, live, round, result.ToolCalls)
+		batches, err := s.executeToolRound(turn, live, round, result.Text, result.ToolCalls)
 		if err != nil {
 			// A tool call whose durable record cannot be written must not be
 			// reported to the model as executable. Fail closed; the read-only
@@ -353,8 +361,13 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput) {
 		}
 	}
 
+	// A single model round keeps the M1 rule: the adapter's final text wins,
+	// with the streamed deltas as the fallback. Once a tool round happened, the
+	// same assistant message spans several model calls, so its completed text
+	// is everything streamed into it; the intermediate round text is not
+	// dropped from the message the client already received as deltas.
 	finalText := result.Text
-	if finalText == "" {
+	if text.Len() > 0 && (finalText == "" || len(toolBatches) > 0) {
 		finalText = text.String()
 	}
 	if finalText != "" {
