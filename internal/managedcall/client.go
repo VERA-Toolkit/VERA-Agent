@@ -5,14 +5,19 @@ package managedcall
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 )
 
 // Router operations of the development-only model chain (#262). They are
@@ -61,9 +66,11 @@ func (e *routerRejection) Error() string {
 	return fmt.Sprintf("managedcall: router rejected the operation (code=%s, status=%d)", e.Code, e.Status)
 }
 
-// callIdentity is the managed-call identity of one Agent turn. One turn is one
-// logical call: namespace is the trusted scope, call_id is the durable run id,
-// and generation is the fixed development generation.
+// callIdentity is the managed-call identity of one model round of an Agent
+// turn. The M1 turn is one round and keeps call_id equal to the durable run id;
+// every later tool round is a distinct managed call whose call_id is derived
+// from the run id and the round, and generation stays the fixed development
+// generation.
 type callIdentity struct {
 	Namespace  string
 	Generation string
@@ -78,6 +85,28 @@ type callJSON struct {
 
 func (c callIdentity) json() callJSON {
 	return callJSON{Namespace: c.Namespace, Generation: c.Generation, CallID: c.CallID}
+}
+
+// callIDForRound returns the managed call_id of one model round. Round 0 keeps
+// the durable run id exactly as M1 did. A later tool round must be a distinct
+// managed call: the Router keys P1 admission, dispatch and stop by call_id, so
+// reusing the turn's id would read as a second dispatch of the same call. The
+// derived id is deterministic in (run id, round), so a replay of the same round
+// keeps one identity (and is refused locally as before) while a different round
+// is never a call_conflict. The managed wire only accepts a canonical lowercase
+// UUID v4, hence the version/variant nibbles; this is a deterministic
+// derivation, not a random v4.
+func callIDForRound(runID string, round int) string {
+	if round <= 0 {
+		return runID
+	}
+	sum := sha256.Sum256([]byte("vera-managed-call-round|" + runID + "|" + strconv.Itoa(round)))
+	var raw [16]byte
+	copy(raw[:], sum[:16])
+	raw[6] = (raw[6] & 0x0f) | 0x40 // version 4
+	raw[8] = (raw[8] & 0x3f) | 0x80 // RFC 4122 variant
+	encoded := hex.EncodeToString(raw[:])
+	return encoded[0:8] + "-" + encoded[8:12] + "-" + encoded[12:16] + "-" + encoded[16:20] + "-" + encoded[20:32]
 }
 
 type bindingJSON struct {
@@ -104,20 +133,51 @@ type stopEnvelopeJSON struct {
 }
 
 // chatRequestJSON is the whitelisted OpenAI Chat Completions request the Agent
-// builds from the admitted input. The Router strictly decodes these bytes,
-// requires streaming, stream usage and explicitly disabled thinking, and sends
-// them to the provider verbatim.
+// builds from the admitted input and the earlier tool rounds. The Router
+// strictly decodes these bytes, requires streaming, stream usage and explicitly
+// disabled thinking, and sends them to the provider verbatim.
 type chatRequestJSON struct {
 	Model         string             `json:"model"`
 	Messages      []chatMessageJSON  `json:"messages"`
+	Tools         []chatToolJSON     `json:"tools,omitempty"`
 	Stream        bool               `json:"stream"`
 	StreamOptions *streamOptionsJSON `json:"stream_options,omitempty"`
 	Thinking      *thinkingJSON      `json:"thinking,omitempty"`
 }
 
+// chatMessageJSON is one Chat message. The M1 text path sends exactly one user
+// message; a continued tool round replays the assistant tool_calls and the
+// paired role=tool results in the order the model produced them.
 type chatMessageJSON struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string             `json:"role"`
+	Content    string             `json:"content"`
+	ToolCalls  []chatToolCallJSON `json:"tool_calls,omitempty"`
+	ToolCallID string             `json:"tool_call_id,omitempty"`
+}
+
+// chatToolJSON is one provider tool declaration.
+type chatToolJSON struct {
+	Type     string              `json:"type"`
+	Function chatFunctionDefJSON `json:"function"`
+}
+
+type chatFunctionDefJSON struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Parameters  json.RawMessage `json:"parameters,omitempty"`
+}
+
+// chatToolCallJSON is one complete assistant tool call replayed in the Chat
+// history: the exact proposal the model produced, not a re-encoding.
+type chatToolCallJSON struct {
+	ID       string               `json:"id"`
+	Type     string               `json:"type"`
+	Function chatFunctionCallJSON `json:"function"`
+}
+
+type chatFunctionCallJSON struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
 }
 
 type streamOptionsJSON struct {
@@ -128,23 +188,124 @@ type thinkingJSON struct {
 	Type string `json:"type"`
 }
 
-// buildChatRequest builds the one provider request of a turn from the admitted
-// input text. The bytes are built once; the envelope carries them base64-encoded
-// and both admission and dispatch re-submit that same envelope.
-func buildChatRequest(model, text string) ([]byte, error) {
+// toolTypeFunction is the only Chat tool type this adapter builds.
+const toolTypeFunction = "function"
+
+// buildChatRequest builds the one provider request of a model round. The
+// admitted input text is always the first user message; the earlier tool rounds
+// are then replayed as the assistant tool_calls and their paired role=tool
+// results, so the continuation is a valid Chat history rather than the raw
+// admitted text again. The bytes are built once; the envelope carries them
+// base64-encoded and both admission and dispatch re-submit that same envelope.
+func buildChatRequest(model, text string, batches []runflow.ToolBatchSummary, definitions []runflow.ToolDefinition) ([]byte, error) {
 	if model == "" {
 		return nil, errors.New("managedcall: model is not configured")
 	}
 	if text == "" {
 		return nil, errors.New("managedcall: admitted input text is empty")
 	}
+	tools, err := chatTools(definitions)
+	if err != nil {
+		return nil, err
+	}
+	messages, err := chatMessages(text, batches)
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(chatRequestJSON{
 		Model:         model,
-		Messages:      []chatMessageJSON{{Role: "user", Content: text}},
+		Messages:      messages,
+		Tools:         tools,
 		Stream:        true,
 		StreamOptions: &streamOptionsJSON{IncludeUsage: true},
 		Thinking:      &thinkingJSON{Type: "disabled"},
 	})
+}
+
+// chatTools projects the host tool declarations into the Chat tools array. The
+// array is omitted entirely when the host has no tool seam, which keeps the M1
+// request bytes unchanged.
+func chatTools(definitions []runflow.ToolDefinition) ([]chatToolJSON, error) {
+	if len(definitions) == 0 {
+		return nil, nil
+	}
+	tools := make([]chatToolJSON, 0, len(definitions))
+	for _, definition := range definitions {
+		if definition.Name == "" {
+			return nil, errors.New("managedcall: tool definition has an empty name")
+		}
+		parameters := definition.Parameters
+		if len(parameters) > 0 && !json.Valid(parameters) {
+			return nil, fmt.Errorf("managedcall: tool %q parameters are not valid JSON", definition.Name)
+		}
+		tools = append(tools, chatToolJSON{
+			Type: toolTypeFunction,
+			Function: chatFunctionDefJSON{
+				Name:        definition.Name,
+				Description: definition.Description,
+				Parameters:  parameters,
+			},
+		})
+	}
+	return tools, nil
+}
+
+// chatMessages builds the Chat history of one model round: the admitted user
+// text followed by every earlier tool round, replayed as one assistant
+// tool_calls message and one role=tool result per proposal. Calls and Results
+// are paired by position; a mismatch or a proposal that cannot be replayed as a
+// valid Chat tool call fails the request closed rather than inventing a pairing.
+func chatMessages(text string, batches []runflow.ToolBatchSummary) ([]chatMessageJSON, error) {
+	messages := []chatMessageJSON{{Role: "user", Content: text}}
+	for _, batch := range batches {
+		if len(batch.Calls) != len(batch.Results) {
+			return nil, fmt.Errorf("managedcall: tool batch %q has %d calls and %d results", batch.BatchID, len(batch.Calls), len(batch.Results))
+		}
+		if len(batch.Calls) == 0 {
+			continue
+		}
+		assistant := chatMessageJSON{Role: "assistant", Content: batch.Text}
+		results := make([]chatMessageJSON, 0, len(batch.Results))
+		for index, call := range batch.Calls {
+			if call.ToolCallID == "" || call.Tool == "" {
+				return nil, fmt.Errorf("managedcall: tool batch %q has an incomplete proposal", batch.BatchID)
+			}
+			if err := validToolArguments(call.Arguments); err != nil {
+				return nil, fmt.Errorf("managedcall: tool %q: %w", call.Tool, err)
+			}
+			assistant.ToolCalls = append(assistant.ToolCalls, chatToolCallJSON{
+				ID:   call.ToolCallID,
+				Type: toolTypeFunction,
+				Function: chatFunctionCallJSON{
+					Name:      call.Tool,
+					Arguments: string(call.Arguments),
+				},
+			})
+			result, err := json.Marshal(batch.Results[index])
+			if err != nil {
+				return nil, errors.New("managedcall: tool result cannot be encoded")
+			}
+			results = append(results, chatMessageJSON{
+				Role:       "tool",
+				Content:    string(result),
+				ToolCallID: call.ToolCallID,
+			})
+		}
+		messages = append(messages, assistant)
+		messages = append(messages, results...)
+	}
+	return messages, nil
+}
+
+// validToolArguments refuses a proposal whose arguments are not one complete
+// JSON object, so a replayed assistant tool_calls message can never carry a
+// provider-invalid arguments string.
+func validToolArguments(raw json.RawMessage) error {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil || object == nil {
+		return errors.New("tool proposal arguments are not a complete JSON object")
+	}
+	return nil
 }
 
 // buildStartEnvelope builds the immutable start envelope once. The returned

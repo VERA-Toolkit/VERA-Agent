@@ -35,7 +35,9 @@ const (
 
 // Adapter is the Agent's runflow.Model implementation for the Router managed
 // model chain. It is safe for concurrent use. One adapter instance is shared by
-// every turn of the process; one turn is one managed call.
+// every turn of the process; one model round is one managed call, so a turn
+// that continues after a tool round makes one managed call per round with a
+// distinct managed-call identity.
 type Adapter struct {
 	cfg     Config
 	baseURL string
@@ -130,7 +132,7 @@ func (a *Adapter) Generate(ctx context.Context, req runflow.GenerateRequest, emi
 // and start envelope of the call. No Router request is sent here.
 func (a *Adapter) prepare(req runflow.GenerateRequest) (preparedTurn, error) {
 	input := req.Input
-	if req.RunID == "" || input.OperationID == "" || input.Scope == "" || input.Session == "" {
+	if req.RunID == "" || req.Round < 0 || input.OperationID == "" || input.Scope == "" || input.Session == "" {
 		return preparedTurn{}, modelFailure(reasonInvalidInput, nil)
 	}
 	if req.SessionID != "" && input.Session != req.SessionID {
@@ -141,14 +143,17 @@ func (a *Adapter) prepare(req runflow.GenerateRequest) (preparedTurn, error) {
 		// reference machinery; it is refused, never guessed.
 		return preparedTurn{}, modelFailure(reasonUnsupportedContent, nil)
 	}
-	chatRequest, err := buildChatRequest(a.cfg.Model, input.Content.Text)
+	// The first round is exactly the M1 request. A continued round replays the
+	// earlier assistant tool_calls and their paired results so the provider
+	// receives a valid Chat history rather than the admitted text alone.
+	chatRequest, err := buildChatRequest(a.cfg.Model, input.Content.Text, req.ToolBatches, req.ToolDefinitions)
 	if err != nil {
 		return preparedTurn{}, modelFailure(reasonRequestBuild, err)
 	}
 	call := callIdentity{
 		Namespace:  string(input.Scope),
 		Generation: devGeneration,
-		CallID:     string(req.RunID),
+		CallID:     callIDForRound(string(req.RunID), req.Round),
 	}
 	// Development-only opaque binding references. They are non-empty immutable
 	// values derived from the admitted input identity, not resolved against a

@@ -22,8 +22,10 @@ type pendingToolCall struct {
 // executeToolRound runs one model tool round: precheck the complete proposal
 // set, serially execute each admitted call at its action point, and persist one
 // tool_call.settled record per call plus one tool_batch.settled record. It
-// returns the batch summary the next model call receives.
-func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, calls []ToolCall) ([]ToolBatchSummary, error) {
+// returns the batch summary the next model call receives; the summary carries
+// the round's assistant text and complete proposals so the model adapter can
+// replay a properly paired Chat history instead of the raw admitted text.
+func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, text string, calls []ToolCall) ([]ToolBatchSummary, error) {
 	batchID := fmt.Sprintf("%s:tool:%d", turn.RunID, round+1)
 	inputEpoch := live.inputEpochValue()
 
@@ -83,7 +85,13 @@ func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, calls []
 	if _, err := s.appendAndPublish(turn, live, draft, nil); err != nil {
 		return nil, fmt.Errorf("runflow: persist tool batch record: %w", err)
 	}
-	return []ToolBatchSummary{{BatchID: batchID, Partial: partial, Results: results}}, nil
+	return []ToolBatchSummary{{
+		BatchID: batchID,
+		Partial: partial,
+		Text:    text,
+		Calls:   append([]ToolCall(nil), calls...),
+		Results: results,
+	}}, nil
 }
 
 // settleToolCall closes one prechecked proposal. The order of the checks is the

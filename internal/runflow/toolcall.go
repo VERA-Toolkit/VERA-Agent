@@ -281,8 +281,18 @@ type ToolCallError struct {
 // execute at least one call (or returned an unconfirmed result). A single call
 // never makes a batch partial.
 type ToolBatchSummary struct {
-	BatchID string           `json:"batch_id"`
-	Partial bool             `json:"partial"`
+	BatchID string `json:"batch_id"`
+	Partial bool   `json:"partial"`
+	// Text is the assistant text the model streamed in this round before it
+	// proposed the calls. A continuing model replays it as the assistant turn
+	// of the Chat history; it is empty for a round that only proposed calls.
+	Text string `json:"text,omitempty"`
+	// Calls are the complete proposals of this round, in projection order.
+	// Results is paired with Calls by position: Results[i] is the synthetic
+	// result of Calls[i]. Both are carried so a model adapter can replay the
+	// exact assistant tool_calls (id, name, arguments) together with the tool
+	// messages the Chat protocol requires them to pair with.
+	Calls   []ToolCall       `json:"calls,omitempty"`
 	Results []ToolCallResult `json:"results"`
 }
 
