@@ -151,6 +151,46 @@ var migrations = []migration{
 			)`,
 		},
 	},
+	{
+		version: 6,
+		statements: []string{
+			// agent.review_decisions is the M3 human review fact (grill D9): one
+			// independent record per decision, bound to the content-addressed
+			// candidate key and to the exact canonical candidate manifest. An old
+			// decision is never updated when a candidate changes; the decision is
+			// simply no longer bound to the new candidate key.
+			`CREATE TABLE IF NOT EXISTS agent.review_decisions (
+				decision_id uuid PRIMARY KEY,
+				operation_id text NOT NULL,
+				scope text NOT NULL,
+				request_sha256 text NOT NULL,
+				task_id text NOT NULL,
+				baseline_commit text NOT NULL,
+				repo_ref text NOT NULL,
+				write_set_digest text NOT NULL,
+				diff_sha256 text NOT NULL,
+				manifest_sha256 text NOT NULL,
+				candidate_manifest text NOT NULL,
+				evidence jsonb NOT NULL,
+				decision text NOT NULL,
+				reason text NOT NULL DEFAULT '',
+				actor text NOT NULL,
+				decided_at timestamptz NOT NULL,
+				record_sha256 text NOT NULL,
+				CONSTRAINT agent_review_decisions_operation_uq UNIQUE (scope, operation_id),
+				CONSTRAINT agent_review_decisions_decision_chk CHECK (decision IN ('accept','reject')),
+				CONSTRAINT agent_review_decisions_actor_chk CHECK (actor <> ''),
+				CONSTRAINT agent_review_decisions_scope_chk CHECK (scope <> '')
+			)`,
+			`CREATE INDEX IF NOT EXISTS agent_review_decisions_task_idx
+				ON agent.review_decisions (scope, task_id, decided_at DESC, decision_id DESC)`,
+			`CREATE INDEX IF NOT EXISTS agent_review_decisions_candidate_idx
+				ON agent.review_decisions (scope, task_id, manifest_sha256, decided_at DESC, decision_id DESC)`,
+			`COMMENT ON TABLE agent.review_decisions IS 'M3 human review decisions (grill D9). Bound to the candidate key and canonical candidate manifest; accepting a candidate never commits, pushes or deploys, and a changed candidate never reads an older decision.'`,
+			`COMMENT ON COLUMN agent.review_decisions.candidate_manifest IS 'Exact canonical candidate manifest document. sha256(candidate_manifest) must equal manifest_sha256, which the candidate key covers.'`,
+			`COMMENT ON COLUMN agent.review_decisions.evidence IS 'JSON array of {kind,ref} evidence references. The five mandatory human-review classes are required for an accept decision; refs are identifiers, not evidence bodies.'`,
+		},
+	},
 }
 
 // Migrate applies pending schema migrations under an advisory lock and records
