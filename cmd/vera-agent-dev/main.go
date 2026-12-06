@@ -12,6 +12,11 @@
 // the seam is disabled and every tool proposal is closed as unavailable; the M1
 // text path is unchanged.
 //
+// The M3 human review decision seam (#287) is backed by the selected persistence
+// backend: PostgreSQL is the authority and the SQLite bootstrap backend exposes
+// the same durable seam. Recording or reading a decision never calls a model,
+// tool, Git command or deploy path; a decision grants no commit or push.
+//
 // It is not a production entry point. It starts only with an explicit
 // --dev-unauthenticated flag, binds only to loopback, reads its trusted access
 // basis from --access-file on every request, and never isolates callers.
@@ -32,6 +37,7 @@ import (
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
@@ -103,6 +109,7 @@ func run(args []string) int {
 		return 1
 	}
 	defer func() { _ = backend.Close() }()
+	reviewStore := openReviewStore(backend)
 
 	instanceID := *agentInstance
 	if instanceID == "" {
@@ -184,6 +191,7 @@ func run(args []string) int {
 		Enabled:       true,
 		Gate:          gate,
 		Runs:          runService,
+		Reviews:       reviewStore,
 		InstanceID:    instanceID,
 		HostAllowlist: hostAllowlist,
 		Access:        accessFile,
@@ -227,6 +235,11 @@ func run(args []string) int {
 		log.Printf("turn/run facts: durable (PostgreSQL authority)")
 	} else {
 		log.Printf("turn/run facts: process-local in-memory (durable PostgreSQL is the acceptance authority)")
+	}
+	if reviewStore != nil {
+		log.Printf("review decisions: durable (%s)", source)
+	} else {
+		log.Printf("review decisions: unavailable (the selected backend does not implement the review seam)")
 	}
 	log.Printf("%s", modelLine)
 	log.Printf("%s", toolSeam.StatusLine())
@@ -306,6 +319,18 @@ func openRunFlowStore(backend store.Backend) (runflow.Store, bool) {
 		return durable, true
 	}
 	return runflow.NewMemoryStore(), false
+}
+
+// openReviewStore selects the M3 human review decision seam for the chosen
+// backend. PostgreSQL is the authority and the single-user SQLite bootstrap
+// backend implements the same durable seam, so either connected backend records
+// decisions that survive a restart. A backend without the seam leaves the review
+// routes unavailable instead of silently keeping decisions in process memory.
+func openReviewStore(backend store.Backend) m3review.Store {
+	if reviews, ok := backend.(m3review.Store); ok {
+		return reviews
+	}
+	return nil
 }
 
 // reportedSchemaVersion maps the selected backend's internal schema version to

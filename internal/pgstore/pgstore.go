@@ -24,8 +24,9 @@ import "errors"
 // server-generated session title (backfilled, NOT NULL, with a non-empty title
 // CHECK) and the agent.inputs.expired_at tombstone column used by maintenance
 // expire. Version 5 adds the M1 turn/run facts: agent.turns, agent.messages,
-// agent.run_events and agent.run_stops.
-const SchemaVersion = 5
+// agent.run_events and agent.run_stops. Version 6 adds the M3 human review
+// decision facts in agent.review_decisions.
+const SchemaVersion = 6
 
 // WireSchemaVersion is the schema_version the P00-01 HTTP contract reserves for
 // the agent-postgres backend. It is frozen by docs/contracts/p00-01 (receipts and

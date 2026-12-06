@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package devhttp
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
+)
+
+// registerReviewRoutes installs the M3 human review decision routes. They are
+// the Agent-side seam ticket #287 owns: record one decision bound to the
+// candidate, and read decisions back by candidate (task + manifest digest) or
+// by the task/run history. Reads call no model, tool or execution.
+//
+// The canonical L1 paths follow the host's existing convention (no /api
+// prefix); the same handlers are also registered under /api for symmetry with
+// the turn/run routes.
+func (h *handler) registerReviewRoutes(mux *http.ServeMux, prefix string) {
+	mux.HandleFunc("POST "+prefix+"/review-decisions", h.createReviewDecision)
+	mux.HandleFunc("GET "+prefix+"/review-decisions", h.readReviewDecisions)
+}
+
+// createReviewDecisionRequest is the local development wire shape. Actor and
+// decision time are deliberately absent: the actor is the trusted access-file
+// subject and the time is the host clock, so the caller cannot name either.
+type createReviewDecisionRequest struct {
+	OperationID       string                  `json:"operation_id"`
+	CandidateManifest json.RawMessage         `json:"candidate_manifest"`
+	Evidence          []reviewEvidenceRequest `json:"evidence"`
+	Decision          string                  `json:"decision"`
+	Reason            string                  `json:"reason"`
+}
+
+type reviewEvidenceRequest struct {
+	Kind string `json:"kind"`
+	Ref  string `json:"ref"`
+}
+
+// createReviewDecision records one human review decision. It writes exactly one
+// durable review-decision fact; it never commits, pushes, deploys or publishes.
+func (h *handler) createReviewDecision(w http.ResponseWriter, r *http.Request) {
+	var req createReviewDecisionRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
+		return
+	}
+	if h.cfg.Reviews == nil {
+		h.writeReviewStorageUnavailable(w)
+		return
+	}
+	evidence := make([]m3review.EvidenceRef, 0, len(req.Evidence))
+	for _, ref := range req.Evidence {
+		evidence = append(evidence, m3review.EvidenceRef{
+			Kind: m3review.EvidenceKind(ref.Kind),
+			Ref:  ref.Ref,
+		})
+	}
+	grant := h.accessGrant(r)
+	record, err := m3review.NewRecord(m3review.CreateRequest{
+		OperationID:       req.OperationID,
+		CandidateManifest: req.CandidateManifest,
+		Evidence:          evidence,
+		Decision:          m3review.Decision(req.Decision),
+		Reason:            req.Reason,
+		Actor:             grant.Subject,
+	}, h.now())
+	if err != nil {
+		if errors.Is(err, m3review.ErrInvalid) {
+			writeRefused(w, http.StatusBadRequest, "invalid", "invalid_review_decision")
+			return
+		}
+		writeUnknown(w, http.StatusInternalServerError, "storage", "review-decision", formatTime(h.now()), nil)
+		return
+	}
+
+	stored, replayed, err := h.cfg.Reviews.CreateDecision(r.Context(), grant.Scope, record)
+	if err != nil {
+		switch {
+		case errors.Is(err, m3review.ErrConflict):
+			writeRefused(w, http.StatusConflict, "conflict", "operation_mismatch")
+		case errors.Is(err, m3review.ErrStoreInvalid), errors.Is(err, m3review.ErrInvalid):
+			writeRefused(w, http.StatusBadRequest, "invalid", "invalid_review_decision")
+		default:
+			h.writeReviewStorageUnavailable(w)
+		}
+		return
+	}
+	status := http.StatusCreated
+	outcome := "created"
+	if replayed {
+		status = http.StatusOK
+		outcome = "replayed"
+	}
+	writeJSON(w, status, reviewDecisionResponse{Outcome: outcome, Decision: stored})
+}
+
+// readReviewDecisions reads durable review decisions. With manifest_sha256 it
+// returns the newest decision bound to exactly that candidate; without it, the
+// bounded decision history of the task/run. A missing decision is a normal gap,
+// never a 404, and a changed candidate therefore reads as a gap instead of an
+// older acceptance.
+func (h *handler) readReviewDecisions(w http.ResponseWriter, r *http.Request) {
+	if h.cfg.Reviews == nil {
+		h.writeReviewStorageUnavailable(w)
+		return
+	}
+	query := r.URL.Query()
+	taskID := query.Get("task_id")
+	if taskID == "" {
+		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
+		return
+	}
+	limit, err := parseReviewDecisionLimit(query.Get("limit"))
+	if err != nil {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_limit")
+		return
+	}
+	decisions := h.cfg.Reviews
+	scope := h.accessGrant(r).Scope
+	if manifestSHA256 := query.Get("manifest_sha256"); manifestSHA256 != "" {
+		record, found, err := decisions.LatestDecisionByCandidate(r.Context(), scope, taskID, manifestSHA256)
+		if err != nil {
+			h.writeReviewReadError(w, err)
+			return
+		}
+		if !found {
+			writeReviewGap(w)
+			return
+		}
+		writeJSON(w, http.StatusOK, reviewDecisionResponse{Outcome: "found", Decision: record})
+		return
+	}
+	records, err := decisions.ListDecisionsByTask(r.Context(), scope, taskID, limit)
+	if err != nil {
+		h.writeReviewReadError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, reviewDecisionListResponse{
+		Outcome:   "listed",
+		TaskID:    taskID,
+		Decisions: records,
+	})
+}
+
+// writeReviewReadError maps a store read failure without leaking driver text.
+func (h *handler) writeReviewReadError(w http.ResponseWriter, err error) {
+	if errors.Is(err, m3review.ErrStoreInvalid) || errors.Is(err, m3review.ErrInvalid) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_review_decision")
+		return
+	}
+	h.writeReviewStorageUnavailable(w)
+}
+
+func (h *handler) writeReviewStorageUnavailable(w http.ResponseWriter) {
+	writeUnknown(w, http.StatusServiceUnavailable, "storage", "review-decision", formatTime(h.now()), nil)
+}
+
+// writeReviewGap reports a missing decision for the exact candidate as a normal
+// gap. It never carries an older decision.
+func writeReviewGap(w http.ResponseWriter) {
+	writeJSON(w, http.StatusOK, reviewGapResponse{
+		Outcome: "gap",
+		Gap:     reviewGapJSON{Reason: "unknown", Scope: "candidate"},
+	})
+}
+
+// parseReviewDecisionLimit bounds the task-history page.
+func parseReviewDecisionLimit(raw string) (int, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, errors.New("limit must be an integer")
+	}
+	if n < 1 || n > m3review.MaxDecisionListLimit {
+		return 0, fmt.Errorf("limit must be between 1 and %d", m3review.MaxDecisionListLimit)
+	}
+	return n, nil
+}
+
+// Wire shapes for the review decision seam. They are local to this development
+// host and not a frozen public wire.
+type reviewDecisionResponse struct {
+	Outcome  string          `json:"outcome"`
+	Decision m3review.Record `json:"decision"`
+}
+
+type reviewDecisionListResponse struct {
+	Outcome   string            `json:"outcome"`
+	TaskID    string            `json:"task_id"`
+	Decisions []m3review.Record `json:"decisions"`
+}
+
+type reviewGapResponse struct {
+	Outcome string        `json:"outcome"`
+	Gap     reviewGapJSON `json:"gap"`
+}
+
+type reviewGapJSON struct {
+	Reason string `json:"reason"`
+	Scope  string `json:"scope"`
+}

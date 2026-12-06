@@ -32,8 +32,8 @@ import (
 
 // SchemaVersion is the bootstrap schema version this backend creates. It is
 // reported for diagnostics only and is unrelated to the PostgreSQL schema
-// version.
-const SchemaVersion = 1
+// version. Version 2 adds review_decisions for the M3 human review decision.
+const SchemaVersion = 2
 
 // DefaultFileName is the SQLite file used by the bootstrap path when no path is
 // configured. It lives in the process working directory.
@@ -142,6 +142,33 @@ var bootstrapSchema = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS inputs_unexpired_accepted_idx
 		ON inputs (accepted_at) WHERE expired_at IS NULL`,
+	// review_decisions is the M3 human review fact (schema version 2). It is
+	// an independent durable record bound to the candidate key and canonical
+	// candidate manifest; it is never updated when a candidate changes.
+	`CREATE TABLE IF NOT EXISTS review_decisions (
+		decision_id TEXT PRIMARY KEY,
+		operation_id TEXT NOT NULL,
+		scope TEXT NOT NULL,
+		request_sha256 TEXT NOT NULL,
+		task_id TEXT NOT NULL,
+		baseline_commit TEXT NOT NULL,
+		repo_ref TEXT NOT NULL,
+		write_set_digest TEXT NOT NULL,
+		diff_sha256 TEXT NOT NULL,
+		manifest_sha256 TEXT NOT NULL,
+		candidate_manifest TEXT NOT NULL,
+		evidence TEXT NOT NULL,
+		decision TEXT NOT NULL CHECK (decision IN ('accept', 'reject')),
+		reason TEXT NOT NULL DEFAULT '',
+		actor TEXT NOT NULL CHECK (actor <> ''),
+		decided_at INTEGER NOT NULL,
+		record_sha256 TEXT NOT NULL,
+		UNIQUE (scope, operation_id)
+	)`,
+	`CREATE INDEX IF NOT EXISTS review_decisions_task_idx
+		ON review_decisions (scope, task_id, decided_at DESC, decision_id DESC)`,
+	`CREATE INDEX IF NOT EXISTS review_decisions_candidate_idx
+		ON review_decisions (scope, task_id, manifest_sha256, decided_at DESC, decision_id DESC)`,
 }
 
 func bootstrap(ctx context.Context, db *sql.DB) error {
@@ -164,11 +191,11 @@ func (s *Store) Check(ctx context.Context) error {
 	}
 	var count int
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sessions', 'inputs')`).Scan(&count); err != nil {
+		`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('sessions', 'inputs', 'review_decisions')`).Scan(&count); err != nil {
 		return fmt.Errorf("sqlitestore: check schema: %w", err)
 	}
-	if count != 2 {
-		return fmt.Errorf("sqlitestore: bootstrap schema is incomplete (found %d of 2 tables)", count)
+	if count != 3 {
+		return fmt.Errorf("sqlitestore: bootstrap schema is incomplete (found %d of 3 tables)", count)
 	}
 	return nil
 }

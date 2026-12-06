@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 )
 
@@ -85,6 +86,11 @@ type Config struct {
 	// with a storage unknown instead of pretending to run. The development
 	// command always injects it; session-input-only tests leave it nil.
 	Runs RunFlow
+	// Reviews is the optional M3 human review decision seam. When nil the review
+	// decision routes answer with a storage unknown instead of pretending to
+	// record a decision. PostgreSQL is the authority; the SQLite bootstrap
+	// backend implements the same seam.
+	Reviews m3review.Store
 	// InstanceID is the running Agent process-instance identity (it changes when
 	// the process restarts). The logical Agent instance is a separate, stable
 	// name and is not represented by this field. GET /health returns exactly this
@@ -167,6 +173,8 @@ func NewHandler(c Config) (http.Handler, error) {
 	mux.HandleFunc("GET /lookup", h.lookup)
 	h.registerRunFlowRoutes(mux, "")
 	h.registerRunFlowRoutes(mux, "/api")
+	h.registerReviewRoutes(mux, "")
+	h.registerReviewRoutes(mux, "/api")
 	return h.wrap(mux), nil
 }
 
@@ -223,9 +231,16 @@ type handler struct {
 
 type accessKey struct{}
 
-func (h *handler) access(r *http.Request) sessioninput.Access {
+// accessGrant returns the trusted access basis the wrapper re-read from the
+// owner-injected file for this request. It is the only actor/scope source the
+// review decision route uses.
+func (h *handler) accessGrant(r *http.Request) AccessGrant {
 	grant, _ := r.Context().Value(accessKey{}).(AccessGrant)
-	return sessioninput.Access{GrantedScope: grant.Scope}
+	return grant
+}
+
+func (h *handler) access(r *http.Request) sessioninput.Access {
+	return sessioninput.Access{GrantedScope: h.accessGrant(r).Scope}
 }
 
 func (h *handler) identity(r *http.Request, version, kind, id string) sessioninput.Identity {

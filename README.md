@@ -7,7 +7,7 @@ Execution runtime and group coordination package.
 Local Go scaffold with a dialect-neutral session-input store seam
 (`internal/store`), a PostgreSQL persistence package (`internal/pgstore`) and a
 single-user SQLite bootstrap backend (`internal/sqlitestore`): explicit schema
-maintenance (internal schema v5; the P00-01 wire `schema_version` stays the
+maintenance (internal schema v6; the P00-01 wire `schema_version` stays the
 contract value 4 and is not the internal migration version), a startup readiness
 check, and a real
 `sessioninput.Store`/`Tx` adapter for dedicated session input admission and
@@ -24,7 +24,8 @@ projection, without ever calling `/chat/completions` or holding a provider
 credential. A real provider round trip still requires an owner-injected DeepSeek
 credential and Router configuration (#265); when that configuration is absent at
 startup the host fails closed and never falls back to a fake model. Schema v5
-adds durable turn/message/event facts.
+adds durable turn/message/event facts; schema v6 adds durable M3 human review
+decisions (`agent.review_decisions`) behind the `m3review.Store` seam.
 Expiry is written by the separate `vera-agent-maintain expire` command, not over
 HTTP.
 
@@ -137,7 +138,7 @@ rebinding defense). Every response carries
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /health` | Report `instance_id`, `schema_version`, `contract_version`, `model_calls`, `tool_calls` and `development_only`. Needs neither the instance header nor a current access file. For the PostgreSQL backend `schema_version` is the frozen P00-01 contract value (4), not the internal migration version (5); the same wire value is used in receipts and lookup findings. |
+| `GET /health` | Report `instance_id`, `schema_version`, `contract_version`, `model_calls`, `tool_calls` and `development_only`. Needs neither the instance header nor a current access file. For the PostgreSQL backend `schema_version` is the frozen P00-01 contract value (4), not the internal migration version (6); the same wire value is used in receipts and lookup findings. |
 | `POST /sessions` | **Withdrawn**: the Agent no longer creates a session without an input. Always `422 unsupported/unsupported_kind`; the request never reaches the store. |
 | `GET /sessions` | Bounded page of sessions in the access file's scope, ordered by `(created_at DESC, session_id DESC)` with an opaque cursor. |
 | `GET /sessions/{id}` | Read one session in the access file's scope. |
@@ -149,6 +150,8 @@ rebinding defense). Every response carries
 | `GET /runs/{id}` | Read one run's durable turn/message facts. It never triggers execution. A missing run is `200 gap` (`scope=run`). |
 | `GET /runs/{id}/events` | SSE event stream (`id` = seq; envelope in `data`). The **live resume window** is bounded: an explicit resume (`Last-Event-ID` or `after_seq`) that lags beyond it gets `409 resume_unavailable` with `snapshot_required`, never a synthesized terminal. That bound applies only while the run is live in this process. A terminal run, or a run with no live in-memory entry (for example after a restart), is a static replay of the durable event log: it is not subject to the in-memory window bound and ends after the last persisted event. Real-time delivery is strictly increasing in seq with the terminal event last, matching the durable order. |
 | `POST /runs/{id}/stop` | Idempotent Stop operation: `202 stop-requested` / `200 stopped` / `200 already-finished` / `202 stop-unknown`. A request is never reported as a proven stop. |
+| `POST /review-decisions` | Record one M3 human review decision (`accept`/`reject`) bound to the content-addressed candidate key and its canonical candidate manifest. The actor comes from the trusted access-file subject and the decision time from the host clock; an accept requires the five mandatory evidence classes. Idempotent by operation id: `201 created` / `200 replayed`, different facts on the same operation id `409 conflict`. It never commits, pushes or deploys. |
+| `GET /review-decisions` | Read durable review decisions in the access scope. `?task_id=<task/run>` lists the bounded history newest first; adding `?manifest_sha256=<hex>` returns only the newest decision bound to exactly that candidate, and a candidate with no decision is `200 gap` (so a changed candidate never reads an older acceptance). Zero model/tool calls. |
 
 A failed turn-start commit is a technical storage outcome: it is `503
 unknown/storage`, never `409 operation_mismatch`. Only a genuine turn-start
@@ -182,7 +185,7 @@ cat > /tmp/vera-agent-access.json <<'JSON'
 {"subject":"dev:local","scope":"dev:local","expires_at":"2099-01-01T00:00:00Z"}
 JSON
 
-# 1. Explicit maintenance: apply the schema (v5) before starting the host.
+# 1. Explicit maintenance: apply the schema (v6) before starting the host.
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
   go run ./cmd/vera-agent-maintain -migrate
 
@@ -492,6 +495,7 @@ Table privileges on migrator-owned objects:
 | `agent.schema_migrations` | `SELECT` only (no write) | owner (`SELECT`, `INSERT`) |
 | `agent.sessions` | `SELECT`, `INSERT` | owner |
 | `agent.inputs` | `SELECT`, `INSERT` | owner |
+| `agent.review_decisions` | `SELECT`, `INSERT` | owner |
 
 - The `agent.sessions`/`agent.inputs` tables and their indexes are **owned by
 the migrator**. `CREATE INDEX` and `COMMENT ON COLUMN` are owner (or
@@ -514,6 +518,10 @@ state, sequence counter and message completion) and `SELECT`/`INSERT` on
 `agent.run_events` and `agent.run_stops`; no `UPDATE` or `DELETE` is needed on
 the event or stop log. Deployment grants are operator-managed and are not
 encoded in this repository.
+- The v6 `agent.review_decisions` table is created and owned by the migrator.
+  The runtime needs `SELECT` and `INSERT` on it; a review decision is never
+  updated or deleted, and recording one adds no Git, deploy or network-write
+  privilege.
 - `pg_advisory_xact_lock(...)` is a public function; no explicit grant is
 needed.
 
@@ -548,6 +556,7 @@ psql "$VERA_TEST_PG_DSN" -v ON_ERROR_STOP=1 \
   -c "GRANT SELECT, INSERT ON agent.sessions, agent.inputs TO $APP_ROLE" \
   -c "GRANT SELECT, INSERT, UPDATE ON agent.turns, agent.messages TO $APP_ROLE" \
   -c "GRANT SELECT, INSERT ON agent.run_events, agent.run_stops TO $APP_ROLE" \
+  -c "GRANT SELECT, INSERT ON agent.review_decisions TO $APP_ROLE" \
   -c "GRANT SELECT ON agent.schema_migrations TO $APP_ROLE"
 ```
 
@@ -570,8 +579,9 @@ runs.
   read, existing-session input admission, lookup, and the M1 turn/history/SSE
   routes), Host allowlist, instance binding, per-request access-file reading and
   local JSON mapping, plus the M2 tool-host assembly (`ToolHostConfig` /
-  `BuildToolSeam`, fail-closed on a partial configuration) and the input epoch
-  that fences prechecked tool proposals.
+  `BuildToolSeam`, fail-closed on a partial configuration), the input epoch
+  that fences prechecked tool proposals, and the M3 review decision routes
+  (`POST`/`GET /review-decisions`) over the `m3review.Store` seam.
 - `internal/managedcall/`: the Agent-side managed-call adapter: environment-only
   Router configuration (fail-closed), P1 admission, dispatch SSE projection and
   Stop, aggregation of the projected `tool_call.delta` fragments into complete
@@ -579,11 +589,12 @@ runs.
   replay, plus the runflow model implementation and its single-flight guard. Its
   `managedtest/` subpackage is a deterministic fake Router HTTP server used only
   by tests (no product entry point imports it).
-- `internal/pgstore/`: PostgreSQL pool ownership, migration (v5), startup check,
+- `internal/pgstore/`: PostgreSQL pool ownership, migration (v6), startup check,
   the `sessioninput.Store`/`Tx` implementation (`Pool.NewStore`, wired into a
   `sessioninput.Gate` by `NewSessionInputGate`), the `runflow.Store`
-  implementation for durable turn/message/event/stop facts, and the expiry
-  maintenance statement.
+  implementation for durable turn/message/event/stop facts, the `m3review.Store`
+  implementation for durable human review decisions, and the expiry maintenance
+  statement.
 - `internal/runflow/`: the M1 turn/run seam: explicit turn start that carries
   the admitted input value, the run state machine, bounded live replay plus
   durable event reads, idempotent Stop, and the classified model seam (`Model`,
@@ -602,6 +613,13 @@ runs.
   session list, single-session read and creation-identity lookup; no PostgreSQL
   code or wire encoding. Its tests use an in-memory fake; the production
   `Store` lives in `internal/pgstore`.
+- `internal/m3review/`: the M3 human review decision domain and its dialect-neutral
+  persistence seam: the closed five-class evidence vocabulary, accept/reject
+  validation, the candidate-bound decision record and candidate-change
+  staleness. PostgreSQL (`internal/pgstore`) and the SQLite bootstrap backend
+  (`internal/sqlitestore`) both implement the seam and share one contract test.
+  It has no Git, model, tool or HTTP code; accepting a decision records a fact
+  and never commits, pushes or deploys.
 - `runtime/`, `group/`: reserved package areas; no interfaces or behavior yet.
 
 No extra framework, generic DTO layer, domain model, or cross-repository

@@ -168,10 +168,10 @@ func TestSessionTitleFormat(t *testing.T) {
 }
 
 func TestSchemaVersionAndMigrations(t *testing.T) {
-	if SchemaVersion != 5 {
-		t.Fatalf("SchemaVersion = %d; want 5", SchemaVersion)
+	if SchemaVersion != 6 {
+		t.Fatalf("SchemaVersion = %d; want 6", SchemaVersion)
 	}
-	var v2, v3, v4, v5 *migration
+	var v2, v3, v4, v5, v6 *migration
 	for i := range migrations {
 		switch migrations[i].version {
 		case 2:
@@ -182,6 +182,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 			v4 = &migrations[i]
 		case 5:
 			v5 = &migrations[i]
+		case 6:
+			v6 = &migrations[i]
 		}
 	}
 	if v2 == nil {
@@ -193,8 +195,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	if v4 == nil {
 		t.Fatal("v4 migration not found")
 	}
-	if migrations[len(migrations)-1].version != 5 {
-		t.Fatalf("last migration version = %d; want 5", migrations[len(migrations)-1].version)
+	if migrations[len(migrations)-1].version != 6 {
+		t.Fatalf("last migration version = %d; want 6", migrations[len(migrations)-1].version)
 	}
 
 	joinedV2 := strings.Join(v2.statements, "\n")
@@ -280,6 +282,31 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	for _, forbidden := range []string{"DELETE ", "DROP ", "ALTER TABLE AGENT.SESSIONS", "ALTER TABLE AGENT.INPUTS", "TRUNCATE"} {
 		if strings.Contains(strings.ToUpper(joinedV5), forbidden) {
 			t.Fatalf("v5 migration contains %q:\n%s", forbidden, joinedV5)
+		}
+	}
+
+	if v6 == nil {
+		t.Fatal("v6 migration not found")
+	}
+	joinedV6 := strings.Join(v6.statements, "\n")
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS agent.review_decisions",
+		"candidate_manifest text NOT NULL",
+		"evidence jsonb NOT NULL",
+		"agent_review_decisions_operation_uq UNIQUE (scope, operation_id)",
+		"agent_review_decisions_decision_chk CHECK (decision IN ('accept','reject'))",
+		"agent_review_decisions_task_idx",
+		"agent_review_decisions_candidate_idx",
+	} {
+		if !strings.Contains(joinedV6, want) {
+			t.Fatalf("v6 migration missing %q:\n%s", want, joinedV6)
+		}
+	}
+	// v6 is append-only: it creates one new table and touches nothing that
+	// existed before it.
+	for _, forbidden := range []string{"DELETE ", "DROP ", "ALTER TABLE AGENT.SESSIONS", "ALTER TABLE AGENT.INPUTS", "ALTER TABLE AGENT.TURNS", "TRUNCATE"} {
+		if strings.Contains(strings.ToUpper(joinedV6), forbidden) {
+			t.Fatalf("v6 migration contains %q:\n%s", forbidden, joinedV6)
 		}
 	}
 }
