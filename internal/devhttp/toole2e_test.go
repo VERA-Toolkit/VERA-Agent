@@ -439,10 +439,11 @@ func TestToolE2EHTTPRootOutsideSecretAndSymlinkAreRefused(t *testing.T) {
 	if err := os.WriteFile(outsideFile, []byte("outside secret\n"), 0o600); err != nil {
 		t.Fatalf("write outside file: %v", err)
 	}
-	linkCreated := true
 	if err := os.Symlink(outsideFile, filepath.Join(root, "escape.txt")); err != nil {
-		linkCreated = false
-		t.Logf("root-escaping symlink case skipped: %v", err)
+		// The root-escaping symlink is part of this acceptance-grade negative
+		// case: an environment that cannot create one must skip explicitly
+		// instead of passing a silently narrower case.
+		t.Skipf("root-escaping symlink case needs symlink support and the host refused to create one: %v", err)
 	}
 	seam := mustToolSeam(t, root)
 
@@ -450,9 +451,7 @@ func TestToolE2EHTTPRootOutsideSecretAndSymlinkAreRefused(t *testing.T) {
 		{ToolCallID: "call-parent", Tool: "read_file", Arguments: json.RawMessage(`{"path":"../outside.txt"}`)},
 		{ToolCallID: "call-absolute", Tool: "read_file", Arguments: json.RawMessage(`{"path":"/etc/hosts"}`)},
 		{ToolCallID: "call-secret", Tool: "read_file", Arguments: json.RawMessage(`{"path":".env"}`)},
-	}
-	if linkCreated {
-		calls = append(calls, runflow.ToolCall{ToolCallID: "call-symlink", Tool: "read_file", Arguments: json.RawMessage(`{"path":"escape.txt"}`)})
+		{ToolCallID: "call-symlink", Tool: "read_file", Arguments: json.RawMessage(`{"path":"escape.txt"}`)},
 	}
 	model := newE2EModel(e2eToolStep(calls...), e2eTextStep("answer"))
 	env := newRunFlowEnvWithToolSeam(t, model, seam.Executor, seam.Permit, newToolE2EGate(t))
@@ -471,9 +470,7 @@ func TestToolE2EHTTPRootOutsideSecretAndSymlinkAreRefused(t *testing.T) {
 	assertToolDisposition(t, settled["call-parent"], string(runflow.ToolUnavailable), runflow.ToolReasonRootOutside)
 	assertToolDisposition(t, settled["call-absolute"], string(runflow.ToolUnavailable), runflow.ToolReasonRootOutside)
 	assertToolDisposition(t, settled["call-secret"], string(runflow.ToolDenied), "secret_path")
-	if linkCreated {
-		assertToolDisposition(t, settled["call-symlink"], string(runflow.ToolUnavailable), runflow.ToolReasonRootOutside)
-	}
+	assertToolDisposition(t, settled["call-symlink"], string(runflow.ToolUnavailable), runflow.ToolReasonRootOutside)
 }
 
 // TestToolE2EHTTPSupplementaryInputExpiresOldProposal proves AC3 end to end: a

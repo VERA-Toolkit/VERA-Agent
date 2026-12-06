@@ -14,6 +14,31 @@
   expose. The pinned version stays v0.49.0 (BSD-3-Clause); a cgo or
   helper-shell process killer was rejected because it would widen the host
   execution surface for a Windows-only containment need.
+- Give each continued managed model round its own call identity and replay the
+  paired tool results (#280). Round 0 keeps the durable run id as the managed
+  `call_id`; every later tool round derives a deterministic distinct id from the
+  run id and the round, so a same-round replay is still refused locally with no
+  Router request while a different round is never a `call_conflict`. The next
+  Chat request replays the assistant `tool_calls` message plus one paired
+  `role=tool` result per proposal, in the order the model produced them; a
+  proposal that cannot be replayed as a valid Chat tool call fails the request
+  closed instead of inventing a pairing.
+- Consume the Router's projected provider tool calls in the managed-call adapter
+  (#276). `tool_call.delta` fragments are aggregated by index into complete
+  proposals; the dispatch stream yields tool calls only when each call's id,
+  name and JSON-object arguments are present and the terminal `finish_reason` is
+  `tool_calls`, otherwise the outcome is `unknown`/`tool_calls_partial` and no
+  call is fabricated. A lost or interrupted stream never yields a proposal.
+- Wire the M2 read-only tool seam into the development host (#275) on top of the
+  `internal/tools` contract and execution seam (#271): `--workspace-root` binds
+  the fixed root and injects the compiled table plus a range permit for the
+  trusted access scope and the provider-ready tool declarations.
+  `--tool-permit-version` versions the permit and `--tool-root-ref` names the
+  permitted root without copying the absolute path into a durable approval
+  binding. A partial or unusable tool configuration is a startup error; an empty
+  one leaves the seam disabled and every tool proposal unavailable, with the M1
+  text path unchanged. A new admitted input advances the input epoch and fences
+  prechecked-but-unexecuted proposals.
 - Add the M2-B tool lifecycle to `internal/runflow` (#272) on top of the M2-A
   read-only tool seam: the model seam may return complete tool proposals and the
   next model call receives the paired synthetic results. A host-injected
@@ -28,10 +53,9 @@
   `tool_batch.settled` event with the batch-level `partial` fact only.
   `Service.NoteAdmittedInput` fences prechecked-but-unexecuted proposals when a
   new input arrives, and Stop before the action admission point cancels without
-  executing while an in-flight read settles honestly. The development host does
-  not inject a root/permit yet and the managed-call adapter does not project
-  provider tool calls; wiring the real ReAct loop belongs to the parent #131
-  assembly.
+  executing while an in-flight read settles honestly. The lifecycle is a
+  `runflow` seam: it is enabled only when the host injects an executor and a
+  permit, and the development host does so from `--workspace-root`.
 - Add the Agent-side managed-call adapter (`internal/managedcall`, M1-A2): it
   P1-admits, dispatches and stops the Router's development-only minimal real
   model chain (#262) over the managed-call surface only, reuses the exact

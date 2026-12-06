@@ -173,6 +173,28 @@ func TestReadDispatchStreamHalfArgumentsIsUnknownPartial(t *testing.T) {
 	}
 }
 
+// TestReadDispatchStreamToolFragmentsWithNonToolFinishReasonIsUnknownPartial is
+// the negative case for the finish_reason check: a completed stream that carried
+// complete-looking tool-call fragments but finished with "stop" must not yield a
+// proposal; it is an unconfirmed/partial outcome.
+func TestReadDispatchStreamToolFragmentsWithNonToolFinishReasonIsUnknownPartial(t *testing.T) {
+	call := testCall(testRunID)
+	stream := testStartedFrame(call) +
+		testToolCallFrame(call, 0, "call_a", "read_file", "") +
+		testToolCallFrame(call, 0, "", "", `{"path":"a.txt"}`) +
+		testCompletedReasonFrame(call, "stop")
+	projection, err := readDispatchStream(strings.NewReader(stream), call, nil)
+	if !errors.Is(err, runflow.ErrModelUnknown) {
+		t.Fatalf("err = %v; want an unconfirmed outcome", err)
+	}
+	if got := runflow.ModelErrorReason(err); got != reasonToolCallsPartial {
+		t.Fatalf("reason = %q; want %q", got, reasonToolCallsPartial)
+	}
+	if len(projection.ToolCalls) != 0 {
+		t.Fatalf("tool calls = %+v; finish_reason stop must never yield a complete proposal", projection.ToolCalls)
+	}
+}
+
 func TestReadDispatchStreamMissingIDOrNameIsUnknownPartial(t *testing.T) {
 	call := testCall(testRunID)
 	for _, tc := range []struct {
