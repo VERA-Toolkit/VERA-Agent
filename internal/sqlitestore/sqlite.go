@@ -30,10 +30,26 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
 )
 
-// SchemaVersion is the bootstrap schema version this backend creates. It is
-// reported for diagnostics only and is unrelated to the PostgreSQL schema
-// version. Version 2 adds review_decisions for the M3 human review decision.
+// SchemaVersion is the internal bootstrap schema version this backend creates.
+// It drives the bootstrap DDL and diagnostics only: it is never a wire value.
+// Version 2 adds review_decisions for the M3 human review decision.
+//
+// The P00-01 contract pins the schema_version reported by the SQLite bootstrap
+// backend to WireSchemaVersion (1), independent of this internal version. A
+// bootstrap migration must bump SchemaVersion without changing the wire value.
 const SchemaVersion = 2
+
+// WireSchemaVersion is the schema_version the P00-01 HTTP contract reserves for
+// the SQLite bootstrap backend (contract §5.1: agent-sqlite-bootstrap -> 1).
+// WireSchemaVersionFor maps any internal bootstrap version to it, so a
+// bootstrap migration can never leak into /health, receipts or lookup
+// findings.
+const WireSchemaVersion = 1
+
+// WireSchemaVersionFor maps an internal bootstrap schema version to the value
+// the P00-01 wire reports. The mapping is deliberately constant: internal
+// versions only sequence the bootstrap DDL.
+func WireSchemaVersionFor(_ int) int { return WireSchemaVersion }
 
 // DefaultFileName is the SQLite file used by the bootstrap path when no path is
 // configured. It lives in the process working directory.

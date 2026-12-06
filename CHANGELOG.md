@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Add the M3 human review decision seam to the development host (#287):
+  `POST /review-decisions` records one human accept/reject decision bound to the
+  content-addressed candidate key and the canonical candidate manifest, and
+  `GET /review-decisions` reads it back by candidate (found/gap) or lists a
+  bounded task-history summary page. Each of the five mandatory evidence classes
+  carries an opaque reference plus bounded content (64 KiB per class, 256 KiB
+  total); an accept requires both in every class, and a missing or over-bound
+  content is refused fail-closed. The route body bound is 2 MiB, the candidate
+  manifest bound stays 1 MiB, and the list page returns summaries without the
+  manifest or evidence content so it cannot be truncated. Storage is
+  `agent.review_decisions` (PostgreSQL schema v6) with the same seam on the
+  SQLite bootstrap backend (internal schema v2). The P00-01 wire
+  `schema_version` remains the frozen contract value: 4 for `agent-postgres`
+  and 1 for `agent-sqlite-bootstrap`, never the internal migration version.
+  Recording a decision never commits, pushes, deploys or publishes.
 - Add the M3 controlled-change packages: `internal/m3workspace` (per-task
   detached worktree, enforced write set, single-repository candidate with a real
   diff and the compiled create/patch/delete write table), `internal/m3precheck`

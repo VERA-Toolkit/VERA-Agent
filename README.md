@@ -8,8 +8,8 @@ Local Go scaffold with a dialect-neutral session-input store seam
 (`internal/store`), a PostgreSQL persistence package (`internal/pgstore`) and a
 single-user SQLite bootstrap backend (`internal/sqlitestore`): explicit schema
 maintenance (internal schema v6; the P00-01 wire `schema_version` stays the
-contract value 4 and is not the internal migration version), a startup readiness
-check, and a real
+contract value — 4 for PostgreSQL, 1 for the SQLite bootstrap backend — and is
+never the internal version), a startup readiness check, and a real
 `sessioninput.Store`/`Tx` adapter for dedicated session input admission and
 read-back. A **development-only, loopback-only, access-file-scoped** thin HTTP
 host (`cmd/vera-agent-dev`, `internal/devhttp`) exposes health, first-input
@@ -138,7 +138,7 @@ rebinding defense). Every response carries
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /health` | Report `instance_id`, `schema_version`, `contract_version`, `model_calls`, `tool_calls` and `development_only`. Needs neither the instance header nor a current access file. For the PostgreSQL backend `schema_version` is the frozen P00-01 contract value (4), not the internal migration version (6); the same wire value is used in receipts and lookup findings. |
+| `GET /health` | Report `instance_id`, `schema_version`, `contract_version`, `model_calls`, `tool_calls` and `development_only`. Needs neither the instance header nor a current access file. `schema_version` is the frozen P00-01 contract value for the connected backend: 4 for `agent-postgres` (internal migration v6) and 1 for `agent-sqlite-bootstrap` (internal bootstrap v2); an internal version is never reported. The same wire value is used in receipts and lookup findings. |
 | `POST /sessions` | **Withdrawn**: the Agent no longer creates a session without an input. Always `422 unsupported/unsupported_kind`; the request never reaches the store. |
 | `GET /sessions` | Bounded page of sessions in the access file's scope, ordered by `(created_at DESC, session_id DESC)` with an opaque cursor. |
 | `GET /sessions/{id}` | Read one session in the access file's scope. |
@@ -150,8 +150,8 @@ rebinding defense). Every response carries
 | `GET /runs/{id}` | Read one run's durable turn/message facts. It never triggers execution. A missing run is `200 gap` (`scope=run`). |
 | `GET /runs/{id}/events` | SSE event stream (`id` = seq; envelope in `data`). The **live resume window** is bounded: an explicit resume (`Last-Event-ID` or `after_seq`) that lags beyond it gets `409 resume_unavailable` with `snapshot_required`, never a synthesized terminal. That bound applies only while the run is live in this process. A terminal run, or a run with no live in-memory entry (for example after a restart), is a static replay of the durable event log: it is not subject to the in-memory window bound and ends after the last persisted event. Real-time delivery is strictly increasing in seq with the terminal event last, matching the durable order. |
 | `POST /runs/{id}/stop` | Idempotent Stop operation: `202 stop-requested` / `200 stopped` / `200 already-finished` / `202 stop-unknown`. A request is never reported as a proven stop. |
-| `POST /review-decisions` | Record one M3 human review decision (`accept`/`reject`) bound to the content-addressed candidate key and its canonical candidate manifest. The actor comes from the trusted access-file subject and the decision time from the host clock; an accept requires the five mandatory evidence classes. Idempotent by operation id: `201 created` / `200 replayed`, different facts on the same operation id `409 conflict`. It never commits, pushes or deploys. |
-| `GET /review-decisions` | Read durable review decisions in the access scope. `?task_id=<task/run>` lists the bounded history newest first; adding `?manifest_sha256=<hex>` returns only the newest decision bound to exactly that candidate, and a candidate with no decision is `200 gap` (so a changed candidate never reads an older acceptance). Zero model/tool calls. |
+| `POST /review-decisions` | Record one M3 human review decision (`accept`/`reject`) bound to the content-addressed candidate key and its canonical candidate manifest. The actor comes from the trusted access-file subject and the decision time from the host clock. Each evidence class carries an opaque `ref` plus bounded `content` packet text; an accept requires both in all five mandatory classes, and missing or over-bound content is refused. Bounds: 1 MiB candidate manifest, 64 KiB content per class, 256 KiB total, 2 MiB request body. Idempotent by operation id: `201 created` / `200 replayed`, different facts on the same operation id `409 conflict`. It never commits, pushes or deploys. |
+| `GET /review-decisions` | Read durable review decisions in the access scope. `?task_id=<task/run>` lists the bounded history newest first as summaries (`evidence_count`, candidate key; no candidate manifest or evidence content, so a page can never exceed the read bound); adding `?manifest_sha256=<hex>` returns the one newest full decision bound to exactly that candidate, and a candidate with no decision is `200 gap` (so a changed candidate never reads an older acceptance). The Agent returns `found`/`gap` only; `stale` is a Client-side derivation, not an Agent read branch. Zero model/tool calls. |
 
 A failed turn-start commit is a technical storage outcome: it is `503
 unknown/storage`, never `409 operation_mismatch`. Only a genuine turn-start
@@ -614,12 +614,15 @@ runs.
   code or wire encoding. Its tests use an in-memory fake; the production
   `Store` lives in `internal/pgstore`.
 - `internal/m3review/`: the M3 human review decision domain and its dialect-neutral
-  persistence seam: the closed five-class evidence vocabulary, accept/reject
-  validation, the candidate-bound decision record and candidate-change
-  staleness. PostgreSQL (`internal/pgstore`) and the SQLite bootstrap backend
-  (`internal/sqlitestore`) both implement the seam and share one contract test.
-  It has no Git, model, tool or HTTP code; accepting a decision records a fact
-  and never commits, pushes or deploys.
+  persistence seam: the closed five-class evidence vocabulary (opaque reference
+  plus bounded packet content), accept/reject validation, the candidate-bound
+  decision record and candidate-change staleness. PostgreSQL
+  (`internal/pgstore`) and the SQLite bootstrap backend
+  (`internal/sqlitestore`) both implement the seam and share one contract test;
+  the bootstrap backend reports the frozen P00-01 wire `schema_version` 1 while
+  its internal schema version moves independently. It has no Git, model, tool or
+  HTTP code; accepting a decision records a fact and never commits, pushes or
+  deploys.
 - `runtime/`, `group/`: reserved package areas; no interfaces or behavior yet.
 
 No extra framework, generic DTO layer, domain model, or cross-repository

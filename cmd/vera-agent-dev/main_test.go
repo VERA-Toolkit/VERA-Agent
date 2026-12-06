@@ -109,23 +109,40 @@ func TestOpenBackendWithoutDSNUsesBootstrapStore(t *testing.T) {
 	}
 }
 
-// The reported wire schema_version is the P00-01 contract value for PostgreSQL,
-// never the internal migration version; an internal migration must not force a
-// contract/fixture change. The SQLite bootstrap backend keeps its own version.
+// The reported wire schema_version is the P00-01 contract value for either
+// backend, never the internal migration version; an internal migration must not
+// force a contract/fixture change. The contract pins agent-postgres -> 4 and
+// agent-sqlite-bootstrap -> 1, so this assertion uses the literal contract
+// values instead of dynamically following the internal constants.
 func TestReportedSchemaVersionKeepsInternalVersionOffWire(t *testing.T) {
-	if got := reportedSchemaVersion(pgstore.SourceLabel, pgstore.SchemaVersion); got != pgstore.WireSchemaVersion {
-		t.Fatalf("PostgreSQL wire schema_version = %d; want contract value %d", got, pgstore.WireSchemaVersion)
+	const (
+		postgresContractValue = 4
+		sqliteContractValue   = 1
+	)
+	if got := reportedSchemaVersion(pgstore.SourceLabel, pgstore.SchemaVersion); got != postgresContractValue {
+		t.Fatalf("PostgreSQL wire schema_version = %d; want contract value %d", got, postgresContractValue)
 	}
 	if reportedSchemaVersion(pgstore.SourceLabel, pgstore.SchemaVersion) == pgstore.SchemaVersion {
 		t.Fatalf("internal pgstore.SchemaVersion %d leaked to the wire", pgstore.SchemaVersion)
 	}
 	for _, internal := range []int{pgstore.SchemaVersion, pgstore.SchemaVersion + 1, pgstore.SchemaVersion + 42} {
-		if got := reportedSchemaVersion(pgstore.SourceLabel, internal); got != pgstore.WireSchemaVersion {
-			t.Fatalf("wire schema_version for internal %d = %d; want the frozen contract value %d", internal, got, pgstore.WireSchemaVersion)
+		if got := reportedSchemaVersion(pgstore.SourceLabel, internal); got != postgresContractValue {
+			t.Fatalf("wire schema_version for internal %d = %d; want the frozen contract value %d", internal, got, postgresContractValue)
 		}
 	}
-	if got := reportedSchemaVersion(sqlitestore.SourceLabel, sqlitestore.SchemaVersion); got != sqlitestore.SchemaVersion {
-		t.Fatalf("SQLite bootstrap schema_version = %d; want %d", got, sqlitestore.SchemaVersion)
+	if got := reportedSchemaVersion(sqlitestore.SourceLabel, sqlitestore.SchemaVersion); got != sqliteContractValue {
+		t.Fatalf("SQLite bootstrap wire schema_version = %d; want contract value %d", got, sqliteContractValue)
+	}
+	if sqlitestore.SchemaVersion == sqliteContractValue {
+		t.Fatal("this test no longer proves a mapping: the internal SQLite version already equals the wire value")
+	}
+	for _, internal := range []int{sqlitestore.SchemaVersion, sqlitestore.SchemaVersion + 1, sqlitestore.SchemaVersion + 42} {
+		if got := reportedSchemaVersion(sqlitestore.SourceLabel, internal); got != sqliteContractValue {
+			t.Fatalf("wire schema_version for internal SQLite %d = %d; want the frozen contract value %d", internal, got, sqliteContractValue)
+		}
+	}
+	if got := reportedSchemaVersion("agent-unmapped", 9); got != 0 {
+		t.Fatalf("unmapped source wire schema_version = %d; want 0 (fail closed, no guessed wire value)", got)
 	}
 }
 

@@ -34,6 +34,11 @@ type fakeReviewStore struct {
 	creates     int
 	latestCalls int
 	listCalls   int
+
+	// Injected failures exercise the handler's error branches.
+	createErr error
+	latestErr error
+	listErr   error
 }
 
 func newFakeReviewStore() *fakeReviewStore {
@@ -48,6 +53,9 @@ func (f *fakeReviewStore) CreateDecision(_ context.Context, scope sessioninput.S
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.creates++
+	if f.createErr != nil {
+		return m3review.Record{}, false, f.createErr
+	}
 	key := reviewOperationKey(scope, record.OperationID)
 	if existing, ok := f.entries[key]; ok {
 		if existing.record.RequestSHA256 != record.RequestSHA256 {
@@ -63,6 +71,9 @@ func (f *fakeReviewStore) LatestDecisionByCandidate(_ context.Context, scope ses
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.latestCalls++
+	if f.latestErr != nil {
+		return m3review.Record{}, false, f.latestErr
+	}
 	var newest m3review.Record
 	found := false
 	for _, entry := range f.entries {
@@ -81,6 +92,9 @@ func (f *fakeReviewStore) ListDecisionsByTask(_ context.Context, scope sessionin
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.listCalls++
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
 	records := make([]m3review.Record, 0)
 	for _, entry := range f.entries {
 		if entry.scope != scope || entry.record.Candidate.TaskID != taskID {
@@ -172,11 +186,11 @@ func diffDigest(seed string) string {
 
 func fiveEvidenceJSON() []map[string]string {
 	return []map[string]string{
-		{"kind": string(m3review.EvidenceCandidateBaselineDiff), "ref": "candidate:manifest"},
-		{"kind": string(m3review.EvidencePrecheck), "ref": "precheck:result"},
-		{"kind": string(m3review.EvidenceVerification), "ref": "verification:run"},
-		{"kind": string(m3review.EvidenceUnknownCleanupCost), "ref": "unresolved:registry"},
-		{"kind": string(m3review.EvidenceLimitsUncovered), "ref": "limits:uncovered"},
+		{"kind": string(m3review.EvidenceCandidateBaselineDiff), "ref": "candidate:manifest", "content": "candidate baseline and diff"},
+		{"kind": string(m3review.EvidencePrecheck), "ref": "precheck:result", "content": "precheck clear"},
+		{"kind": string(m3review.EvidenceVerification), "ref": "verification:run", "content": "verification steps passed"},
+		{"kind": string(m3review.EvidenceUnknownCleanupCost), "ref": "unresolved:registry", "content": "no unknown responsibility"},
+		{"kind": string(m3review.EvidenceLimitsUncovered), "ref": "limits:uncovered", "content": "limits enforced, nothing uncovered"},
 	}
 }
 
@@ -255,6 +269,25 @@ func TestCreateAcceptDecisionThenReadBack(t *testing.T) {
 	items, ok := listed["decisions"].([]any)
 	if !ok || len(items) != 1 {
 		t.Fatalf("decisions = %v; want exactly 1", listed["decisions"])
+	}
+	row, ok := items[0].(map[string]any)
+	if !ok {
+		t.Fatalf("list row = %v; want an object", items[0])
+	}
+	if _, ok := row["candidate_manifest"]; ok {
+		t.Fatalf("list row carries the full candidate manifest: %v", row)
+	}
+	if _, ok := row["evidence"]; ok {
+		t.Fatalf("list row carries the evidence content: %v", row)
+	}
+	if got := object(t, row, "candidate")["manifest_sha256"]; got != key.ManifestSHA256 {
+		t.Fatalf("list row candidate manifest hash = %v; want %s", got, key.ManifestSHA256)
+	}
+	if got := row["evidence_count"]; got != float64(5) {
+		t.Fatalf("list row evidence_count = %v; want 5", got)
+	}
+	if got := row["decision_id"]; got != decisionID {
+		t.Fatalf("list row decision_id = %v; want %s", got, decisionID)
 	}
 }
 

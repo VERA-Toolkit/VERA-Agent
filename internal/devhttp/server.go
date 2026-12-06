@@ -104,9 +104,10 @@ type Config struct {
 	// Counters is exposed by GET /health.
 	Counters Counters
 	// SchemaVersion is the wire schema_version reported by GET /health and by
-	// receipts/lookup findings. It is a contract value, not the backend's internal
-	// migration version: PostgreSQL reports its frozen P00-01 value (4), which a
-	// migration must never change.
+	// receipts/lookup findings. It is a frozen contract value, not the backend's
+	// internal migration version: PostgreSQL reports 4 and the single-user SQLite
+	// bootstrap backend reports 1 (P00-01 contract §5.1). A migration must never
+	// change either value.
 	SchemaVersion int
 	// Source is the persistence backend reported as the origin of receipts and
 	// lookup evidence. It is required and never defaulted: a wiring that has not
@@ -745,8 +746,17 @@ func forbiddenQueryField(query map[string][]string) string {
 	return ""
 }
 
+// maxDefaultRequestBodyBytes bounds every JSON request body except the routes
+// that declare a larger bound (the review packet).
+const maxDefaultRequestBodyBytes = 1 << 20
+
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	return decodeJSONWithLimit(w, r, dst, maxDefaultRequestBodyBytes)
+}
+
+// decodeJSONWithLimit is decodeJSON with a route-specific body bound.
+func decodeJSONWithLimit(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
