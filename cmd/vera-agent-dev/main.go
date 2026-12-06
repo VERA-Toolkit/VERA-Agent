@@ -196,8 +196,8 @@ func run(args []string) int {
 		HostAllowlist: hostAllowlist,
 		Access:        accessFile,
 		Counters:      devhttp.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
-		// The wire schema_version is not the internal migration version: for the
-		// PostgreSQL backend it is the frozen P00-01 contract value (see
+		// The wire schema_version is not the internal migration version: each
+		// connected backend reports its frozen P00-01 contract value (see
 		// reportedSchemaVersion). Internal versions stay on the diagnostics log.
 		SchemaVersion: reportedSchemaVersion(source, backend.SchemaVersion()),
 		Source:        source,
@@ -334,15 +334,21 @@ func openReviewStore(backend store.Backend) m3review.Store {
 }
 
 // reportedSchemaVersion maps the selected backend's internal schema version to
-// the schema_version the P00-01 wire reports. PostgreSQL's wire value is the
-// frozen contract value and deliberately does not follow internal migrations; the
-// SQLite bootstrap backend, which no contract freezes and which is never an
-// acceptance anchor, reports its own bootstrap version.
+// the schema_version the P00-01 wire reports. Both wire values are frozen
+// contract values and deliberately do not follow internal migrations:
+// agent-postgres reports 4 and agent-sqlite-bootstrap reports 1 (contract
+// §5.1). An internal migration must never be reported as a wire value; a
+// backend without a decided wire value returns 0, which the handler validation
+// refuses instead of publishing a guessed value.
 func reportedSchemaVersion(source string, internal int) int {
-	if source == pgstore.SourceLabel {
+	switch source {
+	case pgstore.SourceLabel:
 		return pgstore.WireSchemaVersionFor(internal)
+	case sqlitestore.SourceLabel:
+		return sqlitestore.WireSchemaVersionFor(internal)
+	default:
+		return 0
 	}
-	return internal
 }
 
 // failureClass renders a store error with its PostgreSQL failure class when one

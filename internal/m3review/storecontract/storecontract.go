@@ -57,6 +57,9 @@ func Run(t *testing.T, open OpenFunc) {
 			t.Fatal("LatestDecisionByCandidate = not found; want the persisted decision")
 		}
 		assertRecordEqual(t, "read back", got, record)
+		if len(got.Evidence) != 5 || got.Evidence[0].Content == "" {
+			t.Fatalf("read back evidence = %+v; want the five classes with their content", got.Evidence)
+		}
 	})
 
 	t.Run("replaying an operation returns the original decision", func(t *testing.T) {
@@ -277,11 +280,11 @@ func newRecord(t *testing.T, operationID, taskID, diffSeed string, decision m3re
 
 func fiveEvidence() []m3review.EvidenceRef {
 	return []m3review.EvidenceRef{
-		{Kind: m3review.EvidenceCandidateBaselineDiff, Ref: "candidate:manifest"},
-		{Kind: m3review.EvidencePrecheck, Ref: "precheck:result"},
-		{Kind: m3review.EvidenceVerification, Ref: "verification:run"},
-		{Kind: m3review.EvidenceUnknownCleanupCost, Ref: "unresolved:registry"},
-		{Kind: m3review.EvidenceLimitsUncovered, Ref: "limits:uncovered"},
+		{Kind: m3review.EvidenceCandidateBaselineDiff, Ref: "candidate:manifest", Content: "candidate baseline and diff reviewed"},
+		{Kind: m3review.EvidencePrecheck, Ref: "precheck:result", Content: "mechanical and semantic precheck clear"},
+		{Kind: m3review.EvidenceVerification, Ref: "verification:run", Content: "step-by-step verification passed"},
+		{Kind: m3review.EvidenceUnknownCleanupCost, Ref: "unresolved:registry", Content: "no unknown responsibility; cleanup complete"},
+		{Kind: m3review.EvidenceLimitsUncovered, Ref: "limits:uncovered", Content: "limits enforced; no uncovered item"},
 	}
 }
 

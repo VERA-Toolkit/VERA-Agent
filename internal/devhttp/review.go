@@ -10,7 +10,15 @@ import (
 	"strconv"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
 )
+
+// maxReviewCreateBodyBytes bounds one POST /review-decisions body. The Client
+// library uses the same bound (client.MaxReviewRequestBytes): the body carries
+// the 1 MiB candidate manifest plus the 256 KiB evidence-content bound and the
+// JSON envelope/escaping allowance. A manifest below its own bound must never
+// be refused only because the envelope was not accounted for.
+const maxReviewCreateBodyBytes = 2 << 20
 
 // registerReviewRoutes installs the M3 human review decision routes. They are
 // the Agent-side seam ticket #287 owns: record one decision bound to the
@@ -37,15 +45,16 @@ type createReviewDecisionRequest struct {
 }
 
 type reviewEvidenceRequest struct {
-	Kind string `json:"kind"`
-	Ref  string `json:"ref"`
+	Kind    string `json:"kind"`
+	Ref     string `json:"ref"`
+	Content string `json:"content,omitempty"`
 }
 
 // createReviewDecision records one human review decision. It writes exactly one
 // durable review-decision fact; it never commits, pushes, deploys or publishes.
 func (h *handler) createReviewDecision(w http.ResponseWriter, r *http.Request) {
 	var req createReviewDecisionRequest
-	if err := decodeJSON(w, r, &req); err != nil {
+	if err := decodeJSONWithLimit(w, r, &req, maxReviewCreateBodyBytes); err != nil {
 		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
 		return
 	}
@@ -56,8 +65,9 @@ func (h *handler) createReviewDecision(w http.ResponseWriter, r *http.Request) {
 	evidence := make([]m3review.EvidenceRef, 0, len(req.Evidence))
 	for _, ref := range req.Evidence {
 		evidence = append(evidence, m3review.EvidenceRef{
-			Kind: m3review.EvidenceKind(ref.Kind),
-			Ref:  ref.Ref,
+			Kind:    m3review.EvidenceKind(ref.Kind),
+			Ref:     ref.Ref,
+			Content: ref.Content,
 		})
 	}
 	grant := h.accessGrant(r)
@@ -101,9 +111,14 @@ func (h *handler) createReviewDecision(w http.ResponseWriter, r *http.Request) {
 
 // readReviewDecisions reads durable review decisions. With manifest_sha256 it
 // returns the newest decision bound to exactly that candidate; without it, the
-// bounded decision history of the task/run. A missing decision is a normal gap,
-// never a 404, and a changed candidate therefore reads as a gap instead of an
-// older acceptance.
+// bounded decision history of the task/run as summaries. A missing decision is
+// a normal gap, never a 404, and a changed candidate therefore reads as a gap
+// instead of an older acceptance.
+//
+// The history page carries summaries (no candidate manifest, no evidence
+// content) so one page can never exceed the Client read bound or be silently
+// truncated; the single by-candidate read is the only route that returns the
+// full record.
 func (h *handler) readReviewDecisions(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.Reviews == nil {
 		h.writeReviewStorageUnavailable(w)
@@ -140,11 +155,34 @@ func (h *handler) readReviewDecisions(w http.ResponseWriter, r *http.Request) {
 		h.writeReviewReadError(w, err)
 		return
 	}
+	summaries := make([]reviewDecisionSummary, 0, len(records))
+	for i := range records {
+		summaries = append(summaries, reviewDecisionSummaryOf(records[i]))
+	}
 	writeJSON(w, http.StatusOK, reviewDecisionListResponse{
 		Outcome:   "listed",
 		TaskID:    taskID,
-		Decisions: records,
+		Decisions: summaries,
 	})
+}
+
+// reviewDecisionSummaryOf projects one durable decision onto the history page
+// shape. The candidate manifest and the evidence content stay out of a list
+// row: a page of full records could exceed the Client read bound, and a
+// truncated answer would turn a successful read into an unreadable one.
+func reviewDecisionSummaryOf(record m3review.Record) reviewDecisionSummary {
+	return reviewDecisionSummary{
+		SchemaVersion: record.SchemaVersion,
+		DecisionID:    record.DecisionID,
+		OperationID:   record.OperationID,
+		Candidate:     record.Candidate,
+		EvidenceCount: len(record.Evidence),
+		Decision:      record.Decision,
+		Reason:        record.Reason,
+		Actor:         record.Actor,
+		DecidedAt:     record.DecidedAt,
+		RecordSHA256:  record.RecordSHA256,
+	}
 }
 
 // writeReviewReadError maps a store read failure without leaking driver text.
@@ -191,10 +229,25 @@ type reviewDecisionResponse struct {
 	Decision m3review.Record `json:"decision"`
 }
 
+// reviewDecisionSummary is one history-page row: the decision facts and the
+// candidate key, without the candidate manifest or the evidence content.
+type reviewDecisionSummary struct {
+	SchemaVersion int                      `json:"schema_version"`
+	DecisionID    string                   `json:"decision_id"`
+	OperationID   string                   `json:"operation_id"`
+	Candidate     m3workspace.CandidateKey `json:"candidate"`
+	EvidenceCount int                      `json:"evidence_count"`
+	Decision      m3review.Decision        `json:"decision"`
+	Reason        string                   `json:"reason,omitempty"`
+	Actor         string                   `json:"actor"`
+	DecidedAt     string                   `json:"decided_at"`
+	RecordSHA256  string                   `json:"record_sha256"`
+}
+
 type reviewDecisionListResponse struct {
-	Outcome   string            `json:"outcome"`
-	TaskID    string            `json:"task_id"`
-	Decisions []m3review.Record `json:"decisions"`
+	Outcome   string                  `json:"outcome"`
+	TaskID    string                  `json:"task_id"`
+	Decisions []reviewDecisionSummary `json:"decisions"`
 }
 
 type reviewGapResponse struct {

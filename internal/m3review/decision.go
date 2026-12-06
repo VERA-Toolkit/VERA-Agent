@@ -25,11 +25,19 @@ const SchemaVersion = 1
 // Bounds on caller-supplied record fields. They are storage and audit bounds,
 // not a security boundary.
 const (
-	maxOperationIDBytes       = 256
-	maxEvidenceRefBytes       = 512
-	maxReasonBytes            = 2000
-	maxActorBytes             = 256
-	maxCandidateManifestBytes = 1 << 20
+	maxOperationIDBytes = 256
+	maxEvidenceRefBytes = 512
+	maxReasonBytes      = 2000
+	maxActorBytes       = 256
+	// MaxCandidateManifestBytes bounds the candidate manifest document. The
+	// review HTTP body bound is derived from this plus the evidence bounds.
+	MaxCandidateManifestBytes = 1 << 20
+	// MaxEvidenceContentBytes bounds the evidence content of one mandatory class
+	// (the review packet text shown for that class).
+	MaxEvidenceContentBytes = 64 << 10
+	// MaxEvidenceContentTotalBytes bounds the evidence content of the whole
+	// decision. Five classes at their per-class bound would exceed it.
+	MaxEvidenceContentTotalBytes = 256 << 10
 )
 
 // ErrInvalid reports an incomplete or inconsistent review decision. Callers
@@ -91,11 +99,16 @@ const (
 // Valid reports whether d is a known verdict.
 func (d Decision) Valid() bool { return d == DecisionAccept || d == DecisionReject }
 
-// EvidenceRef is one opaque reference to an evidence document the human saw.
-// Refs are identifiers or digests, never the evidence body itself.
+// EvidenceRef is one opaque reference to an evidence document the human saw,
+// plus the optional bounded content of that evidence class. The reference is
+// always required and stays an identifier or digest; the content is the review
+// packet text the human reviewed, which the Agent stores and returns so the
+// review face can show it. Content is transparent packet text: the Agent never
+// resolves a reference, fetches a body, labels a source or invents content.
 type EvidenceRef struct {
-	Kind EvidenceKind `json:"kind"`
-	Ref  string       `json:"ref"`
+	Kind    EvidenceKind `json:"kind"`
+	Ref     string       `json:"ref"`
+	Content string       `json:"content,omitempty"`
 }
 
 // Record is the durable human review decision. It binds the candidate by its
@@ -135,10 +148,12 @@ type CreateRequest struct {
 // to UTC microsecond precision (the precision of PostgreSQL timestamptz) so the
 // stored record and its read-back are reproducible.
 //
-// Accept requires at least one reference in each of the five mandatory evidence
-// classes (D8: a candidate must not be shown as acceptable while one class is
-// missing). Reject requires a non-empty reason. Neither decision has a commit,
-// push, deploy or publication side effect.
+// Accept requires at least one reference and its content in each of the five
+// mandatory evidence classes (D8: a candidate must not be shown as acceptable
+// while one class is missing or its content is not available). Reject requires
+// a non-empty reason and may carry no evidence because a human may reject
+// before every class is available. Neither decision has a commit, push, deploy
+// or publication side effect.
 func NewRecord(req CreateRequest, now time.Time) (Record, error) {
 	canonical, key, err := canonicalCandidate(req.CandidateManifest)
 	if err != nil {
@@ -273,8 +288,8 @@ func canonicalCandidate(raw []byte) ([]byte, m3workspace.CandidateKey, error) {
 	if len(raw) == 0 {
 		return nil, zero, fmt.Errorf("%w: candidate manifest is empty", ErrInvalid)
 	}
-	if len(raw) > maxCandidateManifestBytes {
-		return nil, zero, fmt.Errorf("%w: candidate manifest exceeds %d bytes", ErrInvalid, maxCandidateManifestBytes)
+	if len(raw) > MaxCandidateManifestBytes {
+		return nil, zero, fmt.Errorf("%w: candidate manifest exceeds %d bytes", ErrInvalid, MaxCandidateManifestBytes)
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -316,11 +331,18 @@ func canonicalCandidate(raw []byte) ([]byte, m3workspace.CandidateKey, error) {
 }
 
 // canonicalEvidence validates, sorts and de-duplicates evidence references. The
-// accept decision requires the five mandatory classes; reject requires no
-// evidence because a human may reject before every class is available.
+// accept decision requires the five mandatory classes with both a reference and
+// its content; reject requires no evidence because a human may reject before
+// every class is available. Content bounds are enforced on every decision, so
+// an oversized packet is refused rather than silently stored.
 func canonicalEvidence(refs []EvidenceRef, decision Decision) ([]EvidenceRef, error) {
 	evidence := make([]EvidenceRef, 0, len(refs))
-	seen := make(map[EvidenceRef]bool, len(refs))
+	// Duplicate detection is by (kind, ref): the reference names the document,
+	// so the same class and reference may not appear twice even with different
+	// content.
+	seen := make(map[evidenceKey]bool, len(refs))
+	classContent := make(map[EvidenceKind]int, len(evidenceKinds))
+	totalContent := 0
 	for _, ref := range refs {
 		if !ref.Kind.Valid() {
 			return nil, fmt.Errorf("%w: evidence kind %q is not one of the five mandatory classes", ErrInvalid, string(ref.Kind))
@@ -330,10 +352,22 @@ func canonicalEvidence(refs []EvidenceRef, decision Decision) ([]EvidenceRef, er
 			return nil, fmt.Errorf("%w: evidence reference must be 1-%d non-space characters", ErrInvalid, maxEvidenceRefBytes)
 		}
 		ref.Ref = trimmed
-		if seen[ref] {
+		if len(ref.Content) > MaxEvidenceContentBytes {
+			return nil, fmt.Errorf("%w: evidence content for class %q exceeds %d bytes", ErrInvalid, string(ref.Kind), MaxEvidenceContentBytes)
+		}
+		classContent[ref.Kind] += len(ref.Content)
+		if classContent[ref.Kind] > MaxEvidenceContentBytes {
+			return nil, fmt.Errorf("%w: evidence content for class %q exceeds the %d-byte class bound", ErrInvalid, string(ref.Kind), MaxEvidenceContentBytes)
+		}
+		totalContent += len(ref.Content)
+		if totalContent > MaxEvidenceContentTotalBytes {
+			return nil, fmt.Errorf("%w: evidence content exceeds the %d-byte total bound", ErrInvalid, MaxEvidenceContentTotalBytes)
+		}
+		key := evidenceKey{kind: ref.Kind, ref: ref.Ref}
+		if seen[key] {
 			return nil, fmt.Errorf("%w: duplicate evidence reference", ErrInvalid)
 		}
-		seen[ref] = true
+		seen[key] = true
 		evidence = append(evidence, ref)
 	}
 	sort.Slice(evidence, func(i, j int) bool {
@@ -347,6 +381,9 @@ func canonicalEvidence(refs []EvidenceRef, decision Decision) ([]EvidenceRef, er
 			if !hasEvidenceKind(evidence, kind) {
 				return nil, fmt.Errorf("%w: an accept decision requires evidence in every mandatory class; %q is missing", ErrInvalid, string(kind))
 			}
+			if !hasEvidenceContent(evidence, kind) {
+				return nil, fmt.Errorf("%w: an accept decision requires the content of every mandatory evidence class; %q is missing its content", ErrInvalid, string(kind))
+			}
 		}
 	}
 	if decision == DecisionAccept && len(evidence) < len(evidenceKinds) {
@@ -357,10 +394,29 @@ func canonicalEvidence(refs []EvidenceRef, decision Decision) ([]EvidenceRef, er
 	return evidence, nil
 }
 
+// evidenceKey is the identity of one supplied evidence reference: the class and
+// the opaque reference. Content is packet text, not part of the identity.
+type evidenceKey struct {
+	kind EvidenceKind
+	ref  string
+}
+
 // hasEvidenceKind reports whether at least one reference has kind.
 func hasEvidenceKind(evidence []EvidenceRef, kind EvidenceKind) bool {
 	for _, ref := range evidence {
 		if ref.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// hasEvidenceContent reports whether at least one reference of kind carries
+// non-blank content. An accept needs both an identifier and readable content per
+// mandatory class, so a ref-only packet cannot gate an acceptance.
+func hasEvidenceContent(evidence []EvidenceRef, kind EvidenceKind) bool {
+	for _, ref := range evidence {
+		if ref.Kind == kind && strings.TrimSpace(ref.Content) != "" {
 			return true
 		}
 	}

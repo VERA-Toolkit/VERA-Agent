@@ -62,7 +62,9 @@ func TestReceiptSourceLabelWithSQLiteStore(t *testing.T) {
 		InstanceID:    "agent-integration",
 		HostAllowlist: devhttp.HostAllowlistFromAddr(listener.Addr()),
 		Access:        devhttp.NewAccessFile(accessPath),
-		SchemaVersion: store.SchemaVersion(),
+		// The bootstrap backend's internal version is not a wire value: the
+		// handler reports the frozen P00-01 value pinned by the contract (1).
+		SchemaVersion: sqlitestore.WireSchemaVersion,
 		Source:        sqlitestore.SourceLabel,
 	})
 	if err != nil {
@@ -74,12 +76,25 @@ func TestReceiptSourceLabelWithSQLiteStore(t *testing.T) {
 	defer srv.Close()
 	client := srv.Client()
 
+	// /health must report the frozen P00-01 bootstrap value, not the internal
+	// bootstrap version (internal is 2 since review_decisions was added).
+	status, body := call(t, client, http.MethodGet, srv.URL+"/health", nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /health = %d %v; want 200", status, body)
+	}
+	if got := body["schema_version"]; got != float64(1) {
+		t.Fatalf("health schema_version = %v; want the frozen P00-01 value 1", got)
+	}
+	if got := body["instance_id"]; got != "agent-integration" {
+		t.Fatalf("health instance_id = %v; want the configured instance", got)
+	}
+
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 
 	// The withdrawn empty-session creation path refuses without writing
 	// anything: no session and no input.
 	createID := "sqlite-create-" + suffix
-	status, body := call(t, client, http.MethodPost, srv.URL+"/sessions", map[string]any{
+	status, body = call(t, client, http.MethodPost, srv.URL+"/sessions", map[string]any{
 		"contract_version": sessioninput.SupportedContractVersion,
 		"operation_id":     createID,
 	}, nil)
@@ -119,6 +134,9 @@ func TestReceiptSourceLabelWithSQLiteStore(t *testing.T) {
 	admitAcceptance := mustObject(t, admitReceipt, "acceptance")
 	if storedIn := admitAcceptance["stored_in"]; storedIn != sqlitestore.SourceLabel {
 		t.Fatalf("admit acceptance.stored_in = %v; want %q", storedIn, sqlitestore.SourceLabel)
+	}
+	if got := admitAcceptance["schema_version"]; got != float64(1) {
+		t.Fatalf("admit acceptance.schema_version = %v; want the frozen P00-01 value 1", got)
 	}
 	if kind := mustObject(t, admitReceipt, "operation")["kind"]; kind != "session-input" {
 		t.Fatalf("operation.kind = %v; want session-input", kind)
@@ -184,9 +202,8 @@ func TestReceiptSourceLabelWithSQLiteStore(t *testing.T) {
 		t.Fatalf("lookup accepted_at = %v; want the admitted receipt %v",
 			lookupAcceptance["accepted_at"], admitAcceptance["accepted_at"])
 	}
-	if got := store.SchemaVersion(); lookupAcceptance["schema_version"] != float64(got) {
-		t.Fatalf("lookup schema_version = %v; want the bootstrap version %d",
-			lookupAcceptance["schema_version"], got)
+	if got := lookupAcceptance["schema_version"]; got != float64(1) {
+		t.Fatalf("lookup schema_version = %v; want the frozen P00-01 value 1", got)
 	}
 	if got := mustObject(t, finding, "receipt"); mustObject(t, got, "session")["session_id"] != sessionID {
 		t.Fatalf("lookup session = %v; want %s", mustObject(t, got, "session")["session_id"], sessionID)
