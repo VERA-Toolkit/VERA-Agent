@@ -48,10 +48,14 @@ type CandidateFile struct {
 	Version string `json:"version"`
 }
 
-// candidateManifest is the durable, JSON-encoded candidate fact. It is a
+// candidateManifestSchemaVersion is the compiled candidate manifest schema
+// version. A consumer that does not recognise the version refuses to bind.
+const candidateManifestSchemaVersion = 1
+
+// CandidateManifest is the durable, JSON-encoded candidate fact. It is a
 // document, not a live handle: consumers compare the baseline commit, write-set
 // digest and diff digest to decide whether their own result still binds.
-type candidateManifest struct {
+type CandidateManifest struct {
 	SchemaVersion       int             `json:"schema_version"`
 	TaskID              string          `json:"task_id"`
 	RepoRef             string          `json:"repo_ref"`
@@ -149,8 +153,8 @@ func (t *Task) Candidate(ctx context.Context) (*Candidate, error) {
 	}
 	sort.Slice(files, func(a, b int) bool { return files[a].Path < files[b].Path })
 	diffDigest := sha256Hex([]byte(diff))
-	manifest := candidateManifest{
-		SchemaVersion:       1,
+	manifest := CandidateManifest{
+		SchemaVersion:       candidateManifestSchemaVersion,
 		TaskID:              t.id,
 		RepoRef:             filepath.Base(t.repoReal),
 		BaselineCommit:      t.baseline,

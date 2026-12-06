@@ -85,7 +85,7 @@ func TestCandidateRealDiffSingleRepository(t *testing.T) {
 	if candidate.DiffSHA256 != hex.EncodeToString(sum[:]) {
 		t.Fatalf("candidate diff digest = %s", candidate.DiffSHA256)
 	}
-	var manifest candidateManifest
+	var manifest CandidateManifest
 	if err := json.Unmarshal(candidate.ManifestJSON, &manifest); err != nil {
 		t.Fatalf("decode candidate manifest: %v", err)
 	}
@@ -215,7 +215,7 @@ func TestSubrepoCandidateLeavesMainRepositoryGitlinkUntouched(t *testing.T) {
 	if strings.Contains(candidate.Diff, "modules/sub") {
 		t.Fatalf("subrepo candidate diff leaked the main-repository path: %q", candidate.Diff)
 	}
-	var manifest candidateManifest
+	var manifest CandidateManifest
 	if err := json.Unmarshal(candidate.ManifestJSON, &manifest); err != nil {
 		t.Fatal(err)
 	}
