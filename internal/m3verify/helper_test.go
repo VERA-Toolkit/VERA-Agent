@@ -59,6 +59,42 @@ func runHelperProcess() int {
 		writeHelperPID(os.Getenv("M3VERIFY_CHILD_PID_FILE"))
 		time.Sleep(10 * time.Minute)
 		return 0
+	case "orphan":
+		writeHelperPID(os.Getenv("M3VERIFY_ROOT_PID_FILE"))
+		executable, err := os.Executable()
+		if err != nil {
+			fmt.Fprint(os.Stderr, "helper cannot resolve its executable")
+			return 8
+		}
+		child := exec.Command(executable)
+		child.Env = append(helperChildEnv(os.Environ()),
+			"M3VERIFY_HELPER=1",
+			"M3VERIFY_MODE=child",
+			"M3VERIFY_CHILD_PID_FILE="+os.Getenv("M3VERIFY_CHILD_PID_FILE"),
+		)
+		// The child deliberately does not inherit the root capture pipes: the root
+		// exits while the child keeps running, and the wait for the root must not
+		// block on a pipe the child still holds open.
+		child.Stdout = nil
+		child.Stderr = nil
+		if err := child.Start(); err != nil {
+			fmt.Fprint(os.Stderr, "helper cannot spawn its orphan child")
+			return 9
+		}
+		// Wait until the child has recorded its pid so the test can identify it,
+		// then exit naturally with the child still alive.
+		childPIDFile := os.Getenv("M3VERIFY_CHILD_PID_FILE")
+		if childPIDFile != "" {
+			deadline := time.Now().Add(10 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, statErr := os.Stat(childPIDFile); statErr == nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		fmt.Fprint(os.Stdout, "helper exited leaving an orphan child")
+		return 0
 	case "env":
 		env := os.Environ()
 		sort.Strings(env)

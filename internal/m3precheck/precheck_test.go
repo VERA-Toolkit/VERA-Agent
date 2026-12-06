@@ -282,3 +282,54 @@ func TestPrecheckRefusesGeneratedArtifact(t *testing.T) {
 		t.Fatalf("semantic reviewer calls = %d", reviewer.Calls())
 	}
 }
+
+// TestPrecheckNoGitlinkUsesStructuredFact proves no_gitlink is driven by the
+// structured manifest fact, not by a substring of the diff text: a candidate
+// whose changed path and content mention "160000"/"Subproject commit" passes.
+func TestPrecheckNoGitlinkUsesStructuredFact(t *testing.T) {
+	task, candidate := gitlinkTextCandidate(t)
+	reviewer := NewFakeSemanticModel(VerdictAccept)
+	result := runPrecheck(t, task, candidate, reviewer)
+	if result.Outcome != OutcomePassed {
+		t.Fatalf("outcome = %s, reasons = %v", result.Outcome, result.Reasons)
+	}
+	item := result.findItem(CheckNoGitlink)
+	if item == nil || item.Status != ItemPass || item.Detail != "no_gitlink" {
+		t.Fatalf("no_gitlink item = %+v", item)
+	}
+	if reviewer.Calls() != 1 {
+		t.Fatalf("semantic reviewer calls = %d", reviewer.Calls())
+	}
+}
+
+// TestPrecheckNoGitlinkFailsForStructuredGitlinkFact proves the opposite direction:
+// a manifest that records a gitlink bump fails no_gitlink even though the diff
+// text alone cannot prove it.
+func TestPrecheckNoGitlinkFailsForStructuredGitlinkFact(t *testing.T) {
+	task, candidate := markdownCandidate(t)
+	var manifest m3workspace.CandidateManifest
+	if err := json.Unmarshal(candidate.ManifestJSON, &manifest); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
+	if manifest.GitlinkBumpIncluded {
+		t.Fatal("fixture manifest already records a gitlink bump")
+	}
+	manifest.GitlinkBumpIncluded = true
+	tampered, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("encode manifest: %v", err)
+	}
+	candidate.ManifestJSON = tampered
+	reviewer := NewFakeSemanticModel(VerdictAccept)
+	result := runPrecheck(t, task, candidate, reviewer)
+	if result.Outcome != OutcomeFailed {
+		t.Fatalf("outcome = %s, want failed", result.Outcome)
+	}
+	item := result.findItem(CheckNoGitlink)
+	if item == nil || item.Status != ItemFail || item.Detail != "gitlink_bump_included" {
+		t.Fatalf("no_gitlink item = %+v", item)
+	}
+	if reviewer.Calls() != 0 {
+		t.Fatalf("semantic reviewer calls = %d", reviewer.Calls())
+	}
+}

@@ -78,12 +78,18 @@ func writeTestFile(t *testing.T, path, content string) {
 // openTestTask opens one task in a temporary host and registers cleanup.
 func openTestTask(t *testing.T, repo string, writeSet m3workspace.WriteSet) *m3workspace.Task {
 	t.Helper()
+	return openTestTaskNamed(t, repo, "task-1", writeSet)
+}
+
+// openTestTaskNamed opens one task with an explicit TaskID and registers cleanup.
+func openTestTaskNamed(t *testing.T, repo, taskID string, writeSet m3workspace.WriteSet) *m3workspace.Task {
+	t.Helper()
 	host, err := m3workspace.NewHost(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewHost: %v", err)
 	}
 	task, err := host.Open(t.Context(), m3workspace.TaskSpec{
-		TaskID:         "task-1",
+		TaskID:         taskID,
 		TargetRepo:     repo,
 		BaselineCommit: gitFixture(t, repo, "rev-parse", "HEAD"),
 		WriteSet:       writeSet,
@@ -103,13 +109,19 @@ func openTestTask(t *testing.T, repo string, writeSet m3workspace.WriteSet) *m3w
 // the task and its candidate.
 func candidateFixture(t *testing.T) (*m3workspace.Task, *m3workspace.Candidate) {
 	t.Helper()
+	return candidateFixtureNamed(t, "task-1")
+}
+
+// candidateFixtureNamed is candidateFixture with an explicit TaskID.
+func candidateFixtureNamed(t *testing.T, taskID string) (*m3workspace.Task, *m3workspace.Candidate) {
+	t.Helper()
 	repo := initTestRepo(t)
-	task := openTestTask(t, repo, m3workspace.WriteSet{Allow: []string{"readme.txt", "artifact.txt", "scripts/"}})
+	task := openTestTaskNamed(t, repo, taskID, m3workspace.WriteSet{Allow: []string{"readme.txt", "artifact.txt", "scripts/"}})
 	version, err := task.FileVersion("readme.txt")
 	if err != nil {
 		t.Fatalf("FileVersion: %v", err)
 	}
-	patch := `{"path":"readme.txt","expected_version":"` + version + `","old_text":"hello","new_text":"goodbye"}`
+	patch := `{"path":"readme.txt","expected_version":"` + version + `","old":"hello","new":"goodbye"}`
 	result := task.Tools().Execute(m3workspace.ToolPatchFile, []byte(patch))
 	if !result.OK {
 		t.Fatalf("patch_file: %+v", result.Error)

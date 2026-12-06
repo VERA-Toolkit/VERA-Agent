@@ -92,17 +92,12 @@ type Task struct {
 	closed     bool
 }
 
-const (
-	// maxTaskIDBytes bounds a host-supplied task identifier.
-	maxTaskIDBytes = 64
-)
-
 // Open validates the task specification, resolves the baseline commit, creates
 // one detached worktree below the host base and verifies it is really detached
 // at that baseline. A failed open leaves no worktree behind.
 func (h *Host) Open(ctx context.Context, spec TaskSpec) (*Task, error) {
 	taskID := strings.TrimSpace(spec.TaskID)
-	if taskID == "" || len(taskID) > maxTaskIDBytes || !validTaskID(taskID) {
+	if !ValidTaskID(taskID) {
 		return nil, fmt.Errorf("%w: task id must be 1-%d characters of [A-Za-z0-9._-]", ErrTaskSpecInvalid, maxTaskIDBytes)
 	}
 	if err := spec.WriteSet.Validate(); err != nil {
@@ -375,23 +370,4 @@ func (t *Task) recordViolationLocked(operation, path string, code ErrorCode, mes
 		Message:   boundedMessage(message),
 		At:        now().UTC().Format(time.RFC3339Nano),
 	})
-}
-
-// validTaskID accepts the task identifier shape used in worktree directory
-// names. It cannot be a path: no separator and no "..".
-func validTaskID(id string) bool {
-	if id == "" || id == "." || id == ".." {
-		return false
-	}
-	for _, character := range id {
-		switch {
-		case character >= 'a' && character <= 'z':
-		case character >= 'A' && character <= 'Z':
-		case character >= '0' && character <= '9':
-		case character == '.', character == '_', character == '-':
-		default:
-			return false
-		}
-	}
-	return true
 }

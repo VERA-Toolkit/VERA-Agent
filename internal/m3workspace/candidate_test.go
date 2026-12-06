@@ -27,7 +27,7 @@ func TestCandidateRealDiffSingleRepository(t *testing.T) {
 
 	task := openTestTask(t, repo, WriteSet{Allow: []string{"docs/plan.md", "new.txt", "old.txt"}})
 	planVersion := fileVersionForTest(t, task, "docs/plan.md")
-	patched := decodeOutput(t, execute(t, task, ToolPatchFile, `{"path":"docs/plan.md","expected_version":"`+planVersion+`","old_text":"line two","new_text":"line two changed"}`))
+	patched := decodeOutput(t, execute(t, task, ToolPatchFile, `{"path":"docs/plan.md","expected_version":"`+planVersion+`","old":"line two","new":"line two changed"}`))
 	created := decodeOutput(t, execute(t, task, ToolCreateFile, `{"path":"new.txt","content":"created content\n","expected_version":"absent"}`))
 	oldVersion := fileVersionForTest(t, task, "old.txt")
 	if deleted := decodeOutput(t, execute(t, task, ToolDeleteFile, `{"path":"old.txt","expected_version":"`+oldVersion+`"}`)); deleted.Version != versionTokenAbsent {
@@ -198,7 +198,7 @@ func TestSubrepoCandidateLeavesMainRepositoryGitlinkUntouched(t *testing.T) {
 	mainLinkBefore := gitFixture(t, mainRepo, "rev-parse", "HEAD:modules/sub")
 	task := openTestTaskAt(t, newTestHost(t), subRepo, subSHA, WriteSet{Allow: []string{"readme.txt", "new.txt"}})
 	version := fileVersionForTest(t, task, "readme.txt")
-	if patched := decodeOutput(t, execute(t, task, ToolPatchFile, `{"path":"readme.txt","expected_version":"`+version+`","old_text":"hello","new_text":"hello from m3"}`)); patched.Version == version {
+	if patched := decodeOutput(t, execute(t, task, ToolPatchFile, `{"path":"readme.txt","expected_version":"`+version+`","old":"hello","new":"hello from m3"}`)); patched.Version == version {
 		t.Fatalf("patch did not change the version")
 	}
 	decodeOutput(t, execute(t, task, ToolCreateFile, `{"path":"new.txt","content":"created in subrepo\n","expected_version":"absent"}`))
@@ -233,5 +233,44 @@ func TestSubrepoCandidateLeavesMainRepositoryGitlinkUntouched(t *testing.T) {
 	}
 	if body, err := os.ReadFile(filepath.Join(subRepo, "readme.txt")); err != nil || string(body) != "hello\n" {
 		t.Fatalf("main repository submodule work tree changed: %q, %v", body, err)
+	}
+}
+
+// TestCandidateAcceptsGitlinkTextAndPath proves the gitlink refusal is structural:
+// a changed path whose name contains the gitlink mode digits and changed content
+// that mentions the raw-diff mode and the "Subproject commit" marker is a
+// legitimate candidate, not a gitlink change.
+func TestCandidateAcceptsGitlinkTextAndPath(t *testing.T) {
+	repo := initTestRepo(t)
+	task := openTestTask(t, repo, WriteSet{Allow: []string{"notes-160000.md", "readme.txt"}})
+	created := decodeOutput(t, execute(t, task, ToolCreateFile, `{"path":"notes-160000.md","content":"mode 160000 is not a submodule\nSubproject commit\n","expected_version":"absent"}`))
+	if created.Path != "notes-160000.md" {
+		t.Fatalf("create output = %+v", created)
+	}
+	version := fileVersionForTest(t, task, "readme.txt")
+	patched := decodeOutput(t, execute(t, task, ToolPatchFile, `{"path":"readme.txt","expected_version":"`+version+`","old":"hello","new":"a note about 160000 and Subproject commit"}`))
+	candidate, err := task.Candidate(t.Context())
+	if err != nil {
+		t.Fatalf("a legitimate candidate that mentions 160000 was refused: %v", err)
+	}
+	if candidate.DiffSHA256 == "" {
+		t.Fatal("candidate has no diff digest")
+	}
+	byPath := make(map[string]CandidateFile, len(candidate.Files))
+	for _, file := range candidate.Files {
+		byPath[file.Path] = file
+	}
+	if byPath["notes-160000.md"].Version != created.Version || byPath["readme.txt"].Version != patched.Version {
+		t.Fatalf("candidate files = %+v", candidate.Files)
+	}
+	var manifest CandidateManifest
+	if err := json.Unmarshal(candidate.ManifestJSON, &manifest); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
+	if manifest.GitlinkBumpIncluded {
+		t.Fatalf("manifest reports a gitlink bump: %+v", manifest)
+	}
+	if !strings.Contains(candidate.Diff, "160000") || !strings.Contains(candidate.Diff, "Subproject commit") {
+		t.Fatalf("fixture does not exercise the gitlink text: %q", candidate.Diff)
 	}
 }

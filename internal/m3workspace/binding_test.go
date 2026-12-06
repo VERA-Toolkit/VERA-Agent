@@ -18,7 +18,7 @@ func candidateFixture(t *testing.T) *Task {
 	if err != nil {
 		t.Fatalf("FileVersion: %v", err)
 	}
-	params := `{"path":"readme.txt","expected_version":"` + current + `","old_text":"hello","new_text":"goodbye"}`
+	params := `{"path":"readme.txt","expected_version":"` + current + `","old":"hello","new":"goodbye"}`
 	result := execute(t, task, ToolPatchFile, params)
 	if !result.OK {
 		t.Fatalf("patch_file: %+v", result.Error)
@@ -76,7 +76,7 @@ func TestCandidateKeyChangesWithCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FileVersion: %v", err)
 	}
-	params := `{"path":"readme.txt","expected_version":"` + current + `","old_text":"goodbye","new_text":"farewell"}`
+	params := `{"path":"readme.txt","expected_version":"` + current + `","old":"goodbye","new":"farewell"}`
 	result := execute(t, task, ToolPatchFile, params)
 	if !result.OK {
 		t.Fatalf("patch_file: %+v", result.Error)

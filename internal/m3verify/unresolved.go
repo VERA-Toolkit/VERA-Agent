@@ -150,7 +150,9 @@ func (r *Registry) Open(req OpenRequest) (Unresolved, error) {
 	if req.TaskID == "" || req.AttemptID == "" || req.Owner == "" || req.Reason == "" || req.Deadline.IsZero() {
 		return Unresolved{}, ErrUnresolvedInvalid
 	}
-	if !validToken(req.AttemptID) || !validToken(req.TaskID) {
+	// The TaskID is validated with the workspace host's one lexical rule, so a
+	// task that can be opened can always be registered here (mixed-case included).
+	if !validToken(req.AttemptID) || !m3workspace.ValidTaskID(req.TaskID) {
 		return Unresolved{}, ErrUnresolvedInvalid
 	}
 	now := r.now().UTC()

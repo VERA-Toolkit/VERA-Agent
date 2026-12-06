@@ -77,7 +77,7 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	// manifest_document: the published manifest is a schema-current document with
-	// the single-repository and no-gitlink facts.
+	// the single-repository fact. The gitlink fact is checked separately below.
 	if manifestErr != nil {
 		add(CheckManifestDocument, ItemFail, manifestErrorCode(manifestErr))
 	} else if detail := manifestDocumentFailure(req.Task, req.Candidate, manifest); detail != "" {
@@ -136,9 +136,14 @@ func Run(ctx context.Context, req Request) (*Result, error) {
 		add(CheckFilesInWriteSet, ItemPass, "files_in_write_set")
 	}
 
-	// no_gitlink: a submodule gitlink change is never part of an M3 candidate.
-	if strings.Contains(req.Candidate.Diff, "160000") || strings.Contains(req.Candidate.Diff, "Subproject commit") {
-		add(CheckNoGitlink, ItemFail, "gitlink_in_diff")
+	// no_gitlink: the candidate manifest records the structured gitlink fact. A
+	// gitlink-mode change is never part of an M3 candidate; no substring of the
+	// diff text is treated as evidence, so a path or a changed line that merely
+	// mentions "160000" or "Subproject commit" is not a false positive.
+	if manifestErr != nil {
+		add(CheckNoGitlink, ItemSkip, "manifest_unavailable")
+	} else if manifest.GitlinkBumpIncluded {
+		add(CheckNoGitlink, ItemFail, "gitlink_bump_included")
 	} else {
 		add(CheckNoGitlink, ItemPass, "no_gitlink")
 	}
@@ -215,8 +220,6 @@ func manifestDocumentFailure(task *m3workspace.Task, candidate *m3workspace.Cand
 		return "repo_ref_mismatch"
 	case !manifest.SingleRepo:
 		return "not_single_repo"
-	case manifest.GitlinkBumpIncluded:
-		return "gitlink_bump_included"
 	case manifest.WriteSetDigest == "":
 		return "write_set_digest_missing"
 	case manifest.DiffSHA256 == "":

@@ -61,8 +61,9 @@ const (
 )
 
 // Termination is the audit record of how the owned process tree was ended and
-// released (D6). A result never claims cleanup without zero-live-process
-// evidence.
+// released (D6). A result never reports a passed entry while the zero-live-process
+// observation is missing: closing the ownership container is the documented final
+// containment step, and that case is recorded unknown with this evidence.
 type Termination struct {
 	Kind                string `json:"kind"`
 	JobCreated          bool   `json:"job_created"`
@@ -442,9 +443,12 @@ func awaitWait(waitCh <-chan waitResult, timeout time.Duration) (waitResult, boo
 	}
 }
 
-// settleProcess terminates any remaining owned process and records the
-// termination evidence before releasing ownership. A non-empty unknown reason
-// means cleanup is not proven.
+// settleProcess terminates any remaining owned process, records the termination
+// evidence and then releases the ownership container. Release is attempted even
+// when the zero-live-process observation failed or still shows live processes:
+// closing the container is the documented final kill (KILL_ON_JOB_CLOSE on
+// Windows; the POSIX group is killed before release). A non-empty unknown reason
+// means cleanup is not proven and the caller records the entry unknown.
 func (v *Verifier) settleProcess(process ownedProcess, reason string, naturalExit bool, observedBefore int, observedMeasured bool) (Termination, string) {
 	facts := process.ownership()
 	evidence := Termination{
@@ -553,13 +557,18 @@ func aggregateOutcome(entries []EntryResult) Outcome {
 	return outcome[worst]
 }
 
-// terminationNotes renders bounded evidence notes for an unresolved object.
+// terminationNotes renders the complete bounded termination evidence carried by
+// an unresolved responsibility object. It is split over two notes so every fact
+// stays inside the per-note bound; no recorded termination fact is dropped, which
+// keeps an unknown outcome auditable.
 func terminationNotes(evidence Termination) []string {
-	notes := []string{
-		fmt.Sprintf("kind=%s terminated=%t active_before=%d active_after=%d zero_observed=%t released=%t",
-			evidence.Kind, evidence.Terminated, evidence.ActiveBefore, evidence.ActiveAfter, evidence.ZeroObserved, evidence.Released),
+	return []string{
+		fmt.Sprintf("kind=%s job_created=%t kill_on_close=%t terminated=%t orphaned_children=%t active_before=%d active_after=%d zero_observed=%t",
+			evidence.Kind, evidence.JobCreated, evidence.KillOnClose, evidence.Terminated, evidence.OrphanedChildren,
+			evidence.ActiveBefore, evidence.ActiveAfter, evidence.ZeroObserved),
+		fmt.Sprintf("observed_after_millis=%d release_attempted=%t released=%t",
+			evidence.ObservedAfterMillis, evidence.ReleaseAttempted, evidence.Released),
 	}
-	return notes
 }
 
 // resolveInsideWorktree resolves one worktree-relative path and refutes symlink
