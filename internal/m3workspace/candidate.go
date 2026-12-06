@@ -128,10 +128,8 @@ func (t *Task) Candidate(ctx context.Context) (*Candidate, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: worktree raw diff cannot be read", ErrCandidateInvalid)
 	}
-	for _, line := range strings.Split(rawDiff, "\n") {
-		if strings.Contains(line, "160000") {
-			return nil, fmt.Errorf("%w: a submodule gitlink change is not an M3 candidate", ErrGitlinkInCandidate)
-		}
+	if rawDiffRecordsGitlink(rawDiff) {
+		return nil, fmt.Errorf("%w: a submodule gitlink change is not an M3 candidate", ErrGitlinkInCandidate)
 	}
 	diff, err := t.host.git.run(ctx, t.worktreeDir, "diff", "--no-color", "--no-ext-diff", t.baseline, "--")
 	if err != nil {
@@ -182,6 +180,32 @@ func (t *Task) Candidate(ctx context.Context) (*Candidate, error) {
 		DiffSHA256:     diffDigest,
 		ManifestJSON:   manifestJSON,
 	}, nil
+}
+
+// gitlinkMode is the Git file mode of a submodule gitlink entry.
+const gitlinkMode = "160000"
+
+// rawDiffRecordsGitlink reports whether a "git diff --raw" document records an
+// entry whose old or new file mode is the submodule gitlink mode. It parses the
+// structured metadata Git emits before the tab of each raw record
+// (:<oldmode> <newmode> <oldsha> <newsha> <status>) instead of matching the mode
+// digits anywhere in the text, so a path or content that merely contains
+// "160000" is not mistaken for a gitlink.
+func rawDiffRecordsGitlink(raw string) bool {
+	for _, line := range strings.Split(raw, "\n") {
+		if !strings.HasPrefix(line, ":") {
+			continue
+		}
+		metadata, _, _ := strings.Cut(line[1:], "\t")
+		fields := strings.Fields(metadata)
+		if len(fields) < 2 {
+			continue
+		}
+		if fields[0] == gitlinkMode || fields[1] == gitlinkMode {
+			return true
+		}
+	}
+	return false
 }
 
 // intentToAdd marks accepted untracked files as intent-to-add so the real diff

@@ -189,9 +189,11 @@ func (p *windowsOwnedProcess) activeProcesses() (int, error) {
 	return int(accounting.ActiveProcesses), nil
 }
 
-// release implements ownedProcess. Closing the handle is the last containment
-// step: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE is set, so a handle that is closed
-// while a process is somehow still owned kills that process.
+// release implements ownedProcess. Closing the handle is the documented final
+// containment step: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE is set, so a handle that
+// is closed while a process is somehow still owned kills that process. The caller
+// records the entry unknown when the zero-live-process observation was missing,
+// so this close-as-final-kill case is never reported as a proven cleanup.
 func (p *windowsOwnedProcess) release() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()

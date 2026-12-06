@@ -42,7 +42,7 @@ func TestCreatePatchDeleteAllowedPaths(t *testing.T) {
 
 	// patch_file with the current token succeeds and reports the old and new
 	// versions.
-	patched := decodeOutput(t, execute(t, task, ToolPatchFile, `{"path":"notes.txt","expected_version":"`+created.Version+`","old_text":"hello","new_text":"goodbye"}`))
+	patched := decodeOutput(t, execute(t, task, ToolPatchFile, `{"path":"notes.txt","expected_version":"`+created.Version+`","old":"hello","new":"goodbye"}`))
 	if patched.PreviousVersion != created.Version || patched.Version != contentVersion([]byte("goodbye world")) {
 		t.Fatalf("patch output = %+v", patched)
 	}
@@ -52,7 +52,7 @@ func TestCreatePatchDeleteAllowedPaths(t *testing.T) {
 
 	// Replaying the old token is stale and performs zero writes.
 	snapshot := treeFingerprint(t, task.Worktree())
-	result = execute(t, task, ToolPatchFile, `{"path":"notes.txt","expected_version":"`+created.Version+`","old_text":"goodbye","new_text":"stale"}`)
+	result = execute(t, task, ToolPatchFile, `{"path":"notes.txt","expected_version":"`+created.Version+`","old":"goodbye","new":"stale"}`)
 	if result.OK || result.Error.Code != CodeStaleVersion {
 		t.Fatalf("stale patch = %+v", result)
 	}
@@ -61,12 +61,12 @@ func TestCreatePatchDeleteAllowedPaths(t *testing.T) {
 	}
 
 	// A missing or ambiguous anchor is refused with zero writes.
-	result = execute(t, task, ToolPatchFile, `{"path":"notes.txt","expected_version":"`+patched.Version+`","old_text":"not present","new_text":"x"}`)
+	result = execute(t, task, ToolPatchFile, `{"path":"notes.txt","expected_version":"`+patched.Version+`","old":"not present","new":"x"}`)
 	if result.OK || result.Error.Code != CodePatchMismatch {
 		t.Fatalf("missing anchor patch = %+v", result)
 	}
 	createdTwice := decodeOutput(t, execute(t, task, ToolCreateFile, `{"path":"twice.txt","content":"x x","expected_version":"absent"}`))
-	result = execute(t, task, ToolPatchFile, `{"path":"twice.txt","expected_version":"`+createdTwice.Version+`","old_text":"x","new_text":"y"}`)
+	result = execute(t, task, ToolPatchFile, `{"path":"twice.txt","expected_version":"`+createdTwice.Version+`","old":"x","new":"y"}`)
 	if result.OK || result.Error.Code != CodePatchMismatch {
 		t.Fatalf("ambiguous anchor patch = %+v", result)
 	}
@@ -75,7 +75,7 @@ func TestCreatePatchDeleteAllowedPaths(t *testing.T) {
 	}
 
 	// patch_file on a path outside the write set is refused before any I/O.
-	result = execute(t, task, ToolPatchFile, `{"path":"missing.txt","expected_version":"sha256:0000000000000000000000000000000000000000000000000000000000000000","old_text":"x","new_text":"y"}`)
+	result = execute(t, task, ToolPatchFile, `{"path":"missing.txt","expected_version":"sha256:0000000000000000000000000000000000000000000000000000000000000000","old":"x","new":"y"}`)
 	if result.OK || result.Error.Code != CodeWriteSetViolation {
 		t.Fatalf("patch outside write set = %+v", result)
 	}
@@ -191,9 +191,12 @@ func TestToolParameterValidation(t *testing.T) {
 		{"absolute path", ToolCreateFile, `{"path":"C:/Windows/x.txt","content":"x","expected_version":"absent"}`, CodePathOutsideRoot},
 		{"escaping path", ToolCreateFile, `{"path":"../escape.txt","content":"x","expected_version":"absent"}`, CodePathOutsideRoot},
 		{"oversized content", ToolCreateFile, "", CodeInvalidArguments},
-		{"patch missing old_text", ToolPatchFile, `{"path":"readme.txt","expected_version":"sha256:0000000000000000000000000000000000000000000000000000000000000000","new_text":"y"}`, CodeInvalidArguments},
-		{"patch empty old_text", ToolPatchFile, `{"path":"readme.txt","expected_version":"sha256:0000000000000000000000000000000000000000000000000000000000000000","old_text":"","new_text":"y"}`, CodeInvalidArguments},
-		{"patch missing new_text", ToolPatchFile, `{"path":"readme.txt","expected_version":"sha256:0000000000000000000000000000000000000000000000000000000000000000","old_text":"hello"}`, CodeInvalidArguments},
+		{"patch missing old", ToolPatchFile, `{"path":"readme.txt","expected_version":"sha256:0000000000000000000000000000000000000000000000000000000000000000","new":"y"}`, CodeInvalidArguments},
+		{"patch empty old", ToolPatchFile, `{"path":"readme.txt","expected_version":"sha256:0000000000000000000000000000000000000000000000000000000000000000","old":"","new":"y"}`, CodeInvalidArguments},
+		{"patch missing new", ToolPatchFile, `{"path":"readme.txt","expected_version":"sha256:0000000000000000000000000000000000000000000000000000000000000000","old":"hello"}`, CodeInvalidArguments},
+		{"patch legacy old_text field", ToolPatchFile, `{"path":"readme.txt","expected_version":"sha256:0000000000000000000000000000000000000000000000000000000000000000","old_text":"hello","new":"y"}`, CodeInvalidArguments},
+		{"patch legacy new_text field", ToolPatchFile, `{"path":"readme.txt","expected_version":"sha256:0000000000000000000000000000000000000000000000000000000000000000","old":"hello","new_text":"y"}`, CodeInvalidArguments},
+		{"patch unknown field", ToolPatchFile, `{"path":"readme.txt","expected_version":"sha256:0000000000000000000000000000000000000000000000000000000000000000","old":"hello","new":"y","extra":"z"}`, CodeInvalidArguments},
 		{"delete missing token", ToolDeleteFile, `{"path":"readme.txt"}`, CodeInvalidArguments},
 		{"not one object", ToolCreateFile, `[]`, CodeInvalidArguments},
 		{"trailing input", ToolCreateFile, `{"path":"notes.txt","content":"x","expected_version":"absent"} {}`, CodeInvalidArguments},

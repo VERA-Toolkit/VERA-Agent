@@ -120,9 +120,30 @@ func markdownCandidate(t *testing.T) (*m3workspace.Task, *m3workspace.Candidate)
 	if err != nil {
 		t.Fatalf("FileVersion: %v", err)
 	}
-	patch := `{"path":"readme.txt","expected_version":"` + version + `","old_text":"hello","new_text":"goodbye"}`
+	patch := `{"path":"readme.txt","expected_version":"` + version + `","old":"hello","new":"goodbye"}`
 	executeTool(t, task, m3workspace.ToolPatchFile, patch)
 	executeTool(t, task, m3workspace.ToolCreateFile, `{"path":"run-me.sh","content":"touch /tmp/m3-precheck-marker\n","expected_version":"absent"}`)
+	candidate, err := task.Candidate(context.Background())
+	if err != nil {
+		t.Fatalf("Candidate: %v", err)
+	}
+	return task, candidate
+}
+
+// gitlinkTextCandidate creates one candidate whose changed path and diff text both
+// contain the literal gitlink mode and marker text. A substring check would report
+// a false gitlink; the structured manifest fact must not.
+func gitlinkTextCandidate(t *testing.T) (*m3workspace.Task, *m3workspace.Candidate) {
+	t.Helper()
+	repo := initTestRepo(t)
+	task := openTestTask(t, repo, m3workspace.WriteSet{Allow: []string{"readme.txt", "notes-160000.md"}})
+	version, err := task.FileVersion("readme.txt")
+	if err != nil {
+		t.Fatalf("FileVersion: %v", err)
+	}
+	patch := `{"path":"readme.txt","expected_version":"` + version + `","old":"hello","new":"mentions 160000 and Subproject commit"}`
+	executeTool(t, task, m3workspace.ToolPatchFile, patch)
+	executeTool(t, task, m3workspace.ToolCreateFile, `{"path":"notes-160000.md","content":"mode 160000 is not a gitlink\nSubproject commit\n","expected_version":"absent"}`)
 	candidate, err := task.Candidate(context.Background())
 	if err != nil {
 		t.Fatalf("Candidate: %v", err)

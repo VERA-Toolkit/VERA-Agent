@@ -128,8 +128,10 @@ type ownedProcess interface {
 	terminate() error
 	// activeProcesses reports live processes still owned by the tree.
 	activeProcesses() (int, error)
-	// release releases the ownership container. It must only be called after the
-	// caller has observed zero live processes (or recorded that it could not).
+	// release releases the ownership container. The caller calls it after
+	// recording the zero-live-process observation; when that observation failed or
+	// still showed live processes, releasing is the documented final kill and the
+	// caller records the entry unknown instead of a passed cleanup.
 	release() error
 	// ownership describes the container for the termination evidence.
 	ownership() ownershipFacts

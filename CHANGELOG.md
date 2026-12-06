@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Add the M3 controlled-change packages: `internal/m3workspace` (per-task
+  detached worktree, enforced write set, single-repository candidate with a real
+  diff and the compiled create/patch/delete write table), `internal/m3precheck`
+  (same-candidate deterministic checklist plus a document-only semantic review)
+  and `internal/m3verify` (fixed-verification manifest, owned process tree and
+  the unknown-responsibility registry). `golang.org/x/sys` is now a direct
+  dependency: the Windows process ownership uses the Job Object API
+  (`CreateJobObject`, `AssignProcessToJobObject`, `TerminateJobObject`,
+  `QueryInformationJobObject`) that the standard `syscall` package does not
+  expose. The pinned version stays v0.49.0 (BSD-3-Clause); a cgo or
+  helper-shell process killer was rejected because it would widen the host
+  execution surface for a Windows-only containment need.
 - Add the M2-B tool lifecycle to `internal/runflow` (#272) on top of the M2-A
   read-only tool seam: the model seam may return complete tool proposals and the
   next model call receives the paired synthetic results. A host-injected

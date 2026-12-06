@@ -103,12 +103,15 @@ type createFileParams struct {
 	ExpectedVersion string  `json:"expected_version"`
 }
 
-// patchFileParams is the compiled narrow parameter shape of patch_file.
+// patchFileParams is the compiled narrow parameter shape of patch_file. The
+// anchor fields are named old/new exactly as the M3 delta compile table specifies;
+// decodeParams refuses any other spelling (including the pre-fix old_text/new_text)
+// as an unknown field, so a retry cannot silently guess a different parameter.
 type patchFileParams struct {
 	Path            string  `json:"path"`
 	ExpectedVersion string  `json:"expected_version"`
-	OldText         *string `json:"old_text"`
-	NewText         *string `json:"new_text"`
+	Old             *string `json:"old"`
+	New             *string `json:"new"`
 }
 
 // deleteFileParams is the compiled narrow parameter shape of delete_file.
@@ -180,13 +183,13 @@ func (w *WriteTable) executePatch(raw json.RawMessage) Result {
 	if terr := w.precheck(ToolPatchFile, params.Path, params.ExpectedVersion); terr != nil {
 		return failureResult(ToolPatchFile, writeToolVersion, terr)
 	}
-	if params.OldText == nil || *params.OldText == "" {
-		return failureResult(ToolPatchFile, writeToolVersion, newToolError(CodeInvalidArguments, "old_text is required and must not be empty"))
+	if params.Old == nil || *params.Old == "" {
+		return failureResult(ToolPatchFile, writeToolVersion, newToolError(CodeInvalidArguments, "old is required and must not be empty"))
 	}
-	if params.NewText == nil {
-		return failureResult(ToolPatchFile, writeToolVersion, newToolError(CodeInvalidArguments, "new_text is required"))
+	if params.New == nil {
+		return failureResult(ToolPatchFile, writeToolVersion, newToolError(CodeInvalidArguments, "new is required"))
 	}
-	if len(*params.OldText) > maxWriteBytes || len(*params.NewText) > maxWriteBytes {
+	if len(*params.Old) > maxWriteBytes || len(*params.New) > maxWriteBytes {
 		return failureResult(ToolPatchFile, writeToolVersion, newToolError(CodeInvalidArguments, "patch text exceeds the compiled bound"))
 	}
 	if params.ExpectedVersion == versionTokenAbsent {
@@ -217,10 +220,10 @@ func (w *WriteTable) executePatch(raw json.RawMessage) Result {
 	if params.ExpectedVersion != current {
 		return failureResult(ToolPatchFile, writeToolVersion, newToolError(CodeStaleVersion, "object version does not match; the file was not modified"))
 	}
-	if occurrences := strings.Count(string(content), *params.OldText); occurrences != 1 {
-		return failureResult(ToolPatchFile, writeToolVersion, newToolError(CodePatchMismatch, "old_text must occur exactly once; the file was not modified"))
+	if occurrences := strings.Count(string(content), *params.Old); occurrences != 1 {
+		return failureResult(ToolPatchFile, writeToolVersion, newToolError(CodePatchMismatch, "old must occur exactly once; the file was not modified"))
 	}
-	updated := strings.Replace(string(content), *params.OldText, *params.NewText, 1)
+	updated := strings.Replace(string(content), *params.Old, *params.New, 1)
 	if len(updated) > maxWriteBytes {
 		return failureResult(ToolPatchFile, writeToolVersion, newToolError(CodeInvalidArguments, "patched content exceeds the compiled bound; the file was not modified"))
 	}

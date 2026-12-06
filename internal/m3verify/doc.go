@@ -11,8 +11,15 @@
 //   - D6: on Windows every verification run owns a Job Object with
 //     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. The process is created suspended,
 //     assigned to the job and only then resumed, so no descendant can escape the
-//     job. A timeout or cancel terminates the job; release happens only after the
-//     job reports no live process, and a failed release is recorded as unknown.
+//     job. A timeout or cancel terminates the job. A naturally exited root is not
+//     trusted on its own: when the owned tree still reports live processes the
+//     host terminates the tree and records the orphaned-children fact. The host
+//     always attempts release after recording the zero-live-process observation,
+//     and closing the ownership container is the documented last-resort kill (the
+//     Job Object kills on close; the POSIX process group is killed before
+//     release). If zero live processes were not observed, or the release fails,
+//     the entry is recorded unknown with the complete termination evidence and is
+//     never reported as a passed cleanup.
 //   - D7: an unknown or unfinished cleanup is an unresolved responsibility object
 //     bound to the original task, candidate and attempt, with an owner, a
 //     deadline and a cleanup state. A late result is attached to that original

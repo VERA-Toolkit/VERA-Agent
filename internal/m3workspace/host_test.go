@@ -3,6 +3,7 @@
 package m3workspace
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -121,6 +122,10 @@ func TestOpenRejectsInvalidSpecsNoResidue(t *testing.T) {
 	}{
 		{"missing task id", TaskSpec{TargetRepo: repo, BaselineCommit: headOf(t, repo), WriteSet: WriteSet{Allow: []string{"readme.txt"}}}, ErrTaskSpecInvalid},
 		{"path-like task id", TaskSpec{TaskID: "../evil", TargetRepo: repo, BaselineCommit: headOf(t, repo), WriteSet: WriteSet{Allow: []string{"readme.txt"}}}, ErrTaskSpecInvalid},
+		{"dot task id", TaskSpec{TaskID: ".", TargetRepo: repo, BaselineCommit: headOf(t, repo), WriteSet: WriteSet{Allow: []string{"readme.txt"}}}, ErrTaskSpecInvalid},
+		{"dotdot task id", TaskSpec{TaskID: "..", TargetRepo: repo, BaselineCommit: headOf(t, repo), WriteSet: WriteSet{Allow: []string{"readme.txt"}}}, ErrTaskSpecInvalid},
+		{"spaced task id", TaskSpec{TaskID: "task 1", TargetRepo: repo, BaselineCommit: headOf(t, repo), WriteSet: WriteSet{Allow: []string{"readme.txt"}}}, ErrTaskSpecInvalid},
+		{"over-long task id", TaskSpec{TaskID: strings.Repeat("a", 65), TargetRepo: repo, BaselineCommit: headOf(t, repo), WriteSet: WriteSet{Allow: []string{"readme.txt"}}}, ErrTaskSpecInvalid},
 		{"empty write set", TaskSpec{TaskID: "t", TargetRepo: repo, BaselineCommit: headOf(t, repo)}, ErrWriteSetInvalid},
 		{"absolute allow pattern", TaskSpec{TaskID: "t", TargetRepo: repo, BaselineCommit: headOf(t, repo), WriteSet: WriteSet{Allow: []string{"/etc/passwd"}}}, ErrWriteSetInvalid},
 		{"escaping allow pattern", TaskSpec{TaskID: "t", TargetRepo: repo, BaselineCommit: headOf(t, repo), WriteSet: WriteSet{Allow: []string{"../outside"}}}, ErrWriteSetInvalid},
@@ -186,7 +191,7 @@ func TestNoAutomaticCommitOrPush(t *testing.T) {
 		t.Fatalf("Host.Open: %v", err)
 	}
 	version := fileVersionForTest(t, task, "readme.txt")
-	patched := execute(t, task, ToolPatchFile, `{"path":"readme.txt","expected_version":"`+version+`","old_text":"hello","new_text":"goodbye"}`)
+	patched := execute(t, task, ToolPatchFile, `{"path":"readme.txt","expected_version":"`+version+`","old":"hello","new":"goodbye"}`)
 	if !patched.OK {
 		t.Fatalf("patch failed: %+v", patched.Error)
 	}
@@ -224,4 +229,29 @@ func fileVersionForTest(t *testing.T, task *Task, rel string) string {
 		t.Fatalf("FileVersion(%s): %v", rel, err)
 	}
 	return version
+}
+
+// TestOpenAcceptsMixedCaseTaskID proves the workspace half of the single TaskID
+// lexicon: a mixed-case task ID opens normally, so the verification layer must
+// accept exactly the same IDs when it registers an unresolved responsibility.
+func TestOpenAcceptsMixedCaseTaskID(t *testing.T) {
+	repo := initTestRepo(t)
+	host := newTestHost(t)
+	task, err := host.Open(t.Context(), TaskSpec{
+		TaskID:         "Task-Mixed_1.2",
+		TargetRepo:     repo,
+		BaselineCommit: headOf(t, repo),
+		WriteSet:       WriteSet{Allow: []string{"readme.txt"}},
+	})
+	if err != nil {
+		t.Fatalf("Host.Open with a mixed-case task id: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := task.Close(context.Background()); err != nil {
+			t.Errorf("task.Close: %v", err)
+		}
+	})
+	if task.ID() != "Task-Mixed_1.2" {
+		t.Fatalf("task id = %q", task.ID())
+	}
 }

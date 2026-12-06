@@ -175,3 +175,61 @@ func TestRegistryMarkCleanup(t *testing.T) {
 		t.Fatalf("invalid cleanup transition error = %v", err)
 	}
 }
+
+// TestRegistryAcceptsMixedCaseTaskID proves the verification layer uses the
+// workspace host's one TaskID lexicon: a mixed-case TaskID registers an
+// unresolved responsibility, lists by TaskID, late-matches its original
+// association and resolves with cleanup proof.
+func TestRegistryAcceptsMixedCaseTaskID(t *testing.T) {
+	registry := NewRegistry()
+	candidate := candidateKeyFixture("a")
+	candidate.TaskID = "Task-Mixed_1.2"
+	object, err := registry.Open(OpenRequest{
+		TaskID:    "Task-Mixed_1.2",
+		Candidate: candidate,
+		AttemptID: "attempt-1",
+		Entry:     "check",
+		Reason:    "job_release_failed",
+		Owner:     "agent-host",
+		Deadline:  time.Now().Add(10 * time.Minute),
+		Evidence:  []string{"kind=windows_job_object released=false"},
+	})
+	if err != nil {
+		t.Fatalf("Open with a mixed-case task id: %v", err)
+	}
+	if object.TaskID != "Task-Mixed_1.2" {
+		t.Fatalf("object task id = %q", object.TaskID)
+	}
+	if objects := registry.List(Filter{TaskID: "Task-Mixed_1.2", Status: UnresolvedOpen}); len(objects) != 1 || objects[0].ID != object.ID {
+		t.Fatalf("mixed-case task filter = %+v", objects)
+	}
+	updated, err := registry.AttachLateResult(object.ID, LateResult{
+		Candidate: candidate,
+		AttemptID: "attempt-1",
+		Status:    "passed",
+	})
+	if err != nil || len(updated.Late) != 1 {
+		t.Fatalf("late result for a mixed-case task id = %+v, %v", updated.Late, err)
+	}
+	foreign := candidateKeyFixture("b")
+	foreign.TaskID = "Task-Mixed_1.2"
+	if _, err := registry.AttachLateResult(object.ID, LateResult{Candidate: foreign, AttemptID: "attempt-1", Status: "passed"}); !errors.Is(err, ErrLateResultForeign) {
+		t.Fatalf("foreign late result error = %v", err)
+	}
+	resolved, err := registry.Resolve(object.ID, CleanupEvidence{
+		TerminationRecorded: true,
+		NoLiveProcesses:     true,
+		ReleaseConfirmed:    true,
+		Note:                "late cleanup confirmed",
+	})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resolved.Status != UnresolvedResolved || resolved.Cleanup != CleanupReleased {
+		t.Fatalf("resolved object = %+v", resolved)
+	}
+	// The same one rule still refuses a path-like TaskID.
+	if _, err := registry.Open(OpenRequest{TaskID: "task/1", AttemptID: "attempt-1", Reason: "x", Owner: "agent-host", Deadline: time.Now()}); !errors.Is(err, ErrUnresolvedInvalid) {
+		t.Fatalf("path-like task id error = %v", err)
+	}
+}
