@@ -5,6 +5,7 @@ package runflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,7 +84,13 @@ func readFileCall(id, path string) ToolCall {
 // durable event log, never from the execution path.
 func newToolHarness(t *testing.T, model Model, executor ToolExecutor, permit *ToolPermit, maxRounds int) *harness {
 	t.Helper()
-	store := NewMemoryStore()
+	return newToolHarnessWithStore(t, NewMemoryStore(), model, executor, permit, maxRounds)
+}
+
+// newToolHarnessWithStore is newToolHarness with an injectable Store seam: a
+// test can wrap MemoryStore to fail a specific durable append.
+func newToolHarnessWithStore(t *testing.T, store Store, model Model, executor ToolExecutor, permit *ToolPermit, maxRounds int) *harness {
+	t.Helper()
 	router := NewFakeRouter()
 	modelCalls := &atomic.Int64{}
 	toolCalls := &atomic.Int64{}
@@ -706,6 +713,61 @@ func TestToolRoundLimitFailsClosed(t *testing.T) {
 	}
 	if got := h.modelCalls.Load(); got != 2 {
 		t.Fatalf("model calls = %d; want 2", got)
+	}
+}
+
+// failingToolRecordStore injects a Store failure at the durable tool-round
+// record append. Only the two tool-round event types fail, so the turn's earlier
+// events and its terminal event still commit.
+type failingToolRecordStore struct {
+	*MemoryStore
+	err error
+}
+
+func (s *failingToolRecordStore) AppendEvent(ctx context.Context, scope sessioninput.Scope, runID RunID, draft EventDraft, transition *Transition) (Event, error) {
+	if draft.Type == EventToolCallSettled || draft.Type == EventToolBatchSettled {
+		return Event{}, s.err
+	}
+	return s.MemoryStore.AppendEvent(ctx, scope, runID, draft, transition)
+}
+
+// TestToolRecordStorageFailureFailsClosed is the negative case for the
+// tool_record_storage branch: when the durable tool-round record cannot be
+// written, the turn fails instead of reporting a successful tool batch, and the
+// model is never called again with a result that was not persisted.
+func TestToolRecordStorageFailureFailsClosed(t *testing.T) {
+	executor, _ := readOnlyExecutor(t)
+	model := newScriptedModel(
+		toolStep(readFileCall("call-1", "a.txt")),
+		textStep("answer"),
+	)
+	storeErr := errors.New("memory store: tool record commit failed")
+	store := &failingToolRecordStore{MemoryStore: NewMemoryStore(), err: storeErr}
+	h := newToolHarnessWithStore(t, store, model, executor, readOnlyPermit(), 0)
+	turn := h.start(t, testSession, "request-1", "input-1")
+	view := h.waitTerminal(t, turn.RunID)
+	if view.Turn.State != StateFailed {
+		t.Fatalf("state = %s; want failed on an unpersisted tool record", view.Turn.State)
+	}
+	events := h.events(t, turn.RunID)
+	failed := lastEventOfType(t, events, EventTurnFailed)
+	if !strings.Contains(string(failed.Payload), "tool_record_storage") {
+		t.Fatalf("failure payload = %s; want reason tool_record_storage", failed.Payload)
+	}
+	if hasEvent(events, EventTurnCompleted) {
+		t.Fatal("a storage failure synthesized turn.completed")
+	}
+	if got := h.toolCalls.Load(); got != 1 {
+		t.Fatalf("tool calls = %d; want 1 (the action point was crossed)", got)
+	}
+	if records := h.toolCallRecords(t, turn.RunID); len(records) != 0 {
+		t.Fatalf("tool call records = %+v; want none committed", records)
+	}
+	if batches := h.toolBatchRecords(t, turn.RunID); len(batches) != 0 {
+		t.Fatalf("tool batch records = %+v; want no successful batch", batches)
+	}
+	if got := h.modelCalls.Load(); got != 1 {
+		t.Fatalf("model calls = %d; want 1 (no second round on an unpersisted result)", got)
 	}
 }
 

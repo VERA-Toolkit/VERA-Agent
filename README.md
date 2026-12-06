@@ -115,6 +115,16 @@ Required flags:
   `GET /health` (it changes when the process restarts; the logical Agent instance
   is a separate, stable name). When omitted the host generates one and logs it.
   The effective value is always returned by `GET /health`.
+- `--workspace-root <path>`: absolute workspace directory for the M2 read-only
+  tool seam. Empty (the default) disables the seam; a partial or unusable tool
+  configuration is a startup error instead of a silently half-enabled seam.
+- `--tool-permit-version <n>`: versions the read-only range permit. `0` means
+  `1` when the seam is enabled, and a changed version invalidates every approval
+  bound to the old one.
+- `--tool-root-ref <ref>`: opaque, non-secret host reference of the permitted
+  root (default `dev-workspace`). It is part of the proposal fingerprint, so
+  changing it invalidates old approvals; the absolute path is never copied into a
+  durable approval binding.
 
 Every request except `GET /health` must carry
 `X-VERA-Agent-Instance: <instance-id>`; a missing or different value is
@@ -246,13 +256,15 @@ Limitations of this host:
   has no reference resolver.
 - Turn execution goes through the managed-call adapter described below. Without
   a complete `VERA_AGENT_ROUTER_*` configuration every turn fails closed before
-  any Router request; `model_calls` counts attempted managed turns. The
-  development host does not configure a workspace root or a tool permit yet, so
-  every tool proposal is closed as unavailable and `tool_calls` stays at zero.
-  The M2-B lifecycle seam is implemented and tested in `internal/runflow` with
-  an injected executor/permit (see below). Reads (run, history, event replay)
-  never call a model, a Router or a tool. No task/execution/delivery projection
-  and no Web UI.
+  any Router request; `model_calls` counts attempted model rounds. The
+  development host injects the M2 read-only tool seam only when
+  `--workspace-root` is given; `--tool-permit-version` and `--tool-root-ref`
+  refine the permit. With a configured seam the real `list_files` /
+  `search_text` / `read_file` tools run and the multi-round ReAct loop is
+  active; without it every tool proposal is closed as unavailable and
+  `tool_calls` stays at zero. Reads (run, history, event replay) never call a
+  model, a Router or a tool. No task/execution/delivery projection and no Web
+  UI.
 - A session is a real persistent fact created by its first input, but that does
   not start any work and does not imply a task or an answer exists.
 
@@ -290,9 +302,21 @@ proposal is closed as unavailable and the M1 text path is unchanged.
   flight lets that call settle honestly (executed/completed or unknown); the turn
   terminal is stopped but no tool disposition is rewritten.
 
-The development HTTP host does not yet inject a root/permit and the managed-call
-adapter does not project provider tool calls; wiring the real ReAct loop is part
-of the parent #131 assembly, not this slice.
+The development HTTP host injects this seam from host configuration only: when
+`--workspace-root` is set it assembles the compiled read-only table, the range
+permit for the trusted access scope and the provider-ready tool declarations, and
+passes all three into the run service. The managed-call adapter turns the
+Router's `tool_call.delta` fragments into complete proposals, so one run can
+take several tool rounds: the whole proposal set is prechecked, each admitted
+call is executed serially and settled, and the next model round receives the
+paired results in its Chat history. Without the flag the seam stays disabled and
+the M1 text path is unchanged.
+
+`GET /health`'s `tool_calls` counter increments when a call crosses its action
+admission point (the executor was invoked). It does not distinguish a successful
+execution from a structural refusal the executor reported, and it never counts a
+proposal refused before the action point; the per-call durable record carries the
+honest disposition.
 
 ## Managed call adapter (M1-A2)
 
@@ -306,25 +330,33 @@ Router and it speaks only the managed-call surface:
 | dispatch | `POST /vera/managed/v1/calls/dispatch` | Re-submit those exact admitted bytes and consume the SSE projection |
 | stop | `POST /vera/managed/v1/calls/stop` | Cancel an in-flight upstream dispatch |
 
-A turn reuses the admitted input value carried from the admission read-back: the
-Agent builds the OpenAI Chat Completions request and the managed-call start
-envelope once, and the same envelope bytes are used for P1 admission and
-dispatch (the Router rejects a mismatching digest before any provider send). One
-turn is one logical call (namespace = trusted scope, call id = run id, fixed
-development-only generation) and the adapter enforces one dispatch per call; a
-second dispatch is refused locally with no Router request.
+A turn reuses the admitted input value carried from the admission read-back: for
+each model round the Agent builds the OpenAI Chat Completions request and the
+managed-call start envelope once, and the same envelope bytes are used for P1
+admission and dispatch (the Router rejects a mismatching digest before any
+provider send). One model round is one logical managed call: round 0 keeps
+call id = run id, and every later tool round uses a deterministic distinct call
+id derived from the run id and the round (namespace = trusted scope, fixed
+development-only generation). That keeps a same-round replay refused locally with
+no Router request while a different round is never a `call_conflict`. The
+adapter enforces one dispatch per call.
 
-The dispatch SSE projection (`call.started`, `content.delta`, then exactly one
-`call.completed` / `call.failed` / `call.interrupted`) is consumed strictly: one
-start first, deltas between start and terminal, one terminal last, no data after
-it. The adapter projects the text deltas into the runflow model seam as
-`message.delta` and maps the terminal to `turn.completed`, `turn.stopped`,
-`turn.failed` or `turn.unknown`. Provider SSE frames, usage facts and provider
-error envelopes are never forwarded to the Client; only a bounded failure class
-reaches the turn event. Stop is propagated to `/calls/stop`, and a completed call
-racing a Stop is never rewritten as stopped. A dispatch that loses its
-connection before a terminal event is reported as `turn.unknown`, never success;
-a deadline is reported as `turn.failed` with `deadline_exceeded`.
+The dispatch SSE projection (`call.started`, `content.delta` and
+`tool_call.delta`, then exactly one `call.completed` / `call.failed` /
+`call.interrupted`) is consumed strictly: one start first, deltas between start
+and terminal, one terminal last, no data after it. Provider tool-call fragments
+are aggregated by index into complete proposals; a completed stream yields tool
+calls only when each call's id, name and JSON-object arguments are present and
+the terminal `finish_reason` is `tool_calls`, otherwise the outcome is `unknown`
+with reason `tool_calls_partial` and no call is fabricated. The adapter projects
+the text deltas into the runflow model seam as `message.delta` and maps the
+terminal to `turn.completed`, `turn.stopped`, `turn.failed` or
+`turn.unknown`. Provider SSE frames, usage facts and provider error envelopes
+are never forwarded to the Client; only a bounded failure class reaches the turn
+event. Stop is propagated to `/calls/stop`, and a completed call racing a Stop
+is never rewritten as stopped. A dispatch that loses its connection before a
+terminal event is reported as `turn.unknown`, never success; a deadline is
+reported as `turn.failed` with `deadline_exceeded`.
 
 The connection configuration is read from environment variables only and never
 logged by value:
@@ -529,15 +561,22 @@ runs.
   the `expire` subcommand.
 - `cmd/vera-agent-dev/`: development-only, loopback-only, access-file-scoped
   HTTP host; requires the explicit `--dev-unauthenticated`, `--access-file` and
-  (optionally) `--agent-instance` flags and a loopback address.
+  (optionally) `--agent-instance` flags and a loopback address. The M2 read-only
+  tool seam is host configuration only: `--workspace-root` binds the fixed root
+  and assembles the permit, `--tool-permit-version` versions the permit and
+  `--tool-root-ref` names the permitted root.
 - `internal/devhttp/`: the development handler (health, withdrawn empty-session
   creation, first-input session formation, the session directory, single-session
   read, existing-session input admission, lookup, and the M1 turn/history/SSE
   routes), Host allowlist, instance binding, per-request access-file reading and
-  local JSON mapping.
+  local JSON mapping, plus the M2 tool-host assembly (`ToolHostConfig` /
+  `BuildToolSeam`, fail-closed on a partial configuration) and the input epoch
+  that fences prechecked tool proposals.
 - `internal/managedcall/`: the Agent-side managed-call adapter: environment-only
   Router configuration (fail-closed), P1 admission, dispatch SSE projection and
-  Stop, plus the runflow model implementation and its single-flight guard. Its
+  Stop, aggregation of the projected `tool_call.delta` fragments into complete
+  proposals, one managed-call identity per model round and the paired tool-result
+  replay, plus the runflow model implementation and its single-flight guard. Its
   `managedtest/` subpackage is a deterministic fake Router HTTP server used only
   by tests (no product entry point imports it).
 - `internal/pgstore/`: PostgreSQL pool ownership, migration (v5), startup check,
@@ -548,9 +587,16 @@ runs.
 - `internal/runflow/`: the M1 turn/run seam: explicit turn start that carries
   the admitted input value, the run state machine, bounded live replay plus
   durable event reads, idempotent Stop, and the classified model seam (`Model`,
-  with `ModelError` failure/unknown classes). M1-A1 tests use deterministic
-  fakes; the real transport lives in `internal/managedcall`. It contains no HTTP
-  and no PostgreSQL code.
+  with `ModelError` failure/unknown classes), plus the M2-B tool lifecycle:
+  whole-set precheck, per-call action admission, durable `tool_call.settled` /
+  `tool_batch.settled` records, input-epoch fencing and the bounded ReAct
+  tool-round loop. M1-A1 tests use deterministic fakes; the real transport lives
+  in `internal/managedcall`. It contains no HTTP and no PostgreSQL code.
+- `internal/tools/`: the M2-A compiled read-only tool table
+  (`list_files`/`search_text`/`read_file`) over one fixed workspace root,
+  with absolute-path/`..`/secret/root-outside-refusal and bounded output. It has
+  no write path and performs no HTTP; provider-ready declarations are projected
+  from the same compiled table.
 - `internal/sessioninput/`: domain logic for dedicated session input admission
   (`Admit`), read-back (`Lookup`), independent empty-session creation, bounded
   session list, single-session read and creation-identity lookup; no PostgreSQL
