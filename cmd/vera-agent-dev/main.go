@@ -42,6 +42,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -309,8 +310,11 @@ func selectModel() (runflow.Model, string) {
 // selectM3Host assembles the optional M3 controlled-change host surface. Every
 // item is host configuration: a missing or unusable item leaves the whole /m3
 // namespace explicitly not configured (one startup log line names the missing
-// flag or the unusable item), never a half-enabled surface. Absolute host paths
-// are never echoed into the log line.
+// flag or the unusable item), never a half-enabled surface. Startup validates
+// everything the first request would otherwise discover: the target repository
+// must be the real Git work tree root, the worktree base must be outside it, and
+// the fixed-verification manifest must contain the mandatory check_script entry.
+// Absolute host paths are never echoed into the log line.
 func selectM3Host(worktreeBase, targetRepo, manifestPath, reviewerVerdict string) (*devhttp.M3HostConfig, string) {
 	reviewer, err := selectM3Reviewer(reviewerVerdict)
 	if err != nil {
@@ -329,19 +333,32 @@ func selectM3Host(worktreeBase, targetRepo, manifestPath, reviewerVerdict string
 	if len(missing) > 0 {
 		return nil, "M3 host surface: not configured (missing " + strings.Join(missing, ", ") + ")"
 	}
+	// The target repository is host configuration, so an unusable one must fail
+	// at startup as not_configured instead of turning every open into an error.
+	resolvedRepo, err := validateM3TargetRepo(targetRepo)
+	if err != nil {
+		return nil, "M3 host surface: not configured (" + err.Error() + ")"
+	}
 	host, err := m3workspace.NewHost(worktreeBase)
 	if err != nil {
 		return nil, "M3 host surface: not configured (worktree base is unusable)"
 	}
-	if !filepath.IsAbs(targetRepo) {
-		return nil, "M3 host surface: not configured (target repository must be an absolute path)"
+	resolvedBase, err := filepath.EvalSymlinks(worktreeBase)
+	if err != nil {
+		return nil, "M3 host surface: not configured (worktree base is unusable)"
 	}
-	if info, statErr := os.Stat(targetRepo); statErr != nil || !info.IsDir() {
-		return nil, "M3 host surface: not configured (target repository is not a directory)"
+	if m3PathWithin(resolvedRepo, resolvedBase) {
+		return nil, "M3 host surface: not configured (worktree base must not be inside the target repository)"
 	}
 	manifest, err := loadM3VerifyManifest(manifestPath)
 	if err != nil {
 		return nil, "M3 host surface: not configured (" + err.Error() + ")"
+	}
+	// m3verify tolerates a manifest without a check_script entry, but a task can
+	// then only ever record not_run; that is an unusable host configuration, not
+	// an enabled surface.
+	if _, ok := manifest.CheckEntry(); !ok {
+		return nil, "M3 host surface: not configured (verification manifest must contain a check_script entry)"
 	}
 	line := "M3 host surface: enabled (development-only, process-local; tasks and evidence are lost on restart)"
 	if reviewer == nil {
@@ -356,6 +373,53 @@ func selectM3Host(worktreeBase, targetRepo, manifestPath, reviewerVerdict string
 		VerifyManifest: manifest,
 		Reviewer:       reviewer,
 	}, line
+}
+
+// validateM3TargetRepo validates that targetRepo is the root of a real Git work
+// tree and returns its resolved real path. The comparison mirrors
+// m3workspace.resolveTargetRepo: the resolved configured path must equal the
+// resolved `git rev-parse --show-toplevel` path (case-insensitively, because the
+// same directory can be spelled with different case on Windows). A plain
+// directory, a repository subdirectory and a broken path are all unusable. The
+// error text never contains the configured path.
+func validateM3TargetRepo(targetRepo string) (string, error) {
+	if strings.TrimSpace(targetRepo) == "" {
+		return "", errors.New("target repository is required")
+	}
+	if !filepath.IsAbs(targetRepo) {
+		return "", errors.New("target repository must be an absolute path")
+	}
+	resolved, err := filepath.EvalSymlinks(targetRepo)
+	if err != nil {
+		return "", errors.New("target repository cannot be resolved")
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.IsDir() {
+		return "", errors.New("target repository is not a directory")
+	}
+	command := exec.Command("git", "-C", resolved, "rev-parse", "--show-toplevel")
+	command.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "PAGER=cat", "LC_ALL=C")
+	out, err := command.Output()
+	if err != nil {
+		return "", errors.New("target repository is not a Git work tree root")
+	}
+	top, err := filepath.EvalSymlinks(filepath.Clean(filepath.FromSlash(strings.TrimSpace(string(out)))))
+	if err != nil {
+		return "", errors.New("target repository work tree root cannot be resolved")
+	}
+	if !strings.EqualFold(filepath.Clean(top), filepath.Clean(resolved)) {
+		return "", errors.New("target repository must be the Git work tree root itself")
+	}
+	return filepath.Clean(resolved), nil
+}
+
+// m3PathWithin reports whether candidate is root itself or below it.
+func m3PathWithin(root, candidate string) bool {
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 // selectM3Reviewer maps the flag value onto the development-only deterministic

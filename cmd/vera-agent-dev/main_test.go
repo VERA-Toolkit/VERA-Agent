@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -180,21 +181,28 @@ func TestRunRefusesUnusableWorkspaceRoot(t *testing.T) {
 }
 
 // writeM3ManifestFile writes one valid fixed-verification manifest file whose
-// entry program is an absolute path, and returns the file path.
+// entry program is an absolute path, and returns the file path. The manifest
+// carries the mandatory check_script entry.
 func writeM3ManifestFile(t *testing.T) string {
 	t.Helper()
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatalf("resolve test executable: %v", err)
 	}
-	manifest := m3verify.Manifest{Entries: []m3verify.Entry{{
+	return writeM3ManifestEntries(t, []m3verify.Entry{{
 		Name:    "check",
 		Kind:    m3verify.EntryKindCheckScript,
 		Program: program,
 		Cwd:     ".",
 		Timeout: 30 * time.Second,
-	}}}
-	body, err := json.Marshal(manifest)
+	}})
+}
+
+// writeM3ManifestEntries writes one verification manifest document with the given
+// entries and returns the file path.
+func writeM3ManifestEntries(t *testing.T, entries []m3verify.Entry) string {
+	t.Helper()
+	body, err := json.Marshal(m3verify.Manifest{Entries: entries})
 	if err != nil {
 		t.Fatalf("marshal verification manifest: %v", err)
 	}
@@ -205,14 +213,58 @@ func writeM3ManifestFile(t *testing.T) string {
 	return path
 }
 
+// m3TestTargetRepo creates one real temporary Git repository with a base commit
+// and returns its work tree root.
+func m3TestTargetRepo(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Fatalf("M3 host start-up tests require a real git executable on PATH: %v", err)
+	}
+	repo := t.TempDir()
+	m3TestGit(t, repo, "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "readme.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write fixture file: %v", err)
+	}
+	m3TestGit(t, repo, "add", "-A")
+	m3TestGit(t, repo, "commit", "-q", "-m", "base")
+	return repo
+}
+
+// m3TestGit runs one real Git command with a deterministic identity.
+func m3TestGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	commandArgs := append([]string{
+		"-c", "user.name=M3 Host Start Test",
+		"-c", "user.email=m3-host-start@example.com",
+	}, args...)
+	command := exec.Command("git", commandArgs...)
+	command.Dir = dir
+	command.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "PAGER=cat")
+	if out, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
 // TestSelectM3HostStaysNotConfigured pins that an incomplete or unusable M3
 // configuration leaves the whole /m3 namespace explicitly not configured: the
 // startup line names the missing flag or the unusable item and never echoes an
-// absolute host path.
+// absolute host path. Startup validates the target repository shape (real Git
+// work tree root), the worktree-base placement and the mandatory check_script
+// entry, so those cannot turn into per-request errors later.
 func TestSelectM3HostStaysNotConfigured(t *testing.T) {
+	repo := m3TestTargetRepo(t)
 	base := t.TempDir()
-	repo := t.TempDir()
 	manifestPath := writeM3ManifestFile(t)
+	plainDir := t.TempDir()
+	missing := filepath.Join(t.TempDir(), "absent")
+	subdir := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(subdir, 0o755); err != nil {
+		t.Fatalf("create repo subdirectory: %v", err)
+	}
+	baseInsideRepo := filepath.Join(repo, "worktrees")
+	if err := os.MkdirAll(baseInsideRepo, 0o755); err != nil {
+		t.Fatalf("create worktree base inside the repo: %v", err)
+	}
 	invalidJSON := filepath.Join(t.TempDir(), "invalid.json")
 	if err := os.WriteFile(invalidJSON, []byte("{"), 0o600); err != nil {
 		t.Fatalf("write invalid manifest: %v", err)
@@ -221,8 +273,19 @@ func TestSelectM3HostStaysNotConfigured(t *testing.T) {
 	if err := os.WriteFile(invalidContent, []byte(`{"entries":[{"name":"BAD NAME","kind":"check_script","program":"/bin/true","cwd":".","timeout":1000000000}]}`), 0o600); err != nil {
 		t.Fatalf("write invalid-content manifest: %v", err)
 	}
-	missing := filepath.Join(t.TempDir(), "absent")
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatalf("resolve test executable: %v", err)
+	}
+	targetTestOnly := writeM3ManifestEntries(t, []m3verify.Entry{{
+		Name:    "target-test",
+		Kind:    m3verify.EntryKindTargetTest,
+		Program: program,
+		Cwd:     ".",
+		Timeout: 30 * time.Second,
+	}})
 
+	trackedPaths := []string{base, repo, manifestPath, plainDir, subdir, baseInsideRepo}
 	for _, tc := range []struct {
 		name     string
 		base     string
@@ -236,10 +299,14 @@ func TestSelectM3HostStaysNotConfigured(t *testing.T) {
 		{name: "missing manifest flag", base: base, repo: repo, reviewer: "none", want: "--m3-verify-manifest"},
 		{name: "unusable worktree base", base: missing, repo: repo, manifest: manifestPath, reviewer: "none", want: "worktree base is unusable"},
 		{name: "relative target repo", base: base, repo: "relative/repo", manifest: manifestPath, reviewer: "none", want: "absolute path"},
-		{name: "missing target repo directory", base: base, repo: missing, manifest: manifestPath, reviewer: "none", want: "not a directory"},
+		{name: "missing target repo directory", base: base, repo: missing, manifest: manifestPath, reviewer: "none", want: "cannot be resolved"},
+		{name: "non-git target repo", base: base, repo: plainDir, manifest: manifestPath, reviewer: "none", want: "not a Git work tree root"},
+		{name: "target repo subdirectory", base: base, repo: subdir, manifest: manifestPath, reviewer: "none", want: "must be the Git work tree root itself"},
+		{name: "worktree base inside target repo", base: baseInsideRepo, repo: repo, manifest: manifestPath, reviewer: "none", want: "must not be inside the target repository"},
 		{name: "manifest missing", base: base, repo: repo, manifest: filepath.Join(t.TempDir(), "absent.json"), reviewer: "none", want: "cannot be read"},
 		{name: "manifest invalid json", base: base, repo: repo, manifest: invalidJSON, reviewer: "none", want: "not valid JSON"},
 		{name: "manifest invalid content", base: base, repo: repo, manifest: invalidContent, reviewer: "none", want: "content is invalid"},
+		{name: "manifest without check script", base: base, repo: repo, manifest: targetTestOnly, reviewer: "none", want: "must contain a check_script entry"},
 		{name: "invalid reviewer", base: base, repo: repo, manifest: manifestPath, reviewer: "bogus", want: "unsupported M3 precheck reviewer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -250,7 +317,7 @@ func TestSelectM3HostStaysNotConfigured(t *testing.T) {
 			if !strings.Contains(line, "not configured") || !strings.Contains(line, tc.want) {
 				t.Fatalf("log line = %q; want not configured and %q", line, tc.want)
 			}
-			for _, path := range []string{base, repo, manifestPath} {
+			for _, path := range trackedPaths {
 				if strings.Contains(line, path) {
 					t.Fatalf("log line leaked the absolute path %q: %q", path, line)
 				}
@@ -263,8 +330,8 @@ func TestSelectM3HostStaysNotConfigured(t *testing.T) {
 // verification manifest and the deterministic reviewer are wired from the host
 // flags, and the log line carries no absolute path.
 func TestSelectM3HostBuildsSurface(t *testing.T) {
+	repo := m3TestTargetRepo(t)
 	base := t.TempDir()
-	repo := t.TempDir()
 	manifestPath := writeM3ManifestFile(t)
 
 	cfg, line := selectM3Host(base, repo, manifestPath, "none")

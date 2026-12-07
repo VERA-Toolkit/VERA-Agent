@@ -250,12 +250,16 @@ const (
 )
 
 // Materialized limit facts reported by the limits_uncovered evidence class. The
-// M3 packages keep these bounds compiled and unexported; this read face reports
-// them as facts, so a bound change in those packages must update this mirror.
+// m3 packages keep these bounds compiled and unexported, so this read face
+// reports them as literal facts. Shadowing a bound would silently misreport the
+// enforced limit, so this mirror must be kept in sync with
+// m3workspace.maxCandidateDiffBytes (4 MiB), m3workspace.maxWriteBytes (1 MiB)
+// and m3verify.maxEntries (2); the host-wire test pins the reported literals
+// 4194304 / 1048576 / 2, and the m3 package tests pin the enforcement side.
 const (
-	m3CandidateDiffBytesLimit = 4 << 20 // m3workspace.maxCandidateDiffBytes
-	m3WriteContentBytesLimit  = 1 << 20 // m3workspace.maxWriteBytes
-	m3VerifyEntriesLimit      = 2       // m3verify.maxEntries
+	m3CandidateDiffBytesLimit = 4 << 20 // mirrors m3workspace.maxCandidateDiffBytes
+	m3WriteContentBytesLimit  = 1 << 20 // mirrors m3workspace.maxWriteBytes
+	m3VerifyEntriesLimit      = 2       // mirrors m3verify.maxEntries
 )
 
 // Evidence class names. They are the same five-class vocabulary the M3 review
@@ -340,9 +344,11 @@ func (h *handler) writeM3StorageUnknown(w http.ResponseWriter, kind string) {
 	writeUnknown(w, http.StatusServiceUnavailable, "storage", kind, formatTime(h.now()), nil)
 }
 
-// writeM3OpenError maps an Open failure onto the closed error surface. A malformed
-// task specification is the request's fault (400); everything else is host
-// infrastructure (503 unknown/storage, retryable).
+// writeM3OpenError maps an Open failure onto the closed error surface. Only the
+// request-supplied fields (task id, write set, baseline commit) can make an Open
+// fail as a request error; the target repository is host configuration, so an
+// unusable target repo past startup is host infrastructure (503
+// unknown/storage), never "the client's fault".
 func (h *handler) writeM3OpenError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, m3workspace.ErrTaskSpecInvalid):
@@ -351,8 +357,6 @@ func (h *handler) writeM3OpenError(w http.ResponseWriter, err error) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_write_set")
 	case errors.Is(err, m3workspace.ErrBaselineInvalid):
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_baseline")
-	case errors.Is(err, m3workspace.ErrTargetRepoInvalid):
-		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_target_repo")
 	default:
 		h.writeM3StorageUnknown(w, "m3-task")
 	}
@@ -462,9 +466,10 @@ func (h *handler) m3CloseTask(w http.ResponseWriter, r *http.Request) {
 // m3Tool executes exactly one call of the compiled M3 write table. The compiled
 // table owns the narrow parameter schema (including unknown-field refusal) and
 // the product deny; this handler only bounds and forwards the raw parameters, so
-// the three-tool table stays the single source of truth. The result is always
-// HTTP 200: a policy refusal is a structured m3workspace.Result error, not an
-// HTTP error.
+// the three-tool table stays the single source of truth. The transport bound is
+// distinct from the domain result: an over-bound body is a 400 refused/invalid
+// body_too_large (no write happens), while a within-bound call that violates the
+// compiled schema or policy is HTTP 200 with a structured m3workspace.Result.
 func (h *handler) m3Tool(w http.ResponseWriter, r *http.Request) {
 	state, ok := h.m3TaskState(w, r)
 	if !ok {
@@ -473,7 +478,14 @@ func (h *handler) m3Tool(w http.ResponseWriter, r *http.Request) {
 	tool := r.PathValue("tool")
 	body, err := readM3Body(w, r, m3MaxToolBodyBytes)
 	if err != nil {
-		writeM3ToolBodyError(w, tool, err)
+		var maxBytes *http.MaxBytesError
+		if errors.As(err, &maxBytes) {
+			writeRefused(w, http.StatusBadRequest, "invalid", "body_too_large")
+			return
+		}
+		// A body that cannot be read at all is a malformed request, not a domain
+		// refusal: nothing was handed to the write table.
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_json")
 		return
 	}
 	writeJSON(w, http.StatusOK, state.task.Tools().Execute(tool, body))
@@ -787,47 +799,6 @@ func readM3Body(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, er
 	return io.ReadAll(r.Body)
 }
 
-// writeM3ToolBodyError answers a transport-level tool body failure. The wire
-// stays HTTP 200 with a structured Result error: a refused tool call is a domain
-// result, not an HTTP failure.
-func writeM3ToolBodyError(w http.ResponseWriter, tool string, err error) {
-	message := "parameters must be one JSON object within the transport bound"
-	var maxBytes *http.MaxBytesError
-	if errors.As(err, &maxBytes) {
-		message = "parameters exceed the transport body bound"
-	}
-	writeJSON(w, http.StatusOK, m3workspace.Result{
-		Tool: m3BoundedToolName(tool),
-		OK:   false,
-		Error: &m3workspace.ToolError{
-			Code:    m3workspace.CodeInvalidArguments,
-			Message: message,
-		},
-	})
-}
-
-// m3BoundedToolName bounds a path-supplied tool name for a local result field.
-func m3BoundedToolName(name string) string {
-	const maxBytes = 200
-	var builder strings.Builder
-	used := 0
-	for _, character := range name {
-		if character < 0x20 || character == 0x7f {
-			continue
-		}
-		size := len(string(character))
-		if used+size > maxBytes {
-			break
-		}
-		builder.WriteRune(character)
-		used += size
-	}
-	if builder.Len() == 0 {
-		return "tool"
-	}
-	return builder.String()
-}
-
 // m3ValidAttemptID mirrors the compiled m3verify attempt-id token rule so a
 // malformed id is a 400 request error instead of reaching the verifier.
 func m3ValidAttemptID(value string) bool {
@@ -877,6 +848,14 @@ type m3CandidateResponse struct {
 	Candidate m3CandidateView `json:"candidate"`
 }
 
+// m3CandidateView is the POST-independent /candidate wire shape (§10.2): the
+// live candidate with its full diff text. It is deliberately a different struct
+// from m3CandidateEvidence below: the evidence class is a bounded self-contained
+// document (CandidateKey + manifest + diff digest/bytes + files) that must not
+// embed the up-to-4 MiB diff, while this view is the one route that does return
+// the diff. The two JSON field sets therefore differ ("key" vs "candidate", and
+// diff present only here); merging them would force one of the two wires to
+// change.
 type m3CandidateView struct {
 	Key        m3workspace.CandidateKey      `json:"key"`
 	Manifest   m3workspace.CandidateManifest `json:"manifest"`
@@ -925,6 +904,11 @@ type m3EvidenceClass struct {
 	Content any    `json:"content,omitempty"`
 }
 
+// m3CandidateEvidence is the candidate_baseline_diff evidence content (§10.4). It
+// intentionally does not reuse m3CandidateView: an evidence class must stay a
+// bounded document and must not carry the full diff text, and its key field is
+// named "candidate" rather than the /candidate route's "key". See the comment on
+// m3CandidateView for the two-wire split.
 type m3CandidateEvidence struct {
 	Candidate  m3workspace.CandidateKey      `json:"candidate"`
 	Manifest   m3workspace.CandidateManifest `json:"manifest"`

@@ -133,13 +133,18 @@ Required flags:
   `--m3-precheck-reviewer none|accept|reject|needs-human|unavailable`: the
   development-only M3 controlled-change host surface. Every value is host
   configuration read at startup; a request can never supply the target
-  repository, a worktree path or a verification program/cwd/env. A missing or
-  unusable item leaves the whole `/m3` namespace at
-  `503 refused/not_configured` (the startup log names the missing flag; there is
-  no half-enabled surface), and `--m3-precheck-reviewer none` disables only the
-  precheck route. Tasks and their recorded precheck/verification results are
-  **process-local** and are lost when the devhost restarts; nothing pretends to
-  persist them.
+  repository, a worktree path or a verification program/cwd/env. Startup
+  validates the whole configuration before enabling anything: the target
+  repository must be the root of a real Git work tree (resolved path compared
+  case-insensitively with `git rev-parse --show-toplevel`, as
+  `m3workspace` does), the worktree base must be resolvable and outside the
+  target repository, and the fixed-verification manifest must contain the
+  mandatory `check_script` entry. Any missing or unusable item leaves the whole
+  `/m3` namespace at `503 refused/not_configured` — the startup log names the
+  missing flag or the unusable item, and there is no half-enabled surface — and
+  `--m3-precheck-reviewer none` disables only the precheck route. Tasks and
+  their recorded precheck/verification results are **process-local** and are
+  lost when the devhost restarts; nothing pretends to persist them.
 
 Every request except `GET /health` must carry
 `X-VERA-Agent-Instance: <instance-id>`; a missing or different value is
@@ -169,7 +174,7 @@ rebinding defense). Every response carries
 | `POST /m3/tasks` | Open one M3 task: create a real detached Git worktree at `baseline_commit` under `--m3-worktree-base` and bind the `write_set` manifest. Body `{"task_id","baseline_commit","write_set":{"allow":[...],"exclude":[...]}}`; `201 opened` with the bounded task view, `409 conflict` for an id that is already open. |
 | `GET /m3/tasks/{task_id}` | Read the bounded task view (`task_id`, `baseline_commit`, `repo_ref`, `write_set_digest`, `worktree_head`). `404 gap/unknown_task` when the task is not open or already closed. |
 | `DELETE /m3/tasks/{task_id}` | Remove the detached worktree and drop the process-local task. `200 closed`; a failed cleanup is `503 unknown/storage` and the task stays registered so close can be retried. Never commits or pushes. |
-| `POST /m3/tasks/{task_id}/tools/{tool}` | Execute exactly one call of the compiled M3 write table: `create_file`, `patch_file` or `delete_file`, each with its narrow parameters and object-version precondition. Always HTTP `200` with the canonical `m3workspace.Result`: a write-set violation, stale token, denied capability or unknown tool is a structured `error.code`, never an HTTP error. A refused call performs zero writes. |
+| `POST /m3/tasks/{task_id}/tools/{tool}` | Execute exactly one call of the compiled M3 write table: `create_file`, `patch_file` or `delete_file`, each with its narrow parameters and object-version precondition. The transport bound is separate from the domain result: a body over the 16 MiB transport bound is `400 invalid/body_too_large` and never reaches the table, while a within-bound call is HTTP `200` with the canonical `m3workspace.Result` — a write-set violation, stale token, malformed/missing parameter, unknown field, denied capability or unknown tool is a structured `error.code`, never an HTTP error. A refused call performs zero writes. |
 | `GET /m3/tasks/{task_id}/candidate` | Recompute and return the live single-repository candidate view (`key`, `manifest`, real `diff`, `diff_sha256`, `diff_bytes`, `files`). An oversized diff or a gitlink change is refused by `m3workspace`, never truncated. |
 | `POST /m3/tasks/{task_id}/precheck` | Run the same-candidate deterministic checklist plus the injected development-only semantic seam once (`m3precheck.Result`). `503 refused/not_configured` when `--m3-precheck-reviewer none`. |
 | `POST /m3/tasks/{task_id}/verify` | Run the host-pinned fixed verification against the live candidate with a real owned child process and record `m3verify.Result`. Body `{"attempt_id","owner"}` only; program/cwd/args/env/timeout come from `--m3-verify-manifest`. |
@@ -216,20 +221,29 @@ go run ./cmd/vera-agent-dev --dev-unauthenticated \
   --m3-precheck-reviewer accept
 ```
 
-- The worktree base must be an absolute existing directory outside the target
-  repository; the target repository is the one absolute Git work tree root the
-  host may use. Each open task gets a real `git worktree add --detach` workspace,
-  and close removes the worktree and its registration. M3 never commits, pushes
-  or deploys.
+- Startup validates the whole configuration before enabling the surface: the
+  target repository must be the root of a real Git work tree (not a plain
+  directory and not a repository subdirectory), the worktree base must be an
+  absolute existing directory outside that repository, and the verification
+  manifest must contain the mandatory `check_script` entry. Any missing or
+  unusable item keeps the entire namespace at `503 refused/not_configured` with
+  one startup log line naming the reason; there is no half-enabled surface.
+  Each open task then gets a real `git worktree add --detach` workspace, and
+  close removes the worktree and its registration. M3 never commits, pushes or
+  deploys.
 - The write table is the compiled `create_file`/`patch_file`/`delete_file`
   triple with object-version preconditions, the enforced per-task write set and
   the compiled secret/generated-path policy. A refused call is a structured
-  tool error and performs zero writes. There is no git, shell or network-write
-  tool and no tool-registration API.
+  tool error and performs zero writes. The transport bound is distinct from the
+  domain result: an over-bound tool body is `400 invalid/body_too_large` and
+  performs no write, while a within-bound call with bad parameters is a `200`
+  structured result. There is no git, shell or network-write tool and no
+  tool-registration API.
 - Fixed verification runs only the host-pinned `check_script` (and optional
   `target_test`) from the manifest, with an explicit environment, the compiled
   offline defaults and owned process trees; entry output is bounded and recorded
-  with digests.
+  with digests. A manifest without a `check_script` entry is refused at startup,
+  because such a task could only ever record `not_run`.
 - `/evidence` is a read-only summary of the five evidence classes. A class is
   `present` while it binds the live candidate key, `stale` when a recorded
   result belongs to an older candidate, `missing` when the fact was never

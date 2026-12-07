@@ -47,6 +47,13 @@ func newM3TestEnv(t *testing.T, verdict m3precheck.Verdict) *m3TestEnv {
 func newM3TestEnvWithReviewer(t *testing.T, reviewer m3precheck.SemanticModel) *m3TestEnv {
 	t.Helper()
 	repo, baseline := m3TestRepo(t)
+	return newM3TestEnvForRepo(t, repo, baseline, reviewer)
+}
+
+// newM3TestEnvForRepo builds a fixture over an explicit target repository, which
+// lets a test wire a host-configuration target that m3workspace refuses.
+func newM3TestEnvForRepo(t *testing.T, repo, baseline string, reviewer m3precheck.SemanticModel) *m3TestEnv {
+	t.Helper()
 	base := t.TempDir()
 	host, err := m3workspace.NewHost(base)
 	if err != nil {
@@ -468,8 +475,18 @@ func TestM3HostLifecycle(t *testing.T) {
 	limitsClass := m3EvidenceClassOf(t, classes, string(m3reviewKindLimits))
 	limitsContent := object(t, limitsClass, "content")
 	limits := object(t, limitsContent, "limits")
-	if m3NumberField(t, limits, "candidate_diff_bytes_max") != m3CandidateDiffBytesLimit {
-		t.Fatalf("candidate_diff_bytes_max = %v", limits["candidate_diff_bytes_max"])
+	// Literal values pin the reported mirror against the compiled m3 package
+	// bounds (m3workspace.maxCandidateDiffBytes 4 MiB, maxWriteBytes 1 MiB,
+	// m3verify.maxEntries 2). Asserting the devhttp mirror constant here would be
+	// self-referential and would not catch a bound drift.
+	if got := m3NumberField(t, limits, "candidate_diff_bytes_max"); got != 4194304 {
+		t.Fatalf("candidate_diff_bytes_max = %v; want 4194304", got)
+	}
+	if got := m3NumberField(t, limits, "write_content_bytes_max"); got != 1048576 {
+		t.Fatalf("write_content_bytes_max = %v; want 1048576", got)
+	}
+	if got := m3NumberField(t, limits, "verify_entries_max"); got != 2 {
+		t.Fatalf("verify_entries_max = %v; want 2", got)
 	}
 	if uncovered := m3SliceField(t, limitsContent, "uncovered"); len(uncovered) != 0 {
 		t.Fatalf("limits_uncovered uncovered = %v; want none", uncovered)
@@ -857,4 +874,155 @@ func TestM3FixedReviewer(t *testing.T) {
 			t.Fatal("NewFixedReviewer(bogus) = nil; want error")
 		}
 	})
+}
+
+// TestM3HostUnusableHostConfigIsStorageUnknown pins that a target repository that
+// only becomes unusable after startup (host configuration, not a request field)
+// is a 503 unknown/storage, never a 400 request error. The caller-supplied
+// baseline is irrelevant: the host refuses the unusable target first.
+func TestM3HostUnusableHostConfigIsStorageUnknown(t *testing.T) {
+	plainRepo := t.TempDir() // a real directory, but not a Git work tree root
+	env := newM3TestEnvForRepo(t, plainRepo, "deadbeef", m3precheck.NewFakeSemanticModel(m3precheck.VerdictAccept))
+	rec := do(t, env.handler, http.MethodPost, "/m3/tasks", m3HostOpenBody(t, "task-1", "deadbeef", []string{"readme.txt"}))
+	assertUnknown(t, rec, http.StatusServiceUnavailable, "storage")
+	// The failed open released its reserved task id instead of leaving a ghost.
+	m3AssertUnknownTask(t, do(t, env.handler, http.MethodGet, "/m3/tasks/task-1", ""))
+}
+
+// TestM3HostConcurrentOpenConflict races two opens of the same task id: exactly
+// one creates the task and one detached worktree, the other is a 409 conflict.
+// Run with -race to cover the task-registry reservation branch.
+func TestM3HostConcurrentOpenConflict(t *testing.T) {
+	env := newM3TestEnv(t, m3precheck.VerdictAccept)
+	body := m3HostOpenBody(t, "task-concurrent", env.baseline, []string{"readme.txt"})
+
+	type outcome struct {
+		status  int
+		body    string
+		warning string
+	}
+	results := make(chan outcome, 2)
+	start := make(chan struct{})
+	for range 2 {
+		go func() {
+			<-start
+			req := httptest.NewRequest(http.MethodPost, "/m3/tasks", strings.NewReader(body))
+			req.Host = testHost
+			req.Header.Set(InstanceHeader, testInstance)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			env.handler.ServeHTTP(rec, req)
+			results <- outcome{status: rec.Code, body: rec.Body.String(), warning: rec.Header().Get("X-VERA-Warning")}
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+
+	created, conflicted := 0, 0
+	for _, result := range []outcome{first, second} {
+		if result.warning != warningHeaderValue {
+			t.Fatalf("concurrent response warning = %q; want %q", result.warning, warningHeaderValue)
+		}
+		switch result.status {
+		case http.StatusCreated:
+			created++
+		case http.StatusConflict:
+			conflicted++
+		default:
+			t.Fatalf("concurrent open status = %d; body=%s", result.status, result.body)
+		}
+	}
+	if created != 1 || conflicted != 1 {
+		t.Fatalf("concurrent opens: created=%d conflicted=%d; want exactly 1/1", created, conflicted)
+	}
+	// Exactly one detached worktree exists for the single created task.
+	entries, err := os.ReadDir(env.base)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("worktree base entries = %v, err = %v; want exactly one worktree", entries, err)
+	}
+	assertStatus(t, do(t, env.handler, http.MethodDelete, "/m3/tasks/task-concurrent", ""), http.StatusOK)
+}
+
+// TestM3HostToolParameterRefusals pins the HTTP-level parameter/stale-token
+// refusals: a within-bound but invalid call is still HTTP 200 with the compiled
+// table's structured error, and no refusal writes anything.
+func TestM3HostToolParameterRefusals(t *testing.T) {
+	env := newM3TestEnv(t, m3precheck.VerdictAccept)
+	m3HostOpen(t, env.handler, "", "task-1", env.baseline, []string{"readme.txt"})
+
+	refusals := []struct {
+		name string
+		tool string
+		body map[string]any
+		code string
+	}{
+		{
+			name: "stale expected version",
+			tool: m3workspace.ToolPatchFile,
+			body: map[string]any{
+				"path": "readme.txt", "old": "hello", "new": "goodbye",
+				"expected_version": m3TestVersion(t, "not the current content\n"),
+			},
+			code: string(m3workspace.CodeStaleVersion),
+		},
+		{
+			name: "missing patch anchor",
+			tool: m3workspace.ToolPatchFile,
+			body: map[string]any{
+				"path": "readme.txt", "new": "goodbye",
+				"expected_version": m3TestVersion(t, "hello\n"),
+			},
+			code: string(m3workspace.CodeInvalidArguments),
+		},
+		{
+			name: "unknown parameter field",
+			tool: m3workspace.ToolCreateFile,
+			body: map[string]any{
+				"path": "readme.txt", "content": "x", "expected_version": "absent", "extra": 1,
+			},
+			code: string(m3workspace.CodeInvalidArguments),
+		},
+		{
+			name: "missing version token",
+			tool: m3workspace.ToolDeleteFile,
+			body: map[string]any{"path": "readme.txt"},
+			code: string(m3workspace.CodeInvalidArguments),
+		},
+	}
+	for _, tc := range refusals {
+		t.Run(tc.name, func(t *testing.T) {
+			result := m3HostToolCall(t, env.handler, "", "task-1", tc.tool, tc.body)
+			if result["ok"] != false {
+				t.Fatalf("result = %v; want a structured refusal", result)
+			}
+			if code := m3StringField(t, object(t, result, "error"), "code"); code != tc.code {
+				t.Fatalf("error.code = %q; want %q", code, tc.code)
+			}
+		})
+	}
+
+	candidateRec := do(t, env.handler, http.MethodGet, "/m3/tasks/task-1/candidate", "")
+	assertStatus(t, candidateRec, http.StatusOK)
+	if files := m3SliceField(t, object(t, decodeBody(t, candidateRec), "candidate"), "files"); len(files) != 0 {
+		t.Fatalf("candidate files after every refused tool call = %v; want none", files)
+	}
+}
+
+// TestM3HostToolBodyTooLarge pins the transport bound as a distinct 400 refusal:
+// an over-bound tool body never reaches the write table and performs no write,
+// while a within-bound invalid body stays a 200 domain result.
+func TestM3HostToolBodyTooLarge(t *testing.T) {
+	env := newM3TestEnv(t, m3precheck.VerdictAccept)
+	m3HostOpen(t, env.handler, "", "task-1", env.baseline, []string{"artifact.txt"})
+
+	oversized := `{"path":"artifact.txt","content":"` + strings.Repeat("a", m3MaxToolBodyBytes) + `","expected_version":"absent"}`
+	rec := do(t, env.handler, http.MethodPost, "/m3/tasks/task-1/tools/"+m3workspace.ToolCreateFile, oversized)
+	assertRefused(t, rec, http.StatusBadRequest, "invalid", "body_too_large")
+
+	candidateRec := do(t, env.handler, http.MethodGet, "/m3/tasks/task-1/candidate", "")
+	assertStatus(t, candidateRec, http.StatusOK)
+	candidate := object(t, decodeBody(t, candidateRec), "candidate")
+	if files := m3SliceField(t, candidate, "files"); len(files) != 0 {
+		t.Fatalf("candidate files after an over-bound tool body = %v; want none", files)
+	}
 }
