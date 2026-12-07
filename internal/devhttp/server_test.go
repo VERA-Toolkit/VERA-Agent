@@ -23,10 +23,12 @@ import (
 )
 
 const (
-	testSession       = sessioninput.SessionRef("11111111-1111-4111-8111-111111111111")
-	testInstance      = "agent-test"
-	testHost          = "127.0.0.1:7777"
-	testScope         = sessioninput.Scope("dev:local")
+	testSession  = sessioninput.SessionRef("11111111-1111-4111-8111-111111111111")
+	testInstance = "agent-test"
+	testHost     = "127.0.0.1:7777"
+	testScope    = sessioninput.Scope("dev:local")
+	// testSchemaVersion is the handler input fixture (agent-postgres wire value);
+	// wire assertions must use the literal 4, never this constant.
 	testSchemaVersion = 4
 )
 
@@ -1233,7 +1235,7 @@ func TestLookupRoutes(t *testing.T) {
 		}
 		acceptance := object(t, receipt, "acceptance")
 		if acceptance["fact"] != "accepted" || acceptance["stored_in"] != "agent-postgres" ||
-			acceptance["schema_version"] != float64(testSchemaVersion) || acceptance["accepted_at"] != formatTime(testTime) {
+			acceptance["schema_version"] != float64(4) || acceptance["accepted_at"] != formatTime(testTime) {
 			t.Fatalf("creation receipt acceptance = %v", acceptance)
 		}
 		if target := object(t, receipt, "target"); target["mode"] != "new" {

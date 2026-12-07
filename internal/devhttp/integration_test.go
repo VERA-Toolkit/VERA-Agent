@@ -243,6 +243,9 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	if got := mustObject(t, replayed, "session")["session_id"]; got != sessionID {
 		t.Fatalf("replayed session = %v; want %s (one operation id, one session)", got, sessionID)
 	}
+	if got := mustObject(t, replayed, "acceptance")["schema_version"]; got != float64(4) {
+		t.Fatalf("replayed receipt acceptance.schema_version = %v; want the frozen P00-01 agent-postgres value 4", got)
+	}
 	if got := mustObject(t, replayed, "acceptance")["accepted_at"]; got != acceptedAt {
 		t.Fatalf("replayed accepted_at = %v; want the original %v", got, acceptedAt)
 	}
