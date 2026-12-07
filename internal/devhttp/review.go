@@ -16,9 +16,11 @@ import (
 // maxReviewCreateBodyBytes bounds one POST /review-decisions body. The Client
 // library uses the same bound (client.MaxReviewRequestBytes): the body carries
 // the 1 MiB candidate manifest plus the 256 KiB evidence-content bound and the
-// JSON envelope/escaping allowance. A manifest below its own bound must never
-// be refused only because the envelope was not accounted for.
-const maxReviewCreateBodyBytes = 2 << 20
+// JSON envelope. Content is bounded before escaping, and a control character
+// escapes to six bytes (\uXXXX), so the worst case is the manifest plus six
+// bytes per content byte: 4 MiB covers it, and a packet whose classes are all
+// within their own bounds is never refused only because of escaping.
+const maxReviewCreateBodyBytes = 4 << 20
 
 // registerReviewRoutes installs the M3 human review decision routes. They are
 // the Agent-side seam ticket #287 owns: record one decision bound to the
