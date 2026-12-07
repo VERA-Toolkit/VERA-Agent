@@ -439,7 +439,7 @@ func TestHealth(t *testing.T) {
 	body := decodeBody(t, rec)
 	for key, want := range map[string]any{
 		"instance_id":      testInstance,
-		"schema_version":   float64(testSchemaVersion),
+		"schema_version":   float64(4),
 		"contract_version": string(sessioninput.SupportedContractVersion),
 		"model_calls":      float64(0),
 		"tool_calls":       float64(0),
@@ -598,6 +598,9 @@ func TestAdmitFirstInputRoutes(t *testing.T) {
 			t.Fatalf("outcome = %v", body["outcome"])
 		}
 		receipt := object(t, body, "receipt")
+		if got := object(t, receipt, "acceptance")["schema_version"]; got != float64(4) {
+			t.Fatalf("receipt acceptance.schema_version = %v; want the frozen P00-01 agent-postgres value 4", got)
+		}
 		if op := object(t, receipt, "operation"); op["kind"] != "session-input" || op["id"] != "op-1" {
 			t.Fatalf("operation = %v", op)
 		}
@@ -1194,6 +1197,9 @@ func TestLookupRoutes(t *testing.T) {
 			t.Fatalf("coverage = %v; want [record content]", coverage)
 		}
 		receipt := object(t, finding, "receipt")
+		if got := object(t, receipt, "acceptance")["schema_version"]; got != float64(4) {
+			t.Fatalf("lookup receipt acceptance.schema_version = %v; want the frozen P00-01 agent-postgres value 4", got)
+		}
 		if object(t, receipt, "operation")["id"] != "op-1" {
 			t.Fatalf("receipt = %v", receipt)
 		}

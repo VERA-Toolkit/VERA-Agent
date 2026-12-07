@@ -112,9 +112,10 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		HostAllowlist: devhttp.HostAllowlistFromAddr(listener.Addr()),
 		Access:        devhttp.NewAccessFile(accessPath),
 		Counters:      devhttp.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
-		// The wire value is the frozen contract value, mapped from the internal
-		// migration version; it is not pgstore.SchemaVersion.
-		SchemaVersion: pgstore.WireSchemaVersionFor(pgstore.SchemaVersion),
+		// The wire value is the frozen P00-01 contract value (agent-postgres -> 4).
+		// The internal->wire mapping runs without a DSN in
+		// TestReportedSchemaVersionKeepsInternalVersionOffWire (cmd/vera-agent-dev).
+		SchemaVersion: 4,
 		Source:        pgstore.SourceLabel,
 	})
 	if err != nil {
@@ -131,7 +132,7 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("GET /health = %d %v; want 200", status, body)
 	}
-	if body["instance_id"] != instanceID || body["schema_version"] != float64(pgstore.WireSchemaVersion) ||
+	if body["instance_id"] != instanceID || body["schema_version"] != float64(4) ||
 		body["model_calls"] != float64(1) || body["tool_calls"] != float64(0) {
 		t.Fatalf("health body = %v; want model_calls=1 tool_calls=0", body)
 	}
@@ -228,6 +229,9 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	title, _ := session["title"].(string)
 	if !regexp.MustCompile(`^Session [0-9a-f]{8}$`).MatchString(title) {
 		t.Fatalf("session title = %q; want ^Session [0-9a-f]{8}$", title)
+	}
+	if got := mustObject(t, receipt, "acceptance")["schema_version"]; got != float64(4) {
+		t.Fatalf("receipt acceptance.schema_version = %v; want the frozen P00-01 agent-postgres value 4", got)
 	}
 	acceptedAt := mustObject(t, receipt, "acceptance")["accepted_at"]
 
@@ -395,6 +399,9 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		t.Fatalf("lookup input = %d %v; want 200 found", status, body)
 	}
 	finding := mustObject(t, body, "finding")
+	if got := mustObject(t, mustObject(t, finding, "receipt"), "acceptance")["schema_version"]; got != float64(4) {
+		t.Fatalf("lookup receipt acceptance.schema_version = %v; want the frozen P00-01 agent-postgres value 4", got)
+	}
 	if mustObject(t, finding, "receipt")["operation"] == nil {
 		t.Fatalf("lookup finding = %v", finding)
 	}
