@@ -4,11 +4,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
@@ -173,5 +176,124 @@ func TestRunRefusesUnusableWorkspaceRoot(t *testing.T) {
 				t.Fatalf("run(%v) = %d; want 2 (unusable tool seam refuses startup)", tc.args, code)
 			}
 		})
+	}
+}
+
+// writeM3ManifestFile writes one valid fixed-verification manifest file whose
+// entry program is an absolute path, and returns the file path.
+func writeM3ManifestFile(t *testing.T) string {
+	t.Helper()
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatalf("resolve test executable: %v", err)
+	}
+	manifest := m3verify.Manifest{Entries: []m3verify.Entry{{
+		Name:    "check",
+		Kind:    m3verify.EntryKindCheckScript,
+		Program: program,
+		Cwd:     ".",
+		Timeout: 30 * time.Second,
+	}}}
+	body, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("marshal verification manifest: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "verify-manifest.json")
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatalf("write verification manifest: %v", err)
+	}
+	return path
+}
+
+// TestSelectM3HostStaysNotConfigured pins that an incomplete or unusable M3
+// configuration leaves the whole /m3 namespace explicitly not configured: the
+// startup line names the missing flag or the unusable item and never echoes an
+// absolute host path.
+func TestSelectM3HostStaysNotConfigured(t *testing.T) {
+	base := t.TempDir()
+	repo := t.TempDir()
+	manifestPath := writeM3ManifestFile(t)
+	invalidJSON := filepath.Join(t.TempDir(), "invalid.json")
+	if err := os.WriteFile(invalidJSON, []byte("{"), 0o600); err != nil {
+		t.Fatalf("write invalid manifest: %v", err)
+	}
+	invalidContent := filepath.Join(t.TempDir(), "invalid-content.json")
+	if err := os.WriteFile(invalidContent, []byte(`{"entries":[{"name":"BAD NAME","kind":"check_script","program":"/bin/true","cwd":".","timeout":1000000000}]}`), 0o600); err != nil {
+		t.Fatalf("write invalid-content manifest: %v", err)
+	}
+	missing := filepath.Join(t.TempDir(), "absent")
+
+	for _, tc := range []struct {
+		name     string
+		base     string
+		repo     string
+		manifest string
+		reviewer string
+		want     string
+	}{
+		{name: "nothing configured", reviewer: "none", want: "--m3-worktree-base"},
+		{name: "missing target repo", base: base, manifest: manifestPath, reviewer: "none", want: "--m3-target-repo"},
+		{name: "missing manifest flag", base: base, repo: repo, reviewer: "none", want: "--m3-verify-manifest"},
+		{name: "unusable worktree base", base: missing, repo: repo, manifest: manifestPath, reviewer: "none", want: "worktree base is unusable"},
+		{name: "relative target repo", base: base, repo: "relative/repo", manifest: manifestPath, reviewer: "none", want: "absolute path"},
+		{name: "missing target repo directory", base: base, repo: missing, manifest: manifestPath, reviewer: "none", want: "not a directory"},
+		{name: "manifest missing", base: base, repo: repo, manifest: filepath.Join(t.TempDir(), "absent.json"), reviewer: "none", want: "cannot be read"},
+		{name: "manifest invalid json", base: base, repo: repo, manifest: invalidJSON, reviewer: "none", want: "not valid JSON"},
+		{name: "manifest invalid content", base: base, repo: repo, manifest: invalidContent, reviewer: "none", want: "content is invalid"},
+		{name: "invalid reviewer", base: base, repo: repo, manifest: manifestPath, reviewer: "bogus", want: "unsupported M3 precheck reviewer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, line := selectM3Host(tc.base, tc.repo, tc.manifest, tc.reviewer)
+			if cfg != nil {
+				t.Fatalf("selectM3Host = %+v; want a not-configured surface", cfg)
+			}
+			if !strings.Contains(line, "not configured") || !strings.Contains(line, tc.want) {
+				t.Fatalf("log line = %q; want not configured and %q", line, tc.want)
+			}
+			for _, path := range []string{base, repo, manifestPath} {
+				if strings.Contains(line, path) {
+					t.Fatalf("log line leaked the absolute path %q: %q", path, line)
+				}
+			}
+		})
+	}
+}
+
+// TestSelectM3HostBuildsSurface pins the valid assembly: the M3 host, the
+// verification manifest and the deterministic reviewer are wired from the host
+// flags, and the log line carries no absolute path.
+func TestSelectM3HostBuildsSurface(t *testing.T) {
+	base := t.TempDir()
+	repo := t.TempDir()
+	manifestPath := writeM3ManifestFile(t)
+
+	cfg, line := selectM3Host(base, repo, manifestPath, "none")
+	if cfg == nil {
+		t.Fatalf("selectM3Host = nil; line = %q", line)
+	}
+	if cfg.Host == nil || cfg.Verifier == nil {
+		t.Fatalf("M3 config = %+v; want host and verifier", cfg)
+	}
+	if cfg.TargetRepo != repo {
+		t.Fatalf("TargetRepo = %q; want %q", cfg.TargetRepo, repo)
+	}
+	if len(cfg.VerifyManifest.Entries) != 1 {
+		t.Fatalf("VerifyManifest entries = %d; want 1", len(cfg.VerifyManifest.Entries))
+	}
+	if cfg.Reviewer != nil {
+		t.Fatal("reviewer=none must wire a nil reviewer, not a fake acceptance")
+	}
+	if !strings.Contains(line, "precheck semantic reviewer: none") {
+		t.Fatalf("log line = %q; want the reviewer=none state", line)
+	}
+
+	accepted, acceptedLine := selectM3Host(base, repo, manifestPath, "accept")
+	if accepted == nil || accepted.Reviewer == nil {
+		t.Fatalf("reviewer=accept did not wire the deterministic reviewer: %q", acceptedLine)
+	}
+	for _, path := range []string{base, repo, manifestPath} {
+		if strings.Contains(line, path) || strings.Contains(acceptedLine, path) {
+			t.Fatalf("M3 log line leaked an absolute path: %q", line+acceptedLine)
+		}
 	}
 }

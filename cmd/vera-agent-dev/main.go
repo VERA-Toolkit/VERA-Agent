@@ -17,6 +17,16 @@
 // the same durable seam. Recording or reading a decision never calls a model,
 // tool, Git command or deploy path; a decision grants no commit or push.
 //
+// The M3 controlled-change host surface (#314) is injected only from host flags
+// (--m3-worktree-base/--m3-target-repo/--m3-verify-manifest/--m3-precheck-reviewer):
+// it opens one detached worktree per task under the host worktree base, exposes
+// the compiled create_file/patch_file/delete_file write table, the live
+// candidate, the front check, fixed verification and the five-class evidence
+// read under /m3. Tasks and their recorded evidence are process-local and are
+// lost on restart. The deterministic precheck reviewer is a development-only
+// seam; with an incomplete configuration the whole /m3 namespace answers 503
+// not_configured and the P00-01 wire is unchanged.
+//
 // It is not a production entry point. It starts only with an explicit
 // --dev-unauthenticated flag, binds only to loopback, reads its trusted access
 // basis from --access-file on every request, and never isolates callers.
@@ -24,6 +34,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -32,11 +43,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
@@ -70,6 +86,14 @@ func run(args []string) int {
 		"read-only range permit version; zero means 1 when --workspace-root is set")
 	toolRootRef := fs.String("tool-root-ref", "",
 		"opaque, non-secret root reference for the tool permit; empty means dev-workspace")
+	m3WorktreeBase := fs.String("m3-worktree-base", "",
+		"absolute directory below which the M3 host creates one detached worktree per task; empty leaves the /m3 surface not configured")
+	m3TargetRepo := fs.String("m3-target-repo", "",
+		"absolute root of the one target Git work tree the M3 host may use; a request can never supply or widen it")
+	m3VerifyManifest := fs.String("m3-verify-manifest", "",
+		"path to the task-level fixed-verification manifest JSON; empty leaves the /m3 surface not configured")
+	m3PrecheckReviewer := fs.String("m3-precheck-reviewer", "none",
+		"development-only deterministic M3 precheck reviewer: none|accept|reject|needs-human|unavailable")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -167,6 +191,14 @@ func run(args []string) int {
 		log.Printf("recovered %d open run(s) as unknown after restart", recovered)
 	}
 
+	// M3 host surface (#314): host-only configuration of the controlled-change
+	// worktree lifecycle. It is assembled only from these flags; a request can
+	// never name the target repository, a worktree path or a verification
+	// program. An incomplete or unusable configuration leaves the whole /m3
+	// namespace in the explicit not_configured state instead of a half-enabled
+	// one. The deterministic precheck reviewer is a development-only seam.
+	m3Config, m3Line := selectM3Host(*m3WorktreeBase, *m3TargetRepo, *m3VerifyManifest, *m3PrecheckReviewer)
+
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "listen: %v\n", err)
@@ -190,6 +222,7 @@ func run(args []string) int {
 		Gate:          gate,
 		Runs:          runService,
 		Reviews:       backend,
+		M3:            m3Config,
 		InstanceID:    instanceID,
 		HostAllowlist: hostAllowlist,
 		Access:        accessFile,
@@ -242,6 +275,7 @@ func run(args []string) int {
 	}
 	log.Printf("%s", modelLine)
 	log.Printf("%s", toolSeam.StatusLine())
+	log.Printf("%s", m3Line)
 	log.Printf("listening on http://%s", listener.Addr().String())
 	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, "serve failed")
@@ -270,6 +304,89 @@ func selectModel() (runflow.Model, string) {
 			"M1-A2 model: fail-closed, Router configuration unusable (%v)", err)
 	}
 	return adapter, "M1-A2 model: managed call adapter over the configured Router (Router URL and credential values are not logged)"
+}
+
+// selectM3Host assembles the optional M3 controlled-change host surface. Every
+// item is host configuration: a missing or unusable item leaves the whole /m3
+// namespace explicitly not configured (one startup log line names the missing
+// flag or the unusable item), never a half-enabled surface. Absolute host paths
+// are never echoed into the log line.
+func selectM3Host(worktreeBase, targetRepo, manifestPath, reviewerVerdict string) (*devhttp.M3HostConfig, string) {
+	reviewer, err := selectM3Reviewer(reviewerVerdict)
+	if err != nil {
+		return nil, "M3 host surface: not configured (" + err.Error() + ")"
+	}
+	var missing []string
+	if strings.TrimSpace(worktreeBase) == "" {
+		missing = append(missing, "--m3-worktree-base")
+	}
+	if strings.TrimSpace(targetRepo) == "" {
+		missing = append(missing, "--m3-target-repo")
+	}
+	if strings.TrimSpace(manifestPath) == "" {
+		missing = append(missing, "--m3-verify-manifest")
+	}
+	if len(missing) > 0 {
+		return nil, "M3 host surface: not configured (missing " + strings.Join(missing, ", ") + ")"
+	}
+	host, err := m3workspace.NewHost(worktreeBase)
+	if err != nil {
+		return nil, "M3 host surface: not configured (worktree base is unusable)"
+	}
+	if !filepath.IsAbs(targetRepo) {
+		return nil, "M3 host surface: not configured (target repository must be an absolute path)"
+	}
+	if info, statErr := os.Stat(targetRepo); statErr != nil || !info.IsDir() {
+		return nil, "M3 host surface: not configured (target repository is not a directory)"
+	}
+	manifest, err := loadM3VerifyManifest(manifestPath)
+	if err != nil {
+		return nil, "M3 host surface: not configured (" + err.Error() + ")"
+	}
+	line := "M3 host surface: enabled (development-only, process-local; tasks and evidence are lost on restart)"
+	if reviewer == nil {
+		line += "; precheck semantic reviewer: none (the precheck route answers 503 not_configured)"
+	} else {
+		line += "; precheck semantic reviewer: dev-fixed-" + reviewerVerdict + " (development-only test seam)"
+	}
+	return &devhttp.M3HostConfig{
+		Host:           host,
+		TargetRepo:     targetRepo,
+		Verifier:       m3verify.New(nil),
+		VerifyManifest: manifest,
+		Reviewer:       reviewer,
+	}, line
+}
+
+// selectM3Reviewer maps the flag value onto the development-only deterministic
+// semantic seam. "none" means no reviewer (the precheck route is not configured),
+// never a fake acceptance.
+func selectM3Reviewer(verdict string) (m3precheck.SemanticModel, error) {
+	if verdict == "none" {
+		return nil, nil
+	}
+	reviewer, err := devhttp.NewFixedReviewer(verdict)
+	if err != nil {
+		return nil, err
+	}
+	return reviewer, nil
+}
+
+// loadM3VerifyManifest reads and validates one fixed-verification manifest file.
+// Its error text never contains the configured path.
+func loadM3VerifyManifest(path string) (m3verify.Manifest, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return m3verify.Manifest{}, errors.New("verification manifest file cannot be read")
+	}
+	var manifest m3verify.Manifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return m3verify.Manifest{}, errors.New("verification manifest file is not valid JSON")
+	}
+	if err := manifest.Validate(); err != nil {
+		return m3verify.Manifest{}, errors.New("verification manifest content is invalid")
+	}
+	return manifest, nil
 }
 
 // openBackend selects the persistence backend and returns it together with the

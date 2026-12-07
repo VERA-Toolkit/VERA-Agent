@@ -92,6 +92,11 @@ type Config struct {
 	// pretending to record a decision. PostgreSQL is the authority; the SQLite
 	// bootstrap backend implements the same seam.
 	Reviews m3review.Store
+	// M3 is the optional M3 controlled-change host surface (#314). nil disables
+	// the whole /m3 namespace: every /m3 route answers 503 not_configured. The
+	// surface is process-local (a restart loses tasks and results) and is wired
+	// only from owner-injected host configuration.
+	M3 *M3HostConfig
 	// InstanceID is the running Agent process-instance identity (it changes when
 	// the process restarts). The logical Agent instance is a separate, stable
 	// name and is not represented by this field. GET /health returns exactly this
@@ -150,6 +155,9 @@ func (c Config) Validate() error {
 	if c.MaxListLimit != 0 && (c.MaxListLimit < 1 || c.MaxListLimit > sessioninput.MaxSessionListLimit) {
 		return fmt.Errorf("devhttp: max list limit must be in [1,%d]", sessioninput.MaxSessionListLimit)
 	}
+	if err := c.M3.validate(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -163,7 +171,7 @@ func NewHandler(c Config) (http.Handler, error) {
 	if maxListLimit == 0 {
 		maxListLimit = sessioninput.MaxSessionListLimit
 	}
-	h := &handler{cfg: c, maxListLimit: maxListLimit}
+	h := &handler{cfg: c, maxListLimit: maxListLimit, m3: newM3TaskTable()}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.health)
@@ -177,6 +185,8 @@ func NewHandler(c Config) (http.Handler, error) {
 	h.registerRunFlowRoutes(mux, "/api")
 	h.registerReviewRoutes(mux, "")
 	h.registerReviewRoutes(mux, "/api")
+	h.registerM3Routes(mux, "")
+	h.registerM3Routes(mux, "/api")
 	return h.wrap(mux), nil
 }
 
@@ -229,6 +239,9 @@ func HostAllowlistFromAddr(addr net.Addr) []string {
 type handler struct {
 	cfg          Config
 	maxListLimit int
+	// m3 is the process-local M3 task registry. It exists even when the M3
+	// surface is disabled so the disabled routes are handled uniformly.
+	m3 *m3TaskTable
 }
 
 type accessKey struct{}
