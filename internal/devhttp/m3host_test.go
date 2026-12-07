@@ -1126,3 +1126,41 @@ func TestM3HostEvidenceUnknownWhenLiveCandidateUnavailable(t *testing.T) {
 
 	assertStatus(t, do(t, env.handler, http.MethodDelete, "/m3/tasks/task-1", ""), http.StatusOK)
 }
+
+// TestM3HostEvidenceMissingPrecedenceWhenLiveCandidateUnavailable pins the
+// missing-before-unknown precedence for the evidence read: a class with no
+// recorded evidence is missing even when the live candidate can no longer be
+// recomputed (the worktree directory is gone). Only the candidate class itself
+// can be unknown about the live fact; the four not-yet-produced classes must
+// not be promoted to unknown by the failed recompute.
+func TestM3HostEvidenceMissingPrecedenceWhenLiveCandidateUnavailable(t *testing.T) {
+	env := newM3TestEnv(t, m3precheck.VerdictAccept)
+	m3HostOpen(t, env.handler, "", "task-1", env.baseline, []string{"readme.txt"})
+
+	// No precheck and no verification were recorded; break the live candidate
+	// by deleting the detached worktree directory.
+	entries, err := os.ReadDir(env.base)
+	if err != nil || len(entries) != 1 || !entries[0].IsDir() {
+		t.Fatalf("worktree base entries = %v, err = %v; want one worktree directory", entries, err)
+	}
+	if err := os.RemoveAll(filepath.Join(env.base, entries[0].Name())); err != nil {
+		t.Fatalf("remove worktree directory: %v", err)
+	}
+
+	body := decodeBody(t, do(t, env.handler, http.MethodGet, "/m3/tasks/task-1/evidence", ""))
+	classes := m3DecodeEvidenceClasses(t, body)
+	if status := m3EvidenceClassOf(t, classes, string(m3reviewKindCandidate))["status"]; status != m3EvidenceUnknown {
+		t.Fatalf("candidate class status = %v; want unknown when the live candidate cannot be recomputed", status)
+	}
+	for _, name := range []string{
+		string(m3reviewKindPrecheck),
+		string(m3reviewKindVerification),
+		string(m3reviewKindUnknownCleanup),
+		string(m3reviewKindLimits),
+	} {
+		if status := m3EvidenceClassOf(t, classes, name)["status"]; status != m3EvidenceMissing {
+			t.Fatalf("evidence class %q status = %v; want missing (no recorded result wins over the live recompute failure)", name, status)
+		}
+	}
+	assertStatus(t, do(t, env.handler, http.MethodDelete, "/m3/tasks/task-1", ""), http.StatusOK)
+}
