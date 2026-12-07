@@ -64,7 +64,7 @@ func TestReceiptSourceLabelWithSQLiteStore(t *testing.T) {
 		Access:        devhttp.NewAccessFile(accessPath),
 		// The bootstrap backend's internal version is not a wire value: the
 		// handler reports the frozen P00-01 value pinned by the contract (1).
-		SchemaVersion: sqlitestore.WireSchemaVersion,
+		SchemaVersion: 1,
 		Source:        sqlitestore.SourceLabel,
 	})
 	if err != nil {
