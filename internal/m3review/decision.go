@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
 )
 
 // SchemaVersion is the compiled review decision schema version. A consumer or
@@ -478,9 +478,9 @@ func isSHA256Hex(s string) bool {
 
 // newDecisionID returns a random version-4 UUID in canonical text form.
 func newDecisionID() (string, error) {
-	raw, err := store.NewUUIDv4()
+	raw, err := storeid.NewUUIDv4()
 	if err != nil {
 		return "", err
 	}
-	return store.FormatUUID(raw), nil
+	return storeid.FormatUUID(raw), nil
 }

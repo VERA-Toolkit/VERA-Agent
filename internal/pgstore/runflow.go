@@ -13,7 +13,7 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
-	storeutil "github.com/VERA-Toolkit/VERA-Agent/internal/store"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
 )
 
 // Store implements runflow.Store as the durable authority for turn/run facts.
@@ -894,7 +894,7 @@ func readMessagesForRun(ctx context.Context, q dbtx, runID runflow.RunID, runUUI
 
 // parseUUID converts a canonical UUID string to its 16 raw bytes.
 func parseUUID(s string) ([16]byte, error) {
-	raw, err := storeutil.ParseSessionID(sessioninput.SessionRef(s))
+	raw, err := storeid.ParseSessionID(sessioninput.SessionRef(s))
 	if err != nil {
 		return [16]byte{}, err
 	}

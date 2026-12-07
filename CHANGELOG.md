@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Unify the persistence seam (#318): `internal/store.Backend` now composes the
+  session-input, turn/run and review-decision contracts on one interface plus a
+  `Capabilities` durability report, so the host no longer probes the backend
+  with runtime type assertions. `internal/storeid` holds the id/UUID helpers
+  the domain packages share; the SQLite bootstrap keeps turn/run facts in an
+  embedded process-local `runflow.MemoryStore` (`DurableRuns=false`) while
+  review decisions stay durable.
 - Raise the M3 review route body bound to 4 MiB (#312): the 1 MiB manifest plus
   the 256 KiB evidence content can expand to six bytes per content byte under
   JSON escaping, so the former 2 MiB bound could refuse a packet whose classes

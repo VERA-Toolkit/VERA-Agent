@@ -37,7 +37,6 @@ import (
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
@@ -109,7 +108,6 @@ func run(args []string) int {
 		return 1
 	}
 	defer func() { _ = backend.Close() }()
-	reviewStore := openReviewStore(backend)
 
 	instanceID := *agentInstance
 	if instanceID == "" {
@@ -147,7 +145,7 @@ func run(args []string) int {
 	// authority whenever that backend is the selected one; on the SQLite
 	// bootstrap path they are process-local.
 	model, modelLine := selectModel()
-	runStore, durableRuns := openRunFlowStore(backend)
+	runStore := backend
 	var modelCalls, toolCalls atomic.Int64
 	runService, err := runflow.NewService(runflow.Config{
 		Store:           runStore,
@@ -191,7 +189,7 @@ func run(args []string) int {
 		Enabled:       true,
 		Gate:          gate,
 		Runs:          runService,
-		Reviews:       reviewStore,
+		Reviews:       backend,
 		InstanceID:    instanceID,
 		HostAllowlist: hostAllowlist,
 		Access:        accessFile,
@@ -231,15 +229,16 @@ func run(args []string) int {
 	// logged as PostgreSQL.
 	log.Printf("store: %s (internal schema version %d; wire schema_version %d)",
 		statusLine, backend.SchemaVersion(), reportedSchemaVersion(source, backend.SchemaVersion()))
-	if durableRuns {
+	capabilities := backend.Capabilities()
+	if capabilities.DurableRuns {
 		log.Printf("turn/run facts: durable (PostgreSQL authority)")
 	} else {
 		log.Printf("turn/run facts: process-local in-memory (durable PostgreSQL is the acceptance authority)")
 	}
-	if reviewStore != nil {
+	if capabilities.DurableReviews {
 		log.Printf("review decisions: durable (%s)", source)
 	} else {
-		log.Printf("review decisions: unavailable (the selected backend does not implement the review seam)")
+		log.Printf("review decisions: process-local in-memory")
 	}
 	log.Printf("%s", modelLine)
 	log.Printf("%s", toolSeam.StatusLine())
@@ -308,29 +307,6 @@ func openBackend(ctx context.Context) (store.Backend, string, string, error) {
 		return nil, "", "", fmt.Errorf("%w (run the explicit maintenance command with -migrate before starting this host)", err)
 	}
 	return pool.NewStore(), pgstore.SourceLabel, "PostgreSQL", nil
-}
-
-// openRunFlowStore selects the runflow.Store for the chosen persistence backend.
-// PostgreSQL is the durable authority and implements the seam directly; any other
-// backend (the single-user SQLite bootstrap) gets a process-local store, and the
-// caller logs that the facts do not survive a restart.
-func openRunFlowStore(backend store.Backend) (runflow.Store, bool) {
-	if durable, ok := backend.(runflow.Store); ok {
-		return durable, true
-	}
-	return runflow.NewMemoryStore(), false
-}
-
-// openReviewStore selects the M3 human review decision seam for the chosen
-// backend. PostgreSQL is the authority and the single-user SQLite bootstrap
-// backend implements the same durable seam, so either connected backend records
-// decisions that survive a restart. A backend without the seam leaves the review
-// routes unavailable instead of silently keeping decisions in process memory.
-func openReviewStore(backend store.Backend) m3review.Store {
-	if reviews, ok := backend.(m3review.Store); ok {
-		return reviews
-	}
-	return nil
 }
 
 // reportedSchemaVersion maps the selected backend's internal schema version to

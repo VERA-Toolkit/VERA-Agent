@@ -4,9 +4,11 @@ Execution runtime and group coordination package.
 
 ## Status
 
-Local Go scaffold with a dialect-neutral session-input store seam
-(`internal/store`), a PostgreSQL persistence package (`internal/pgstore`) and a
-single-user SQLite bootstrap backend (`internal/sqlitestore`): explicit schema
+Local Go scaffold with one unified dialect-neutral persistence seam
+(`internal/store.Backend`: session input, turn/run facts and review decisions,
+with an explicit `Capabilities` durability report), a PostgreSQL persistence
+package (`internal/pgstore`) and a single-user SQLite bootstrap backend
+(`internal/sqlitestore`): explicit schema
 maintenance (internal schema v6; the P00-01 wire `schema_version` stays the
 contract value — 4 for PostgreSQL, 1 for the SQLite bootstrap backend — and is
 never the internal version), a startup readiness check, and a real
@@ -595,6 +597,13 @@ runs.
   implementation for durable turn/message/event/stop facts, the `m3review.Store`
   implementation for durable human review decisions, and the expiry maintenance
   statement.
+- `internal/store/`: the unified dialect-neutral persistence seam (`Backend`
+  composes the session-input, turn/run and review-decision contracts plus the
+  maintenance/lifecycle operations and a `Capabilities` durability report); it
+  contains no driver code and no PostgreSQL types.
+- `internal/storeid/`: the leaf identifier/UUID helpers shared by the
+  persistence backends and the domain persistence packages, so `internal/store`
+  can compose those contracts without an import cycle.
 - `internal/runflow/`: the M1 turn/run seam: explicit turn start that carries
   the admitted input value, the run state machine, bounded live replay plus
   durable event reads, idempotent Stop, and the classified model seam (`Model`,

@@ -86,10 +86,11 @@ type Config struct {
 	// with a storage unknown instead of pretending to run. The development
 	// command always injects it; session-input-only tests leave it nil.
 	Runs RunFlow
-	// Reviews is the optional M3 human review decision seam. When nil the review
-	// decision routes answer with a storage unknown instead of pretending to
-	// record a decision. PostgreSQL is the authority; the SQLite bootstrap
-	// backend implements the same seam.
+	// Reviews is the M3 human review decision seam. The development host always
+	// injects the selected backend; a hand-built test config may leave it nil, in
+	// which case the review routes answer with a storage unknown instead of
+	// pretending to record a decision. PostgreSQL is the authority; the SQLite
+	// bootstrap backend implements the same seam.
 	Reviews m3review.Store
 	// InstanceID is the running Agent process-instance identity (it changes when
 	// the process restarts). The logical Agent instance is a separate, stable
