@@ -23,10 +23,12 @@ import (
 )
 
 const (
-	testSession       = sessioninput.SessionRef("11111111-1111-4111-8111-111111111111")
-	testInstance      = "agent-test"
-	testHost          = "127.0.0.1:7777"
-	testScope         = sessioninput.Scope("dev:local")
+	testSession  = sessioninput.SessionRef("11111111-1111-4111-8111-111111111111")
+	testInstance = "agent-test"
+	testHost     = "127.0.0.1:7777"
+	testScope    = sessioninput.Scope("dev:local")
+	// testSchemaVersion is the handler input fixture (agent-postgres wire value);
+	// wire assertions must use the literal 4, never this constant.
 	testSchemaVersion = 4
 )
 
@@ -439,7 +441,7 @@ func TestHealth(t *testing.T) {
 	body := decodeBody(t, rec)
 	for key, want := range map[string]any{
 		"instance_id":      testInstance,
-		"schema_version":   float64(testSchemaVersion),
+		"schema_version":   float64(4),
 		"contract_version": string(sessioninput.SupportedContractVersion),
 		"model_calls":      float64(0),
 		"tool_calls":       float64(0),
@@ -598,6 +600,9 @@ func TestAdmitFirstInputRoutes(t *testing.T) {
 			t.Fatalf("outcome = %v", body["outcome"])
 		}
 		receipt := object(t, body, "receipt")
+		if got := object(t, receipt, "acceptance")["schema_version"]; got != float64(4) {
+			t.Fatalf("receipt acceptance.schema_version = %v; want the frozen P00-01 agent-postgres value 4", got)
+		}
 		if op := object(t, receipt, "operation"); op["kind"] != "session-input" || op["id"] != "op-1" {
 			t.Fatalf("operation = %v", op)
 		}
@@ -1194,6 +1199,9 @@ func TestLookupRoutes(t *testing.T) {
 			t.Fatalf("coverage = %v; want [record content]", coverage)
 		}
 		receipt := object(t, finding, "receipt")
+		if got := object(t, receipt, "acceptance")["schema_version"]; got != float64(4) {
+			t.Fatalf("lookup receipt acceptance.schema_version = %v; want the frozen P00-01 agent-postgres value 4", got)
+		}
 		if object(t, receipt, "operation")["id"] != "op-1" {
 			t.Fatalf("receipt = %v", receipt)
 		}
@@ -1227,7 +1235,7 @@ func TestLookupRoutes(t *testing.T) {
 		}
 		acceptance := object(t, receipt, "acceptance")
 		if acceptance["fact"] != "accepted" || acceptance["stored_in"] != "agent-postgres" ||
-			acceptance["schema_version"] != float64(testSchemaVersion) || acceptance["accepted_at"] != formatTime(testTime) {
+			acceptance["schema_version"] != float64(4) || acceptance["accepted_at"] != formatTime(testTime) {
 			t.Fatalf("creation receipt acceptance = %v", acceptance)
 		}
 		if target := object(t, receipt, "target"); target["mode"] != "new" {
