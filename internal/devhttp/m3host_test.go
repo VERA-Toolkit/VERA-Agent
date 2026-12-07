@@ -1026,3 +1026,103 @@ func TestM3HostToolBodyTooLarge(t *testing.T) {
 		t.Fatalf("candidate files after an over-bound tool body = %v; want none", files)
 	}
 }
+
+// TestM3HostEvidenceMissingClassesBeforeChecks pins the normal missing arms of
+// the evidence read: before any precheck or verification, only the live
+// candidate class is present; the other four are missing, not fabricated or
+// stale.
+func TestM3HostEvidenceMissingClassesBeforeChecks(t *testing.T) {
+	env := newM3TestEnv(t, m3precheck.VerdictAccept)
+	m3HostOpen(t, env.handler, "", "task-1", env.baseline, []string{"readme.txt"})
+
+	body := decodeBody(t, do(t, env.handler, http.MethodGet, "/m3/tasks/task-1/evidence", ""))
+	classes := m3DecodeEvidenceClasses(t, body)
+
+	candidateClass := m3EvidenceClassOf(t, classes, string(m3reviewKindCandidate))
+	if candidateClass["status"] != m3EvidencePresent {
+		t.Fatalf("candidate class status = %v; want present (the live candidate exists even before any write)", candidateClass["status"])
+	}
+	candidateContent := object(t, candidateClass, "content")
+	if diffBytes := m3NumberField(t, candidateContent, "diff_bytes"); diffBytes != 0 {
+		t.Fatalf("empty candidate diff_bytes = %v; want 0", diffBytes)
+	}
+	for _, name := range []string{
+		string(m3reviewKindPrecheck),
+		string(m3reviewKindVerification),
+		string(m3reviewKindUnknownCleanup),
+		string(m3reviewKindLimits),
+	} {
+		class := m3EvidenceClassOf(t, classes, name)
+		if class["status"] != m3EvidenceMissing {
+			t.Fatalf("evidence class %q status = %v; want missing before precheck/verify", name, class["status"])
+		}
+	}
+	assertStatus(t, do(t, env.handler, http.MethodDelete, "/m3/tasks/task-1", ""), http.StatusOK)
+}
+
+// TestM3HostEvidenceUnknownWhenLiveCandidateUnavailable pins the unknown arms: a
+// precheck/verify pair was recorded, but the live candidate can no longer be
+// recomputed (the worktree directory is gone), so the candidate-bound classes
+// degrade to unknown instead of presenting the old documents as current.
+func TestM3HostEvidenceUnknownWhenLiveCandidateUnavailable(t *testing.T) {
+	env := newM3TestEnv(t, m3precheck.VerdictAccept)
+	m3HostOpen(t, env.handler, "", "task-1", env.baseline, []string{"readme.txt"})
+	if ok := m3HostToolCall(t, env.handler, "", "task-1", m3workspace.ToolPatchFile, map[string]string{
+		"path": "readme.txt", "old": "hello", "new": "goodbye",
+		"expected_version": m3TestVersion(t, "hello\n"),
+	})["ok"]; ok != true {
+		t.Fatal("patch failed")
+	}
+	precheckBody := decodeBody(t, do(t, env.handler, http.MethodPost, "/m3/tasks/task-1/precheck", "{}"))
+	precheckSHA := m3StringField(t, object(t, precheckBody, "result"), "result_sha256")
+	verifyBody := decodeBody(t, do(t, env.handler, http.MethodPost, "/m3/tasks/task-1/verify", m3HostVerifyBody(t, "attempt-1", "agent-host")))
+	verifySHA := m3StringField(t, object(t, verifyBody, "result"), "result_sha256")
+
+	// Break the live candidate: delete the detached worktree directory. The
+	// recorded documents stay in memory; only the live recompute fails.
+	entries, err := os.ReadDir(env.base)
+	if err != nil || len(entries) != 1 || !entries[0].IsDir() {
+		t.Fatalf("worktree base entries = %v, err = %v; want one worktree directory", entries, err)
+	}
+	if err := os.RemoveAll(filepath.Join(env.base, entries[0].Name())); err != nil {
+		t.Fatalf("remove worktree directory: %v", err)
+	}
+
+	body := decodeBody(t, do(t, env.handler, http.MethodGet, "/m3/tasks/task-1/evidence", ""))
+	if key := object(t, body, "candidate"); m3StringField(t, key, "manifest_sha256") != "" {
+		t.Fatalf("evidence candidate key = %v; want the zero key when the live candidate is unavailable", key)
+	}
+	classes := m3DecodeEvidenceClasses(t, body)
+
+	candidateClass := m3EvidenceClassOf(t, classes, string(m3reviewKindCandidate))
+	if candidateClass["status"] != m3EvidenceUnknown {
+		t.Fatalf("candidate class status = %v; want unknown", candidateClass["status"])
+	}
+	if _, ok := candidateClass["content"]; ok {
+		t.Fatal("candidate class must not carry content when the live candidate is unavailable")
+	}
+	precheckClass := m3EvidenceClassOf(t, classes, string(m3reviewKindPrecheck))
+	if precheckClass["status"] != m3EvidenceUnknown {
+		t.Fatalf("precheck class status = %v; want unknown", precheckClass["status"])
+	}
+	if m3StringField(t, precheckClass, "digest") != precheckSHA {
+		t.Fatalf("unknown precheck digest = %v; want the recorded %s", precheckClass["digest"], precheckSHA)
+	}
+	verificationClass := m3EvidenceClassOf(t, classes, string(m3reviewKindVerification))
+	if verificationClass["status"] != m3EvidenceUnknown {
+		t.Fatalf("verification class status = %v; want unknown", verificationClass["status"])
+	}
+	if m3StringField(t, verificationClass, "digest") != verifySHA {
+		t.Fatalf("unknown verification digest = %v; want the recorded %s", verificationClass["digest"], verifySHA)
+	}
+	// The recorded verification still carries its termination evidence, so the
+	// unknown/cleanup fact remains present even though the candidate is unknown.
+	if status := m3EvidenceClassOf(t, classes, string(m3reviewKindUnknownCleanup))["status"]; status != m3EvidencePresent {
+		t.Fatalf("unknown_cleanup_cost status = %v; want present from the recorded termination evidence", status)
+	}
+	if status := m3EvidenceClassOf(t, classes, string(m3reviewKindLimits))["status"]; status != m3EvidenceUnknown {
+		t.Fatalf("limits_uncovered status = %v; want unknown when the live candidate is unavailable", status)
+	}
+
+	assertStatus(t, do(t, env.handler, http.MethodDelete, "/m3/tasks/task-1", ""), http.StatusOK)
+}
