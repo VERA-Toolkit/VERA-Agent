@@ -9,9 +9,9 @@ import (
 )
 
 // TestReviewCreateBodyBoundCoversEscapedWorstCase pins the review route body
-// bound and proves it covers the JSON-escaping worst case of the content bound. The
-// cross-repo contract fixture lives at
-// docs/contracts/review-packet/bounds.json in the main repo.
+// bound and proves it covers the JSON-escaping worst case of the content bound.
+// The shared cross-repo bounds contract lives in the maintainers' contract
+// repository, not in this module.
 func TestReviewCreateBodyBoundCoversEscapedWorstCase(t *testing.T) {
 	const (
 		wantBodyBytes   = 4 << 20

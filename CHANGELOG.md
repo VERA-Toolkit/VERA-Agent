@@ -5,9 +5,8 @@
 - Raise the M3 review route body bound to 4 MiB: the 1 MiB manifest plus
   the 256 KiB evidence content can expand to six bytes per content byte under
   JSON escaping, so the former 2 MiB bound could refuse a packet whose classes
-  were all within their own bounds. The cross-repo contract fixture
-  `docs/contracts/review-packet/bounds.json` in the main repo pins every bound,
-  and the domain/route bounds are asserted against it.
+  were all within their own bounds. A shared cross-repo bounds contract pins
+  every bound, and the domain/route bounds are asserted against it.
 - Add the M3 human review decision seam to the development host (#287):
   `POST /review-decisions` records one human accept/reject decision bound to the
   content-addressed candidate key and the canonical candidate manifest, and
