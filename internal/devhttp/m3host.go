@@ -598,84 +598,124 @@ func (h *handler) m3Verify(w http.ResponseWriter, r *http.Request) {
 
 // m3Evidence assembles the five evidence classes from the live candidate and the
 // recorded results. It is a read-only summary: it never re-runs the precheck,
-// re-runs verification or calls the semantic model.
+// re-runs verification or calls the semantic model. The per-class builders below
+// share one read view and only touch the values they report.
 func (h *handler) m3Evidence(w http.ResponseWriter, r *http.Request) {
 	state, ok := h.m3TaskState(w, r)
 	if !ok {
 		return
 	}
+	input, ok := h.m3EvidenceInput(w, r, state)
+	if !ok {
+		return
+	}
+	classes := map[string]m3EvidenceClass{
+		string(m3review.EvidenceCandidateBaselineDiff): m3CandidateEvidenceClass(input),
+		string(m3review.EvidencePrecheck): m3BoundResultClass(
+			input.precheck,
+			func(result *m3precheck.Result) string { return result.ResultSHA256 },
+			func(result *m3precheck.Result) bool { return result.Binds(input.liveKey) },
+			input.liveOK,
+		),
+		string(m3review.EvidenceVerification): m3BoundResultClass(
+			input.verification,
+			func(result *m3verify.Result) string { return result.ResultSHA256 },
+			func(result *m3verify.Result) bool { return result.Binds(input.liveKey) },
+			input.liveOK,
+		),
+		string(m3review.EvidenceUnknownCleanupCost): h.m3UnknownCleanupEvidenceClass(input),
+		string(m3review.EvidenceLimitsUncovered):    h.m3LimitsEvidenceClass(state, input),
+	}
+	writeJSON(w, http.StatusOK, m3EvidenceResponse{
+		Outcome:   "evidence",
+		TaskID:    input.taskID,
+		Candidate: input.liveKey,
+		Classes:   classes,
+	})
+}
+
+// m3EvidenceInput is the one read view the five evidence class builders share:
+// the live candidate facts and the two recorded result documents. It is computed
+// exactly once per /evidence read.
+type m3EvidenceInput struct {
+	taskID       string
+	live         *m3workspace.Candidate
+	liveOK       bool
+	liveKey      m3workspace.CandidateKey
+	precheck     *m3precheck.Result
+	verification *m3verify.Result
+}
+
+// m3EvidenceInput computes the live candidate and the recorded results. A task
+// that closed concurrently is the unknown-task gap; any other live-candidate
+// failure is carried as liveOK=false so the classes report unknown instead of
+// claiming an older candidate is current.
+func (h *handler) m3EvidenceInput(w http.ResponseWriter, r *http.Request, state *m3TaskState) (m3EvidenceInput, bool) {
 	taskID := state.task.ID()
 	live, liveErr := state.task.Candidate(r.Context())
 	if liveErr != nil && errors.Is(liveErr, m3workspace.ErrTaskClosed) {
 		writeM3UnknownTask(w)
-		return
+		return m3EvidenceInput{}, false
 	}
-	liveOK := liveErr == nil
-	var liveKey m3workspace.CandidateKey
-	if liveOK {
-		liveKey = live.Key()
+	input := m3EvidenceInput{taskID: taskID, live: live, liveOK: liveErr == nil}
+	if input.liveOK {
+		input.liveKey = live.Key()
 	}
-	precheck, verification := h.m3.results(taskID, state)
+	input.precheck, input.verification = h.m3.results(taskID, state)
+	return input, true
+}
 
-	classes := make(map[string]m3EvidenceClass, len(m3EvidenceClasses))
+// m3CandidateEvidenceClass builds the candidate_baseline_diff class: the live
+// candidate is the binding fact, and a failed recompute is unknown — never a
+// claim that an older candidate is current.
+func m3CandidateEvidenceClass(input m3EvidenceInput) m3EvidenceClass {
+	if !input.liveOK {
+		return m3EvidenceClass{Status: m3EvidenceUnknown}
+	}
+	manifest, err := input.live.Manifest()
+	if err != nil {
+		return m3EvidenceClass{Status: m3EvidenceUnknown}
+	}
+	return m3EvidenceClass{
+		Status: m3EvidencePresent,
+		Digest: "sha256:" + input.liveKey.ManifestSHA256,
+		Content: m3CandidateEvidence{
+			Candidate:  input.liveKey,
+			Manifest:   manifest,
+			DiffSHA256: input.live.DiffSHA256,
+			DiffBytes:  len(input.live.Diff),
+			Files:      input.live.Files,
+		},
+	}
+}
 
-	// candidate_baseline_diff: the live candidate is the binding fact. A failed
-	// recompute is unknown, never a claim that an older candidate is current.
+// m3BoundResultClass renders one candidate-bound result class (precheck or
+// verification). A nil result is missing; when the live candidate cannot be
+// recomputed the class is unknown; a result that binds the live key is present
+// and any other key is stale.
+func m3BoundResultClass[T any](result *T, digestOf func(*T) string, binds func(*T) bool, liveOK bool) m3EvidenceClass {
+	class := m3EvidenceClass{Status: m3EvidenceMissing}
+	if result == nil {
+		return class
+	}
+	class = m3EvidenceClass{Status: m3EvidenceStale, Digest: digestOf(result), Content: result}
 	switch {
 	case !liveOK:
-		classes[string(m3review.EvidenceCandidateBaselineDiff)] = m3EvidenceClass{Status: m3EvidenceUnknown}
-	default:
-		manifest, manifestErr := live.Manifest()
-		if manifestErr != nil {
-			classes[string(m3review.EvidenceCandidateBaselineDiff)] = m3EvidenceClass{Status: m3EvidenceUnknown}
-			break
-		}
-		classes[string(m3review.EvidenceCandidateBaselineDiff)] = m3EvidenceClass{
-			Status: m3EvidencePresent,
-			Digest: "sha256:" + liveKey.ManifestSHA256,
-			Content: m3CandidateEvidence{
-				Candidate:  liveKey,
-				Manifest:   manifest,
-				DiffSHA256: live.DiffSHA256,
-				DiffBytes:  len(live.Diff),
-				Files:      live.Files,
-			},
-		}
+		class.Status = m3EvidenceUnknown
+	case binds(result):
+		class.Status = m3EvidencePresent
 	}
+	return class
+}
 
-	// precheck / verification: a recorded result is present only while it still
-	// binds the live candidate key; a different key is stale, absence is missing.
-	precheckClass := m3EvidenceClass{Status: m3EvidenceMissing}
-	if precheck != nil {
-		precheckClass = m3EvidenceClass{Status: m3EvidenceStale, Digest: precheck.ResultSHA256, Content: precheck}
-		switch {
-		case !liveOK:
-			precheckClass.Status = m3EvidenceUnknown
-		case precheck.Binds(liveKey):
-			precheckClass.Status = m3EvidencePresent
-		}
-	}
-	classes[string(m3review.EvidencePrecheck)] = precheckClass
-
-	verificationClass := m3EvidenceClass{Status: m3EvidenceMissing}
-	if verification != nil {
-		verificationClass = m3EvidenceClass{Status: m3EvidenceStale, Digest: verification.ResultSHA256, Content: verification}
-		switch {
-		case !liveOK:
-			verificationClass.Status = m3EvidenceUnknown
-		case verification.Binds(liveKey):
-			verificationClass.Status = m3EvidencePresent
-		}
-	}
-	classes[string(m3review.EvidenceVerification)] = verificationClass
-
-	// unknown_cleanup_cost: the task's unresolved responsibility objects plus the
-	// termination evidence of the most recent verification. It is missing only
-	// when this task produced neither fact.
-	objects := h.cfg.M3.Verifier.Registry().List(m3verify.Filter{TaskID: taskID})
+// m3UnknownCleanupEvidenceClass builds the unknown_cleanup_cost class: this
+// task's unresolved responsibility objects plus the termination evidence of the
+// most recent verification. It is missing only when the task produced neither.
+func (h *handler) m3UnknownCleanupEvidenceClass(input m3EvidenceInput) m3EvidenceClass {
+	objects := h.cfg.M3.Verifier.Registry().List(m3verify.Filter{TaskID: input.taskID})
 	terminations := make([]m3VerificationTermination, 0, m3VerifyEntriesLimit)
-	if verification != nil {
-		for _, entry := range verification.Entries {
+	if input.verification != nil {
+		for _, entry := range input.verification.Entries {
 			if entry.Termination != nil {
 				terminations = append(terminations, m3VerificationTermination{
 					Entry:       entry.Name,
@@ -686,32 +726,34 @@ func (h *handler) m3Evidence(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(objects) == 0 && len(terminations) == 0 {
-		classes[string(m3review.EvidenceUnknownCleanupCost)] = m3EvidenceClass{Status: m3EvidenceMissing}
-	} else {
-		classes[string(m3review.EvidenceUnknownCleanupCost)] = m3EvidenceClass{
-			Status:  m3EvidencePresent,
-			Content: m3UnknownCleanupEvidence{Unresolved: objects, Termination: terminations},
-		}
+		return m3EvidenceClass{Status: m3EvidenceMissing}
 	}
+	return m3EvidenceClass{
+		Status:  m3EvidencePresent,
+		Content: m3UnknownCleanupEvidence{Unresolved: objects, Termination: terminations},
+	}
+}
 
-	// limits_uncovered: the configured limits plus the facts the recorded results
-	// leave uncovered. It is present only when every input is bound to the live
-	// candidate and nothing is left uncovered.
-	uncovered := m3UncoveredFacts(precheck, verification)
-	limitsStatus := m3EvidencePresent
+// m3LimitsEvidenceClass builds the limits_uncovered class from the configured
+// limits and the facts the recorded results leave uncovered. It is present only
+// when every input binds the live candidate and nothing is left uncovered;
+// stale, missing and unknown keep the class from claiming full coverage.
+func (h *handler) m3LimitsEvidenceClass(state *m3TaskState, input m3EvidenceInput) m3EvidenceClass {
+	uncovered := m3UncoveredFacts(input.precheck, input.verification)
+	status := m3EvidencePresent
 	switch {
-	case !liveOK:
-		limitsStatus = m3EvidenceUnknown
-	case precheck == nil || verification == nil:
-		limitsStatus = m3EvidenceMissing
-	case !precheck.Binds(liveKey) || !verification.Binds(liveKey):
-		limitsStatus = m3EvidenceStale
+	case !input.liveOK:
+		status = m3EvidenceUnknown
+	case input.precheck == nil || input.verification == nil:
+		status = m3EvidenceMissing
+	case !input.precheck.Binds(input.liveKey) || !input.verification.Binds(input.liveKey):
+		status = m3EvidenceStale
 	case len(uncovered) > 0:
-		limitsStatus = m3EvidenceUnknown
+		status = m3EvidenceUnknown
 	}
 	writeSet := state.task.WriteSet()
-	classes[string(m3review.EvidenceLimitsUncovered)] = m3EvidenceClass{
-		Status: limitsStatus,
+	return m3EvidenceClass{
+		Status: status,
 		Content: m3LimitsUncoveredContent{
 			Limits: m3LimitsFacts{
 				CandidateDiffBytesMax: m3CandidateDiffBytesLimit,
@@ -726,13 +768,6 @@ func (h *handler) m3Evidence(w http.ResponseWriter, r *http.Request) {
 			Uncovered: uncovered,
 		},
 	}
-
-	writeJSON(w, http.StatusOK, m3EvidenceResponse{
-		Outcome:   "evidence",
-		TaskID:    taskID,
-		Candidate: liveKey,
-		Classes:   classes,
-	})
 }
 
 // m3UncoveredFacts derives the uncovered facts from the recorded results. It
