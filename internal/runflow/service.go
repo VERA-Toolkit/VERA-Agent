@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
-	storeutil "github.com/VERA-Toolkit/VERA-Agent/internal/store"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
 )
 
 // Counters is the injectable zero-call counter set the run increments for model
@@ -170,7 +170,7 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 	if scope == "" || session == "" || requestOperationID == "" || input.OperationID == "" {
 		return StartResult{}, fmt.Errorf("%w: scope, session and both operation ids are required", ErrInvalid)
 	}
-	if _, err := storeutil.ParseSessionID(session); err != nil {
+	if _, err := storeid.ParseSessionID(session); err != nil {
 		return StartResult{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	if input.Session != "" && input.Session != session {
@@ -656,19 +656,19 @@ func (s *Service) signalStop(runID RunID) {
 
 // newTurnIDs generates the three UUID identities of one turn.
 func newTurnIDs() (TurnID, RunID, MessageID, error) {
-	turnRaw, err := storeutil.NewUUIDv4()
+	turnRaw, err := storeid.NewUUIDv4()
 	if err != nil {
 		return "", "", "", fmt.Errorf("runflow: generate turn id: %w", err)
 	}
-	runRaw, err := storeutil.NewUUIDv4()
+	runRaw, err := storeid.NewUUIDv4()
 	if err != nil {
 		return "", "", "", fmt.Errorf("runflow: generate run id: %w", err)
 	}
-	msgRaw, err := storeutil.NewUUIDv4()
+	msgRaw, err := storeid.NewUUIDv4()
 	if err != nil {
 		return "", "", "", fmt.Errorf("runflow: generate message id: %w", err)
 	}
-	return TurnID(storeutil.FormatUUID(turnRaw)), RunID(storeutil.FormatUUID(runRaw)), MessageID(storeutil.FormatUUID(msgRaw)), nil
+	return TurnID(storeid.FormatUUID(turnRaw)), RunID(storeid.FormatUUID(runRaw)), MessageID(storeid.FormatUUID(msgRaw)), nil
 }
 
 // liveRun is the in-memory live state of one run: a bounded replay window, the

@@ -26,8 +26,10 @@ import (
 	// The pure-Go SQLite driver: no CGO, matching the client's existing choice.
 	_ "modernc.org/sqlite"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
 )
 
 // SchemaVersion is the internal bootstrap schema version this backend creates.
@@ -73,6 +75,10 @@ type Store struct {
 	db   *sql.DB
 	path string
 
+	// MemoryStore carries the process-local turn/run facts of the bootstrap path;
+	// embedding it makes the unified store.Backend implement runflow.Store.
+	*runflow.MemoryStore
+
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -106,7 +112,7 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{db: db, path: path}, nil
+	return &Store{db: db, path: path, MemoryStore: runflow.NewMemoryStore()}, nil
 }
 
 // Path returns the SQLite file this backend owns.
@@ -286,12 +292,12 @@ func (s *Store) CreateEmptySession(ctx context.Context, id sessioninput.Identity
 	if s == nil || s.db == nil {
 		return sessioninput.SessionEntry{}, false, ErrNotConnected
 	}
-	raw, err := store.NewUUIDv4()
+	raw, err := storeid.NewUUIDv4()
 	if err != nil {
 		return sessioninput.SessionEntry{}, false, fmt.Errorf("sqlitestore: generate session id: %w", err)
 	}
-	sessionID := store.FormatUUID(raw)
-	title := store.SessionTitle(raw)
+	sessionID := storeid.FormatUUID(raw)
+	title := storeid.SessionTitle(raw)
 	createdAt := nowMicro()
 
 	res, err := s.db.ExecContext(ctx,
@@ -384,7 +390,7 @@ func (s *Store) GetSession(ctx context.Context, ref sessioninput.SessionRef, sco
 	if s == nil || s.db == nil {
 		return false, sessioninput.SessionEntry{}, ErrNotConnected
 	}
-	if _, err := store.ParseSessionID(ref); err != nil {
+	if _, err := storeid.ParseSessionID(ref); err != nil {
 		return false, sessioninput.SessionEntry{}, nil
 	}
 	return scanSession(s.db.QueryRowContext(ctx, getSessionSQL, string(ref), string(scope)))
@@ -445,12 +451,12 @@ func (tx *storeTx) FindBinding(ctx context.Context, id sessioninput.Identity) (b
 
 // CreateSession implements sessioninput.Tx.CreateSession.
 func (tx *storeTx) CreateSession(ctx context.Context, id sessioninput.Identity, binding sessioninput.ContentBinding, acceptedAt time.Time) (sessioninput.Receipt, error) {
-	raw, err := store.NewUUIDv4()
+	raw, err := storeid.NewUUIDv4()
 	if err != nil {
 		return sessioninput.Receipt{}, fmt.Errorf("sqlitestore: generate session id: %w", err)
 	}
-	sessionID := store.FormatUUID(raw)
-	title := store.SessionTitle(raw)
+	sessionID := storeid.FormatUUID(raw)
+	title := storeid.SessionTitle(raw)
 	acceptedAt = acceptedAt.UTC().Truncate(time.Microsecond)
 	createdAt := nowMicro()
 
@@ -480,7 +486,7 @@ func (tx *storeTx) CreateSession(ctx context.Context, id sessioninput.Identity, 
 
 // BindSession implements sessioninput.Tx.BindSession.
 func (tx *storeTx) BindSession(ctx context.Context, id sessioninput.Identity, session sessioninput.SessionRef, binding sessioninput.ContentBinding, acceptedAt time.Time) (sessioninput.Receipt, error) {
-	if _, err := store.ParseSessionID(session); err != nil {
+	if _, err := storeid.ParseSessionID(session); err != nil {
 		return sessioninput.Receipt{}, fmt.Errorf("sqlitestore: invalid session reference: %w", err)
 	}
 	acceptedAt = acceptedAt.UTC().Truncate(time.Microsecond)
@@ -512,7 +518,7 @@ func (tx *storeTx) BindSession(ctx context.Context, id sessioninput.Identity, se
 
 // SessionExists implements sessioninput.Tx.SessionExists.
 func (tx *storeTx) SessionExists(ctx context.Context, session sessioninput.SessionRef, scope sessioninput.Scope) (bool, error) {
-	if _, err := store.ParseSessionID(session); err != nil {
+	if _, err := storeid.ParseSessionID(session); err != nil {
 		return false, nil
 	}
 	var encoded string
