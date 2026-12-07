@@ -737,15 +737,17 @@ func (h *handler) m3UnknownCleanupEvidenceClass(input m3EvidenceInput) m3Evidenc
 // m3LimitsEvidenceClass builds the limits_uncovered class from the configured
 // limits and the facts the recorded results leave uncovered. It is present only
 // when every input binds the live candidate and nothing is left uncovered;
-// stale, missing and unknown keep the class from claiming full coverage.
+// stale, missing and unknown keep the class from claiming full coverage. A
+// missing input wins over a failed live recompute: a class cannot be unknown
+// about results the task never recorded.
 func (h *handler) m3LimitsEvidenceClass(state *m3TaskState, input m3EvidenceInput) m3EvidenceClass {
 	uncovered := m3UncoveredFacts(input.precheck, input.verification)
 	status := m3EvidencePresent
 	switch {
-	case !input.liveOK:
-		status = m3EvidenceUnknown
 	case input.precheck == nil || input.verification == nil:
 		status = m3EvidenceMissing
+	case !input.liveOK:
+		status = m3EvidenceUnknown
 	case !input.precheck.Binds(input.liveKey) || !input.verification.Binds(input.liveKey):
 		status = m3EvidenceStale
 	case len(uncovered) > 0:
