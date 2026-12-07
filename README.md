@@ -128,6 +128,23 @@ Required flags:
   root (default `dev-workspace`). It is part of the proposal fingerprint, so
   changing it invalidates old approvals; the absolute path is never copied into a
   durable approval binding.
+- `--m3-worktree-base <abs>`, `--m3-target-repo <abs>`,
+  `--m3-verify-manifest <path>` and
+  `--m3-precheck-reviewer none|accept|reject|needs-human|unavailable`: the
+  development-only M3 controlled-change host surface. Every value is host
+  configuration read at startup; a request can never supply the target
+  repository, a worktree path or a verification program/cwd/env. Startup
+  validates the whole configuration before enabling anything: the target
+  repository must be the root of a real Git work tree (resolved path compared
+  case-insensitively with `git rev-parse --show-toplevel`, as
+  `m3workspace` does), the worktree base must be resolvable and outside the
+  target repository, and the fixed-verification manifest must contain the
+  mandatory `check_script` entry. Any missing or unusable item leaves the whole
+  `/m3` namespace at `503 refused/not_configured` — the startup log names the
+  missing flag or the unusable item, and there is no half-enabled surface — and
+  `--m3-precheck-reviewer none` disables only the precheck route. Tasks and
+  their recorded precheck/verification results are **process-local** and are
+  lost when the devhost restarts; nothing pretends to persist them.
 
 Every request except `GET /health` must carry
 `X-VERA-Agent-Instance: <instance-id>`; a missing or different value is
@@ -154,6 +171,14 @@ rebinding defense). Every response carries
 | `POST /runs/{id}/stop` | Idempotent Stop operation: `202 stop-requested` / `200 stopped` / `200 already-finished` / `202 stop-unknown`. A request is never reported as a proven stop. |
 | `POST /review-decisions` | Record one M3 human review decision (`accept`/`reject`) bound to the content-addressed candidate key and its canonical candidate manifest. The actor comes from the trusted access-file subject and the decision time from the host clock. Each evidence class carries an opaque `ref` plus bounded `content` packet text; an accept requires both in all five mandatory classes, and missing or over-bound content is refused. Bounds: 1 MiB candidate manifest, 64 KiB content per class, 256 KiB total, 4 MiB request body (covers the six-bytes-per-byte JSON-escaping worst case of the content bound). Idempotent by operation id: `201 created` / `200 replayed`, different facts on the same operation id `409 conflict`. It never commits, pushes or deploys. |
 | `GET /review-decisions` | Read durable review decisions in the access scope. `?task_id=<task/run>` lists the bounded history newest first as summaries (`evidence_count`, candidate key; no candidate manifest or evidence content, so a page can never exceed the read bound); adding `?manifest_sha256=<hex>` returns the one newest full decision bound to exactly that candidate, and a candidate with no decision is `200 gap` (so a changed candidate never reads an older acceptance). The Agent returns `found`/`gap` only; `stale` is a Client-side derivation, not an Agent read branch. Zero model/tool calls. |
+| `POST /m3/tasks` | Open one M3 task: create a real detached Git worktree at `baseline_commit` under `--m3-worktree-base` and bind the `write_set` manifest. Body `{"task_id","baseline_commit","write_set":{"allow":[...],"exclude":[...]}}`; `201 opened` with the bounded task view, `409 conflict` for an id that is already open. |
+| `GET /m3/tasks/{task_id}` | Read the bounded task view (`task_id`, `baseline_commit`, `repo_ref`, `write_set_digest`, `worktree_head`). `404 gap/unknown_task` when the task is not open or already closed. |
+| `DELETE /m3/tasks/{task_id}` | Remove the detached worktree and drop the process-local task. `200 closed`; a failed cleanup is `503 unknown/storage` and the task stays registered so close can be retried. Never commits or pushes. |
+| `POST /m3/tasks/{task_id}/tools/{tool}` | Execute exactly one call of the compiled M3 write table: `create_file`, `patch_file` or `delete_file`, each with its narrow parameters and object-version precondition. The transport bound is separate from the domain result: a body over the 16 MiB transport bound is `400 invalid/body_too_large` and never reaches the table, while a within-bound call is HTTP `200` with the canonical `m3workspace.Result` — a write-set violation, stale token, malformed/missing parameter, unknown field, denied capability or unknown tool is a structured `error.code`, never an HTTP error. A refused call performs zero writes. |
+| `GET /m3/tasks/{task_id}/candidate` | Recompute and return the live single-repository candidate view (`key`, `manifest`, real `diff`, `diff_sha256`, `diff_bytes`, `files`). An oversized diff or a gitlink change is refused by `m3workspace`, never truncated. |
+| `POST /m3/tasks/{task_id}/precheck` | Run the same-candidate deterministic checklist plus the injected development-only semantic seam once (`m3precheck.Result`). `503 refused/not_configured` when `--m3-precheck-reviewer none`. |
+| `POST /m3/tasks/{task_id}/verify` | Run the host-pinned fixed verification against the live candidate with a real owned child process and record `m3verify.Result`. Body `{"attempt_id","owner"}` only; program/cwd/args/env/timeout come from `--m3-verify-manifest`. |
+| `GET /m3/tasks/{task_id}/evidence` | Read-only five-class evidence summary (`candidate_baseline_diff`, `precheck`, `verification`, `unknown_cleanup_cost`, `limits_uncovered`) with `present`/`stale`/`missing`/`unknown` binding. It never re-runs the precheck or verification and never calls the semantic model. |
 
 A failed turn-start commit is a technical storage outcome: it is `503
 unknown/storage`, never `409 operation_mismatch`. Only a genuine turn-start
@@ -178,6 +203,60 @@ driver error is never logged or returned.
 
 Session titles are server-generated as `Session ` plus the first eight lowercase
 hex digits of the session UUID; renaming is outside this batch.
+
+### M3 controlled-change host surface
+
+The `/m3` namespace is additive and development-only. It does not change or
+reuse the P00-01 wire: `GET /health`, `/sessions*`, `/lookup`, `/runs*` and
+`/review-decisions` keep their routes, fields, error codes and `schema_version`.
+The canonical routes are also mirrored under `/api`, exactly like the turn/run
+and review-decision routes. The surface is assembled only from host flags:
+
+```sh
+go run ./cmd/vera-agent-dev --dev-unauthenticated \
+  --access-file /tmp/vera-agent-access.json \
+  --m3-worktree-base /tmp/vera-m3-worktrees \
+  --m3-target-repo /path/to/target-repo \
+  --m3-verify-manifest ./verify-manifest.json \
+  --m3-precheck-reviewer accept
+```
+
+- Startup validates the whole configuration before enabling the surface: the
+  target repository must be the root of a real Git work tree (not a plain
+  directory and not a repository subdirectory), the worktree base must be an
+  absolute existing directory outside that repository, and the verification
+  manifest must contain the mandatory `check_script` entry. Any missing or
+  unusable item keeps the entire namespace at `503 refused/not_configured` with
+  one startup log line naming the reason; there is no half-enabled surface.
+  Each open task then gets a real `git worktree add --detach` workspace, and
+  close removes the worktree and its registration. M3 never commits, pushes or
+  deploys.
+- The write table is the compiled `create_file`/`patch_file`/`delete_file`
+  triple with object-version preconditions, the enforced per-task write set and
+  the compiled secret/generated-path policy. A refused call is a structured
+  tool error and performs zero writes. The transport bound is distinct from the
+  domain result: an over-bound tool body is `400 invalid/body_too_large` and
+  performs no write, while a within-bound call with bad parameters is a `200`
+  structured result. There is no git, shell or network-write tool and no
+  tool-registration API.
+- Fixed verification runs only the host-pinned `check_script` (and optional
+  `target_test`) from the manifest, with an explicit environment, the compiled
+  offline defaults and owned process trees; entry output is bounded and recorded
+  with digests. A manifest without a `check_script` entry is refused at startup,
+  because such a task could only ever record `not_run`.
+- `/evidence` is a read-only summary of the five evidence classes. A class is
+  `present` while it binds the live candidate key, `stale` when a recorded
+  result belongs to an older candidate, `missing` when the fact was never
+  produced, and `unknown` when the live candidate cannot be recomputed or the
+  precheck semantic half did not confirm. Reading evidence never re-runs the
+  precheck or verification and never calls the semantic model.
+- The precheck reviewer injected by `--m3-precheck-reviewer` is a deterministic
+  **development/test seam** (`dev-fixed-<verdict>`) only; a production adapter
+  is a separate decision. `unavailable` records the semantic half as `unknown`;
+  `none` disables the precheck route.
+- Task state (open tasks and the last precheck/verification results) is
+  **process-local**: restarting the devhost loses it. There is no persistence
+  and none is claimed.
 
 ### Run
 
@@ -575,15 +654,22 @@ runs.
   (optionally) `--agent-instance` flags and a loopback address. The M2 read-only
   tool seam is host configuration only: `--workspace-root` binds the fixed root
   and assembles the permit, `--tool-permit-version` versions the permit and
-  `--tool-root-ref` names the permitted root.
+  `--tool-root-ref` names the permitted root. The M3 controlled-change surface is
+  host configuration only as well: `--m3-worktree-base`, `--m3-target-repo`,
+  `--m3-verify-manifest` and `--m3-precheck-reviewer` assemble the M3 host and
+  verifier, and any missing/unusable item leaves the whole `/m3` namespace
+  not configured.
 - `internal/devhttp/`: the development handler (health, withdrawn empty-session
   creation, first-input session formation, the session directory, single-session
-  read, existing-session input admission, lookup, and the M1 turn/history/SSE
-  routes), Host allowlist, instance binding, per-request access-file reading and
-  local JSON mapping, plus the M2 tool-host assembly (`ToolHostConfig` /
-  `BuildToolSeam`, fail-closed on a partial configuration), the input epoch
-  that fences prechecked tool proposals, and the M3 review decision routes
-  (`POST`/`GET /review-decisions`) over the `m3review.Store` seam.
+  read, existing-session input admission, lookup, the M1 turn/history/SSE routes
+  and the M3 controlled-change host surface), Host allowlist, instance binding,
+  per-request access-file reading and local JSON mapping, plus the M2 tool-host
+  assembly (`ToolHostConfig` / `BuildToolSeam`, fail-closed on a partial
+  configuration), the input epoch that fences prechecked tool proposals, the M3
+  review decision routes (`POST`/`GET /review-decisions`) over the
+  `m3review.Store` seam, and the `/m3` task/write/candidate/precheck/verify/
+  evidence routes over `m3workspace`/`m3precheck`/`m3verify` (`M3HostConfig`,
+  process-local task state, deterministic development reviewer seam).
 - `internal/managedcall/`: the Agent-side managed-call adapter: environment-only
   Router configuration (fail-closed), P1 admission, dispatch SSE projection and
   Stop, aggregation of the projected `tool_call.delta` fragments into complete

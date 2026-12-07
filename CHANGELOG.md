@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Wire the M3 controlled-change host surface into the development host:
+  `--m3-worktree-base`, `--m3-target-repo`, `--m3-verify-manifest` and
+  `--m3-precheck-reviewer` assemble `internal/m3workspace`,
+  `internal/m3precheck` and `internal/m3verify` behind a new `/m3` namespace
+  (canonical plus `/api` mirror). The routes open/get/close a task with a real
+  detached Git worktree, execute the compiled
+  `create_file`/`patch_file`/`delete_file` table, recompute the live
+  single-repository candidate, run the same-candidate precheck with the
+  deterministic development reviewer, run host-pinned fixed verification with a
+  real owned child process, and read back the five evidence classes
+  (`candidate_baseline_diff`, `precheck`, `verification`, `unknown_cleanup_cost`,
+  `limits_uncovered`) with present/stale/missing/unknown candidate binding.
+  Tasks and evidence are process-local and are lost on restart; the
+  deterministic precheck reviewer is explicitly a development-only seam. An
+  incomplete or unusable M3 configuration leaves the whole namespace at
+  `503 refused/not_configured` instead of a half-enabled surface: startup
+  validates that the target repository is a real Git work tree root, that the
+  worktree base is outside it, and that the verification manifest contains the
+  mandatory `check_script` entry, and one log line names the failing item
+  without echoing an absolute path. An over-bound tool request body is a
+  transport-level `400 invalid/body_too_large` (no write), distinct from the
+  `200` structured write-table results for within-bound parameter/policy
+  refusals. The P00-01 wire (`/health`, `/sessions*`, `/lookup`, `/runs*`,
+  `/review-decisions`), its `schema_version` and the Client are unchanged.
+
 - Unify the persistence seam: `internal/store.Backend` now composes the
   session-input, turn/run and review-decision contracts on one interface plus a
   `Capabilities` durability report, so the host no longer probes the backend
