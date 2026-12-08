@@ -70,7 +70,7 @@ VERA_AGENT_ROUTER_MODEL='deepseek-flash' \
 
 - **Development-only**：无认证生命周期、无隔离、无多用户、无 TLS；只绑 loopback，access file 是唯一访问依据。
 - 本仓不实现 Client、Router 或生产编排；也不宣称「模型声称完成即完成」。
-- `internal/assembly` 的 assembly criteria 消费尚无真实调用点，因此不预建接口。
+- assembly criteria 消费尚未实现：模块内没有真实调用点，因此不预建接口；未来按真实调用方再建。
 
 ## Layout
 

@@ -155,9 +155,10 @@ func (a *Adapter) prepare(req runflow.GenerateRequest) (preparedTurn, error) {
 		Generation: devGeneration,
 		CallID:     callIDForRound(string(req.RunID), req.Round),
 	}
-	// Development-only opaque binding references. They are non-empty immutable
-	// values derived from the admitted input identity, not resolved against a
-	// trusted source (assembly-criteria consumption is not implemented).
+	// Development-only opaque binding references: non-empty immutable values
+	// derived from the admitted input identity, not resolved against a trusted
+	// source. Assembly-criteria consumption is not implemented; it gets an
+	// interface when a real caller lands, not a speculative seam.
 	binding := bindingJSON{
 		ResponsibilityRef:      "dev-responsibility/" + string(input.Scope),
 		ResourceArrangementRef: "dev-resource-arrangement/" + string(input.Session),
