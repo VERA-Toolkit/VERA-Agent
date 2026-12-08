@@ -96,6 +96,30 @@ func (w *WriteTable) Execute(name string, params json.RawMessage) Result {
 	}
 }
 
+// ValidateTool reports whether name is one of the compiled M3 write tools and
+// params decode into its closed parameter object. It is the validate-only
+// entrance of the write table for a lifecycle precheck: it runs no filesystem
+// work, records no violation and never executes a write, so a proposal can be
+// checked before its action admission point. Validation is deliberately limited
+// to the decode shape the executor itself applies first; the write-set, secret,
+// version and anchor policy stay in Execute and are reported there as a
+// structured, zero-write refusal.
+func ValidateTool(name string, params json.RawMessage) bool {
+	switch name {
+	case ToolCreateFile:
+		var decoded createFileParams
+		return decodeParams(params, &decoded) == nil
+	case ToolPatchFile:
+		var decoded patchFileParams
+		return decodeParams(params, &decoded) == nil
+	case ToolDeleteFile:
+		var decoded deleteFileParams
+		return decodeParams(params, &decoded) == nil
+	default:
+		return false
+	}
+}
+
 // createFileParams is the compiled narrow parameter shape of create_file.
 type createFileParams struct {
 	Path            string  `json:"path"`

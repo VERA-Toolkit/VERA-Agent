@@ -66,6 +66,8 @@ VERA_AGENT_ROUTER_MODEL='deepseek-flash' \
 
 显式传入 `--m3-worktree-base`、`--m3-target-repo`、`--m3-verify-manifest`、`--m3-precheck-reviewer` 才启用 `/m3` 命名空间；任一不可用则整面 `503 refused/not_configured`，不半启用。任务与证据为进程内状态，重启即丢。该面的确定性 precheck reviewer 是开发测试 seam。
 
+每个打开的 M3 任务还绑定一个任务专属 run service：`POST /m3/tasks/{id}/turns` 起一个 turn（复用 runflow 状态机），`/m3/tasks/{id}/runs/{rid}`、`/events`、`/stop` 读/停该 run。该 run 的模型工具表 = 任务的 3 个只读工具 + 3 个编译写工具（写窗口即该任务的 detached worktree 与写域，模型不可选）；写提案先过 permit + 参数校验，结果按既有 disposition + paired synthetic result 回填，`write_failed` 按 unknown 如实上报。模型结束编辑后宿主自动对同一 candidate 跑前核：通过则自动固定验证并留下证据等待人审决定，未通过则以 `precheck_failed` 结束且保留前核证据。M2 主 service、`/sessions|/runs` 路由与 P00-01 不受影响；模型没有前核/验证工具，不能跳过。
+
 ## Limits and non-goals
 
 - **Development-only**：无认证生命周期、无隔离、无多用户、无 TLS；只绑 loopback，access file 是唯一访问依据。

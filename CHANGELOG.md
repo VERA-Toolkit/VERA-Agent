@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Bind M3 tasks to runs and admit their write tools to the model loop:
+  `POST /m3/tasks/{id}/turns` starts a task-bound run on a per-task runflow
+  service, and `GET /m3/tasks/{id}/runs/{rid}`, `GET .../events` and
+  `POST .../stop` live in the same `/m3` namespace. The model tool table of such
+  a run is exactly the task's compiled `list_files`/`read_file`/`search_text`
+  plus `create_file`/`patch_file`/`delete_file`, rooted at the detached
+  worktree (`m3workspace.ValidateTool` is the validate-only write entrance).
+  Write proposals pass the existing precheck lifecycle (task-level permit plus
+  validate-only parameter check) and every call is closed by one disposition
+  record and one paired synthetic result; `write_failed` maps to an unknown
+  outcome and every other write refusal is a known zero-write failure. When the
+  model ends its editing run the host automatically front-checks the live
+  candidate and, only when it passes, runs the fixed verification and records
+  the evidence for the human review decision; a failed front check ends the run
+  gate as `precheck_failed` with its evidence kept. The M2 service, the
+  `/sessions|/runs` routes, the P00-01 wire and the runflow state machine are
+  unchanged, and `internal/runflow` still does not import `m3workspace`.
+
 - Wire the M3 controlled-change host surface into the development host:
   `--m3-worktree-base`, `--m3-target-repo`, `--m3-verify-manifest` and
   `--m3-precheck-reviewer` assemble `internal/m3workspace`,

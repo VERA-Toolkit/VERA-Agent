@@ -22,10 +22,15 @@
 // it opens one detached worktree per task under the host worktree base, exposes
 // the compiled create_file/patch_file/delete_file write table, the live
 // candidate, the front check, fixed verification and the five-class evidence
-// read under /m3. Tasks and their recorded evidence are process-local and are
-// lost on restart. The deterministic precheck reviewer is a development-only
-// seam; with an incomplete configuration the whole /m3 namespace answers 503
-// not_configured and the P00-01 wire is unchanged.
+// read under /m3. Each open task also owns a task-bound run service whose model
+// tool table is that task's 3 read-only tools plus its 3 write tools; a turn
+// started under /m3/tasks/{id}/turns reuses the runflow state machine, every
+// write proposal passes the host precheck before execution, and a completed run
+// is automatically front-checked and, when the candidate passes, verified. Tasks
+// and their recorded evidence are process-local and are lost on restart. The
+// deterministic precheck reviewer is a development-only seam; with an incomplete
+// configuration the whole /m3 namespace answers 503 not_configured and the
+// P00-01 wire is unchanged.
 //
 // It is not a production entry point. It starts only with an explicit
 // --dev-unauthenticated flag, binds only to loopback, reads its trusted access
@@ -199,6 +204,14 @@ func run(args []string) int {
 	// namespace in the explicit not_configured state instead of a half-enabled
 	// one. The deterministic precheck reviewer is a development-only seam.
 	m3Config, m3Line := selectM3Host(*m3WorktreeBase, *m3TargetRepo, *m3VerifyManifest, *m3PrecheckReviewer)
+	if m3Config != nil {
+		// The task-bound run services reuse the one process model adapter and
+		// the shared zero-call counters. Without a model seam the run routes
+		// answer 503 not_configured; the already delivered M3 HTTP write surface
+		// stays enabled.
+		m3Config.RunModel = model
+		m3Config.RunCounters = runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls}
+	}
 
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {

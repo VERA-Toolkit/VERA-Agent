@@ -285,7 +285,14 @@ func (h *handler) streamRunEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer stream.Cancel()
+	h.serveRunEventStream(w, r, stream)
+}
 
+// serveRunEventStream writes one already-opened run event stream: the replay
+// window first, then the live events with a periodic comment heartbeat. The
+// caller owns Cancel. It is shared by the M1 /runs route and the task-bound M3
+// /m3 run route so both keep the same SSE framing and resume rules.
+func (h *handler) serveRunEventStream(w http.ResponseWriter, r *http.Request, stream runflow.Stream) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
