@@ -218,7 +218,7 @@ func run(args []string) int {
 		return 1
 	}
 
-	handler, err := devhttp.NewHandler(devhttp.Config{
+	handlerConfig := hostWireConfig(devhttp.Config{
 		Enabled:       true,
 		Gate:          gate,
 		Runs:          runService,
@@ -228,12 +228,8 @@ func run(args []string) int {
 		HostAllowlist: hostAllowlist,
 		Access:        accessFile,
 		Counters:      devhttp.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
-		// The wire schema_version is not the internal migration version: each
-		// connected backend reports its frozen P00-01 contract value (see
-		// reportedSchemaVersion). Internal versions stay on the diagnostics log.
-		SchemaVersion: reportedSchemaVersion(source, backend.SchemaVersion()),
-		Source:        source,
-	})
+	}, source, backend)
+	handler, err := devhttp.NewHandler(handlerConfig)
 	if err != nil {
 		_ = listener.Close()
 		fmt.Fprintf(os.Stderr, "build handler: %v\n", err)
@@ -262,7 +258,7 @@ func run(args []string) int {
 	// schema that happened to reach the PostgreSQL version number must not be
 	// logged as PostgreSQL.
 	log.Printf("store: %s (internal schema version %d; wire schema_version %d)",
-		statusLine, backend.SchemaVersion(), reportedSchemaVersion(source, backend.SchemaVersion()))
+		statusLine, backend.SchemaVersion(), handlerConfig.SchemaVersion)
 	capabilities := backend.Capabilities()
 	if capabilities.DurableRuns {
 		log.Printf("turn/run facts: durable (PostgreSQL authority)")
@@ -488,6 +484,21 @@ func openBackend(ctx context.Context) (store.Backend, string, string, error) {
 		return nil, "", "", fmt.Errorf("%w (run the explicit maintenance command with -migrate before starting this host)", err)
 	}
 	return pool.NewStore(), pgstore.SourceLabel, "PostgreSQL", nil
+}
+
+// hostWireConfig completes the wire-facing configuration of the development
+// host from the selected backend and its decided source label. The host derives
+// these two P00-01 fields here rather than inline in run, so the wiring itself is
+// one small seam a default test can pin: Config.SchemaVersion must go through
+// reportedSchemaVersion, never carry the backend's internal migration version.
+// Each backend maps its internal version to its frozen contract value
+// (PostgreSQL reports 4, the single-user SQLite bootstrap reports 1), so a
+// migration cannot leak onto the wire; a source without a decided wire value
+// yields 0, which devhttp.NewHandler refuses instead of publishing a guess.
+func hostWireConfig(cfg devhttp.Config, source string, backend store.Backend) devhttp.Config {
+	cfg.SchemaVersion = reportedSchemaVersion(source, backend.SchemaVersion())
+	cfg.Source = source
+	return cfg
 }
 
 // reportedSchemaVersion maps the selected backend's internal schema version to

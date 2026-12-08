@@ -12,10 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
 )
 
 const parseableDSN = "postgres://nobody@127.0.0.1:1/nope?sslmode=disable"
@@ -148,6 +151,83 @@ func TestReportedSchemaVersionKeepsInternalVersionOffWire(t *testing.T) {
 	if got := reportedSchemaVersion("agent-unmapped", 9); got != 0 {
 		t.Fatalf("unmapped source wire schema_version = %d; want 0 (fail closed, no guessed wire value)", got)
 	}
+}
+
+// schemaVersionBackend is a store.Backend double whose only meaningful method is
+// SchemaVersion. The embedded seam is nil, so a test that reaches any other
+// backend method panics instead of silently passing.
+type schemaVersionBackend struct {
+	store.Backend
+	version int
+}
+
+// SchemaVersion reports the fixed internal schema version of the double.
+func (b schemaVersionBackend) SchemaVersion() int { return b.version }
+
+// validDevHostConfig returns the configuration that passes every devhttp.Config
+// validation before SchemaVersion. It is never served, so the nil-store Gate only
+// satisfies the non-nil check.
+func validDevHostConfig() devhttp.Config {
+	return devhttp.Config{
+		Enabled:       true,
+		Gate:          sessioninput.NewGate(nil, nil, devhttp.AccessBasisVerifier),
+		InstanceID:    "test-instance",
+		HostAllowlist: []string{"127.0.0.1:0"},
+		Access:        &devhttp.AccessFile{},
+	}
+}
+
+// TestHostWireConfigKeepsInternalSchemaVersionOffWire pins the host wiring, not
+// just the mapping function: the devhttp.Config built for the development host
+// takes SchemaVersion from reportedSchemaVersion applied to the selected
+// backend. A future edit that assigns backend.SchemaVersion() directly (or
+// bypasses the mapping) must fail here instead of leaking the internal migration
+// version onto the P00-01 wire. A source without a decided wire value yields 0,
+// which the handler refuses instead of publishing a guessed value.
+func TestHostWireConfigKeepsInternalSchemaVersionOffWire(t *testing.T) {
+	const (
+		postgresContractValue = 4
+		sqliteContractValue   = 1
+	)
+	for _, tc := range []struct {
+		name     string
+		source   string
+		internal int
+		want     int
+	}{
+		{name: "postgresql source", source: pgstore.SourceLabel, internal: pgstore.SchemaVersion, want: postgresContractValue},
+		{name: "postgresql source after a newer internal migration", source: pgstore.SourceLabel, internal: pgstore.SchemaVersion + 1, want: postgresContractValue},
+		{name: "sqlite bootstrap source", source: sqlitestore.SourceLabel, internal: sqlitestore.SchemaVersion, want: sqliteContractValue},
+		{name: "sqlite bootstrap source after a newer internal migration", source: sqlitestore.SourceLabel, internal: sqlitestore.SchemaVersion + 1, want: sqliteContractValue},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := schemaVersionBackend{version: tc.internal}
+			cfg := hostWireConfig(validDevHostConfig(), tc.source, backend)
+			if cfg.SchemaVersion != tc.want {
+				t.Fatalf("Config.SchemaVersion = %d; want the frozen contract value %d (internal %d must stay off the wire)",
+					cfg.SchemaVersion, tc.want, tc.internal)
+			}
+			if cfg.SchemaVersion == backend.SchemaVersion() {
+				t.Fatalf("internal schema version %d leaked into Config.SchemaVersion", backend.SchemaVersion())
+			}
+			if cfg.Source != tc.source {
+				t.Fatalf("Config.Source = %q; want the selected source %q", cfg.Source, tc.source)
+			}
+		})
+	}
+
+	t.Run("unmapped source is refused by the handler", func(t *testing.T) {
+		backend := schemaVersionBackend{version: pgstore.SchemaVersion}
+		cfg := hostWireConfig(validDevHostConfig(), "agent-unmapped", backend)
+		if cfg.SchemaVersion != 0 {
+			t.Fatalf("Config.SchemaVersion = %d; want 0 for a source without a decided wire value", cfg.SchemaVersion)
+		}
+		if _, err := devhttp.NewHandler(cfg); err == nil {
+			t.Fatal("devhttp.NewHandler accepted schema version 0; want the fail-closed refusal")
+		} else if !strings.Contains(err.Error(), "schema version is required") {
+			t.Fatalf("devhttp.NewHandler error = %v; want the schema-version refusal", err)
+		}
+	})
 }
 
 // TestRunRefusesUnusableWorkspaceRoot pins the tool-seam startup fail-closed
