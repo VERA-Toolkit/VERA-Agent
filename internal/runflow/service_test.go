@@ -37,7 +37,6 @@ func testAdmittedInput(op string) AdmittedInput {
 type harness struct {
 	svc        *Service
 	store      Store
-	router     *FakeRouter
 	modelCalls *atomic.Int64
 	toolCalls  *atomic.Int64
 }
@@ -51,13 +50,11 @@ func newHarness(t *testing.T, model Model, replayLimit int) *harness {
 // wrap MemoryStore to pause the service between a commit and its publish.
 func newHarnessWithStore(t *testing.T, store Store, model Model, replayLimit int) *harness {
 	t.Helper()
-	router := NewFakeRouter()
 	modelCalls := &atomic.Int64{}
 	toolCalls := &atomic.Int64{}
 	svc, err := NewService(Config{
 		Store:       store,
 		Model:       model,
-		Router:      router,
 		Counters:    Counters{ModelCalls: modelCalls, ToolCalls: toolCalls},
 		ReplayLimit: replayLimit,
 	})
@@ -65,7 +62,7 @@ func newHarnessWithStore(t *testing.T, store Store, model Model, replayLimit int
 		t.Fatalf("NewService: %v", err)
 	}
 	t.Cleanup(svc.Close)
-	return &harness{svc: svc, store: store, router: router, modelCalls: modelCalls, toolCalls: toolCalls}
+	return &harness{svc: svc, store: store, modelCalls: modelCalls, toolCalls: toolCalls}
 }
 
 func (h *harness) start(t *testing.T, session sessioninput.SessionRef, requestOp, inputOp string) Turn {
@@ -436,15 +433,12 @@ func TestFailedRun(t *testing.T) {
 	}
 }
 
-func TestReadsDoNotCallModelOrRouter(t *testing.T) {
+func TestReadsDoNotCallModel(t *testing.T) {
 	h := newHarness(t, NewFakeModel(), 0)
 	turn := h.start(t, testSession, "request-1", "input-1")
 	h.waitTerminal(t, turn.RunID)
 	if got := h.modelCalls.Load(); got != 1 {
 		t.Fatalf("model calls = %d; want 1", got)
-	}
-	if got := h.router.Starts(); got != 1 {
-		t.Fatalf("router starts = %d; want 1", got)
 	}
 
 	ctx := context.Background()
@@ -468,9 +462,6 @@ func TestReadsDoNotCallModelOrRouter(t *testing.T) {
 	}
 	if got := h.toolCalls.Load(); got != 0 {
 		t.Fatalf("tool calls = %d; want 0", got)
-	}
-	if got := h.router.Starts(); got != 1 {
-		t.Fatalf("router starts after reads = %d; want 1", got)
 	}
 }
 

@@ -219,20 +219,8 @@ func (m *FakeModel) Generate(ctx context.Context, req GenerateRequest, emit func
 	return GenerateResult{Text: text.String()}, nil
 }
 
-// RouterRequest is one Managed Call start request. It names the run and turn,
-// never model content.
-type RouterRequest struct {
-	RunID     RunID
-	TurnID    TurnID
-	SessionID sessioninput.SessionRef
-}
-
-// RouterCall identifies one in-flight managed call.
-type RouterCall struct {
-	CallID string
-}
-
-// TurnOutcome is the terminal outcome reported to the Router for one call.
+// TurnOutcome is the terminal outcome of one turn, carried by the terminal
+// event and the terminal state transition.
 type TurnOutcome string
 
 const (
@@ -245,59 +233,3 @@ const (
 	// OutcomeUnknown reports a turn whose outcome could not be confirmed.
 	OutcomeUnknown TurnOutcome = "unknown"
 )
-
-// Router is the optional Agent-to-Router start/finish seam used by the M1-A1
-// fake Router. The real managed transport (P1 admission, dispatch, Stop) lives
-// in internal/managedcall and is reached through Model, not through this seam.
-type Router interface {
-	Start(ctx context.Context, req RouterRequest) (RouterCall, error)
-	Finish(ctx context.Context, call RouterCall, outcome TurnOutcome) error
-}
-
-// FakeRouter records managed-call starts and finishes. It never contacts a
-// Router. A read path must never touch it, which the tests assert through the
-// call counters.
-type FakeRouter struct {
-	// FailStart makes every Start fail, for the router-failure state test.
-	FailStart bool
-
-	mu       sync.Mutex
-	starts   int64
-	finishes int64
-}
-
-// NewFakeRouter returns a fake Router.
-func NewFakeRouter() *FakeRouter { return &FakeRouter{} }
-
-// Start implements Router.
-func (r *FakeRouter) Start(_ context.Context, _ RouterRequest) (RouterCall, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.FailStart {
-		return RouterCall{}, errors.New("runflow: fake router unavailable")
-	}
-	r.starts++
-	return RouterCall{CallID: fmt.Sprintf("call-%d", r.starts)}, nil
-}
-
-// Finish implements Router.
-func (r *FakeRouter) Finish(_ context.Context, _ RouterCall, _ TurnOutcome) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.finishes++
-	return nil
-}
-
-// Starts reports how many managed calls were started.
-func (r *FakeRouter) Starts() int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.starts
-}
-
-// Finishes reports how many managed calls were finished.
-func (r *FakeRouter) Finishes() int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.finishes
-}

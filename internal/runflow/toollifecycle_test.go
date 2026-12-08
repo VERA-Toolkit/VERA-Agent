@@ -91,13 +91,11 @@ func newToolHarness(t *testing.T, model Model, executor ToolExecutor, permit *To
 // test can wrap MemoryStore to fail a specific durable append.
 func newToolHarnessWithStore(t *testing.T, store Store, model Model, executor ToolExecutor, permit *ToolPermit, maxRounds int) *harness {
 	t.Helper()
-	router := NewFakeRouter()
 	modelCalls := &atomic.Int64{}
 	toolCalls := &atomic.Int64{}
 	svc, err := NewService(Config{
 		Store:         store,
 		Model:         model,
-		Router:        router,
 		Counters:      Counters{ModelCalls: modelCalls, ToolCalls: toolCalls},
 		ToolExecutor:  executor,
 		ToolPermit:    permit,
@@ -107,7 +105,7 @@ func newToolHarnessWithStore(t *testing.T, store Store, model Model, executor To
 		t.Fatalf("NewService: %v", err)
 	}
 	t.Cleanup(svc.Close)
-	return &harness{svc: svc, store: store, router: router, modelCalls: modelCalls, toolCalls: toolCalls}
+	return &harness{svc: svc, store: store, modelCalls: modelCalls, toolCalls: toolCalls}
 }
 
 // readOnlyPermit returns the host range permit over the three M2-A tools.

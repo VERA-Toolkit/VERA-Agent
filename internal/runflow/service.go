@@ -43,8 +43,6 @@ type Config struct {
 	// Model is required: the only provider seam M1-A1 exercises (deterministic
 	// fake).
 	Model Model
-	// Router is optional. When nil no managed-call start/finish is recorded.
-	Router Router
 	// Counters is exposed through the development host's GET /health.
 	Counters Counters
 	// Now is the clock. Nil means time.Now.
@@ -264,26 +262,7 @@ func (s *Service) nextTurnStart() time.Time {
 func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput) {
 	defer s.finishLive(turn.RunID)
 
-	outcome := OutcomeFailed
-	var call RouterCall
-	routerStarted := false
-	if s.cfg.Router != nil {
-		var err error
-		call, err = s.cfg.Router.Start(s.ctx, RouterRequest{RunID: turn.RunID, TurnID: turn.TurnID, SessionID: turn.SessionID})
-		if err != nil {
-			s.terminate(turn, live, EventTurnFailed, StateFailed, OutcomeFailed, "router_unavailable", "")
-			return
-		}
-		routerStarted = true
-		defer func() {
-			if routerStarted {
-				_ = s.cfg.Router.Finish(context.Background(), call, outcome)
-			}
-		}()
-	}
-
 	if s.stopRequested(turn.RunID) {
-		outcome = OutcomeStopped
 		s.terminate(turn, live, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", "")
 		return
 	}
@@ -402,19 +381,14 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput) {
 	// unconfirmed outcome is never washed into success or a confirmed failure.
 	switch {
 	case genErr == nil:
-		outcome = OutcomeCompleted
 		s.terminate(turn, live, EventTurnCompleted, StateCompleted, OutcomeCompleted, "completed", finalText)
 	case errors.Is(genErr, ErrStopRequested):
-		outcome = OutcomeStopped
 		s.terminate(turn, live, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", finalText)
 	case errors.Is(genErr, ErrModelUnknown):
-		outcome = OutcomeUnknown
 		s.terminate(turn, live, EventTurnUnknown, StateUnknown, OutcomeUnknown, ModelErrorReason(genErr), "")
 	case s.stopRequested(turn.RunID):
-		outcome = OutcomeStopped
 		s.terminate(turn, live, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", finalText)
 	default:
-		outcome = OutcomeFailed
 		s.terminate(turn, live, EventTurnFailed, StateFailed, OutcomeFailed, ModelErrorReason(genErr), "")
 	}
 }
@@ -560,8 +534,8 @@ func (s *Service) Recover(ctx context.Context, scope sessioninput.Scope) (int, e
 // channel. afterSeq is the last seq the caller already has. resume means the
 // caller is reconnecting with an explicit resume point; it then triggers the
 // bounded-replay rule. A stream over a finished run is a static replay of
-// persisted events and ends immediately. No read path calls the model, Router or
-// a tool.
+// persisted events and ends immediately. No read path calls the model or a
+// tool.
 func (s *Service) OpenStream(ctx context.Context, scope sessioninput.Scope, runID RunID, afterSeq int64, resume bool) (Stream, error) {
 	if scope == "" || runID == "" {
 		return Stream{}, fmt.Errorf("%w: scope and run id are required", ErrInvalid)

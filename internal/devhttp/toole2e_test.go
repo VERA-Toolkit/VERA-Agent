@@ -208,7 +208,6 @@ func newRunFlowEnvWithToolSeam(t *testing.T, model runflow.Model, executor runfl
 	svc, err := runflow.NewService(runflow.Config{
 		Store:        memory,
 		Model:        model,
-		Router:       runflow.NewFakeRouter(),
 		Counters:     runflow.Counters{ModelCalls: modelCalls, ToolCalls: toolCalls},
 		ToolExecutor: executor,
 		ToolPermit:   permit,
