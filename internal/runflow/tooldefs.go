@@ -3,8 +3,11 @@
 package runflow
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
 )
@@ -39,6 +42,67 @@ func ToolDefinitions(infos []tools.ToolInfo) ([]ToolDefinition, error) {
 		})
 	}
 	return definitions, nil
+}
+
+// ToolSpec is the provider-facing input of the generic projection: one compiled
+// tool's Chat name, its description and the raw JSON Schema document of its
+// closed parameter object. It carries no executor: a spec only declares a tool,
+// it never validates or runs a call.
+type ToolSpec struct {
+	Name        string
+	Description string
+	// Parameters is the JSON Schema document of the tool's parameter object, as
+	// produced by the compiled table that owns the tool.
+	Parameters json.RawMessage
+}
+
+// ToolDefinitionsFromSpecs projects already-compiled tool specs into
+// provider-ready declarations, preserving the input order and the raw parameter
+// schema bytes. It is the generic seam for tool tables that do not live in
+// internal/tools (the M3 write table, for example); the M2 path through
+// ToolDefinitions is unchanged and keeps its own projected bytes. The projection
+// is pure and performs no I/O.
+//
+// A spec is refused instead of published when its name is blank or when its
+// parameter schema is not exactly one JSON object document, so a broken
+// declaration fails startup instead of producing an invalid provider request.
+func ToolDefinitionsFromSpecs(specs []ToolSpec) ([]ToolDefinition, error) {
+	definitions := make([]ToolDefinition, 0, len(specs))
+	for index, spec := range specs {
+		if strings.TrimSpace(spec.Name) == "" {
+			return nil, fmt.Errorf("runflow: tool spec %d has an empty name", index)
+		}
+		parameters, err := toolSpecParameters(spec.Parameters)
+		if err != nil {
+			return nil, fmt.Errorf("runflow: tool %q parameters: %w", spec.Name, err)
+		}
+		definitions = append(definitions, ToolDefinition{
+			Name:        spec.Name,
+			Description: spec.Description,
+			Parameters:  parameters,
+		})
+	}
+	return definitions, nil
+}
+
+// toolSpecParameters checks the minimum structural contract of a raw parameter
+// schema and returns an owned copy of it. Semantic JSON Schema validity stays
+// with the compiled table that produced the spec; the projection only refuses
+// what would make the provider request invalid: no document, invalid JSON, or a
+// root that is not a JSON object.
+func toolSpecParameters(raw json.RawMessage) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("parameters schema is missing")
+	}
+	if !json.Valid(trimmed) {
+		return nil, errors.New("parameters schema is not valid JSON")
+	}
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &document); err != nil || document == nil {
+		return nil, errors.New("parameters schema must be one JSON object")
+	}
+	return append(json.RawMessage(nil), trimmed...), nil
 }
 
 // jsonSchemaOf renders one narrow compiled schema as the closed JSON Schema a
