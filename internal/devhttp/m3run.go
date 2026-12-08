@@ -1,0 +1,785 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package devhttp
+
+// M3 task-bound run surface. When the /m3 host is configured with a model seam,
+// every open task owns one runflow service instance whose tool table is the
+// task's three read-only tools rooted at the detached worktree plus the compiled
+// three write tools bound to that task (3 reads + 3 writes). Its run routes live
+// only under /m3/tasks/{task_id}/...; the M2 run service and the /sessions|/runs
+// routes are untouched, and the runflow state machine is reused, not modified.
+//
+// Model write proposals reuse the existing runflow lifecycle: every proposal is
+// prechecked against the task-level permit and the validate-only executor before
+// its action admission point, then closed by exactly one durable disposition
+// record and one paired synthetic result. When the model ends its editing run the
+// host automatically runs the same-candidate precheck; a passed candidate moves
+// to the host-configured fixed verification and keeps its evidence for the human
+// review_decision, a failed one marks the run gate precheck_failed. The model has
+// no precheck or verification tool, so it cannot skip either step.
+//
+// The task-bound run facts live in the task service's in-memory store, exactly
+// like the tasks themselves: closing the task closes the service, and a restart
+// loses both. Nothing here commits, pushes or deploys.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
+)
+
+// Bounds and fixed values of the task-bound run wire. They are local development
+// host values, not frozen contract values.
+const (
+	// m3RunPermitVersion is the task-level permit version. A task worktree is
+	// created at open with an immutable write set and is torn down at close, so
+	// one version covers the whole task lifetime.
+	m3RunPermitVersion = 1
+	// m3MaxTurnInstructionBytes bounds one turn instruction. The instruction is
+	// carried verbatim as the admitted input text of the run.
+	m3MaxTurnInstructionBytes = 16 << 10
+	// m3MaxRunOperationIDBytes bounds one idempotent turn/stop operation id.
+	m3MaxRunOperationIDBytes = 200
+	// m3AutoVerifyOwner is the owner recorded on the automatic fixed
+	// verification attempt. It is host configuration, never model input.
+	m3AutoVerifyOwner = "m3-task-run-host"
+)
+
+// m3RunGate status vocabulary. The gate is the host-side outcome of the
+// automatic precheck -> verification step of the latest task-bound run; it is a
+// read-only fact, never a model tool.
+const (
+	// m3GateRunning means the latest run is still executing or its automatic
+	// precheck/verification step is still in progress.
+	m3GateRunning = "running"
+	// m3GatePrecheckFailed means the same-candidate precheck refused the
+	// candidate, so it never reached fixed verification or review.
+	m3GatePrecheckFailed = "precheck_failed"
+	// m3GatePrecheckError means the host could not produce a precheck result.
+	m3GatePrecheckError = "precheck_error"
+	// m3GateAwaitingReview means the precheck passed and the fixed
+	// verification result was recorded; the task is waiting for the existing
+	// human review_decision.
+	m3GateAwaitingReview = "awaiting_review"
+	// m3GateVerificationError means the precheck passed but the host could not
+	// record a fixed-verification result.
+	m3GateVerificationError = "verification_error"
+	// m3GateRunStopped, m3GateRunFailed and m3GateRunUnknown mean the run itself
+	// ended without an editing completion, so no precheck was run.
+	m3GateRunStopped = "run_stopped"
+	m3GateRunFailed  = "run_failed"
+	m3GateRunUnknown = "run_unknown"
+)
+
+// m3RunGate is the host-side fact of the automatic precheck -> verification step.
+// Reason is a bounded machine-readable code, never model or provider text.
+type m3RunGate struct {
+	Status string
+	Reason string
+}
+
+// m3RunHost is the task-bound runflow service plus the gate fact of its latest
+// run. The service is created at task open and destroyed at task close; it is
+// shared by every route under /m3/tasks/{task_id}/runs and is safe for
+// concurrent use.
+type m3RunHost struct {
+	svc   *runflow.Service
+	scope sessioninput.Scope
+	// session is the synthetic session of the task's runs. It is generated at
+	// task open and never exposed as a real P00-01 session.
+	session sessioninput.SessionRef
+
+	mu            sync.Mutex
+	closed        bool
+	lastRunID     runflow.RunID
+	lastOperation string
+	gate          m3RunGate
+}
+
+// close stops every in-flight task-bound run and releases the service. It is
+// called when the task closes, before the detached worktree is removed. A later
+// turn start is refused instead of creating a run on a closed service.
+func (r *m3RunHost) close() {
+	if r == nil || r.svc == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.closed = true
+	r.mu.Unlock()
+	r.svc.Close()
+}
+
+// setGate publishes a gate fact for runID. It refuses to overwrite a newer run's
+// gate, so a late completion of an old run can never relabel the current one.
+func (r *m3RunHost) setGate(runID runflow.RunID, gate m3RunGate) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lastRunID != runID {
+		return
+	}
+	r.gate = gate
+}
+
+// buildM3RunHost assembles the task-bound run service: the compiled read-only
+// table rooted at the task worktree plus the task's compiled write table, the
+// task-level permit covering exactly those six names, and the provider-ready
+// declarations projected from the same two compiled tables. The read root is the
+// write root: the detached worktree is the only workspace this service can see.
+func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runflow.Model, counters runflow.Counters) (*m3RunHost, error) {
+	if task == nil {
+		return nil, errors.New("devhttp: M3 task is required")
+	}
+	if model == nil {
+		return nil, errors.New("devhttp: M3 run model is required")
+	}
+	if scope == "" {
+		return nil, errors.New("devhttp: M3 run permit needs the trusted access scope")
+	}
+	root, err := tools.NewRoot(task.Worktree())
+	if err != nil {
+		return nil, fmt.Errorf("devhttp: M3 task worktree is not a readable root: %w", err)
+	}
+	readTable, err := tools.New(root)
+	if err != nil {
+		return nil, fmt.Errorf("devhttp: build the M3 task read-only tool table: %w", err)
+	}
+	writeSpecs := m3workspace.WriteToolSpecs()
+	if len(writeSpecs) == 0 {
+		return nil, errors.New("devhttp: the compiled M3 write table is empty")
+	}
+	executor := newM3RunExecutor(readTable, task.Tools(), writeSpecs)
+
+	readDefinitions, err := runflow.ToolDefinitions(readTable.Tools())
+	if err != nil {
+		return nil, fmt.Errorf("devhttp: project the M3 task read-only declarations: %w", err)
+	}
+	writeDefinitions, err := runflow.ToolDefinitionsFromSpecs(m3RunToolSpecs(writeSpecs))
+	if err != nil {
+		return nil, fmt.Errorf("devhttp: project the M3 task write declarations: %w", err)
+	}
+	definitions := make([]runflow.ToolDefinition, 0, len(readDefinitions)+len(writeDefinitions))
+	definitions = append(definitions, readDefinitions...)
+	definitions = append(definitions, writeDefinitions...)
+
+	sessionRef, err := newM3RunSession()
+	if err != nil {
+		return nil, err
+	}
+	svc, err := runflow.NewService(runflow.Config{
+		Store:           runflow.NewMemoryStore(),
+		Model:           model,
+		Counters:        counters,
+		ToolExecutor:    executor,
+		ToolPermit:      m3RunPermit(task, scope, readDefinitions, writeDefinitions),
+		ToolDefinitions: definitions,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("devhttp: build the M3 task-bound run service: %w", err)
+	}
+	return &m3RunHost{svc: svc, scope: scope, session: sessionRef}, nil
+}
+
+// m3RunPermit is the task-level permission surface of one task-bound run: the
+// trusted scope, one fixed permit version, the non-secret task reference and
+// exactly the compiled tool names (3 reads + 3 writes) in declaration order. A
+// request or the model can never supply, replace or widen it.
+func m3RunPermit(task *m3workspace.Task, scope sessioninput.Scope, readDefinitions, writeDefinitions []runflow.ToolDefinition) *runflow.ToolPermit {
+	names := make([]string, 0, len(readDefinitions)+len(writeDefinitions))
+	for _, definition := range readDefinitions {
+		names = append(names, definition.Name)
+	}
+	for _, definition := range writeDefinitions {
+		names = append(names, definition.Name)
+	}
+	return &runflow.ToolPermit{
+		Scope:   scope,
+		Version: m3RunPermitVersion,
+		RootRef: m3RunRootRef(task.ID()),
+		Tools:   names,
+	}
+}
+
+// m3RunRootRef is the opaque, non-secret task reference carried in the proposal
+// fingerprint. A reopen of the same task id is a new permit binding.
+func m3RunRootRef(taskID string) string { return "m3-task/" + taskID }
+
+// m3RunToolSpecs converts the compiled write-tool specifications into the
+// generic runflow projection input. It performs a field-by-field copy so the
+// declaration path stays independent of the m3workspace types.
+func m3RunToolSpecs(specs []m3workspace.WriteToolSpec) []runflow.ToolSpec {
+	out := make([]runflow.ToolSpec, 0, len(specs))
+	for _, spec := range specs {
+		out = append(out, runflow.ToolSpec{
+			Name:        spec.Name,
+			Description: spec.Description,
+			Parameters:  spec.Parameters,
+		})
+	}
+	return out
+}
+
+// newM3RunSession generates the synthetic session reference of one task's runs.
+// The M3 run has no P00-01 session input; the reference only groups the task's
+// runs inside its private service store.
+func newM3RunSession() (sessioninput.SessionRef, error) {
+	raw, err := storeid.NewUUIDv4()
+	if err != nil {
+		return "", fmt.Errorf("devhttp: generate the M3 run session: %w", err)
+	}
+	return sessioninput.SessionRef(storeid.FormatUUID(raw)), nil
+}
+
+// m3RunExecutor implements runflow.ToolExecutor for one task-bound M3 run: the
+// compiled read-only table rooted at the detached worktree plus the compiled
+// three-tool write table bound to the same task. Lookup and Validate cover both
+// halves; Execute dispatches to the owning table.
+type m3RunExecutor struct {
+	read          *tools.Table
+	write         *m3workspace.WriteTable
+	writeVersions map[string]int
+}
+
+// newM3RunExecutor binds one task's read table, write table and compiled write
+// specifications. The write version map only names tools the compiled table
+// already exposes; there is no registration path.
+func newM3RunExecutor(read *tools.Table, write *m3workspace.WriteTable, writeSpecs []m3workspace.WriteToolSpec) *m3RunExecutor {
+	versions := make(map[string]int, len(writeSpecs))
+	for _, spec := range writeSpecs {
+		versions[spec.Name] = spec.Version
+	}
+	return &m3RunExecutor{read: read, write: write, writeVersions: versions}
+}
+
+// Lookup reports the compiled version of a registered read or write tool.
+func (e *m3RunExecutor) Lookup(tool string) (int, bool) {
+	if info, found := e.read.Tool(tool); found {
+		return info.Version, true
+	}
+	if version, found := e.writeVersions[tool]; found {
+		return version, true
+	}
+	return 0, false
+}
+
+// Validate checks the raw arguments against the tool's narrow schema without
+// executing anything. The read-only half uses the compiled schema validator; the
+// write half uses m3workspace's validate-only entrance, which decodes the closed
+// parameter object and touches no file.
+func (e *m3RunExecutor) Validate(tool string, arguments json.RawMessage) bool {
+	if info, found := e.read.Tool(tool); found {
+		return info.Params.ValidateRaw(arguments) == nil
+	}
+	if _, found := e.writeVersions[tool]; found {
+		return m3workspace.ValidateTool(tool, arguments)
+	}
+	return false
+}
+
+// Execute runs one already-validated call through the owning table.
+func (e *m3RunExecutor) Execute(tool string, arguments json.RawMessage) runflow.ToolExecution {
+	if _, isWrite := e.writeVersions[tool]; isWrite {
+		return m3WriteToolExecution(e.write.Execute(tool, arguments))
+	}
+	return m3ReadToolExecution(e.read.Execute(tool, arguments))
+}
+
+// m3ReadToolExecution maps one read-only table result onto the runflow execution
+// envelope. A read failure is a known non-execution because a read has no
+// external side effect.
+func m3ReadToolExecution(result tools.Result) runflow.ToolExecution {
+	execution := runflow.ToolExecution{Tool: result.Tool, ToolVersion: result.ToolVersion, OK: result.OK}
+	if result.OK {
+		execution.Output = result.Output
+		return execution
+	}
+	if result.Error != nil {
+		execution.ErrorCode = string(result.Error.Code)
+		execution.ErrorMessage = result.Error.Message
+	}
+	return execution
+}
+
+// m3WriteToolExecution maps one M3 write-table result onto the runflow execution
+// envelope field by field. Every m3workspace policy refusal proves that the file
+// was not modified, so it is a known failure. A write_failed result is the one
+// outcome whose disk state cannot be confirmed: the write path is not atomic, so
+// a partial write may have happened. It is reported as Unknown, which the run
+// lifecycle closes as ToolUnknown/result_unknown; a failed write is never
+// disguised as a known non-execution.
+func m3WriteToolExecution(result m3workspace.Result) runflow.ToolExecution {
+	execution := runflow.ToolExecution{Tool: result.Tool, ToolVersion: result.ToolVersion, OK: result.OK}
+	if result.OK {
+		execution.Output = result.Output
+		return execution
+	}
+	if result.Error == nil {
+		// A failed result without a structured error cannot be classified; it is
+		// unknown, never a fabricated known failure.
+		execution.Unknown = true
+		return execution
+	}
+	execution.ErrorCode = string(result.Error.Code)
+	execution.ErrorMessage = result.Error.Message
+	if result.Error.Code == m3workspace.CodeWriteFailed {
+		execution.Unknown = true
+	}
+	return execution
+}
+
+// registerM3RunRoutes installs the task-bound run routes. They stay inside the
+// /m3 namespace: the M2 run service and the /sessions|/runs routes are untouched.
+func (h *handler) registerM3RunRoutes(mux *http.ServeMux, prefix string) {
+	base := prefix + "/m3/tasks"
+	mux.HandleFunc("POST "+base+"/{task_id}/turns", h.m3StartTaskTurn)
+	mux.HandleFunc("GET "+base+"/{task_id}/runs/{run_id}", h.m3GetTaskRun)
+	mux.HandleFunc("GET "+base+"/{task_id}/runs/{run_id}/events", h.m3StreamTaskRunEvents)
+	mux.HandleFunc("POST "+base+"/{task_id}/runs/{run_id}/stop", h.m3StopTaskRun)
+}
+
+// m3TaskRunSeam resolves the open task and its task-bound run service. It writes
+// the not_configured refusal when the M3 host was assembled without a model seam
+// and the denied/scope_mismatch refusal when the current access basis no longer
+// covers the scope the task was opened under.
+func (h *handler) m3TaskRunSeam(w http.ResponseWriter, r *http.Request) (*m3TaskState, *m3RunHost, bool) {
+	state, ok := h.m3TaskState(w, r)
+	if !ok {
+		return nil, nil, false
+	}
+	if state.run == nil {
+		writeRefused(w, http.StatusServiceUnavailable, "not_configured", "m3_runs_not_configured")
+		return nil, nil, false
+	}
+	if scope := h.access(r).GrantedScope; scope != state.run.scope {
+		writeRefused(w, http.StatusForbidden, "denied", "scope_mismatch")
+		return nil, nil, false
+	}
+	return state, state.run, true
+}
+
+// m3StartTaskTurn starts one turn on the task-bound run service. The model
+// instruction is the admitted input text of the run; the write window, worktree,
+// permit and tool declarations are host-bound and cannot be supplied here.
+func (h *handler) m3StartTaskTurn(w http.ResponseWriter, r *http.Request) {
+	state, run, ok := h.m3TaskRunSeam(w, r)
+	if !ok {
+		return
+	}
+	if h.cfg.M3.Reviewer == nil {
+		writeRefused(w, http.StatusServiceUnavailable, "not_configured", "precheck_reviewer_not_configured")
+		return
+	}
+	var req m3TurnRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
+		return
+	}
+	if !m3ValidRunOperationID(req.OperationID) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_operation_id")
+		return
+	}
+	if strings.TrimSpace(req.Instruction) == "" || len(req.Instruction) > m3MaxTurnInstructionBytes {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_instruction")
+		return
+	}
+	content, err := sessioninput.BodyContent(req.Instruction)
+	if err != nil {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_instruction")
+		return
+	}
+
+	run.mu.Lock()
+	if run.closed {
+		run.mu.Unlock()
+		writeRefused(w, http.StatusServiceUnavailable, "not_configured", "m3_task_closed")
+		return
+	}
+	if run.lastRunID != "" && run.gate.Status == m3GateRunning && run.lastOperation != req.OperationID {
+		run.mu.Unlock()
+		writeRefused(w, http.StatusConflict, "conflict", "run_in_progress")
+		return
+	}
+	started, startErr := run.svc.StartTurn(r.Context(), run.scope, run.session, req.OperationID, runflow.AdmittedInput{
+		OperationID: m3RunInputOperationID(req.OperationID),
+		Scope:       run.scope,
+		Session:     run.session,
+		Content:     content,
+	})
+	if startErr != nil {
+		run.mu.Unlock()
+		h.writeM3RunError(w, startErr)
+		return
+	}
+	replayed := started.Replayed
+	if !replayed {
+		run.lastRunID = started.Turn.RunID
+		run.lastOperation = req.OperationID
+		run.gate = m3RunGate{Status: m3GateRunning}
+	}
+	gate := run.gate
+	run.mu.Unlock()
+	if !replayed {
+		go h.m3WatchTaskRun(state, run, started.Turn.RunID)
+	}
+
+	view, err := run.svc.GetRun(r.Context(), run.scope, started.Turn.RunID)
+	if err != nil {
+		h.writeM3RunError(w, err)
+		return
+	}
+	status := http.StatusCreated
+	outcome := "started"
+	if replayed {
+		status = http.StatusOK
+		outcome = "replayed"
+	}
+	writeJSON(w, status, m3RunStartResponse{
+		Outcome: outcome,
+		Run:     m3RunViewOf(state.task.ID(), view, gate),
+	})
+}
+
+// m3GetTaskRun reads the durable facts of one task-bound run plus the gate of the
+// latest run. It never triggers execution, precheck or verification.
+func (h *handler) m3GetTaskRun(w http.ResponseWriter, r *http.Request) {
+	state, run, ok := h.m3TaskRunSeam(w, r)
+	if !ok {
+		return
+	}
+	runID := r.PathValue("run_id")
+	if !validUUID(runID) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_run_id")
+		return
+	}
+	view, err := run.svc.GetRun(r.Context(), run.scope, runflow.RunID(runID))
+	if err != nil {
+		h.writeM3RunReadError(w, err)
+		return
+	}
+	gate := m3RunGate{}
+	run.mu.Lock()
+	if run.lastRunID == runflow.RunID(runID) {
+		gate = run.gate
+	}
+	run.mu.Unlock()
+	writeJSON(w, http.StatusOK, m3RunGetResponse{
+		Outcome:  "found",
+		Run:      m3RunViewOf(state.task.ID(), view, gate),
+		Messages: messagesFrom(view.Messages),
+	})
+}
+
+// m3StreamTaskRunEvents serves the per-run SSE stream of one task-bound run. The
+// replay window, resume semantics and terminal-event rule are the runflow ones;
+// the route only lives under the task's /m3 namespace.
+func (h *handler) m3StreamTaskRunEvents(w http.ResponseWriter, r *http.Request) {
+	_, run, ok := h.m3TaskRunSeam(w, r)
+	if !ok {
+		return
+	}
+	runID := r.PathValue("run_id")
+	if !validUUID(runID) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_run_id")
+		return
+	}
+	if unknown := forbiddenQueryField(r.URL.Query()); unknown != "" {
+		writeRefused(w, http.StatusBadRequest, "invalid", "unknown_field")
+		return
+	}
+	afterSeq, resume, ok := resumePoint(w, r)
+	if !ok {
+		return
+	}
+	stream, err := run.svc.OpenStream(r.Context(), run.scope, runflow.RunID(runID), afterSeq, resume)
+	if err != nil {
+		switch {
+		case errors.Is(err, runflow.ErrResumeUnavailable):
+			writeJSON(w, http.StatusConflict, resumeUnavailableResponse{Outcome: "resume_unavailable", SnapshotRequired: true, AfterSeq: afterSeq})
+		case errors.Is(err, runflow.ErrNotFound):
+			writeRunGap(w)
+		case errors.Is(err, runflow.ErrInvalid):
+			writeRefused(w, http.StatusBadRequest, "invalid", "invalid_resume_point")
+		default:
+			h.writeM3StorageUnknown(w, "m3-run")
+		}
+		return
+	}
+	defer stream.Cancel()
+	h.serveRunEventStream(w, r, stream)
+}
+
+// m3StopTaskRun records one idempotent Stop for a task-bound run. It never claims
+// more than is known: stop-requested is not stopped, and a terminal run is not
+// rewritten.
+func (h *handler) m3StopTaskRun(w http.ResponseWriter, r *http.Request) {
+	_, run, ok := h.m3TaskRunSeam(w, r)
+	if !ok {
+		return
+	}
+	runID := r.PathValue("run_id")
+	if !validUUID(runID) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_run_id")
+		return
+	}
+	var req m3StopRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
+		return
+	}
+	if !m3ValidRunOperationID(req.OperationID) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_operation_id")
+		return
+	}
+	receipt, err := run.svc.Stop(r.Context(), run.scope, runflow.RunID(runID), req.OperationID)
+	if err != nil {
+		h.writeM3RunReadError(w, err)
+		return
+	}
+	state := ""
+	if view, getErr := run.svc.GetRun(r.Context(), run.scope, runflow.RunID(runID)); getErr == nil {
+		state = string(view.Turn.State)
+	}
+	status := http.StatusOK
+	switch receipt.Outcome {
+	case runflow.StopRequested, runflow.StopUnknown:
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, stopRunResponse{
+		Outcome: string(receipt.Outcome),
+		Run:     stopRunJSON{RunID: string(receipt.RunID), State: state},
+	})
+}
+
+// writeM3RunReadError maps a run read/stop failure onto the closed branch set.
+// An unknown run is the normal gap; a malformed request is a 400 and everything
+// else is host storage unavailability.
+func (h *handler) writeM3RunReadError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, runflow.ErrNotFound):
+		writeRunGap(w)
+	case errors.Is(err, runflow.ErrInvalid):
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_run_request")
+	default:
+		h.writeM3StorageUnknown(w, "m3-run")
+	}
+}
+
+// writeM3RunError maps a turn-start or run read failure onto the closed branch
+// set. It never reflects internal error text.
+func (h *handler) writeM3RunError(w http.ResponseWriter, err error) {
+	if errors.Is(err, runflow.ErrConflict) {
+		writeRefused(w, http.StatusConflict, "conflict", "operation_mismatch")
+		return
+	}
+	h.writeM3RunReadError(w, err)
+}
+
+// m3WatchTaskRun waits for one task-bound run to reach its terminal event and
+// then, only for an editing completion, runs the automatic precheck -> fixed
+// verification gate. The watcher owns no request context: the client may already
+// be gone, and the gate fact must still be recorded.
+func (h *handler) m3WatchTaskRun(state *m3TaskState, run *m3RunHost, runID runflow.RunID) {
+	ctx := context.Background()
+	if stream, err := run.svc.OpenStream(ctx, run.scope, runID, 0, false); err == nil {
+		if stream.C != nil {
+			for range stream.C {
+				// Drain to the terminal event; the durable facts are read back
+				// from the store below.
+			}
+			stream.Cancel()
+		}
+	}
+	view, err := run.svc.GetRun(ctx, run.scope, runID)
+	if err != nil {
+		run.setGate(runID, m3RunGate{Status: m3GatePrecheckError, Reason: "run_read_failed"})
+		return
+	}
+	switch view.Turn.State {
+	case runflow.StateCompleted:
+		h.m3GateCompletedRun(ctx, state, run, runID)
+	case runflow.StateStopped:
+		run.setGate(runID, m3RunGate{Status: m3GateRunStopped})
+	case runflow.StateFailed:
+		run.setGate(runID, m3RunGate{Status: m3GateRunFailed})
+	case runflow.StateUnknown:
+		run.setGate(runID, m3RunGate{Status: m3GateRunUnknown})
+	default:
+		// A service close can release a run before it reaches a terminal state.
+		// The gate never claims a precheck happened for such a run.
+		run.setGate(runID, m3RunGate{Status: m3GateRunUnknown, Reason: "run_not_terminal"})
+	}
+}
+
+// m3GateCompletedRun is the automatic precheck -> fixed verification step. It
+// runs on the same live candidate: the precheck must pass before the candidate
+// can reach verification, and the verification result is recorded as the task's
+// evidence for the existing human review_decision. A failed precheck keeps its
+// result as evidence but never reaches verification.
+func (h *handler) m3GateCompletedRun(ctx context.Context, state *m3TaskState, run *m3RunHost, runID runflow.RunID) {
+	reviewer := h.cfg.M3.Reviewer
+	if reviewer == nil {
+		run.setGate(runID, m3RunGate{Status: m3GatePrecheckError, Reason: "precheck_reviewer_not_configured"})
+		return
+	}
+	candidate, err := state.task.Candidate(ctx)
+	if err != nil {
+		run.setGate(runID, m3RunGate{Status: m3GatePrecheckError, Reason: "candidate_unavailable"})
+		return
+	}
+	precheck, err := m3precheck.Run(ctx, m3precheck.Request{
+		Task:      state.task,
+		Candidate: candidate,
+		Reviewer:  reviewer,
+		Now:       h.now,
+	})
+	if err != nil {
+		run.setGate(runID, m3RunGate{Status: m3GatePrecheckError, Reason: "precheck_host_error"})
+		return
+	}
+	h.m3.recordPrecheck(state.task.ID(), state, precheck, h.now())
+	if !precheck.Passed() {
+		run.setGate(runID, m3RunGate{Status: m3GatePrecheckFailed, Reason: m3RunPrecheckReason(precheck)})
+		return
+	}
+	verified, err := h.cfg.M3.Verifier.Verify(ctx, m3verify.Request{
+		Task:      state.task,
+		Candidate: candidate,
+		Manifest:  h.cfg.M3.VerifyManifest,
+		AttemptID: m3AutoAttemptID(runID),
+		Owner:     m3AutoVerifyOwner,
+	})
+	if err != nil {
+		run.setGate(runID, m3RunGate{Status: m3GateVerificationError, Reason: "verify_host_error"})
+		return
+	}
+	h.m3.recordVerify(state.task.ID(), state, verified, h.now())
+	reason := ""
+	if !verified.Passed() {
+		reason = string(verified.Outcome)
+	}
+	run.setGate(runID, m3RunGate{Status: m3GateAwaitingReview, Reason: reason})
+}
+
+// m3RunPrecheckReason returns one bounded machine-readable precheck reason code.
+func m3RunPrecheckReason(result *m3precheck.Result) string {
+	if result == nil {
+		return "precheck_failed"
+	}
+	for _, reason := range result.Reasons {
+		if bounded := m3RunReasonToken(reason); bounded != "" {
+			return bounded
+		}
+	}
+	return "precheck_failed"
+}
+
+// m3RunReasonToken keeps a short machine-readable token and refuses anything
+// that could carry free-form text into the gate fact.
+func m3RunReasonToken(value string) string {
+	if value == "" || len(value) > 48 {
+		return ""
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '.' || c == '-' {
+			continue
+		}
+		return ""
+	}
+	return value
+}
+
+// m3AutoAttemptID is the host-assigned attempt id of the automatic verification.
+// It is derived from the run identity and is a valid m3verify attempt token.
+func m3AutoAttemptID(runID runflow.RunID) string {
+	compact := strings.ReplaceAll(string(runID), "-", "")
+	if len(compact) > 12 {
+		compact = compact[:12]
+	}
+	return "run-" + compact
+}
+
+// m3RunInputOperationID derives the admitted-input operation id of one turn from
+// its idempotent turn operation id. A retry of the same operation therefore
+// replays the same run instead of creating a second one.
+func m3RunInputOperationID(operationID string) string { return "m3-turn/" + operationID }
+
+// m3ValidRunOperationID reports whether a caller-supplied turn/stop operation id
+// is present, bounded and printable enough to become a durable pairing key.
+func m3ValidRunOperationID(value string) bool {
+	if value == "" || len(value) > m3MaxRunOperationIDBytes {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < 0x20 || value[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// m3RunViewOf renders the bounded run view. Only the latest run carries a gate.
+func m3RunViewOf(taskID string, view runflow.TurnView, gate m3RunGate) m3RunView {
+	doc := m3RunView{
+		RunID:      string(view.Turn.RunID),
+		TaskID:     taskID,
+		State:      string(view.Turn.State),
+		Gate:       gate.Status,
+		GateReason: gate.Reason,
+		CreatedAt:  formatTime(view.Turn.CreatedAt),
+		StartedAt:  formatTime(view.Turn.StartedAt),
+	}
+	if !view.Turn.EndedAt.IsZero() {
+		endedAt := formatTime(view.Turn.EndedAt)
+		doc.EndedAt = &endedAt
+	}
+	return doc
+}
+
+// Wire shapes of the task-bound run surface. They are local to this development
+// host and are not a frozen public wire.
+type m3TurnRequest struct {
+	OperationID string `json:"operation_id"`
+	Instruction string `json:"instruction"`
+}
+
+type m3StopRequest struct {
+	OperationID string `json:"operation_id"`
+}
+
+type m3RunStartResponse struct {
+	Outcome string    `json:"outcome"`
+	Run     m3RunView `json:"run"`
+}
+
+type m3RunGetResponse struct {
+	Outcome  string           `json:"outcome"`
+	Run      m3RunView        `json:"run"`
+	Messages []messageDocJSON `json:"messages"`
+}
+
+type m3RunView struct {
+	RunID      string  `json:"run_id"`
+	TaskID     string  `json:"task_id"`
+	State      string  `json:"state"`
+	Gate       string  `json:"gate,omitempty"`
+	GateReason string  `json:"gate_reason,omitempty"`
+	CreatedAt  string  `json:"created_at"`
+	StartedAt  string  `json:"started_at"`
+	EndedAt    *string `json:"ended_at"`
+}

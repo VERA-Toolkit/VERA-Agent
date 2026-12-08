@@ -10,12 +10,18 @@ package devhttp
 // git, shell or network-write tool: the write table stays the compiled
 // create_file / patch_file / delete_file triple.
 //
+// The same /m3 namespace also carries the task-bound run surface (m3run.go) when
+// a model seam is configured: each open task owns one runflow service whose tool
+// table is the task's 3 read-only tools plus its 3 write tools, and whose run
+// routes stay under /m3/tasks/{task_id}/.... The M2 run service, the
+// /sessions|/runs routes and the runflow state machine are untouched by it.
+//
 // Everything here is host configuration plus process-local state. A request can
 // never name the target repository, a worktree path, a verification program or
 // its cwd/env; it can only carry task_id, baseline_commit, write_set, attempt_id
-// and owner. Tasks and the last precheck/verification results live in memory for
-// the lifetime of this handler: a devhost restart loses them, and nothing here
-// pretends otherwise.
+// and owner. Tasks, their task-bound runs and the last precheck/verification
+// results live in memory for the lifetime of this handler: a devhost restart
+// loses them, and nothing here pretends otherwise.
 
 import (
 	"context"
@@ -33,6 +39,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 )
 
 // M3HostConfig is the host-only configuration of the /m3 surface. Every value is
@@ -55,6 +62,14 @@ type M3HostConfig struct {
 	// reviewer=none: the precheck route answers 503 not_configured while the
 	// other /m3 routes stay enabled.
 	Reviewer m3precheck.SemanticModel
+	// RunModel is the model seam of the task-bound runs. nil leaves the run
+	// routes not_configured while the already delivered HTTP write surface stays
+	// enabled. The command injects the same process model adapter the M1 service
+	// uses; a fail-closed adapter keeps M3 turns fail-closed too.
+	RunModel runflow.Model
+	// RunCounters exposes the task-bound run model/tool calls through GET
+	// /health. They are the same shared counters the M1 service reports.
+	RunCounters runflow.Counters
 }
 
 // validate rejects an incomplete M3 configuration. A nil config is the disabled
@@ -131,13 +146,14 @@ func (f fixedReviewer) Review(_ context.Context, _ m3precheck.ReviewRequest) (m3
 }
 
 // m3TaskState is the process-local state of one open task: the live workspace
-// handle, the host task specification and the most recently recorded precheck
-// and verification results (with their capture time). The timestamps are kept
-// for host-side ordering and are deliberately not published on the bounded
-// evidence read face.
+// handle, the host task specification, the optional task-bound run service and
+// the most recently recorded precheck and verification results (with their
+// capture time). The timestamps are kept for host-side ordering and are
+// deliberately not published on the bounded evidence read face.
 type m3TaskState struct {
 	task           *m3workspace.Task
 	spec           m3workspace.TaskSpec
+	run            *m3RunHost
 	lastPrecheck   *m3precheck.Result
 	lastPrecheckAt time.Time
 	lastVerify     *m3verify.Result
@@ -285,7 +301,8 @@ const (
 // prefix; the same handlers are mirrored under /api, exactly like the review
 // decision and turn/run routes. The routes are registered even when the surface
 // is disabled, so every /m3 request answers 503 not_configured instead of
-// leaking a 404 that could be mistaken for an unknown task.
+// leaking a 404 that could be mistaken for an unknown task. The task-bound run
+// routes are installed here as well; they stay inside the same namespace.
 func (h *handler) registerM3Routes(mux *http.ServeMux, prefix string) {
 	base := prefix + "/m3/tasks"
 	mux.HandleFunc("POST "+base, h.m3OpenTask)
@@ -296,6 +313,7 @@ func (h *handler) registerM3Routes(mux *http.ServeMux, prefix string) {
 	mux.HandleFunc("POST "+base+"/{task_id}/precheck", h.m3Precheck)
 	mux.HandleFunc("POST "+base+"/{task_id}/verify", h.m3Verify)
 	mux.HandleFunc("GET "+base+"/{task_id}/evidence", h.m3Evidence)
+	h.registerM3RunRoutes(mux, prefix)
 }
 
 // m3Configured writes the disabled-surface refusal and reports false when the M3
@@ -434,6 +452,20 @@ func (h *handler) m3OpenTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := &m3TaskState{task: task, spec: spec}
+	// The task-bound run service is created together with the task: its read
+	// root is this task's worktree and its permit is the task-level permission
+	// surface. A seam that cannot be assembled fails the open closed instead of
+	// leaving a half-bound task behind.
+	if h.cfg.M3.RunModel != nil {
+		runHost, runErr := buildM3RunHost(task, h.access(r).GrantedScope, h.cfg.M3.RunModel, h.cfg.M3.RunCounters)
+		if runErr != nil {
+			_ = task.Close(r.Context())
+			h.m3.abortOpen(req.TaskID)
+			h.writeM3StorageUnknown(w, "m3-run")
+			return
+		}
+		state.run = runHost
+	}
 	h.m3.finishOpen(req.TaskID, state)
 	writeJSON(w, http.StatusCreated, m3TaskResponse{Outcome: "opened", Task: m3TaskViewOf(state)})
 }
@@ -447,14 +479,18 @@ func (h *handler) m3GetTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, m3TaskResponse{Outcome: "found", Task: m3TaskViewOf(state)})
 }
 
-// m3CloseTask removes the detached worktree and drops the in-memory task. A
-// failed cleanup is a 503 unknown/storage and the task is kept, so close can be
-// retried instead of silently reported as done.
+// m3CloseTask removes the detached worktree and drops the in-memory task. The
+// task-bound run service is stopped first so no in-flight run keeps writing
+// while the worktree disappears; a failed cleanup is a 503 unknown/storage and
+// the task is kept, so close can be retried instead of silently reported as
+// done (the run seam of a task kept that way is already closed and fails
+// closed).
 func (h *handler) m3CloseTask(w http.ResponseWriter, r *http.Request) {
 	state, ok := h.m3TaskState(w, r)
 	if !ok {
 		return
 	}
+	state.run.close()
 	if err := state.task.Close(r.Context()); err != nil {
 		h.writeM3StorageUnknown(w, "m3-task")
 		return

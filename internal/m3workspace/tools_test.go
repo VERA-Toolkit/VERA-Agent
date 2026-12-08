@@ -230,3 +230,41 @@ func TestWriteTableNamesAreCompiled(t *testing.T) {
 		t.Fatalf("unknown tool = %+v", result)
 	}
 }
+
+// TestValidateToolIsDecodeOnly pins the validate-only entrance a lifecycle
+// precheck uses: it accepts exactly the compiled decode shape of the three write
+// tools, refuses every other name and malformed parameter document, and performs
+// no policy or filesystem work — a deep policy refusal (such as a path outside
+// the write set) is still a valid decode and is reported by Execute as a
+// structured zero-write refusal.
+func TestValidateToolIsDecodeOnly(t *testing.T) {
+	current := "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	cases := []struct {
+		name      string
+		tool      string
+		arguments string
+		want      bool
+	}{
+		{"create valid", ToolCreateFile, `{"path":"notes.txt","content":"x","expected_version":"absent"}`, true},
+		{"create unknown field", ToolCreateFile, `{"path":"notes.txt","content":"x","expected_version":"absent","extra":"y"}`, false},
+		{"create wrong type", ToolCreateFile, `{"path":7,"content":"x","expected_version":"absent"}`, false},
+		{"create not one object", ToolCreateFile, `[]`, false},
+		{"create trailing input", ToolCreateFile, `{"path":"notes.txt","content":"x","expected_version":"absent"} {}`, false},
+		{"create empty document", ToolCreateFile, ``, false},
+		{"create deep policy not checked", ToolCreateFile, `{"path":"../escape.txt","content":"x","expected_version":"absent"}`, true},
+		{"patch valid", ToolPatchFile, `{"path":"readme.txt","expected_version":"` + current + `","old":"hello","new":"bye"}`, true},
+		{"patch legacy anchor", ToolPatchFile, `{"path":"readme.txt","expected_version":"` + current + `","old_text":"hello","new":"bye"}`, false},
+		{"delete valid", ToolDeleteFile, `{"path":"readme.txt","expected_version":"` + current + `"}`, true},
+		{"delete missing token", ToolDeleteFile, `{"path":"readme.txt"}`, true},
+		{"read-only name", "read_file", `{"path":"readme.txt"}`, false},
+		{"denied name", "git_commit", `{}`, false},
+		{"unknown name", "write_everything", `{}`, false},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := ValidateTool(testCase.tool, []byte(testCase.arguments)); got != testCase.want {
+				t.Fatalf("ValidateTool(%q, %s) = %t; want %t", testCase.tool, testCase.arguments, got, testCase.want)
+			}
+		})
+	}
+}

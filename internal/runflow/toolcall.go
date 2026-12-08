@@ -123,12 +123,17 @@ const (
 	ToolReasonTargetUnavailable   = "target_unavailable"
 )
 
-// ToolPermit is the host-injected read-only range permit: the tools a trusted
-// scope may call without a per-call human approval, and the permit version that
-// binds each approval. The root itself is structural in the M2-A executor
-// (tools.Table); RootRef is a non-secret host reference that is part of the
-// proposal fingerprint, so changing the permitted root invalidates old
-// approvals. A model never supplies or extends a permit.
+// ToolPermit is the host-injected permission surface of a run: the exact tool
+// names a trusted scope may call without a per-call human approval, the permit
+// version that binds each approval, and the non-secret root reference that is
+// part of the proposal fingerprint. A model never supplies or extends a permit.
+//
+// The M2 seam injects a read-only range permit (the compiled read-only table's
+// three names). The M3 task-bound seam injects a task-level permit whose tool
+// list is the same read-only names plus the task's compiled write tools; the
+// permit still only admits names the injected executor registers, so it can
+// never widen the tool table. The permit vocabulary below is unchanged by that
+// extension, and the M2 admission/backfill behaviour is byte-for-byte the same.
 type ToolPermit struct {
 	// Scope is the trusted scope this permit covers.
 	Scope sessioninput.Scope
@@ -136,8 +141,9 @@ type ToolPermit struct {
 	// approval bound to the old one.
 	Version int
 	// RootRef is an opaque, non-secret host reference to the permitted root.
+	// For the M3 task-bound seam it is the task reference.
 	RootRef string
-	// Tools is the set of read-only tool names this permit covers.
+	// Tools is the set of tool names this permit covers.
 	Tools []string
 }
 
@@ -242,8 +248,12 @@ type ToolExecution struct {
 	Unknown      bool
 }
 
-// ToolExecutor is the read-only execution seam supplied by M2-A
-// (internal/tools). It never offers a write, create or patch operation.
+// ToolExecutor is the execution seam a host injects into a run. The M2 seam
+// wraps the compiled read-only table and never offers a write operation; the M3
+// task-bound seam wraps the task's read-only table plus its compiled write table,
+// so a write tool is just another tool this interface describes and executes.
+// The interface itself is unchanged: a caller still only looks up, validates and
+// executes a tool, and every failed call is classified by the host adapter.
 type ToolExecutor interface {
 	// Lookup reports the compiled version of a registered tool.
 	Lookup(tool string) (version int, ok bool)
@@ -252,7 +262,7 @@ type ToolExecutor interface {
 	Validate(tool string, arguments json.RawMessage) bool
 	// Execute runs one already-validated call. A read-only tool has no external
 	// side effect, so a failed call is a known non-execution unless Unknown is
-	// set.
+	// set; a write executor must set Unknown when it cannot prove the outcome.
 	Execute(tool string, arguments json.RawMessage) ToolExecution
 }
 
@@ -563,8 +573,9 @@ func boundField(text string, maxBytes int) string {
 }
 
 // toolsExecutor adapts the compiled M2-A tool table to ToolExecutor. It is the
-// only production adapter; a test may inject a scripted executor to exercise
-// unknown, blocking and failing outcomes.
+// only adapter this package owns; the task-bound M3 adapter is host-side and
+// lives with the development host, which imports both tool tables. A test may
+// inject a scripted executor to exercise unknown, blocking and failing outcomes.
 type toolsExecutor struct {
 	table *tools.Table
 }
