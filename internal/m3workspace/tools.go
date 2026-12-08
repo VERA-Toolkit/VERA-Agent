@@ -103,6 +103,22 @@ type createFileParams struct {
 	ExpectedVersion string  `json:"expected_version"`
 }
 
+// createFileSchema is the model-visible parameter declaration of create_file. It
+// is written next to createFileParams because the two are one specification: the
+// struct is the closed object the executor decodes, and the schema is the same
+// closed object promised to the model. A package test derives the property and
+// required sets from the struct tags and fails when the two drift.
+const createFileSchema = `{
+  "type": "object",
+  "properties": {
+    "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "content": {"type": "string", "maxLength": 1048576},
+    "expected_version": {"type": "string", "pattern": "^(absent|sha256:[0-9a-fA-F]{64})$"}
+  },
+  "required": ["path", "content", "expected_version"],
+  "additionalProperties": false
+}`
+
 // patchFileParams is the compiled narrow parameter shape of patch_file. The
 // anchor fields are named old/new exactly as the M3 delta compile table specifies;
 // decodeParams refuses any other spelling (including the pre-fix old_text/new_text)
@@ -114,10 +130,121 @@ type patchFileParams struct {
 	New             *string `json:"new"`
 }
 
+// patchFileSchema is the model-visible parameter declaration of patch_file; it is
+// the same closed object patchFileParams decodes, with the anchor spelling fixed
+// to old/new. Bounds mirror the compiled limits: a path, an anchor and a
+// replacement are each bounded by their byte limits, and old must not be empty.
+const patchFileSchema = `{
+  "type": "object",
+  "properties": {
+    "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "expected_version": {"type": "string", "pattern": "^(absent|sha256:[0-9a-fA-F]{64})$"},
+    "old": {"type": "string", "minLength": 1, "maxLength": 1048576},
+    "new": {"type": "string", "maxLength": 1048576}
+  },
+  "required": ["path", "expected_version", "old", "new"],
+  "additionalProperties": false
+}`
+
 // deleteFileParams is the compiled narrow parameter shape of delete_file.
 type deleteFileParams struct {
 	Path            string `json:"path"`
 	ExpectedVersion string `json:"expected_version"`
+}
+
+// deleteFileSchema is the model-visible parameter declaration of delete_file; it
+// is the same closed object deleteFileParams decodes.
+const deleteFileSchema = `{
+  "type": "object",
+  "properties": {
+    "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "expected_version": {"type": "string", "pattern": "^(absent|sha256:[0-9a-fA-F]{64})$"}
+  },
+  "required": ["path", "expected_version"],
+  "additionalProperties": false
+}`
+
+// WriteToolSpec is the compiled, model-visible declaration of one M3 write tool.
+// It is a read-only projection of the compiled table: the executor still owns
+// validation and execution, and a declaration can only describe a tool the
+// compiled table already exposes. There is no registration path.
+type WriteToolSpec struct {
+	// Name is the compiled tool name.
+	Name string
+	// Version is the compiled write-table version carried on every result.
+	Version int
+	// Description is the model-visible description of the tool.
+	Description string
+	// Parameters is the JSON Schema of the tool's closed parameter object. It is
+	// declared next to the matching param struct; a package test derives the
+	// expected property, required and type sets from the struct tags so the two
+	// cannot drift into two sources of truth.
+	Parameters json.RawMessage
+	// Errors is the declared set of canonical error codes the tool can return.
+	// It excludes the table-level unknown_tool/denied_tool refusals, which answer
+	// a name that is not one of these three tools.
+	Errors []ErrorCode
+}
+
+// WriteToolSpecs returns the compiled declarations of the M3 write tools in the
+// canonical table order. The returned slice, its raw parameter schemas and its
+// error-code slices are copies, so a caller cannot mutate the compiled
+// specification. The function is pure and performs no reflection or I/O.
+func WriteToolSpecs() []WriteToolSpec {
+	specs := make([]WriteToolSpec, len(writeToolSpecs))
+	for index, spec := range writeToolSpecs {
+		specs[index] = WriteToolSpec{
+			Name:        spec.Name,
+			Version:     spec.Version,
+			Description: spec.Description,
+			Parameters:  append(json.RawMessage(nil), spec.Parameters...),
+			Errors:      append([]ErrorCode(nil), spec.Errors...),
+		}
+	}
+	return specs
+}
+
+// writeToolSpecs is the one compiled declaration table. Its order is the
+// writeToolNames order (create_file, delete_file, patch_file); a package test
+// pins the two lists together.
+var writeToolSpecs = []WriteToolSpec{
+	{
+		Name:    ToolCreateFile,
+		Version: writeToolVersion,
+		Description: "Create one new file inside the task write set. The parent directory must already exist, " +
+			"expected_version must be \"absent\", and content is bounded. A path that already exists is refused as stale.",
+		Parameters: json.RawMessage(createFileSchema),
+		Errors: []ErrorCode{
+			CodeInvalidArguments, CodePathOutsideRoot, CodeSymlinkEscape, CodeSecretPath,
+			CodeExcludedPath, CodeWriteSetViolation, CodeStaleVersion, CodeWriteFailed,
+			CodeOutputNotCanonical,
+		},
+	},
+	{
+		Name:    ToolDeleteFile,
+		Version: writeToolVersion,
+		Description: "Delete one existing regular file inside the task write set. expected_version must be the file's " +
+			"current sha256 content token; a stale token deletes nothing.",
+		Parameters: json.RawMessage(deleteFileSchema),
+		Errors: []ErrorCode{
+			CodeInvalidArguments, CodePathOutsideRoot, CodeSymlinkEscape, CodeSecretPath,
+			CodeExcludedPath, CodeWriteSetViolation, CodeStaleVersion, CodeNotFound,
+			CodeNotAFile, CodeWriteFailed, CodeOutputNotCanonical,
+		},
+	},
+	{
+		Name:    ToolPatchFile,
+		Version: writeToolVersion,
+		Description: "Replace exactly one occurrence of old with new in an existing file inside the task write set. " +
+			"Both old and new are required, old must be non-empty and must occur exactly once, and expected_version must " +
+			"be the file's current sha256 content token.",
+		Parameters: json.RawMessage(patchFileSchema),
+		Errors: []ErrorCode{
+			CodeInvalidArguments, CodePathOutsideRoot, CodeSymlinkEscape, CodeSecretPath,
+			CodeExcludedPath, CodeWriteSetViolation, CodeStaleVersion, CodeNotFound,
+			CodeNotAFile, CodePatchMismatch, CodeWriteFailed, CodeOutputNotCanonical,
+		},
+	},
 }
 
 // fileOutput is the canonical output of a successful create, patch or delete.
