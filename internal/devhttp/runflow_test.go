@@ -76,7 +76,6 @@ func newRunFlowEnvWithStore(t *testing.T, durable runflow.Store, memory *runflow
 	svc, err := runflow.NewService(runflow.Config{
 		Store:       durable,
 		Model:       model,
-		Router:      runflow.NewFakeRouter(),
 		Counters:    runflow.Counters{ModelCalls: modelCalls, ToolCalls: toolCalls},
 		ReplayLimit: replayLimit,
 	})
