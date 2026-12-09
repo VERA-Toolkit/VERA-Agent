@@ -82,7 +82,7 @@ M2 主 service（`POST /sessions/{id}/turns`）在 PostgreSQL 路径上为每个
 | 1 | `client_input_accepted` | 已准入输入进入 agent、turn 即将启动 |
 | 2 | `turn_started` | run 状态机接纳该 turn |
 | 3..2N+2 | `router_dispatch` / `provider_reply` | 每轮模型调用各一对，`attempt` = 轮次（M2 工具循环每轮都覆盖） |
-| 最后（`2N+3`） | `turn_completed` / `turn_failed` / `turn_interrupted` / `turn_unknown` | 唯一终态信号 |
+| 最后（`2N+3`） | `turn_completed` / `turn_failed` / `turn_interrupted` / `turn_unknown` | 正常链的唯一终态信号 |
 
 - `parent_signal_id` 指向前一条的 `signal_id`，形成单一线性父链；`trace_seq` 由 S2 writer 分配为 1..N。
 - `channel_type`/`source`/`destination`/`topic`/`priority` 为有界常量；payload 只含扁平审计元数据（`event`/`status`/`reason`/`attempt`/`duration_ms`/`content_length`/`content_sha256` 等），**绝不含提示词、补全或工具正文**；非白名单键/嵌套值/疑似 secret 由 S2 writer fail-closed 拒绝，本仓没有绕过 writer 的写 SQL。

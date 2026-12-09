@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 )
 
 // recordedSignal is one draft the fake sink accepted, together with the signal
@@ -225,6 +227,66 @@ func TestSignalChainForTextTurn(t *testing.T) {
 	}
 	if reply.Payload["attempt"] != 1 {
 		t.Fatalf("provider reply attempt = %v; want 1", reply.Payload["attempt"])
+	}
+}
+
+// TestClientInputAcceptedSignalKinds proves both content branches of the first
+// signal: an inline body is recorded as kind=body with its length, while a
+// persistent content reference is recorded as kind=reference and carries no
+// length (the referenced content is never read or measured by the audit seam).
+func TestClientInputAcceptedSignalKinds(t *testing.T) {
+	body, err := sessioninput.BodyContent("hello")
+	if err != nil {
+		t.Fatalf("BodyContent: %v", err)
+	}
+	reference, err := sessioninput.ReferenceContent("content-ref-1")
+	if err != nil {
+		t.Fatalf("ReferenceContent: %v", err)
+	}
+	cases := []struct {
+		name       string
+		content    sessioninput.Content
+		wantKind   string
+		wantLength int
+	}{
+		{name: "body", content: body, wantKind: "body", wantLength: len("hello")},
+		{name: "reference", content: reference, wantKind: "reference"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &fakeSignalSink{}
+			chain, err := newSignalChain(sink, time.Now())
+			if err != nil {
+				t.Fatalf("newSignalChain: %v", err)
+			}
+			if err := chain.clientInputAccepted(context.Background(), time.Now(), tc.content); err != nil {
+				t.Fatalf("clientInputAccepted: %v", err)
+			}
+			records := sink.snapshot()
+			if len(records) != 1 {
+				t.Fatalf("signals = %d; want the one opening signal", len(records))
+			}
+			payload := records[0].draft.Payload
+			if payload["event"] != SignalEventClientInputAccepted {
+				t.Fatalf("event = %v; want %q", payload["event"], SignalEventClientInputAccepted)
+			}
+			if payload["kind"] != tc.wantKind {
+				t.Fatalf("kind = %v; want %q", payload["kind"], tc.wantKind)
+			}
+			length, hasLength := payload["content_length"]
+			if tc.wantLength > 0 {
+				if !hasLength || length != tc.wantLength {
+					t.Fatalf("content_length = %v (present=%v); want %d", length, hasLength, tc.wantLength)
+				}
+				return
+			}
+			if hasLength {
+				t.Fatalf("reference-kind signal carries content_length=%v; want none", length)
+			}
+			if _, ok := payload["content_sha256"]; ok {
+				t.Fatal("reference-kind signal carries content_sha256; want none")
+			}
+		})
 	}
 }
 
