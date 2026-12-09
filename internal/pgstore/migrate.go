@@ -191,6 +191,44 @@ var migrations = []migration{
 			`COMMENT ON COLUMN agent.review_decisions.evidence IS 'JSON array of {kind,ref} evidence references. The five mandatory human-review classes are required for an accept decision; refs are identifiers, not evidence bodies.'`,
 		},
 	},
+	{
+		version: 7,
+		statements: []string{
+			// Bootstrap signal_log carry (doc19 §六, 2026-12-09 approval). The
+			// shared schema and the parent partitioned table are created here;
+			// monthly partitions are a maintenance action
+			// (vera-agent-maintain -signal-partitions), never an implicit startup
+			// side effect.
+			`CREATE SCHEMA IF NOT EXISTS signal`,
+			`CREATE TABLE IF NOT EXISTS signal.signal_log (
+				signal_id uuid NOT NULL,
+				trace_id uuid NOT NULL,
+				parent_signal_id uuid,
+				trace_seq integer NOT NULL DEFAULT 0,
+				channel_type text NOT NULL,
+				source text NOT NULL,
+				destination text,
+				topic text,
+				priority text NOT NULL,
+				timestamp timestamptz NOT NULL,
+				payload bytea NOT NULL,
+				prev_hash bytea,
+				curr_hash bytea,
+				created_at timestamptz NOT NULL DEFAULT now(),
+				PRIMARY KEY (signal_id, timestamp)
+			) PARTITION BY RANGE (timestamp)`,
+			`CREATE INDEX IF NOT EXISTS idx_signal_log_source ON signal.signal_log (source)`,
+			`CREATE INDEX IF NOT EXISTS idx_signal_log_ts ON signal.signal_log (timestamp)`,
+			`CREATE INDEX IF NOT EXISTS idx_signal_log_channel ON signal.signal_log (channel_type)`,
+			`CREATE INDEX IF NOT EXISTS idx_signal_log_trace ON signal.signal_log (trace_id)`,
+			`COMMENT ON TABLE signal.signal_log IS 'Append-only audit log (ADR-019). Monthly RANGE partitions on timestamp; partitions are created by vera-agent-maintain -signal-partitions. Bootstrap carry approved by doc19 §六 on 2026-12-09; the stage-4 中台 takeover owns the final chain/read contract.'`,
+			`COMMENT ON COLUMN signal.signal_log.payload IS 'Audit-representation bytes only: IDs, types, source/destination, topic, priority, state, length, digest and similar metadata. Never prompt/completion body. The writer rejects forbidden envelope keys and secret-shaped bytes (ADR-062/ADR-091) before anything is written.'`,
+			`COMMENT ON COLUMN signal.signal_log.trace_seq IS 'Per-trace sequence (ADR-024): starts at 1 and increases by one per appended signal of the same trace. 0 is the legacy backfill default only; the writer never assigns 0.'`,
+			`COMMENT ON COLUMN signal.signal_log.prev_hash IS 'ADR-019 chain: the previous link curr_hash in receive order; NULL only for the first link of the chain.'`,
+			`COMMENT ON COLUMN signal.signal_log.curr_hash IS 'ADR-019 chain: sha256 over the four fields in ADR-019 order, each prefixed by an 8-byte big-endian length (doc19 §六 bootstrap encoding); authoritative implementation: internal/signallog ChainHash.'`,
+			`COMMENT ON COLUMN signal.signal_log.created_at IS 'Receive-order key for the global bootstrap chain. The writer keeps it strictly increasing, so ORDER BY created_at is an exact chain order.'`,
+		},
+	},
 }
 
 // Migrate applies pending schema migrations under an advisory lock and records

@@ -42,6 +42,7 @@ curl -sS -X POST http://127.0.0.1:<port>/sessions/inputs \
 | M1 turn/run | `/runs*` | 显式 turn、SSE 事件流与 Last-Event-ID 续读、Stop、历史读取 |
 | M2 只读工具 | 工具 seam | `list_files` / `search_text` / `read_file`，固定 root + 范围许可，零执行越界 |
 | M3 受控修改 | `/m3/*` | worktree/写域/候选 diff/前核/固定验证/五类证据/人审决定（仅显式启用） |
+| 审计链路 | `internal/signallog` | `signal.signal_log` 只追加写入：全局链哈希、trace_seq、payload 元数据白名单、月度分区 |
 | 持久化 | `internal/store.Backend` | PostgreSQL（durable）或单用户 SQLite bootstrap（run 事实进程内，review 决定 durable） |
 
 模型调用统一走 `internal/managedcall`：P1 准入、dispatch、Stop，只消费 VERA 自己的 SSE 投影，不直连 `/chat/completions`、不持有供方凭据。
@@ -51,7 +52,16 @@ curl -sS -X POST http://127.0.0.1:<port>/sessions/inputs \
 ```bash
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
   go run ./cmd/vera-agent-maintain -migrate
+```
 
+`-migrate` 追加 schema v7：创建 `signal` schema 与按月 RANGE 分区的 `signal.signal_log` 父表，并幂等确保当月与下月分区。只补分区时用 `-signal-partitions`（正常启动从不隐式建分区或迁移）：
+
+```bash
+VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
+  go run ./cmd/vera-agent-maintain -signal-partitions
+```
+
+```bash
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
 VERA_AGENT_ROUTER_BASE_URL='http://127.0.0.1:8080' \
 VERA_AGENT_ROUTER_CREDENTIAL='dev-credential-id' \
@@ -79,12 +89,13 @@ VERA_AGENT_ROUTER_MODEL='deepseek-flash' \
 ```text
 cmd/
   vera-agent-dev/      # 开发宿主（HTTP）
-  vera-agent-maintain/ # schema 迁移/检查/过期清理
+  vera-agent-maintain/ # schema 迁移/检查/过期清理/signal 分区
 internal/
   devhttp/             # HTTP 路由、中间件、M1/M2/M3 接线
   runflow/             # turn/run 状态机、SSE、工具循环
   sessioninput/        # P00-01 会话输入合同
   managedcall/         # 受管调用客户端
+  signallog/           # signal.signal_log 只追加写入（链哈希/payload 守卫/月度分区）
   store/ pgstore/ sqlitestore/  # 持久化 seam 与两后端
   m3workspace/ m3precheck/ m3verify/ m3review/  # M3 受控修改
   tools/               # 只读工具

@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package signallog
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestCheckPayloadAcceptsAuditMetadata(t *testing.T) {
+	for name, payload := range map[string]string{
+		"envelope":         `{"signal_id":"x","channel_type":"agent","status":"ok"}`,
+		"content metadata": `{"content_sha256":"abc","content_length":42,"digest":"def","length":42}`,
+		"token counts":     `{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}`,
+		"tool metadata":    `{"tool":"read_file","tool_call_id":"c1","model":"m","attempt":1,"duration_ms":12}`,
+		"event and state":  `{"event":"append","state":"done","outcome":"ok","kind":"turn","reason":"task-id risk-assessment"}`,
+		"normalized keys":  `{"Content-SHA256":"abc","Tool-Call-ID":"c1","PROMPT_TOKENS":1}`,
+		"null metadata":    `{"reason":null}`,
+	} {
+		if err := CheckPayload([]byte(payload)); err != nil {
+			t.Errorf("%s: CheckPayload(%s) = %v; want nil", name, payload, err)
+		}
+	}
+}
+
+func TestCheckPayloadRejectsKeysOutsideTheWhitelist(t *testing.T) {
+	cases := map[string]string{
+		"text":                   `{"text":"say hi"}`,
+		"system prompt":          `{"system_prompt":"say hi"}`,
+		"prompt":                 `{"prompt":"say hi"}`,
+		"completion":             `{"completion":"hi"}`,
+		"content":                `{"content":"hi"}`,
+		"messages":               `{"messages":[{"role":"user"}]}`,
+		"body":                   `{"body":"hi"}`,
+		"reply":                  `{"reply":"hi"}`,
+		"unknown container":      `{"meta":{"source":"router"}}`,
+		"unknown beside allowed": `{"status":"ok","text":"say hi"}`,
+		"case folded":            `{"Text":"say hi"}`,
+		"separator folded":       `{"system-prompt":"say hi"}`,
+		"key with whitespace":    `{"system prompt":"say hi"}`,
+	}
+	for name, payload := range cases {
+		err := CheckPayload([]byte(payload))
+		if !errors.Is(err, ErrPayloadRejected) {
+			t.Errorf("%s: CheckPayload(%s) = %v; want ErrPayloadRejected", name, payload, err)
+		}
+	}
+}
+
+// A nested object or array is not a scalar audit metadata value: it would let a
+// body key sit below the root whitelist unchecked.
+func TestCheckPayloadRejectsNestedValues(t *testing.T) {
+	cases := map[string]string{
+		"nested body key":  `{"status":{"text":"say hi"}}`,
+		"nested prompt":    `{"event":{"system_prompt":"say hi"}}`,
+		"array of objects": `{"event":[{"system_prompt":"say hi"}]}`,
+		"array of strings": `{"status":["ok"]}`,
+	}
+	for name, payload := range cases {
+		err := CheckPayload([]byte(payload))
+		if !errors.Is(err, ErrPayloadRejected) {
+			t.Errorf("%s: CheckPayload(%s) = %v; want ErrPayloadRejected", name, payload, err)
+		}
+	}
+}
+
+func TestCheckPayloadRejectsSecretShapes(t *testing.T) {
+	cases := map[string]string{
+		"openai key":    `{"reason":"sk-abc123"}`,
+		"bearer":        `{"reason":"Bearer abc"}`,
+		"password":      `{"reason":"password=hunter2"}`,
+		"api key":       `{"reason":"api_key=abc"}`,
+		"authorization": `{"reason":"Authorization: x"}`,
+		"private key":   `{"reason":"-----BEGIN PRIVATE KEY-----"}`,
+		"case folded":   `{"reason":"BEARER abc"}`,
+	}
+	for name, payload := range cases {
+		err := CheckPayload([]byte(payload))
+		if !errors.Is(err, ErrPayloadRejected) {
+			t.Errorf("%s: CheckPayload(%s) = %v; want ErrPayloadRejected", name, payload, err)
+		}
+	}
+	// The rejection never echoes the secret value back into the error.
+	err := CheckPayload([]byte(`{"reason":"password=hunter2"}`))
+	if err == nil || strings.Contains(err.Error(), "hunter2") {
+		t.Fatalf("rejection error leaks the secret value: %v", err)
+	}
+}
+
+// The "sk-" rule requires a token boundary so ordinary hyphenated metadata such
+// as task-id, risk-assessment and disk-usage is not mistaken for a secret.
+func TestSecretSKRuleRespectsWordBoundary(t *testing.T) {
+	for name, payload := range map[string]string{
+		"task id":    `{"reason":"task-id t1"}`,
+		"risk":       `{"reason":"risk-assessment"}`,
+		"disk usage": `{"reason":"disk-usage"}`,
+		"tool value": `{"tool":"task-id"}`,
+	} {
+		if err := CheckPayload([]byte(payload)); err != nil {
+			t.Errorf("%s: CheckPayload(%s) = %v; want nil (no secret)", name, payload, err)
+		}
+	}
+	for name, payload := range map[string]string{
+		"value start": `{"reason":"sk-abc123"}`,
+		"after space": `{"reason":"key sk-abc123"}`,
+	} {
+		err := CheckPayload([]byte(payload))
+		if !errors.Is(err, ErrPayloadRejected) {
+			t.Errorf("%s: CheckPayload(%s) = %v; want ErrPayloadRejected", name, payload, err)
+		}
+	}
+}
+
+func TestCheckPayloadRejectsNonObjects(t *testing.T) {
+	cases := map[string]string{
+		"empty":         ``,
+		"plain text":    `hello`,
+		"array":         `[]`,
+		"string":        `"audit"`,
+		"null":          `null`,
+		"number":        `42`,
+		"trailing data": `{"status":"ok"} extra`,
+		"second value":  `{"status":"ok"}{"status":"ok"}`,
+	}
+	for name, payload := range cases {
+		err := CheckPayload([]byte(payload))
+		if !errors.Is(err, ErrPayloadRejected) {
+			t.Errorf("%s: CheckPayload(%q) = %v; want ErrPayloadRejected", name, payload, err)
+		}
+	}
+}
+
+// A rejected body key is named in the error, but the rejected value is never
+// echoed back.
+func TestCheckPayloadErrorDoesNotEchoTheBody(t *testing.T) {
+	err := CheckPayload([]byte(`{"text":"say hi"}`))
+	if err == nil || strings.Contains(err.Error(), "say hi") {
+		t.Fatalf("rejection error leaks the payload body: %v", err)
+	}
+}
+
+// The rule sets themselves are fixed package data, not a caller-provided
+// configuration: a caller cannot widen the guard by passing an option.
+func TestPayloadRulesAreFixed(t *testing.T) {
+	wantKeys := []string{
+		"event", "status", "state", "reason", "outcome", "kind",
+		"content_sha256", "content_length", "digest", "length", "media_type",
+		"prompt_tokens", "completion_tokens", "total_tokens",
+		"tool", "tool_call_id", "model", "attempt", "duration_ms",
+		"signal_id", "trace_id", "channel_type", "source", "destination", "topic", "priority",
+	}
+	if len(payloadAuditKeys) != len(wantKeys) {
+		t.Fatalf("payloadAuditKeys = %v; want %v", payloadAuditKeys, wantKeys)
+	}
+	for i, want := range wantKeys {
+		if payloadAuditKeys[i] != want {
+			t.Fatalf("payloadAuditKeys = %v; want %v", payloadAuditKeys, wantKeys)
+		}
+	}
+	if len(payloadSecretRules) == 0 {
+		t.Fatal("payloadSecretRules is empty")
+	}
+	for _, rule := range payloadSecretRules {
+		if string(rule.token) == "sk-" && !rule.boundary {
+			t.Fatal("the sk- rule must require a token boundary")
+		}
+	}
+}

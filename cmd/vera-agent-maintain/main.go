@@ -6,9 +6,12 @@
 //
 // With VERA_AGENT_PG_DSN set it targets PostgreSQL, where the expire subcommand
 // mutates agent.inputs and therefore requires the migration/owner role (the
-// runtime app role holds only SELECT/INSERT). Without a DSN it targets the
-// single-user SQLite bootstrap store: the bootstrap schema is created on open,
-// so -migrate is a no-op and expire changes only the local file.
+// runtime app role holds only SELECT/INSERT). -migrate also ensures the current
+// and next month signal.signal_log partitions; -signal-partitions runs that
+// idempotent step alone. Without a DSN it targets the single-user SQLite
+// bootstrap store: the bootstrap schema is created on open, so -migrate is a
+// no-op, expire changes only the local file, and signal partitions (a
+// PostgreSQL-only concern) are refused.
 package main
 
 import (
@@ -17,8 +20,11 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/signallog"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
 )
@@ -39,13 +45,14 @@ func run(args []string) int {
 
 	fs := flag.NewFlagSet("vera-agent-maintain", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	migrate := fs.Bool("migrate", false, "apply pending Agent schema migrations")
+	migrate := fs.Bool("migrate", false, "apply pending Agent schema migrations and ensure the current/next signal_log partition")
 	check := fs.Bool("check", false, "verify database connection and Agent schema version")
+	signalPartitions := fs.Bool("signal-partitions", false, "idempotently create the current and next month signal.signal_log partitions")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if !*migrate && !*check {
-		fmt.Fprintln(os.Stderr, "usage: vera-agent-maintain (-migrate|-check|expire --older-than <duration>)")
+	if !*migrate && !*check && !*signalPartitions {
+		fmt.Fprintln(os.Stderr, "usage: vera-agent-maintain (-migrate|-check|-signal-partitions|expire --older-than <duration>)")
 		fmt.Fprintf(os.Stderr, "the PostgreSQL DSN is read from %s; without it the SQLite bootstrap store is used\n", dsnEnv)
 		return 2
 	}
@@ -68,12 +75,25 @@ func run(args []string) int {
 			return 1
 		}
 		fmt.Fprintln(os.Stdout, "schema is up to date")
+		if err := handle.signalPartitions(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "signal partitions: %s\n", failureClass(err))
+			return 1
+		}
 	case *check:
 		if err := handle.backend.Check(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "check: %s\n", failureClass(err))
 			return 1
 		}
 		fmt.Fprintln(os.Stdout, "ready: connection and schema version verified")
+	case *signalPartitions:
+		if handle.sqlite {
+			fmt.Fprintf(os.Stderr, "signal partitions: PostgreSQL is required; set %s\n", dsnEnv)
+			return 2
+		}
+		if err := handle.signalPartitions(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "signal partitions: %s\n", failureClass(err))
+			return 1
+		}
 	}
 	return 0
 }
@@ -120,11 +140,13 @@ func runExpire(args []string) int {
 	return 0
 }
 
-// handle is one connected backend plus the PostgreSQL-only migration action.
+// handle is one connected backend plus the PostgreSQL-only migration and
+// signal partition actions.
 type handle struct {
-	backend store.Backend
-	migrate func(context.Context) error
-	sqlite  bool
+	backend          store.Backend
+	migrate          func(context.Context) error
+	signalPartitions func(context.Context) error
+	sqlite           bool
 }
 
 func (h *handle) close() {
@@ -161,7 +183,25 @@ func connect(ctx context.Context) (*handle, int) {
 		pool.Close()
 		return nil, 1
 	}
-	return &handle{backend: pool.NewStore(), migrate: pool.Migrate}, 0
+	h := &handle{backend: pool.NewStore(), migrate: pool.Migrate}
+	h.signalPartitions = func(ctx context.Context) error {
+		months, err := signallog.EnsurePartitions(ctx, pool, time.Now())
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stdout, "signal partitions ensured: %s\n", monthNames(months))
+		return nil
+	}
+	return h, 0
+}
+
+// monthNames renders the ensured partition months for the maintenance output.
+func monthNames(months []signallog.Month) string {
+	names := make([]string, 0, len(months))
+	for _, month := range months {
+		names = append(names, month.Name())
+	}
+	return strings.Join(names, ", ")
 }
 
 // failureClass renders a store error with its PostgreSQL failure class when one

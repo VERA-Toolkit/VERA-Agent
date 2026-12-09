@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Add the append-only `signal.signal_log` writer (`internal/signallog`):
+  PostgreSQL schema v7 creates the `signal` schema and the monthly
+  RANGE-partitioned parent table, and `vera-agent-maintain -signal-partitions`
+  idempotently ensures the current and next month partitions (`-migrate` runs
+  the same step; startup never creates them implicitly). One append takes the
+  global chain advisory lock, assigns the per-trace `trace_seq`, extends the
+  sha256 chain and inserts exactly one row. Every hash field is length-prefixed
+  (8-byte big-endian length plus raw bytes) so a variable-length payload cannot
+  alias the empty-or-32-byte `prev_hash`; the ADR-019 field tuple and order are
+  unchanged. The payload guard is a closed whitelist of flat audit-metadata JSON
+  keys (any unlisted key or nested value is refused) plus a secret-shaped value
+  scan whose `sk-` rule requires a token boundary, so `task-id` and
+  `risk-assessment` are not rejected. Invalid envelopes, rejected payloads,
+  missing partitions and duplicate signals roll back without advancing the
+  chain; a commit failure is reported as indeterminate `ErrStore`.
+
 - Bind M3 tasks to runs and admit their write tools to the model loop:
   `POST /m3/tasks/{id}/turns` starts a task-bound run on a per-task runflow
   service, and `GET /m3/tasks/{id}/runs/{rid}`, `GET .../events` and
