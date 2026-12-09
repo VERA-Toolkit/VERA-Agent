@@ -26,7 +26,9 @@ import (
 // before it touches the disk. A refusal — write-set violation, secret path,
 // default-excluded generated path, stale object version, patch mismatch or a
 // malformed argument — performs zero writes and is returned as a canonical tool
-// error. There is no git, commit, push, deploy, shell or network-write tool in
+// error. A version refusal names the current content token, so a model can retry
+// the same operation with a valid token instead of guessing a hash it cannot
+// compute. There is no git, commit, push, deploy, shell or network-write tool in
 // this table, and there is no registration API that could add one.
 
 // Tool names of the compiled M3 write table.
@@ -236,7 +238,8 @@ var writeToolSpecs = []WriteToolSpec{
 		Name:    ToolCreateFile,
 		Version: writeToolVersion,
 		Description: "Create one new file inside the task write set. The parent directory must already exist, " +
-			"expected_version must be \"absent\", and content is bounded. A path that already exists is refused as stale.",
+			"expected_version must be \"absent\", and content is bounded. A path that already exists is refused as stale " +
+			"and the refusal names its current content token.",
 		Parameters: json.RawMessage(createFileSchema),
 		Errors: []ErrorCode{
 			CodeInvalidArguments, CodePathOutsideRoot, CodeSymlinkEscape, CodeSecretPath,
@@ -248,7 +251,7 @@ var writeToolSpecs = []WriteToolSpec{
 		Name:    ToolDeleteFile,
 		Version: writeToolVersion,
 		Description: "Delete one existing regular file inside the task write set. expected_version must be the file's " +
-			"current sha256 content token; a stale token deletes nothing.",
+			"current sha256 content token; a stale token deletes nothing and the refusal names the current token.",
 		Parameters: json.RawMessage(deleteFileSchema),
 		Errors: []ErrorCode{
 			CodeInvalidArguments, CodePathOutsideRoot, CodeSymlinkEscape, CodeSecretPath,
@@ -261,7 +264,7 @@ var writeToolSpecs = []WriteToolSpec{
 		Version: writeToolVersion,
 		Description: "Replace exactly one occurrence of old with new in an existing file inside the task write set. " +
 			"Both old and new are required, old must be non-empty and must occur exactly once, and expected_version must " +
-			"be the file's current sha256 content token.",
+			"be the file's current sha256 content token; a mismatch refuses the patch and names the current token.",
 		Parameters: json.RawMessage(patchFileSchema),
 		Errors: []ErrorCode{
 			CodeInvalidArguments, CodePathOutsideRoot, CodeSymlinkEscape, CodeSecretPath,
@@ -304,7 +307,14 @@ func (w *WriteTable) executeCreate(raw json.RawMessage) Result {
 		return failureResult(ToolCreateFile, writeToolVersion, terr)
 	}
 	if _, err := os.Lstat(resolved); err == nil {
-		return failureResult(ToolCreateFile, writeToolVersion, newToolError(CodeStaleVersion, "path already exists; the object version is no longer absent"))
+		// Name the existing content token so the caller can switch to patch_file
+		// with a valid precondition instead of guessing a hash.
+		existing, readErr := os.ReadFile(resolved)
+		if readErr != nil {
+			return failureResult(ToolCreateFile, writeToolVersion, newToolError(CodeStaleVersion, "path already exists; the object version is no longer absent"))
+		}
+		return failureResult(ToolCreateFile, writeToolVersion, newToolError(CodeStaleVersion,
+			"path already exists; current version is %s; the path was not created", contentVersion(existing)))
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return failureResult(ToolCreateFile, writeToolVersion, newToolError(CodeWriteFailed, "path could not be inspected"))
 	}
@@ -343,9 +353,6 @@ func (w *WriteTable) executePatch(raw json.RawMessage) Result {
 	if len(*params.Old) > maxWriteBytes || len(*params.New) > maxWriteBytes {
 		return failureResult(ToolPatchFile, writeToolVersion, newToolError(CodeInvalidArguments, "patch text exceeds the compiled bound"))
 	}
-	if params.ExpectedVersion == versionTokenAbsent {
-		return failureResult(ToolPatchFile, writeToolVersion, newToolError(CodeStaleVersion, "patch_file requires the current content token"))
-	}
 	if err := w.task.ensureOpen(); err != nil {
 		return failureResult(ToolPatchFile, writeToolVersion, newToolError(CodeWriteFailed, "task workspace is closed"))
 	}
@@ -369,7 +376,7 @@ func (w *WriteTable) executePatch(raw json.RawMessage) Result {
 	}
 	current := contentVersion(content)
 	if params.ExpectedVersion != current {
-		return failureResult(ToolPatchFile, writeToolVersion, newToolError(CodeStaleVersion, "object version does not match; the file was not modified"))
+		return failureResult(ToolPatchFile, writeToolVersion, staleVersionError(current, "the file was not modified"))
 	}
 	if occurrences := strings.Count(string(content), *params.Old); occurrences != 1 {
 		return failureResult(ToolPatchFile, writeToolVersion, newToolError(CodePatchMismatch, "old must occur exactly once; the file was not modified"))
@@ -391,9 +398,6 @@ func (w *WriteTable) executeDelete(raw json.RawMessage) Result {
 	}
 	if terr := w.precheck(ToolDeleteFile, params.Path, params.ExpectedVersion); terr != nil {
 		return failureResult(ToolDeleteFile, writeToolVersion, terr)
-	}
-	if params.ExpectedVersion == versionTokenAbsent {
-		return failureResult(ToolDeleteFile, writeToolVersion, newToolError(CodeStaleVersion, "delete_file requires the current content token"))
 	}
 	if err := w.task.ensureOpen(); err != nil {
 		return failureResult(ToolDeleteFile, writeToolVersion, newToolError(CodeWriteFailed, "task workspace is closed"))
@@ -418,7 +422,7 @@ func (w *WriteTable) executeDelete(raw json.RawMessage) Result {
 	}
 	current := contentVersion(content)
 	if params.ExpectedVersion != current {
-		return failureResult(ToolDeleteFile, writeToolVersion, newToolError(CodeStaleVersion, "object version does not match; the file was not deleted"))
+		return failureResult(ToolDeleteFile, writeToolVersion, staleVersionError(current, "the file was not deleted"))
 	}
 	if err := os.Remove(resolved); err != nil {
 		return failureResult(ToolDeleteFile, writeToolVersion, newToolError(CodeWriteFailed, "path could not be deleted"))
@@ -436,6 +440,14 @@ func (w *WriteTable) precheck(operation, rawPath, rawVersion string) *ToolError 
 		return err
 	}
 	return nil
+}
+
+// staleVersionError builds the version-precondition refusal. It names the current
+// content token because the model-visible read tools do not expose it: a refusal
+// that hides the token would leave a real model unable to retry, which made the
+// write loop create-only in practice (#366).
+func staleVersionError(current, effect string) *ToolError {
+	return newToolError(CodeStaleVersion, "object version does not match; current version is %s; %s", current, effect)
 }
 
 // decodeParams decodes exactly one JSON object with unknown fields refused.
