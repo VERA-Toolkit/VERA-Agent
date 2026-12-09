@@ -32,6 +32,13 @@
 // configuration the whole /m3 namespace answers 503 not_configured and the
 // P00-01 wire is unchanged.
 //
+// The per-turn signal trace is assembled here, at the composition root, and only
+// on the PostgreSQL path: the same pool that owns the run facts backs the
+// append-only signal_log writer, so the M2 run service receives a sink and emits
+// one linear trace per turn. The SQLite bootstrap path injects no sink (no trace
+// id, no signal), and startup never migrates or creates signal partitions on
+// either path.
+//
 // It is not a production entry point. It starts only with an explicit
 // --dev-unauthenticated flag, binds only to loopback, reads its trusted access
 // basis from --access-file on every request, and never isolates callers.
@@ -62,7 +69,9 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/runsignals"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/signallog"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
 )
@@ -132,7 +141,7 @@ func run(args []string) int {
 	// Without one, the host falls back to the single-user SQLite bootstrap
 	// store so that one device can run with zero external services. The SQLite
 	// path is never an acceptance anchor.
-	backend, source, statusLine, err := openBackend(ctx)
+	backend, signalDB, source, statusLine, err := openBackend(ctx)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "store: %s\n", failureClass(err))
 		return 1
@@ -176,6 +185,11 @@ func run(args []string) int {
 	// bootstrap path they are process-local.
 	model, modelLine := selectModel()
 	runStore := backend
+	// The turn signal trace is an optional audit seam. It is enabled only on
+	// the PostgreSQL path: the SQLite bootstrap store has no signal schema and
+	// startup never migrates or creates partitions, so the bootstrap path emits
+	// no signal at all.
+	signalSink, signalLine := selectSignalSink(signalDB)
 	var modelCalls, toolCalls atomic.Int64
 	runService, err := runflow.NewService(runflow.Config{
 		Store:           runStore,
@@ -184,6 +198,7 @@ func run(args []string) int {
 		ToolExecutor:    toolSeam.Executor,
 		ToolPermit:      toolSeam.Permit,
 		ToolDefinitions: toolSeam.Definitions,
+		Signals:         signalSink,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "build turn/run service: %v\n", err)
@@ -284,6 +299,7 @@ func run(args []string) int {
 		log.Printf("review decisions: process-local in-memory")
 	}
 	log.Printf("%s", modelLine)
+	log.Printf("%s", signalLine)
 	log.Printf("%s", toolSeam.StatusLine())
 	log.Printf("%s", m3Line)
 	log.Printf("listening on http://%s", listener.Addr().String())
@@ -462,13 +478,26 @@ func loadM3VerifyManifest(path string) (m3verify.Manifest, error) {
 	return manifest, nil
 }
 
+// selectSignalSink assembles the optional turn signal trace seam. signalDB is
+// non-nil only on the PostgreSQL backend (openBackend owns that decision), so
+// the SQLite bootstrap path returns a nil sink and the run service generates no
+// trace id and writes no signal. The returned log line never names a DSN.
+func selectSignalSink(signalDB signallog.DB) (runflow.SignalSink, string) {
+	if signalDB == nil {
+		return nil, "signal audit: disabled (no PostgreSQL signal_log writer; the SQLite bootstrap path emits no signals)"
+	}
+	return runsignals.New(signallog.NewWriter(signalDB)),
+		"signal audit: enabled (one trace per turn into signal.signal_log; partitions come from vera-agent-maintain)"
+}
+
 // openBackend selects the persistence backend and returns it together with the
-// origin label its receipts must carry and the startup status line that names
-// it. With VERA_AGENT_PG_DSN set, the PostgreSQL backend is connected and
+// signal-log transaction seam (nil on the SQLite/bootstrap path), the origin
+// label its receipts must carry and the startup status line that names it. With
+// VERA_AGENT_PG_DSN set, the PostgreSQL backend is connected and
 // readiness-checked exactly as before. With it unset, the single-user SQLite
 // bootstrap store is opened (creating the file and schema on first use), so the
 // Agent runs with no external service.
-func openBackend(ctx context.Context) (store.Backend, string, string, error) {
+func openBackend(ctx context.Context) (store.Backend, signallog.DB, string, string, error) {
 	dsn := os.Getenv(dsnEnv)
 	if dsn == "" {
 		path := os.Getenv(sqlitePathEnv)
@@ -477,26 +506,26 @@ func openBackend(ctx context.Context) (store.Backend, string, string, error) {
 		}
 		b, err := sqlitestore.Open(path)
 		if err != nil {
-			return nil, "", "", err
+			return nil, nil, "", "", err
 		}
 		log.Printf("%s", sqlitestore.StatusLine)
 		log.Printf("bootstrap store file: %s", b.Path())
-		return b, sqlitestore.SourceLabel, sqlitestore.StatusLine, nil
+		return b, nil, sqlitestore.SourceLabel, sqlitestore.StatusLine, nil
 	}
 
 	pool, err := pgstore.NewPool(dsn)
 	if err != nil {
-		return nil, "", "", err
+		return nil, nil, "", "", err
 	}
 	if err := pool.Connect(ctx); err != nil {
 		pool.Close()
-		return nil, "", "", err
+		return nil, nil, "", "", err
 	}
 	if err := pool.Check(ctx); err != nil {
 		pool.Close()
-		return nil, "", "", fmt.Errorf("%w (run the explicit maintenance command with -migrate before starting this host)", err)
+		return nil, nil, "", "", fmt.Errorf("%w (run the explicit maintenance command with -migrate before starting this host)", err)
 	}
-	return pool.NewStore(), pgstore.SourceLabel, "PostgreSQL", nil
+	return pool.NewStore(), pool, pgstore.SourceLabel, "PostgreSQL", nil
 }
 
 // hostWireConfig completes the wire-facing configuration of the development
