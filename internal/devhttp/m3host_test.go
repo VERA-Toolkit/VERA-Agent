@@ -162,6 +162,15 @@ func m3HostHelperEntry(t *testing.T) m3verify.Entry {
 	}
 }
 
+// m3HostHelperEntryMode is m3HostHelperEntry with an explicit helper mode, so a
+// test can drive a failing fixed verification (exit3) through the real runner.
+func m3HostHelperEntryMode(t *testing.T, mode string) m3verify.Entry {
+	t.Helper()
+	entry := m3HostHelperEntry(t)
+	entry.Env = []string{"M3HOST_HELPER=1", "M3HOST_MODE=" + mode}
+	return entry
+}
+
 // m3TestVersion is the canonical content version token of one fixture body.
 func m3TestVersion(t *testing.T, content string) string {
 	t.Helper()

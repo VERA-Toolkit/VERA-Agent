@@ -68,6 +68,44 @@ func newM3RunTestEnv(t *testing.T, model runflow.Model, verdict m3precheck.Verdi
 	return &m3TestEnv{handler: handler, repo: repo, baseline: baseline, base: base, verifier: verifier, reviewer: reviewer}
 }
 
+// newM3RunTestEnvWithManifest is newM3RunTestEnv with an explicit verification
+// entry, so a test can drive a failing or erroring fixed verification.
+func newM3RunTestEnvWithManifest(t *testing.T, model runflow.Model, verdict m3precheck.Verdict, entry m3verify.Entry) *m3TestEnv {
+	t.Helper()
+	repo, baseline := m3TestRepo(t)
+	base := t.TempDir()
+	host, err := m3workspace.NewHost(base)
+	if err != nil {
+		t.Fatalf("m3workspace.NewHost: %v", err)
+	}
+	verifier := m3verify.New(nil)
+	reviewer := m3precheck.NewFakeSemanticModel(verdict)
+	cfg := validConfig(t, &fakeGate{}, writeAccessFile(t, testScope, time.Now().Add(time.Hour)))
+	cfg.M3 = &M3HostConfig{
+		Host:           host,
+		TargetRepo:     repo,
+		Verifier:       verifier,
+		VerifyManifest: m3verify.Manifest{Entries: []m3verify.Entry{entry}},
+		Reviewer:       reviewer,
+		RunModel:       model,
+	}
+	handler, err := NewHandler(cfg)
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	return &m3TestEnv{handler: handler, repo: repo, baseline: baseline, base: base, verifier: verifier, reviewer: reviewer}
+}
+
+// m3GateOf returns the gate object of one run view.
+func m3GateOf(t *testing.T, run map[string]any) map[string]any {
+	t.Helper()
+	gate, ok := run["gate"].(map[string]any)
+	if !ok {
+		t.Fatalf("run gate = %v; want an object", run["gate"])
+	}
+	return gate
+}
+
 // m3RunStart starts one task-bound turn and returns the decoded response body.
 func m3RunStart(t *testing.T, h http.Handler, taskID, operationID, instruction string) map[string]any {
 	t.Helper()
@@ -96,8 +134,10 @@ func waitM3RunGate(t *testing.T, h http.Handler, taskID, runID string) map[strin
 	for time.Now().Before(deadline) {
 		body := m3RunGet(t, h, taskID, runID)
 		run := object(t, body, "run")
-		if gate, _ := run["gate"].(string); gate != "" && gate != m3GateRunning {
-			return run
+		if gate, ok := run["gate"].(map[string]any); ok {
+			if status, _ := gate["status"].(string); status != "" && status != m3GateRunning {
+				return run
+			}
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -333,8 +373,12 @@ func TestM3TaskBoundRunPairsWritesAndAutoVerifies(t *testing.T) {
 	started := m3RunStart(t, env.handler, "task-run", "turn-1", "add the artifact file")
 	runID := runIDOf(t, started)
 	awaiting := waitM3RunGate(t, env.handler, "task-run", runID)
-	if got := m3StringField(t, awaiting, "gate"); got != m3GateAwaitingReview {
+	awaitingGate := m3GateOf(t, awaiting)
+	if got := m3StringField(t, awaitingGate, "status"); got != m3GateAwaitingReview {
 		t.Fatalf("run gate = %q; want %q (run %v)", got, m3GateAwaitingReview, awaiting)
+	}
+	if got := m3StringField(t, awaitingGate, "verification"); got != string(m3verify.OutcomePassed) {
+		t.Fatalf("gate verification = %q; want %q", got, m3verify.OutcomePassed)
 	}
 	if got := m3StringField(t, awaiting, "state"); got != "completed" {
 		t.Fatalf("run state = %q; want completed", got)
@@ -469,11 +513,15 @@ func TestM3TaskBoundRunPrecheckFailureKeepsEvidence(t *testing.T) {
 	started := m3RunStart(t, env.handler, "task-precheck-fail", "turn-1", "describe the task")
 	runID := runIDOf(t, started)
 	failed := waitM3RunGate(t, env.handler, "task-precheck-fail", runID)
-	if got := m3StringField(t, failed, "gate"); got != m3GatePrecheckFailed {
+	failedGate := m3GateOf(t, failed)
+	if got := m3StringField(t, failedGate, "status"); got != m3GatePrecheckFailed {
 		t.Fatalf("run gate = %q; want %q", got, m3GatePrecheckFailed)
 	}
-	if got := m3StringField(t, failed, "gate_reason"); got != "diff_present" {
+	if got := m3StringField(t, failedGate, "reason"); got != "diff_present" {
 		t.Fatalf("gate reason = %q; want diff_present", got)
+	}
+	if got := m3StringField(t, failedGate, "verification"); got != m3VerificationNotRun {
+		t.Fatalf("gate verification = %q; want %q", got, m3VerificationNotRun)
 	}
 	if env.reviewer.Calls() != 0 {
 		t.Fatalf("semantic reviewer calls = %d; want 0 (the mechanical checklist refused first)", env.reviewer.Calls())
@@ -523,8 +571,11 @@ func TestM3TaskBoundRunStopStaysInNamespace(t *testing.T) {
 	}
 	close(releaseModel)
 	final := waitM3RunGate(t, env.handler, "task-stop", runID)
-	if got := m3StringField(t, final, "gate"); got != m3GateRunStopped {
+	if got := m3StringField(t, m3GateOf(t, final), "status"); got != m3GateRunStopped {
 		t.Fatalf("run gate = %q; want %q", got, m3GateRunStopped)
+	}
+	if got := m3StringField(t, m3GateOf(t, final), "verification"); got != m3VerificationNotRun {
+		t.Fatalf("gate verification = %q; want %q", got, m3VerificationNotRun)
 	}
 	if got := m3StringField(t, final, "state"); got != "stopped" {
 		t.Fatalf("run state = %q; want stopped", got)
@@ -612,5 +663,56 @@ func TestM2RunToolTableStaysReadOnly(t *testing.T) {
 	want := []string{"list_files", "read_file", "search_text"}
 	if strings.Join(seen, ",") != strings.Join(want, ",") {
 		t.Fatalf("M2 run tool table = %v; want %v", seen, want)
+	}
+}
+
+// TestM3GateDistinguishesFailedVerification is #369's acceptance: a completed run
+// whose fixed verification failed still waits for the human review decision, but
+// the gate now reports verification=failed instead of making every reader walk
+// the evidence document to tell a failed check from a passed one.
+func TestM3GateDistinguishesFailedVerification(t *testing.T) {
+	model := m3RunToolModel(t, []runflow.ToolCall{
+		m3ToolCall(t, "call-create", m3workspace.ToolCreateFile, map[string]string{
+			"path": "artifact.txt", "content": "artifact\n", "expected_version": "absent",
+		}),
+	}, "created")
+	env := newM3RunTestEnvWithManifest(t, model, m3precheck.VerdictAccept, m3HostHelperEntryMode(t, "exit3"))
+
+	m3HostOpen(t, env.handler, "", "task-failed-verify", env.baseline, []string{"artifact.txt"})
+	started := m3RunStart(t, env.handler, "task-failed-verify", "turn-1", "add the artifact file")
+	runID := runIDOf(t, started)
+	final := waitM3RunGate(t, env.handler, "task-failed-verify", runID)
+	gate := m3GateOf(t, final)
+	if got := m3StringField(t, gate, "status"); got != m3GateAwaitingReview {
+		t.Fatalf("run gate = %q; want %q", got, m3GateAwaitingReview)
+	}
+	if got := m3StringField(t, gate, "verification"); got != string(m3verify.OutcomeFailed) {
+		t.Fatalf("gate verification = %q; want %q", got, m3verify.OutcomeFailed)
+	}
+	if got := m3StringField(t, gate, "reason"); got != string(m3verify.OutcomeFailed) {
+		t.Fatalf("gate reason = %q; want %q", got, m3verify.OutcomeFailed)
+	}
+}
+
+// TestM3VerificationOf pins the whole gate verification enum, including the
+// non-passing outcomes the gate collapses into failed and the host error case.
+func TestM3VerificationOf(t *testing.T) {
+	cases := []struct {
+		name   string
+		result *m3verify.Result
+		want   string
+	}{
+		{name: "passed", result: &m3verify.Result{Outcome: m3verify.OutcomePassed, CandidateStillCurrent: true}, want: string(m3verify.OutcomePassed)},
+		{name: "failed", result: &m3verify.Result{Outcome: m3verify.OutcomeFailed}, want: string(m3verify.OutcomeFailed)},
+		{name: "cancelled", result: &m3verify.Result{Outcome: m3verify.OutcomeCancelled}, want: string(m3verify.OutcomeFailed)},
+		{name: "timed out", result: &m3verify.Result{Outcome: m3verify.OutcomeTimedOut}, want: string(m3verify.OutcomeFailed)},
+		{name: "nil result", result: nil, want: m3VerificationError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := m3VerificationOf(tc.result); got != tc.want {
+				t.Fatalf("m3VerificationOf = %q; want %q", got, tc.want)
+			}
+		})
 	}
 }

@@ -83,11 +83,24 @@ const (
 	m3GateRunUnknown = "run_unknown"
 )
 
+// m3RunGate verification vocabulary. Every gate carries exactly one of these
+// values, so a reader can tell a failed verification from a host error or from a
+// run that never reached verification without checking whether a key exists
+// (#369). Passed and failed reuse the m3verify outcome spelling.
+const (
+	// m3VerificationNotRun means fixed verification was not reached.
+	m3VerificationNotRun = "not_run"
+	// m3VerificationError means the host could not run fixed verification.
+	m3VerificationError = "error"
+)
+
 // m3RunGate is the host-side fact of the automatic precheck -> verification step.
 // Reason is a bounded machine-readable code, never model or provider text.
+// Verification is the closed enum above and is always set.
 type m3RunGate struct {
-	Status string
-	Reason string
+	Status       string
+	Reason       string
+	Verification string
 }
 
 // m3RunHost is the task-bound runflow service plus the gate fact of its latest
@@ -126,8 +139,13 @@ func (r *m3RunHost) close() {
 }
 
 // setGate publishes a gate fact for runID. It refuses to overwrite a newer run's
-// gate, so a late completion of an old run can never relabel the current one.
+// gate, so a late completion of an old run can never relabel the current one. A
+// gate without an explicit verification value is a not_run gate: only the
+// completed-run path can record a passed or failed verification.
 func (r *m3RunHost) setGate(runID runflow.RunID, gate m3RunGate) {
+	if gate.Verification == "" {
+		gate.Verification = m3VerificationNotRun
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.lastRunID != runID {
@@ -664,7 +682,7 @@ func (h *handler) m3GateCompletedRun(ctx context.Context, state *m3TaskState, ru
 		Owner:     m3AutoVerifyOwner,
 	})
 	if err != nil {
-		run.setGate(runID, m3RunGate{Status: m3GateVerificationError, Reason: "verify_host_error"})
+		run.setGate(runID, m3RunGate{Status: m3GateVerificationError, Reason: "verify_host_error", Verification: m3VerificationError})
 		return
 	}
 	h.m3.recordVerify(state.task.ID(), state, verified, h.now())
@@ -672,7 +690,22 @@ func (h *handler) m3GateCompletedRun(ctx context.Context, state *m3TaskState, ru
 	if !verified.Passed() {
 		reason = string(verified.Outcome)
 	}
-	run.setGate(runID, m3RunGate{Status: m3GateAwaitingReview, Reason: reason})
+	run.setGate(runID, m3RunGate{Status: m3GateAwaitingReview, Reason: reason, Verification: m3VerificationOf(verified)})
+}
+
+// m3VerificationOf maps one recorded fixed-verification result to the gate's
+// verification dimension. Every non-passing outcome (failed, cancelled, timed
+// out) maps to failed: the gate only distinguishes "verification ran and the
+// candidate did not pass" from not_run and error, while /evidence keeps the exact
+// outcome.
+func m3VerificationOf(result *m3verify.Result) string {
+	if result == nil {
+		return m3VerificationError
+	}
+	if result.Passed() {
+		return string(m3verify.OutcomePassed)
+	}
+	return string(m3verify.OutcomeFailed)
 }
 
 // m3RunPrecheckReason returns one bounded machine-readable precheck reason code.
@@ -736,13 +769,18 @@ func m3ValidRunOperationID(value string) bool {
 // m3RunViewOf renders the bounded run view. Only the latest run carries a gate.
 func m3RunViewOf(taskID string, view runflow.TurnView, gate m3RunGate) m3RunView {
 	doc := m3RunView{
-		RunID:      string(view.Turn.RunID),
-		TaskID:     taskID,
-		State:      string(view.Turn.State),
-		Gate:       gate.Status,
-		GateReason: gate.Reason,
-		CreatedAt:  formatTime(view.Turn.CreatedAt),
-		StartedAt:  formatTime(view.Turn.StartedAt),
+		RunID:     string(view.Turn.RunID),
+		TaskID:    taskID,
+		State:     string(view.Turn.State),
+		CreatedAt: formatTime(view.Turn.CreatedAt),
+		StartedAt: formatTime(view.Turn.StartedAt),
+	}
+	if gate.Status != "" {
+		verification := gate.Verification
+		if verification == "" {
+			verification = m3VerificationNotRun
+		}
+		doc.Gate = &m3RunGateView{Status: gate.Status, Reason: gate.Reason, Verification: verification}
 	}
 	if !view.Turn.EndedAt.IsZero() {
 		endedAt := formatTime(view.Turn.EndedAt)
@@ -774,12 +812,21 @@ type m3RunGetResponse struct {
 }
 
 type m3RunView struct {
-	RunID      string  `json:"run_id"`
-	TaskID     string  `json:"task_id"`
-	State      string  `json:"state"`
-	Gate       string  `json:"gate,omitempty"`
-	GateReason string  `json:"gate_reason,omitempty"`
-	CreatedAt  string  `json:"created_at"`
-	StartedAt  string  `json:"started_at"`
-	EndedAt    *string `json:"ended_at"`
+	RunID     string         `json:"run_id"`
+	TaskID    string         `json:"task_id"`
+	State     string         `json:"state"`
+	Gate      *m3RunGateView `json:"gate,omitempty"`
+	CreatedAt string         `json:"created_at"`
+	StartedAt string         `json:"started_at"`
+	EndedAt   *string        `json:"ended_at"`
+}
+
+// m3RunGateView is the wire shape of the automatic gate. Verification is always
+// present and carries the closed enum (passed, failed, error, not_run) so a
+// reader never has to check whether a key exists. Reason stays optional and is a
+// bounded machine-readable code, never model or provider text.
+type m3RunGateView struct {
+	Status       string `json:"status"`
+	Reason       string `json:"reason,omitempty"`
+	Verification string `json:"verification"`
 }
