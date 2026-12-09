@@ -6,14 +6,15 @@
 // updated or deleted (ADR-019). The writer owns three invariants that the table
 // itself cannot express:
 //
-//   - a single global hash chain over the receive order. curr_hash is
-//     sha256(signal_id + timestamp + payload + prev_hash) and prev_hash is the
-//     previous link's curr_hash (ADR-019; encoding documented on ChainHash);
+//   - a single global hash chain over the receive order. curr_hash is sha256
+//     over the length-prefixed encoding of signal_id, timestamp, payload and
+//     prev_hash, and prev_hash is the previous link's curr_hash (ADR-019;
+//     encoding documented on ChainHash);
 //   - a per-trace sequence, trace_seq, starting at 1 and increasing by one for
 //     every appended signal of the same trace (ADR-024);
-//   - the payload guard: only audit-representation bytes are accepted, never
-//     prompt/completion body or a secret-shaped string (ADR-062, ADR-091, and
-//     the bootstrap signal_log approval in doc19 §六).
+//   - the payload guard: only a closed whitelist of flat audit-metadata JSON
+//     keys is accepted, never prompt/completion body or a secret-shaped string
+//     (ADR-062, ADR-091, and the bootstrap signal_log approval in doc19 §六).
 //
 // Bootstrap chain cost: the chain is a single global chain, so every Append
 // takes one fixed advisory lock and waits for the previous append transaction.
@@ -148,15 +149,19 @@ type Writer struct {
 func NewWriter(db DB) *Writer { return &Writer{db: db} }
 
 // Append validates the signal, assigns trace_seq and the chain link, and inserts
-// exactly one row. Any rejection (invalid field, payload guard, missing
-// partition, duplicate signal, database error) leaves the chain untouched: the
-// insert is in the same transaction as the lock acquisition and the commit.
+// exactly one row.
 //
-// A commit error is reported as ErrStore and may be indeterminate: the row can
-// have become durable. Retrying the exact same Signal is safe because
-// (signal_id, timestamp) is the primary key and is reported as
-// ErrDuplicateSignal; a caller must never retry with a freshly generated
-// signal_id.
+// Every failure before commit -- invalid field, payload guard, missing
+// partition, duplicate signal, or any lock/statement error inside the
+// transaction -- is rolled back, so the row is not committed and the chain is
+// not advanced.
+//
+// A commit error is different: it is reported as ErrStore and is indeterminate.
+// The server may have made the row durable before the connection observed the
+// failure, so neither "committed" nor "not committed" can be asserted. Retrying
+// the exact same Signal is safe because (signal_id, timestamp) is the primary
+// key and is reported as ErrDuplicateSignal; a caller must never retry with a
+// freshly generated signal_id.
 func (w *Writer) Append(ctx context.Context, sig Signal) (Stored, error) {
 	if err := validateSignal(sig); err != nil {
 		return Stored{}, err
@@ -167,76 +172,40 @@ func (w *Writer) Append(ctx context.Context, sig Signal) (Stored, error) {
 	if w == nil || w.db == nil {
 		return Stored{}, ErrNotConnected
 	}
+	return w.appendTx(ctx, sig)
+}
 
-	tx, err := w.db.Begin(ctx)
+// appendTx owns the write transaction: lock, assign, hash, insert, commit. It is
+// a separate function so Append stays a readable validation entry point; the
+// transaction-internal error identities and messages are unchanged.
+func (w *Writer) appendTx(ctx context.Context, sig Signal) (Stored, error) {
+	tx, rollback, err := beginTx(ctx, w.db)
 	if err != nil {
 		return Stored{}, fmt.Errorf("%w: begin: %v", ErrStore, err)
 	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
+	defer rollback()
 
-	if _, err := tx.Exec(ctx, chainLockSQL, chainLockKey); err != nil {
-		return Stored{}, fmt.Errorf("%w: acquire chain lock: %v", ErrStore, err)
-	}
-	if _, err := tx.Exec(ctx, traceLockSQL, sig.TraceID.String()); err != nil {
-		return Stored{}, fmt.Errorf("%w: acquire trace lock: %v", ErrStore, err)
+	if err := acquireLocks(ctx, tx, sig.TraceID); err != nil {
+		return Stored{}, err
 	}
 
 	// PostgreSQL stores timestamptz at microsecond precision; hash and store the
 	// same truncated value so a verifier can recompute from the row.
 	timestamp := sig.Timestamp.UTC().Truncate(time.Microsecond)
 
-	traceUUID := pgtype.UUID{Bytes: [16]byte(sig.TraceID), Valid: true}
-	var traceSeq int32
-	if err := tx.QueryRow(ctx, nextTraceSeqSQL, traceUUID).Scan(&traceSeq); err != nil {
-		return Stored{}, fmt.Errorf("%w: assign trace_seq: %v", ErrStore, err)
+	traceSeq, err := nextTraceSeq(ctx, tx, sig.TraceID)
+	if err != nil {
+		return Stored{}, err
 	}
-	if traceSeq < 1 {
-		return Stored{}, fmt.Errorf("%w: assigned trace_seq %d is not positive", ErrStore, traceSeq)
+	prevHash, tailCreatedAt, err := readChainTail(ctx, tx)
+	if err != nil {
+		return Stored{}, err
 	}
-
-	var prevHash []byte
-	var tailCreatedAt time.Time
-	tailErr := tx.QueryRow(ctx, tailSQL).Scan(&prevHash, &tailCreatedAt)
-	switch {
-	case errors.Is(tailErr, pgx.ErrNoRows):
-		prevHash = nil
-		tailCreatedAt = time.Time{}
-	case tailErr != nil:
-		return Stored{}, fmt.Errorf("%w: read chain tail: %v", ErrStore, tailErr)
-	}
-
-	// created_at is the chain's receive order. It must be strictly increasing so
-	// "ORDER BY created_at" is an exact ordering rather than a tie-broken
-	// approximation; bumping by one microsecond when the clock did not advance
-	// (or moved backwards) keeps that guarantee without an extra query.
-	createdAt := time.Now().UTC().Truncate(time.Microsecond)
-	if !tailCreatedAt.IsZero() && !createdAt.After(tailCreatedAt) {
-		createdAt = tailCreatedAt.Add(time.Microsecond)
-	}
+	createdAt := nextCreatedAt(tailCreatedAt)
 
 	currHash := ChainHash(sig.SignalID, timestamp, sig.Payload, prevHash)
-
-	parent := pgtype.UUID{}
-	if sig.ParentSignalID != nil {
-		parent = pgtype.UUID{Bytes: [16]byte(*sig.ParentSignalID), Valid: true}
-	}
-	if _, err := tx.Exec(ctx, insertSignalSQL,
-		pgtype.UUID{Bytes: [16]byte(sig.SignalID), Valid: true},
-		traceUUID,
-		parent,
-		traceSeq,
-		sig.ChannelType,
-		sig.Source,
-		textOrNull(sig.Destination),
-		textOrNull(sig.Topic),
-		sig.Priority,
-		timestamp,
-		sig.Payload,
-		prevHash,
-		currHash[:],
-		createdAt,
-	); err != nil {
-		return Stored{}, fmt.Errorf("append signal: %w", classifyAppendError(err))
+	if err := insertSignal(ctx, tx, sig, timestamp, traceSeq, prevHash, currHash[:], createdAt); err != nil {
+		return Stored{}, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -250,6 +219,90 @@ func (w *Writer) Append(ctx context.Context, sig Signal) (Stored, error) {
 		CurrHash:  cloneBytes(currHash[:]),
 		CreatedAt: createdAt,
 	}, nil
+}
+
+// acquireLocks takes the global chain lock and then the per-trace lock. The
+// order is fixed and matches the documented bootstrap serialization: the chain
+// lock serializes every writer, and the trace lock keeps trace_seq correct if
+// the chain lock is later relaxed to a per-channel chain.
+func acquireLocks(ctx context.Context, tx pgx.Tx, traceID UUID) error {
+	if _, err := tx.Exec(ctx, chainLockSQL, chainLockKey); err != nil {
+		return fmt.Errorf("%w: acquire chain lock: %v", ErrStore, err)
+	}
+	if _, err := tx.Exec(ctx, traceLockSQL, traceID.String()); err != nil {
+		return fmt.Errorf("%w: acquire trace lock: %v", ErrStore, err)
+	}
+	return nil
+}
+
+// nextTraceSeq assigns the next per-trace sequence. MAX+1 is safe under the
+// trace lock and never skips or reuses a number.
+func nextTraceSeq(ctx context.Context, tx pgx.Tx, traceID UUID) (int32, error) {
+	var traceSeq int32
+	traceUUID := pgtype.UUID{Bytes: [16]byte(traceID), Valid: true}
+	if err := tx.QueryRow(ctx, nextTraceSeqSQL, traceUUID).Scan(&traceSeq); err != nil {
+		return 0, fmt.Errorf("%w: assign trace_seq: %v", ErrStore, err)
+	}
+	if traceSeq < 1 {
+		return 0, fmt.Errorf("%w: assigned trace_seq %d is not positive", ErrStore, traceSeq)
+	}
+	return traceSeq, nil
+}
+
+// readChainTail returns the newest link's curr_hash and created_at, or a nil
+// hash and zero time when the chain is empty (the genesis link).
+func readChainTail(ctx context.Context, tx pgx.Tx) ([]byte, time.Time, error) {
+	var prevHash []byte
+	var tailCreatedAt time.Time
+	err := tx.QueryRow(ctx, tailSQL).Scan(&prevHash, &tailCreatedAt)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, time.Time{}, nil
+	case err != nil:
+		return nil, time.Time{}, fmt.Errorf("%w: read chain tail: %v", ErrStore, err)
+	}
+	return prevHash, tailCreatedAt, nil
+}
+
+// nextCreatedAt returns the chain's receive-order key. It must be strictly
+// increasing so ORDER BY created_at is an exact ordering rather than a
+// tie-broken approximation; bumping by one microsecond when the clock did not
+// advance (or moved backwards) keeps that guarantee without an extra query.
+func nextCreatedAt(tailCreatedAt time.Time) time.Time {
+	createdAt := time.Now().UTC().Truncate(time.Microsecond)
+	if !tailCreatedAt.IsZero() && !createdAt.After(tailCreatedAt) {
+		createdAt = tailCreatedAt.Add(time.Microsecond)
+	}
+	return createdAt
+}
+
+// insertSignal writes exactly one row with the values computed by appendTx.
+// Statement errors are classified into the package's error identities; the row
+// is not committed when this returns an error.
+func insertSignal(ctx context.Context, tx pgx.Tx, sig Signal, timestamp time.Time, traceSeq int32, prevHash, currHash []byte, createdAt time.Time) error {
+	parent := pgtype.UUID{}
+	if sig.ParentSignalID != nil {
+		parent = pgtype.UUID{Bytes: [16]byte(*sig.ParentSignalID), Valid: true}
+	}
+	if _, err := tx.Exec(ctx, insertSignalSQL,
+		pgtype.UUID{Bytes: [16]byte(sig.SignalID), Valid: true},
+		pgtype.UUID{Bytes: [16]byte(sig.TraceID), Valid: true},
+		parent,
+		traceSeq,
+		sig.ChannelType,
+		sig.Source,
+		textOrNull(sig.Destination),
+		textOrNull(sig.Topic),
+		sig.Priority,
+		timestamp,
+		sig.Payload,
+		prevHash,
+		currHash,
+		createdAt,
+	); err != nil {
+		return fmt.Errorf("append signal: %w", classifyAppendError(err))
+	}
+	return nil
 }
 
 // validateSignal rejects a malformed envelope before any database work. The

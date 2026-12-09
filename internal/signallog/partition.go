@@ -84,11 +84,11 @@ func EnsurePartitions(ctx context.Context, db DB, at time.Time) ([]Month, error)
 	current := MonthOf(at)
 	months := []Month{current, current.Next()}
 
-	tx, err := db.Begin(ctx)
+	tx, rollback, err := beginTx(ctx, db)
 	if err != nil {
 		return nil, fmt.Errorf("%w: begin: %v", ErrStore, err)
 	}
-	defer func() { _ = tx.Rollback(context.Background()) }()
+	defer rollback()
 
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, partitionLockKey); err != nil {
 		return nil, fmt.Errorf("%w: acquire partition lock: %v", ErrStore, err)

@@ -5,6 +5,7 @@ package signallog
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 	"time"
@@ -22,8 +23,9 @@ func fixedSignalID(t *testing.T) UUID {
 }
 
 // TestChainHashMatchesDocumentedEncoding recomputes the hash input from the
-// documented byte layout independently of ChainHash's implementation, so the
-// test fails if the encoding drifts.
+// documented byte layout (8-byte big-endian length plus raw bytes per field)
+// independently of ChainHash's implementation, so the test fails if the
+// encoding drifts.
 func TestChainHashMatchesDocumentedEncoding(t *testing.T) {
 	id := fixedSignalID(t)
 	timestamp := time.Date(2026, 12, 9, 12, 34, 56, 123456000, time.UTC)
@@ -31,14 +33,38 @@ func TestChainHashMatchesDocumentedEncoding(t *testing.T) {
 	prev := []byte{0xab, 0xcd}
 
 	var input bytes.Buffer
-	input.Write(id[:]) // 16 raw UUID bytes
-	input.WriteString("2026-12-09T12:34:56.123456Z")
-	input.Write(payload)
-	input.Write(prev)
+	writeField := func(field []byte) {
+		var length [8]byte
+		binary.BigEndian.PutUint64(length[:], uint64(len(field)))
+		input.Write(length[:])
+		input.Write(field)
+	}
+	writeField(id[:])
+	writeField([]byte("2026-12-09T12:34:56.123456Z"))
+	writeField(payload)
+	writeField(prev)
 	want := sha256.Sum256(input.Bytes())
 
 	if got := ChainHash(id, timestamp, payload, prev); got != want {
 		t.Fatalf("ChainHash = %s; want %s", formatHash(got), formatHash(want))
+	}
+}
+
+// TestChainHashLengthPrefixesDisambiguateFields covers the ambiguity a literal
+// concatenation would have: payload is variable-length and prev_hash is either
+// empty or 32 bytes, so "payload || prev" with a 32-byte suffix could encode the
+// same bytes as a shorter payload with that suffix as prev_hash. Length
+// prefixes must keep the two inputs distinct.
+func TestChainHashLengthPrefixesDisambiguateFields(t *testing.T) {
+	id := fixedSignalID(t)
+	timestamp := time.Date(2026, 12, 9, 12, 34, 56, 0, time.UTC)
+	prev := bytes.Repeat([]byte{0x11}, sha256.Size)
+	payload := append([]byte(`{"status":"ok"}`), prev...)
+
+	whole := ChainHash(id, timestamp, payload, nil)
+	aliased := ChainHash(id, timestamp, payload[:len(payload)-len(prev)], prev)
+	if whole == aliased {
+		t.Fatalf("length-prefixed encoding aliased payload/prev_hash: %s", formatHash(whole))
 	}
 }
 

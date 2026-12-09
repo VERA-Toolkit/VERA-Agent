@@ -4,7 +4,9 @@ package signallog
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"hash"
 	"time"
 )
 
@@ -23,11 +25,28 @@ func canonicalTimestamp(t time.Time) []byte {
 	return []byte(t.UTC().Truncate(time.Microsecond).Format(hashTimestampLayout))
 }
 
-// ChainHash computes the ADR-019 chain hash:
+// ChainHash computes the ADR-019 chain hash over the four fields in order:
 //
-//	sha256(signal_id + timestamp + payload + prev_hash)
+//	sha256(len(signal_id) || signal_id ||
+//	       len(timestamp)  || timestamp  ||
+//	       len(payload)    || payload    ||
+//	       len(prev_hash)  || prev_hash)
 //
-// The concatenation is literal bytes, in that order, with these encodings:
+// Every field is preceded by its length as an 8-byte big-endian unsigned
+// integer. The field tuple and order are the ADR-019 (signal_id, timestamp,
+// payload, prev_hash); the length prefix is the byte-level encoding. It is
+// deliberate: payload is variable-length and prev_hash is empty for the genesis
+// link or 32 bytes otherwise, so a plain concatenation would let a payload
+// ending in 32 bytes alias the same bytes with a shorter payload and that
+// suffix as prev_hash. Length prefixes make the encoding injective for every
+// field content.
+//
+// This is a pre-freeze correction of the bootstrap chain format (the chain has
+// no production rows yet); a verifier that changes this function must be
+// treated as a chain-format change. ChainHash is exported so verifiers
+// recompute the stored chain with the same encoding.
+//
+// Field encodings:
 //
 //   - signal_id: the raw 16 UUID bytes (RFC 4122 network order, no hyphens);
 //   - timestamp: the signal timestamp in UTC truncated to the microsecond and
@@ -35,20 +54,24 @@ func canonicalTimestamp(t time.Time) []byte {
 //   - payload: the audit-representation bytes exactly as stored;
 //   - prev_hash: the previous link's curr_hash bytes, or empty for the first
 //     link of the chain (the column is NULL in that case).
-//
-// signal_id is fixed width and prev_hash is last, so the concatenation is
-// unambiguous without a length prefix. ChainHash is exported so verifiers
-// recompute the stored chain with the same encoding; a verifier that changes
-// this function must be treated as a chain-format change.
 func ChainHash(signalID UUID, timestamp time.Time, payload, prevHash []byte) [sha256.Size]byte {
 	h := sha256.New()
-	h.Write(signalID[:])
-	h.Write(canonicalTimestamp(timestamp))
-	h.Write(payload)
-	h.Write(prevHash)
+	writeHashField(h, signalID[:])
+	writeHashField(h, canonicalTimestamp(timestamp))
+	writeHashField(h, payload)
+	writeHashField(h, prevHash)
 	var sum [sha256.Size]byte
 	copy(sum[:], h.Sum(nil))
 	return sum
+}
+
+// writeHashField writes one chain field as an 8-byte big-endian length followed
+// by the raw bytes.
+func writeHashField(h hash.Hash, field []byte) {
+	var length [8]byte
+	binary.BigEndian.PutUint64(length[:], uint64(len(field)))
+	h.Write(length[:])
+	h.Write(field)
 }
 
 // formatHash renders a chain hash for diagnostics and tests.
