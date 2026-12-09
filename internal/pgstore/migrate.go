@@ -225,7 +225,7 @@ var migrations = []migration{
 			`COMMENT ON COLUMN signal.signal_log.payload IS 'Audit-representation bytes only: IDs, types, source/destination, topic, priority, state, length, digest and similar metadata. Never prompt/completion body. The writer rejects forbidden envelope keys and secret-shaped bytes (ADR-062/ADR-091) before anything is written.'`,
 			`COMMENT ON COLUMN signal.signal_log.trace_seq IS 'Per-trace sequence (ADR-024): starts at 1 and increases by one per appended signal of the same trace. 0 is the legacy backfill default only; the writer never assigns 0.'`,
 			`COMMENT ON COLUMN signal.signal_log.prev_hash IS 'ADR-019 chain: the previous link curr_hash in receive order; NULL only for the first link of the chain.'`,
-			`COMMENT ON COLUMN signal.signal_log.curr_hash IS 'ADR-019 chain: sha256(signal_id + timestamp + payload + prev_hash). The byte encoding is documented in internal/signallog ChainHash.'`,
+			`COMMENT ON COLUMN signal.signal_log.curr_hash IS 'ADR-019 chain: sha256 over the four fields in ADR-019 order, each prefixed by an 8-byte big-endian length (doc19 §六 bootstrap encoding); authoritative implementation: internal/signallog ChainHash.'`,
 			`COMMENT ON COLUMN signal.signal_log.created_at IS 'Receive-order key for the global bootstrap chain. The writer keeps it strictly increasing, so ORDER BY created_at is an exact chain order.'`,
 		},
 	},

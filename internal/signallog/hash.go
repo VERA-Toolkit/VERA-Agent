@@ -41,10 +41,10 @@ func canonicalTimestamp(t time.Time) []byte {
 // suffix as prev_hash. Length prefixes make the encoding injective for every
 // field content.
 //
-// This is a pre-freeze correction of the bootstrap chain format (the chain has
-// no production rows yet); a verifier that changes this function must be
-// treated as a chain-format change. ChainHash is exported so verifiers
-// recompute the stored chain with the same encoding.
+// This byte encoding is recorded in doc19 §六 ("bootstrap signal_log 承载批准",
+// 2026-12-09); the ADR-019 field tuple and order are unchanged. A verifier that
+// changes this function must be treated as a chain-format change. ChainHash is
+// exported so verifiers recompute the stored chain with the same encoding.
 //
 // Field encodings:
 //
