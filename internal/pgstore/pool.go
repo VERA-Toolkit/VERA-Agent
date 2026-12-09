@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -67,4 +68,15 @@ func (p *Pool) Ping(ctx context.Context) error {
 		return ErrNotConnected
 	}
 	return p.pool.Ping(ctx)
+}
+
+// Begin starts a transaction on the connected pool. It is the seam used by
+// maintenance writers that own a separate schema (internal/signallog) without
+// this package importing them. Admission paths must keep using Store methods;
+// Begin deliberately exposes no read helper and changes no admission semantics.
+func (p *Pool) Begin(ctx context.Context) (pgx.Tx, error) {
+	if p.pool == nil {
+		return nil, ErrNotConnected
+	}
+	return p.pool.Begin(ctx)
 }

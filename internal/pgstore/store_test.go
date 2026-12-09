@@ -168,10 +168,10 @@ func TestSessionTitleFormat(t *testing.T) {
 }
 
 func TestSchemaVersionAndMigrations(t *testing.T) {
-	if SchemaVersion != 6 {
-		t.Fatalf("SchemaVersion = %d; want 6", SchemaVersion)
+	if SchemaVersion != 7 {
+		t.Fatalf("SchemaVersion = %d; want 7", SchemaVersion)
 	}
-	var v2, v3, v4, v5, v6 *migration
+	var v2, v3, v4, v5, v6, v7 *migration
 	for i := range migrations {
 		switch migrations[i].version {
 		case 2:
@@ -184,6 +184,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 			v5 = &migrations[i]
 		case 6:
 			v6 = &migrations[i]
+		case 7:
+			v7 = &migrations[i]
 		}
 	}
 	if v2 == nil {
@@ -195,8 +197,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	if v4 == nil {
 		t.Fatal("v4 migration not found")
 	}
-	if migrations[len(migrations)-1].version != 6 {
-		t.Fatalf("last migration version = %d; want 6", migrations[len(migrations)-1].version)
+	if migrations[len(migrations)-1].version != 7 {
+		t.Fatalf("last migration version = %d; want 7", migrations[len(migrations)-1].version)
 	}
 
 	joinedV2 := strings.Join(v2.statements, "\n")
@@ -307,6 +309,31 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	for _, forbidden := range []string{"DELETE ", "DROP ", "ALTER TABLE AGENT.SESSIONS", "ALTER TABLE AGENT.INPUTS", "ALTER TABLE AGENT.TURNS", "TRUNCATE"} {
 		if strings.Contains(strings.ToUpper(joinedV6), forbidden) {
 			t.Fatalf("v6 migration contains %q:\n%s", forbidden, joinedV6)
+		}
+	}
+
+	if v7 == nil {
+		t.Fatal("v7 migration not found")
+	}
+	joinedV7 := strings.Join(v7.statements, "\n")
+	for _, want := range []string{
+		"CREATE SCHEMA IF NOT EXISTS signal",
+		"CREATE TABLE IF NOT EXISTS signal.signal_log",
+		"PARTITION BY RANGE (timestamp)",
+		"PRIMARY KEY (signal_id, timestamp)",
+		"prev_hash bytea",
+		"curr_hash bytea",
+		"idx_signal_log_trace",
+	} {
+		if !strings.Contains(joinedV7, want) {
+			t.Fatalf("v7 migration missing %q:\n%s", want, joinedV7)
+		}
+	}
+	// v7 is append-only: it creates a new schema and a new table (plus their
+	// indexes/comments). It must not touch any pre-existing table.
+	for _, forbidden := range []string{"DELETE ", "DROP ", "ALTER TABLE AGENT.", "ALTER TABLE SIGNAL.", "TRUNCATE"} {
+		if strings.Contains(strings.ToUpper(joinedV7), forbidden) {
+			t.Fatalf("v7 migration contains %q:\n%s", forbidden, joinedV7)
 		}
 	}
 }
