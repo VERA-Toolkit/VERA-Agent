@@ -171,24 +171,45 @@ func (s *Service) Close() {
 // value structurally belongs to the requested scope and session. It never
 // re-admits or re-encodes the content.
 func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef, requestOperationID string, input AdmittedInput) (StartResult, error) {
-	if scope == "" || session == "" || requestOperationID == "" || input.OperationID == "" {
-		return StartResult{}, fmt.Errorf("%w: scope, session and both operation ids are required", ErrInvalid)
+	if err := validateStartInput(scope, session, requestOperationID, input); err != nil {
+		return StartResult{}, err
 	}
-	if _, err := storeid.ParseSessionID(session); err != nil {
-		return StartResult{}, fmt.Errorf("%w: %v", ErrInvalid, err)
-	}
-	if input.Session != "" && input.Session != session {
-		return StartResult{}, fmt.Errorf("%w: the admitted input belongs to a different session", ErrInvalid)
-	}
-	if input.Scope != "" && input.Scope != scope {
-		return StartResult{}, fmt.Errorf("%w: the admitted input belongs to a different scope", ErrInvalid)
-	}
-	if !input.Content.Valid() {
-		return StartResult{}, fmt.Errorf("%w: the admitted input value is not structurally valid", ErrInvalid)
-	}
-	turnID, runID, messageID, err := newTurnIDs()
+	turn, started, err := s.newStartedTurn(scope, session, requestOperationID, input)
 	if err != nil {
 		return StartResult{}, err
+	}
+	return s.launchTurn(ctx, turn, started, input)
+}
+
+// validateStartInput checks the required identities of a start request and that
+// the carried admitted value structurally belongs to the requested scope and
+// session. It never re-admits or re-encodes the content.
+func validateStartInput(scope sessioninput.Scope, session sessioninput.SessionRef, requestOperationID string, input AdmittedInput) error {
+	if scope == "" || session == "" || requestOperationID == "" || input.OperationID == "" {
+		return fmt.Errorf("%w: scope, session and both operation ids are required", ErrInvalid)
+	}
+	if _, err := storeid.ParseSessionID(session); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if input.Session != "" && input.Session != session {
+		return fmt.Errorf("%w: the admitted input belongs to a different session", ErrInvalid)
+	}
+	if input.Scope != "" && input.Scope != scope {
+		return fmt.Errorf("%w: the admitted input belongs to a different scope", ErrInvalid)
+	}
+	if !input.Content.Valid() {
+		return fmt.Errorf("%w: the admitted input value is not structurally valid", ErrInvalid)
+	}
+	return nil
+}
+
+// newStartedTurn allocates the three identities and the first event of a turn
+// that is about to be persisted. The start clock is assigned here, under the
+// service's monotonic clock lock.
+func (s *Service) newStartedTurn(scope sessioninput.Scope, session sessioninput.SessionRef, requestOperationID string, input AdmittedInput) (Turn, EventDraft, error) {
+	turnID, runID, messageID, err := newTurnIDs()
+	if err != nil {
+		return Turn{}, EventDraft{}, err
 	}
 	now := s.nextTurnStart()
 	turn := Turn{
@@ -213,7 +234,13 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 			"input_operation_id": input.OperationID,
 		},
 	}
+	return turn, started, nil
+}
 
+// launchTurn persists a prepared turn, opens its audit chain and starts the run
+// goroutine. A request the store replays returns the original turn and starts
+// nothing.
+func (s *Service) launchTurn(ctx context.Context, turn Turn, started EventDraft, input AdmittedInput) (StartResult, error) {
 	// Register the live run before persisting so a Stop accepted immediately
 	// after creation always finds the signal channel.
 	live := newLiveRun(s.replayLimit)
@@ -221,7 +248,7 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 	live.session = turn.SessionID
 	live.inputOperationID = turn.InputOperationID
 	s.mu.Lock()
-	s.live[runID] = live
+	s.live[turn.RunID] = live
 	s.mu.Unlock()
 
 	// Seeding the live window is part of the same "persist then publish" step as
@@ -230,12 +257,12 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 	created, firstEvent, replayed, err := s.cfg.Store.CreateTurn(ctx, turn, started)
 	if err != nil {
 		live.publishMu.Unlock()
-		s.removeLive(runID)
+		s.removeLive(turn.RunID)
 		return StartResult{}, err
 	}
 	if replayed {
 		live.publishMu.Unlock()
-		s.removeLive(runID)
+		s.removeLive(turn.RunID)
 		return StartResult{Turn: created, Replayed: true}, nil
 	}
 	live.prime(firstEvent)
@@ -245,18 +272,14 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 	// signal of the turn. The opening two signals are written before the run
 	// goroutine exists, so a turn whose trace cannot be opened is recorded as
 	// failed instead of silently running without an audit chain.
-	chain, err := newSignalChain(s.cfg.Signals, now)
+	chain, err := newSignalChain(s.cfg.Signals, turn.StartedAt)
 	if err != nil {
 		s.abortUnstartedTurn(created, live, nil)
 		return StartResult{}, err
 	}
-	if err := chain.clientInputAccepted(s.ctx, s.now(), input.Content); err != nil {
+	if err := s.openTurnChain(chain, input.Content); err != nil {
 		s.abortUnstartedTurn(created, live, chain)
-		return StartResult{}, fmt.Errorf("%w: %v", ErrSignalUnavailable, err)
-	}
-	if err := chain.turnStarted(s.ctx, s.now()); err != nil {
-		s.abortUnstartedTurn(created, live, chain)
-		return StartResult{}, fmt.Errorf("%w: %v", ErrSignalUnavailable, err)
+		return StartResult{}, err
 	}
 
 	s.wg.Add(1)
@@ -265,6 +288,19 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 		s.execute(created, live, input, chain)
 	}()
 	return StartResult{Turn: created}, nil
+}
+
+// openTurnChain writes the two opening signals of a started turn. A failure is
+// wrapped as ErrSignalUnavailable so the caller records the turn as failed
+// instead of running it untraced.
+func (s *Service) openTurnChain(chain *signalChain, content sessioninput.Content) error {
+	if err := chain.clientInputAccepted(s.ctx, s.now(), content); err != nil {
+		return fmt.Errorf("%w: %v", ErrSignalUnavailable, err)
+	}
+	if err := chain.turnStarted(s.ctx, s.now()); err != nil {
+		return fmt.Errorf("%w: %v", ErrSignalUnavailable, err)
+	}
+	return nil
 }
 
 // abortUnstartedTurn records a turn whose opening audit signals could not be

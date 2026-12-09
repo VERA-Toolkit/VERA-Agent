@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"testing"
@@ -24,17 +25,24 @@ type recordedSignal struct {
 // fakeSignalSink is the deterministic in-memory sink of the runflow signal
 // tests. failEvent makes it refuse the append of that event name (with a
 // non-zero failTimes budget), which is how the audit-failure paths are driven.
+// failEvents refuses every append of the listed event names without a budget,
+// so a test can break both a terminal signal and its retry.
 type fakeSignalSink struct {
-	mu        sync.Mutex
-	records   []recordedSignal
-	failEvent string
-	failTimes int
+	mu         sync.Mutex
+	records    []recordedSignal
+	failEvent  string
+	failTimes  int
+	failEvents map[string]bool
 }
 
 func (f *fakeSignalSink) Emit(_ context.Context, draft SignalDraft) (SignalID, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.failEvent != "" && draft.Payload["event"] == f.failEvent && f.failTimes != 0 {
+	event, _ := draft.Payload["event"].(string)
+	if f.failEvents[event] {
+		return "", errors.New("fake signal sink refused the append")
+	}
+	if f.failEvent != "" && event == f.failEvent && f.failTimes != 0 {
 		if f.failTimes > 0 {
 			f.failTimes--
 		}
@@ -390,6 +398,236 @@ func TestSignalChainCompletionWriteFailureFailsTheTurn(t *testing.T) {
 	if types := terminalTypes(events); len(types) != 1 || types[0] != EventTurnFailed {
 		t.Fatalf("terminal events = %v; want exactly [turn.failed]", types)
 	}
+}
+
+// TestSignalChainOpeningWriteFailureFailsTheTurn proves the opening chain arm:
+// when either of the first two signals cannot be written, StartTurn reports an
+// explicit signal-unavailable failure, the turn is durably recorded as failed
+// with one terminal event, and no model round ever runs. This is the negative
+// case of "a success without a chain" (std-2).
+func TestSignalChainOpeningWriteFailureFailsTheTurn(t *testing.T) {
+	for _, event := range []string{SignalEventClientInputAccepted, SignalEventTurnStarted} {
+		t.Run(event, func(t *testing.T) {
+			model := &roundModel{results: []roundResult{{text: "answer"}}}
+			sink := &fakeSignalSink{failEvent: event, failTimes: 1}
+			svc := signalTestService(t, model, sink)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			result, err := svc.StartTurn(ctx, testScope, testSession, "turn-"+event, testAdmittedInput("input-"+event))
+			if !errors.Is(err, ErrSignalUnavailable) {
+				t.Fatalf("StartTurn error = %v; want ErrSignalUnavailable", err)
+			}
+			if result.Turn.RunID != "" || result.Replayed {
+				t.Fatalf("StartTurn returned %+v alongside the failure; want no turn", result)
+			}
+
+			views, _, err := svc.ListTurns(ctx, testScope, testSession, nil, 10)
+			if err != nil {
+				t.Fatalf("ListTurns: %v", err)
+			}
+			if len(views) != 1 {
+				t.Fatalf("turns in session = %d; want the one failed turn", len(views))
+			}
+			turn := views[0].Turn
+			if turn.State != StateFailed {
+				t.Fatalf("turn state = %s; want failed", turn.State)
+			}
+			events := readTurnEvents(t, svc, turn.RunID)
+			if types := terminalTypes(events); len(types) != 1 || types[0] != EventTurnFailed {
+				t.Fatalf("terminal events = %v; want exactly [turn.failed]", types)
+			}
+			if reason := terminalReason(t, events); reason != signalReasonAuditWriteFailed {
+				t.Fatalf("turn.failed reason = %q; want %q", reason, signalReasonAuditWriteFailed)
+			}
+			if model.calls() != 0 {
+				t.Fatalf("model calls = %d; want 0 (an untraced turn must not run)", model.calls())
+			}
+		})
+	}
+}
+
+// TestSignalChainProviderReplyWriteFailureFailsTheTurn proves the provider_reply
+// arm: a round whose reply cannot be audited fails the turn with the explicit
+// audit reason instead of acting on an unaudited result.
+func TestSignalChainProviderReplyWriteFailureFailsTheTurn(t *testing.T) {
+	model := &roundModel{results: []roundResult{{text: "answer"}}}
+	sink := &fakeSignalSink{failEvent: SignalEventProviderReply, failTimes: 1}
+	svc := signalTestService(t, model, sink)
+	turn := startSignalTurn(t, svc, "input-1")
+	waitSignalState(t, svc, turn.RunID, StateFailed)
+
+	if model.calls() != 1 {
+		t.Fatalf("model calls = %d; want 1 (the round was dispatched)", model.calls())
+	}
+	wantSignalEvents(t, sink.snapshot(),
+		SignalEventClientInputAccepted,
+		SignalEventTurnStarted,
+		SignalEventRouterDispatch,
+		SignalEventTurnFailed,
+	)
+	events := readTurnEvents(t, svc, turn.RunID)
+	if types := terminalTypes(events); len(types) != 1 || types[0] != EventTurnFailed {
+		t.Fatalf("terminal events = %v; want exactly [turn.failed]", types)
+	}
+	if reason := terminalReason(t, events); reason != signalReasonAuditWriteFailed {
+		t.Fatalf("turn.failed reason = %q; want %q", reason, signalReasonAuditWriteFailed)
+	}
+}
+
+// TestSignalChainTerminalWriteFailureRecordsAuditGap proves the terminal
+// fail-closed rule together with its audit-gap arms (std-3/spec-2):
+//
+//   - a failed turn_completed signal is replaced by one failed terminal fact,
+//     never a completion;
+//   - when the turn_failed replacement cannot be written either, or when a
+//     non-completed terminal signal cannot be written, the already honest
+//     terminal fact is kept and the gap is logged explicitly.
+func TestSignalChainTerminalWriteFailureRecordsAuditGap(t *testing.T) {
+	t.Run("completed_then_failed_retry", func(t *testing.T) {
+		logs := captureLogs(t)
+		model := &roundModel{results: []roundResult{{text: "answer"}}}
+		sink := &fakeSignalSink{failEvents: map[string]bool{
+			SignalEventTurnCompleted: true,
+			SignalEventTurnFailed:    true,
+		}}
+		svc := signalTestService(t, model, sink)
+		turn := startSignalTurn(t, svc, "input-1")
+		waitSignalState(t, svc, turn.RunID, StateFailed)
+
+		events := readTurnEvents(t, svc, turn.RunID)
+		if types := terminalTypes(events); len(types) != 1 || types[0] != EventTurnFailed {
+			t.Fatalf("terminal events = %v; want exactly one [turn.failed]", types)
+		}
+		if hasEvent(events, EventTurnCompleted) {
+			t.Fatal("an audited completion was persisted although the turn_completed signal failed")
+		}
+		if reason := terminalReason(t, events); reason != signalReasonAuditWriteFailed {
+			t.Fatalf("turn.failed reason = %q; want %q", reason, signalReasonAuditWriteFailed)
+		}
+		wantSignalEvents(t, sink.snapshot(),
+			SignalEventClientInputAccepted,
+			SignalEventTurnStarted,
+			SignalEventRouterDispatch,
+			SignalEventProviderReply,
+		)
+		logged := logs.String()
+		if !strings.Contains(logged, "cannot append the turn_completed signal") {
+			t.Fatalf("audit-gap log does not name the failed completion signal: %q", logged)
+		}
+		if !strings.Contains(logged, "cannot append the turn_failed signal either; the audit chain has an explicit gap") {
+			t.Fatalf("audit-gap log does not record the explicit gap: %q", logged)
+		}
+	})
+
+	t.Run("completed_only", func(t *testing.T) {
+		logs := captureLogs(t)
+		model := &roundModel{results: []roundResult{{text: "answer"}}}
+		sink := &fakeSignalSink{failEvent: SignalEventTurnCompleted, failTimes: 1}
+		svc := signalTestService(t, model, sink)
+		turn := startSignalTurn(t, svc, "input-1")
+		waitSignalState(t, svc, turn.RunID, StateFailed)
+
+		events := readTurnEvents(t, svc, turn.RunID)
+		if types := terminalTypes(events); len(types) != 1 || types[0] != EventTurnFailed {
+			t.Fatalf("terminal events = %v; want exactly one [turn.failed]", types)
+		}
+		if hasEvent(events, EventTurnCompleted) {
+			t.Fatal("a completion was persisted although its signal failed")
+		}
+		// The replacement turn_failed signal is appended; the completion is not
+		// silently rewritten as a success.
+		wantSignalEvents(t, sink.snapshot(),
+			SignalEventClientInputAccepted,
+			SignalEventTurnStarted,
+			SignalEventRouterDispatch,
+			SignalEventProviderReply,
+			SignalEventTurnFailed,
+		)
+		if !strings.Contains(logs.String(), "cannot append the turn_completed signal") {
+			t.Fatalf("audit-gap log does not name the failed completion signal: %q", logs.String())
+		}
+	})
+
+	t.Run("non_completed_terminal_gap", func(t *testing.T) {
+		logs := captureLogs(t)
+		model := &roundModel{results: []roundResult{{err: NewModelFailure("provider_stream_failed", nil)}}}
+		sink := &fakeSignalSink{failEvents: map[string]bool{SignalEventTurnFailed: true}}
+		svc := signalTestService(t, model, sink)
+		turn := startSignalTurn(t, svc, "input-1")
+		view := waitSignalState(t, svc, turn.RunID, StateFailed)
+		if view.Turn.State != StateFailed {
+			t.Fatalf("turn state = %s; want failed", view.Turn.State)
+		}
+
+		events := readTurnEvents(t, svc, turn.RunID)
+		if types := terminalTypes(events); len(types) != 1 || types[0] != EventTurnFailed {
+			t.Fatalf("terminal events = %v; want exactly one [turn.failed]", types)
+		}
+		// The honest provider failure is not rewritten into an audit failure.
+		if reason := terminalReason(t, events); reason != "provider_stream_failed" {
+			t.Fatalf("turn.failed reason = %q; want the original provider_stream_failed", reason)
+		}
+		for i, record := range sink.snapshot() {
+			if record.draft.Payload["event"] == SignalEventTurnFailed {
+				t.Fatalf("signal %d with event turn_failed was accepted; it was refused", i)
+			}
+		}
+		if !strings.Contains(logs.String(), "cannot append the turn.failed signal; the audit chain has an explicit gap") {
+			t.Fatalf("audit-gap log does not record the explicit gap: %q", logs.String())
+		}
+	})
+}
+
+// TestTerminalSignalVocabulary covers the turn_unknown and default arms of the
+// terminal event/status mapping, so an unexpected terminal type can never be
+// recorded as a completion.
+func TestTerminalSignalVocabulary(t *testing.T) {
+	cases := []struct {
+		eventType EventType
+		event     string
+		status    string
+	}{
+		{EventTurnCompleted, SignalEventTurnCompleted, SignalStatusCompleted},
+		{EventTurnStopped, SignalEventTurnInterrupted, SignalStatusInterrupted},
+		{EventTurnUnknown, SignalEventTurnUnknown, SignalStatusUnknown},
+		{EventTurnFailed, SignalEventTurnFailed, SignalStatusFailed},
+		{EventType("turn.unexpected"), SignalEventTurnFailed, SignalStatusFailed},
+	}
+	for _, tc := range cases {
+		event, status := terminalSignal(tc.eventType)
+		if event != tc.event || status != tc.status {
+			t.Errorf("terminalSignal(%q) = %s/%s; want %s/%s", tc.eventType, event, status, tc.event, tc.status)
+		}
+	}
+}
+
+// captureLogs redirects the standard logger into a buffer for one test. Package
+// tests do not run in parallel, so swapping the global logger is safe here.
+func captureLogs(t *testing.T) *strings.Builder {
+	t.Helper()
+	var buf strings.Builder
+	previous := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	return &buf
+}
+
+// terminalReason decodes the reason of the one turn.failed event.
+func terminalReason(t *testing.T, events []Event) string {
+	t.Helper()
+	for _, ev := range events {
+		if ev.Type != EventTurnFailed {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+			t.Fatalf("decode turn.failed payload: %v", err)
+		}
+		reason, _ := payload["reason"].(string)
+		return reason
+	}
+	return ""
 }
 
 // roundResult is one scripted model round.
