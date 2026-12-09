@@ -52,4 +52,23 @@
 //     the batch-level partial fact. Denied/cancelled/unavailable/expired/unknown
 //     results never carry a success field; partial is never a per-call
 //     disposition.
+//
+// Turn signal trace (optional, doc19 §六 bootstrap signal_log carry):
+//
+//   - when a Signals sink is injected, one trace id (UUID) is generated per
+//     started turn and every signal of that turn shares it; the chain is linear
+//     (client_input_accepted, turn_started, one router_dispatch/provider_reply
+//     pair per model round, then exactly one terminal signal) and each signal's
+//     parent is the previously appended one;
+//   - the sink owns the signal id, the per-trace sequence and the chain hash;
+//     the run only supplies the bounded envelope vocabulary and flat audit
+//     metadata (event, status, reason, attempt, duration_ms, content length and
+//     digest). Prompt, completion and tool body text never enter a payload, and
+//     the append-only writer's closed whitelist remains the fail-closed guard;
+//   - a signal write that must precede completion fails the turn with the
+//     bounded reason audit_write_failed instead of reporting an untraced
+//     success; a failed/interrupted/unknown terminal signal that cannot be
+//     written is an explicit audit gap and never rewrites the terminal fact;
+//   - a nil sink means the feature is not configured: no trace id is generated
+//     and no signal is written (the SQLite bootstrap path).
 package runflow

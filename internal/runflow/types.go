@@ -265,6 +265,10 @@ var (
 	// the bounded replay window. The caller should read the durable history
 	// snapshot instead; it must not re-run the model or tools.
 	ErrResumeUnavailable = errors.New("runflow: resume unavailable")
+	// ErrSignalUnavailable reports that a turn could not open its audit signal
+	// chain, so the turn was recorded as failed and never started. It is a
+	// storage-class failure of the optional signal seam, never a model result.
+	ErrSignalUnavailable = errors.New("runflow: signal audit unavailable")
 )
 
 // Page limits are Go-side limits, not frozen wire values.

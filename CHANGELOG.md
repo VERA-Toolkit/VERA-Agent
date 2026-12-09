@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- Emit the full per-turn signal trace for an M2 run (#377): with the optional
+  `runflow.SignalSink` injected, one `trace_id` (UUID) is generated per started
+  turn and shared by a linear causal chain — `client_input_accepted`,
+  `turn_started`, one `router_dispatch`/`provider_reply` pair per model round
+  (the M2 tool loop is covered round by round) and exactly one terminal signal
+  (`turn_completed`/`turn_failed`/`turn_interrupted`/`turn_unknown`). Every
+  signal's `parent_signal_id` is the previously appended signal's id and the
+  S2 writer assigns `trace_seq` 1..N, so the chain can be rebuilt from the first
+  signal to the terminal one. The bounded envelope constants are agent-side
+  (`channel_type=agent`, one of three sources/destinations/topics, `P1`) and the
+  Router is unchanged: the trace never enters the P00-01 wire. Payloads are flat
+  audit metadata only (`event`, `status`, `reason`, `attempt`, `duration_ms`,
+  `content_length`, `content_sha256`); prompt/completion/tool body text is never
+  carried, and the non-whitelisted-key/secret-shaped guard remains the S2
+  writer's fail-closed responsibility (`internal/runsignals` is the only adapter
+  and no path writes `signal.signal_log` SQL directly). The host injects the
+  sink only on the PostgreSQL backend (`VERA_AGENT_PG_DSN`); the SQLite
+  bootstrap path gets a nil sink, emits no signal, and startup still never
+  migrates or creates partitions. An audit write that must precede completion
+  fails the turn with the bounded `audit_write_failed` reason instead of
+  reporting an untraced success; a failed/interrupted/unknown terminal signal is
+  logged as an explicit audit gap and never rewrites the terminal fact. Tests:
+  runflow unit coverage for the chain and both audit-failure policies, plus a
+  PostgreSQL-gated `internal/devhttp` integration test that runs a real M2 tool
+  loop and reads `signal.signal_log` back (single trace, contiguous `trace_seq`,
+  parent chain, payload body/secret scan, and a failure path with no completed
+  or passed status).
+
 - Add the append-only `signal.signal_log` writer (`internal/signallog`):
   PostgreSQL schema v7 creates the `signal` schema and the monthly
   RANGE-partitioned parent table, and `vera-agent-maintain -signal-partitions`

@@ -90,9 +90,12 @@ func TestOpenBackendWithoutDSNUsesBootstrapStore(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "agent.db")
 	t.Setenv(sqlitePathEnv, path)
 
-	backend, source, statusLine, err := openBackend(context.Background())
+	backend, signalDB, source, statusLine, err := openBackend(context.Background())
 	if err != nil {
 		t.Fatalf("openBackend: %v", err)
+	}
+	if signalDB != nil {
+		t.Fatalf("openBackend returned a signal-log seam %T on the SQLite bootstrap path; want nil", signalDB)
 	}
 	defer func() {
 		if err := backend.Close(); err != nil {
@@ -113,6 +116,19 @@ func TestOpenBackendWithoutDSNUsesBootstrapStore(t *testing.T) {
 	}
 	if b, ok := backend.(*sqlitestore.Store); !ok || b.Path() != path {
 		t.Fatalf("backend = %T; want the SQLite store at %q", backend, path)
+	}
+}
+
+// The bootstrap path must not assemble a signal sink: the SQLite bootstrap
+// store has no signal schema, so a turn generates no trace id and writes no
+// signal.
+func TestSelectSignalSinkStaysDisabledForBootstrap(t *testing.T) {
+	sink, line := selectSignalSink(nil)
+	if sink != nil {
+		t.Fatalf("selectSignalSink(nil) = %T; want nil", sink)
+	}
+	if !strings.Contains(line, "disabled") {
+		t.Fatalf("selectSignalSink(nil) line = %q; want an explicit disabled line", line)
 	}
 }
 

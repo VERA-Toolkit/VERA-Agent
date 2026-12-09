@@ -67,6 +67,12 @@ type Config struct {
 	// MaxToolRounds bounds how many model tool rounds one run may take. Zero
 	// means DefaultMaxToolRounds.
 	MaxToolRounds int
+	// Signals is the optional append-only audit seam of the turn trace. When
+	// nil no trace id is generated and no signal is written; that is the
+	// unconfigured behavior of the SQLite bootstrap path. When set, one trace
+	// id is generated per started turn and every signal of the turn shares it
+	// (doc19 §六, ADR-024).
+	Signals SignalSink
 }
 
 // Service owns the turn/run state machine, the live event fan-out and the
@@ -165,24 +171,45 @@ func (s *Service) Close() {
 // value structurally belongs to the requested scope and session. It never
 // re-admits or re-encodes the content.
 func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef, requestOperationID string, input AdmittedInput) (StartResult, error) {
-	if scope == "" || session == "" || requestOperationID == "" || input.OperationID == "" {
-		return StartResult{}, fmt.Errorf("%w: scope, session and both operation ids are required", ErrInvalid)
+	if err := validateStartInput(scope, session, requestOperationID, input); err != nil {
+		return StartResult{}, err
 	}
-	if _, err := storeid.ParseSessionID(session); err != nil {
-		return StartResult{}, fmt.Errorf("%w: %v", ErrInvalid, err)
-	}
-	if input.Session != "" && input.Session != session {
-		return StartResult{}, fmt.Errorf("%w: the admitted input belongs to a different session", ErrInvalid)
-	}
-	if input.Scope != "" && input.Scope != scope {
-		return StartResult{}, fmt.Errorf("%w: the admitted input belongs to a different scope", ErrInvalid)
-	}
-	if !input.Content.Valid() {
-		return StartResult{}, fmt.Errorf("%w: the admitted input value is not structurally valid", ErrInvalid)
-	}
-	turnID, runID, messageID, err := newTurnIDs()
+	turn, started, err := s.newStartedTurn(scope, session, requestOperationID, input)
 	if err != nil {
 		return StartResult{}, err
+	}
+	return s.launchTurn(ctx, turn, started, input)
+}
+
+// validateStartInput checks the required identities of a start request and that
+// the carried admitted value structurally belongs to the requested scope and
+// session. It never re-admits or re-encodes the content.
+func validateStartInput(scope sessioninput.Scope, session sessioninput.SessionRef, requestOperationID string, input AdmittedInput) error {
+	if scope == "" || session == "" || requestOperationID == "" || input.OperationID == "" {
+		return fmt.Errorf("%w: scope, session and both operation ids are required", ErrInvalid)
+	}
+	if _, err := storeid.ParseSessionID(session); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	if input.Session != "" && input.Session != session {
+		return fmt.Errorf("%w: the admitted input belongs to a different session", ErrInvalid)
+	}
+	if input.Scope != "" && input.Scope != scope {
+		return fmt.Errorf("%w: the admitted input belongs to a different scope", ErrInvalid)
+	}
+	if !input.Content.Valid() {
+		return fmt.Errorf("%w: the admitted input value is not structurally valid", ErrInvalid)
+	}
+	return nil
+}
+
+// newStartedTurn allocates the three identities and the first event of a turn
+// that is about to be persisted. The start clock is assigned here, under the
+// service's monotonic clock lock.
+func (s *Service) newStartedTurn(scope sessioninput.Scope, session sessioninput.SessionRef, requestOperationID string, input AdmittedInput) (Turn, EventDraft, error) {
+	turnID, runID, messageID, err := newTurnIDs()
+	if err != nil {
+		return Turn{}, EventDraft{}, err
 	}
 	now := s.nextTurnStart()
 	turn := Turn{
@@ -207,7 +234,13 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 			"input_operation_id": input.OperationID,
 		},
 	}
+	return turn, started, nil
+}
 
+// launchTurn persists a prepared turn, opens its audit chain and starts the run
+// goroutine. A request the store replays returns the original turn and starts
+// nothing.
+func (s *Service) launchTurn(ctx context.Context, turn Turn, started EventDraft, input AdmittedInput) (StartResult, error) {
 	// Register the live run before persisting so a Stop accepted immediately
 	// after creation always finds the signal channel.
 	live := newLiveRun(s.replayLimit)
@@ -215,7 +248,7 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 	live.session = turn.SessionID
 	live.inputOperationID = turn.InputOperationID
 	s.mu.Lock()
-	s.live[runID] = live
+	s.live[turn.RunID] = live
 	s.mu.Unlock()
 
 	// Seeding the live window is part of the same "persist then publish" step as
@@ -224,23 +257,60 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 	created, firstEvent, replayed, err := s.cfg.Store.CreateTurn(ctx, turn, started)
 	if err != nil {
 		live.publishMu.Unlock()
-		s.removeLive(runID)
+		s.removeLive(turn.RunID)
 		return StartResult{}, err
 	}
 	if replayed {
 		live.publishMu.Unlock()
-		s.removeLive(runID)
+		s.removeLive(turn.RunID)
 		return StartResult{Turn: created, Replayed: true}, nil
 	}
 	live.prime(firstEvent)
 	live.publishMu.Unlock()
 
+	// The trace id is generated once per started turn and shared by every
+	// signal of the turn. The opening two signals are written before the run
+	// goroutine exists, so a turn whose trace cannot be opened is recorded as
+	// failed instead of silently running without an audit chain.
+	chain, err := newSignalChain(s.cfg.Signals, turn.StartedAt)
+	if err != nil {
+		s.abortUnstartedTurn(created, live, nil)
+		return StartResult{}, err
+	}
+	if err := s.openTurnChain(chain, input.Content); err != nil {
+		s.abortUnstartedTurn(created, live, chain)
+		return StartResult{}, err
+	}
+
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.execute(created, live, input)
+		s.execute(created, live, input, chain)
 	}()
 	return StartResult{Turn: created}, nil
+}
+
+// openTurnChain writes the two opening signals of a started turn. A failure is
+// wrapped as ErrSignalUnavailable so the caller records the turn as failed
+// instead of running it untraced.
+func (s *Service) openTurnChain(chain *signalChain, content sessioninput.Content) error {
+	if err := chain.clientInputAccepted(s.ctx, s.now(), content); err != nil {
+		return fmt.Errorf("%w: %v", ErrSignalUnavailable, err)
+	}
+	if err := chain.turnStarted(s.ctx, s.now()); err != nil {
+		return fmt.Errorf("%w: %v", ErrSignalUnavailable, err)
+	}
+	return nil
+}
+
+// abortUnstartedTurn records a turn whose opening audit signals could not be
+// written as failed. The turn goroutine never starts, so an unstarted turn can
+// never look like a normally running one; the audit failure is visible as an
+// explicit failed terminal event.
+func (s *Service) abortUnstartedTurn(turn Turn, live *liveRun, chain *signalChain) {
+	log.Printf("runflow: cannot open the turn signal trace; the turn is recorded as failed (class=signal)")
+	s.terminate(turn, live, chain, EventTurnFailed, StateFailed, OutcomeFailed, signalReasonAuditWriteFailed, "")
+	s.finishLive(turn.RunID)
 }
 
 // nextTurnStart returns a strictly increasing start time at microsecond
@@ -258,12 +328,13 @@ func (s *Service) nextTurnStart() time.Time {
 }
 
 // execute runs one turn to a terminal state. input is the admitted value the
-// turn reuses; it is passed to the model adapter verbatim.
-func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput) {
+// turn reuses; it is passed to the model adapter verbatim. chain is the turn's
+// audit chain (nil when the signal sink is not configured).
+func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *signalChain) {
 	defer s.finishLive(turn.RunID)
 
 	if s.stopRequested(turn.RunID) {
-		s.terminate(turn, live, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", "")
+		s.terminate(turn, live, chain, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", "")
 		return
 	}
 
@@ -292,7 +363,15 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput) {
 		toolBatches []ToolBatchSummary
 	)
 	for round := 0; ; round++ {
+		attempt := round + 1
+		if err := chain.routerDispatch(s.ctx, s.now(), attempt); err != nil {
+			// A round that cannot be audited is not dispatched: the turn fails
+			// with the explicit audit reason instead of running untraced.
+			genErr = NewModelFailure(signalReasonAuditWriteFailed, err)
+			break
+		}
 		s.cfg.Counters.addModel()
+		dispatchedAt := s.now()
 		result, genErr = s.cfg.Model.Generate(s.ctx, GenerateRequest{
 			SessionID:        turn.SessionID,
 			TurnID:           turn.TurnID,
@@ -316,6 +395,14 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput) {
 			_, err := s.appendAndPublish(turn, live, ev, nil)
 			return err
 		})
+		// The provider reply is audited before its result is acted on, so a
+		// broken audit write fails the turn rather than letting it complete
+		// untraced.
+		repliedAt := s.now()
+		if err := chain.providerReply(s.ctx, repliedAt, attempt, repliedAt.Sub(dispatchedAt), result.Text, genErr); err != nil {
+			genErr = NewModelFailure(signalReasonAuditWriteFailed, err)
+			break
+		}
 		// A model that returns no tool calls keeps the M1 text path exactly:
 		// one model call, no tool round.
 		if genErr != nil || len(result.ToolCalls) == 0 {
@@ -381,23 +468,46 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput) {
 	// unconfirmed outcome is never washed into success or a confirmed failure.
 	switch {
 	case genErr == nil:
-		s.terminate(turn, live, EventTurnCompleted, StateCompleted, OutcomeCompleted, "completed", finalText)
+		s.terminate(turn, live, chain, EventTurnCompleted, StateCompleted, OutcomeCompleted, "completed", finalText)
 	case errors.Is(genErr, ErrStopRequested):
-		s.terminate(turn, live, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", finalText)
+		s.terminate(turn, live, chain, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", finalText)
 	case errors.Is(genErr, ErrModelUnknown):
-		s.terminate(turn, live, EventTurnUnknown, StateUnknown, OutcomeUnknown, ModelErrorReason(genErr), "")
+		s.terminate(turn, live, chain, EventTurnUnknown, StateUnknown, OutcomeUnknown, ModelErrorReason(genErr), "")
 	case s.stopRequested(turn.RunID):
-		s.terminate(turn, live, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", finalText)
+		s.terminate(turn, live, chain, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", finalText)
 	default:
-		s.terminate(turn, live, EventTurnFailed, StateFailed, OutcomeFailed, ModelErrorReason(genErr), "")
+		s.terminate(turn, live, chain, EventTurnFailed, StateFailed, OutcomeFailed, ModelErrorReason(genErr), "")
 	}
 }
 
 // terminate appends the single terminal event and applies the terminal state in
 // one commit, so a consumer that reads the turn and the event never sees them
 // disagree.
-func (s *Service) terminate(turn Turn, live *liveRun, eventType EventType, state State, outcome TurnOutcome, reason, summary string) {
+//
+// The terminal audit signal is written first. A turn that completed but whose
+// completion signal could not be appended is recorded as failed with the
+// explicit audit reason instead of reporting an untraced success. A failed,
+// interrupted or unknown terminal signal write cannot rewrite the already
+// honest outcome, so it is reported as an explicit audit gap.
+//
+// A commit error from the writer is indeterminate (the row may have become
+// durable even though the append reported failure); in that case the trace may
+// carry a turn_completed signal and a turn_failed signal for the same turn. The
+// turn fact stays the authority for the run state and the gap is logged.
+func (s *Service) terminate(turn Turn, live *liveRun, chain *signalChain, eventType EventType, state State, outcome TurnOutcome, reason, summary string) {
 	now := s.now()
+	if err := chain.terminal(s.ctx, now, eventType, reason, summary); err != nil {
+		if eventType == EventTurnCompleted {
+			log.Printf("runflow: cannot append the turn_completed signal; the turn is recorded as failed (class=signal)")
+			eventType, state, outcome = EventTurnFailed, StateFailed, OutcomeFailed
+			reason, summary = signalReasonAuditWriteFailed, ""
+			if retryErr := chain.terminal(s.ctx, s.now(), eventType, reason, ""); retryErr != nil {
+				log.Printf("runflow: cannot append the turn_failed signal either; the audit chain has an explicit gap (class=signal)")
+			}
+		} else {
+			log.Printf("runflow: cannot append the %s signal; the audit chain has an explicit gap (class=signal)", eventType)
+		}
+	}
 	payload := map[string]string{"outcome": string(outcome)}
 	if reason != "" {
 		payload["reason"] = reason

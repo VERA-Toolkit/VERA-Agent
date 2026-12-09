@@ -43,6 +43,7 @@ curl -sS -X POST http://127.0.0.1:<port>/sessions/inputs \
 | M2 只读工具 | 工具 seam | `list_files` / `search_text` / `read_file`，固定 root + 范围许可，零执行越界 |
 | M3 受控修改 | `/m3/*` | worktree/写域/候选 diff/前核/固定验证/五类证据/人审决定（仅显式启用） |
 | 审计链路 | `internal/signallog` | `signal.signal_log` 只追加写入：全局链哈希、trace_seq、payload 元数据白名单、月度分区 |
+| turn 信号链 | `internal/runsignals` | PostgreSQL 路径按 turn 生成 `trace_id`，写线性因果链（输入接纳 → turn 开始 → 每轮 dispatch/reply → 终态） |
 | 持久化 | `internal/store.Backend` | PostgreSQL（durable）或单用户 SQLite bootstrap（run 事实进程内，review 决定 durable） |
 
 模型调用统一走 `internal/managedcall`：P1 准入、dispatch、Stop，只消费 VERA 自己的 SSE 投影，不直连 `/chat/completions`、不持有供方凭据。
@@ -72,6 +73,23 @@ VERA_AGENT_ROUTER_MODEL='deepseek-flash' \
 
 缺少 Router 配置时宿主仍可启动，但每个 turn 在发出任何请求前 fail-closed；不会回退到 fake 模型。
 
+## Turn signal trace (bootstrap, PostgreSQL only)
+
+M2 主 service（`POST /sessions/{id}/turns`）在 PostgreSQL 路径上为每个启动的 turn 生成一个 UUID `trace_id`，并按因果链写入 `signal.signal_log`（doc19 §六 自举承载）：
+
+| 顺序 | `event` | 何时写 |
+|---|---|---|
+| 1 | `client_input_accepted` | 已准入输入进入 agent、turn 即将启动 |
+| 2 | `turn_started` | run 状态机接纳该 turn |
+| 3..2N+2 | `router_dispatch` / `provider_reply` | 每轮模型调用各一对，`attempt` = 轮次（M2 工具循环每轮都覆盖） |
+| 最后（`2N+3`） | `turn_completed` / `turn_failed` / `turn_interrupted` / `turn_unknown` | 正常链的唯一终态信号 |
+
+- `parent_signal_id` 指向前一条的 `signal_id`，形成单一线性父链；`trace_seq` 由 S2 writer 分配为 1..N。
+- `channel_type`/`source`/`destination`/`topic`/`priority` 为有界常量；payload 只含扁平审计元数据（`event`/`status`/`reason`/`attempt`/`duration_ms`/`content_length`/`content_sha256` 等），**绝不含提示词、补全或工具正文**；非白名单键/嵌套值/疑似 secret 由 S2 writer fail-closed 拒绝，本仓没有绕过 writer 的写 SQL。
+- **审计写失败策略**：完成链的前置信号（含 `turn_completed`）写失败 ⇒ turn 记为 `failed`（`reason=audit_write_failed`），不产生「无链的成功」；失败/中断/未知终态信号写失败 ⇒ 记显式审计缺口日志，不篡改已确定的终态。
+- 仅在 `VERA_AGENT_PG_DSN` 选到 PostgreSQL 后端时注入；SQLite bootstrap 路径**不生成 trace、不写 signal**，启动也不迁移、不建分区。
+- 分区由维护命令创建（见上）；当前/下月分区缺失时 append 显式失败（`ErrNoPartition`），不会隐式建表。
+
 ## M3 controlled-change host (development only)
 
 显式传入 `--m3-worktree-base`、`--m3-target-repo`、`--m3-verify-manifest`、`--m3-precheck-reviewer` 才启用 `/m3` 命名空间；任一不可用则整面 `503 refused/not_configured`，不半启用。任务与证据为进程内状态，重启即丢。该面的确定性 precheck reviewer 是开发测试 seam。
@@ -96,6 +114,7 @@ internal/
   sessioninput/        # P00-01 会话输入合同
   managedcall/         # 受管调用客户端
   signallog/           # signal.signal_log 只追加写入（链哈希/payload 守卫/月度分区）
+  runsignals/          # runflow.SignalSink 适配：turn trace → signal_log
   store/ pgstore/ sqlitestore/  # 持久化 seam 与两后端
   m3workspace/ m3precheck/ m3verify/ m3review/  # M3 受控修改
   tools/               # 只读工具
