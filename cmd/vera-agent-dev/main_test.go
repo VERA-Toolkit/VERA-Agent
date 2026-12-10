@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/execstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
@@ -458,5 +460,116 @@ func TestSelectM3HostBuildsSurface(t *testing.T) {
 		if strings.Contains(line, path) || strings.Contains(acceptedLine, path) {
 			t.Fatalf("M3 log line leaked an absolute path: %q", line+acceptedLine)
 		}
+	}
+}
+
+// fakeGroupExecBackend is the minimal exec layer the group host needs in the
+// non-database host-config tests. It reports the capability the host checks and
+// refuses every operation the same way the SQLite bootstrap backend does.
+type fakeGroupExecBackend struct {
+	execLayer bool
+}
+
+func (b fakeGroupExecBackend) Capabilities() store.Capabilities {
+	return store.Capabilities{ExecLayer: b.execLayer}
+}
+
+func (b fakeGroupExecBackend) CreatePlan(context.Context, execstore.CreatePlanParams) (execstore.Plan, error) {
+	return execstore.Plan{}, execstore.ErrUnsupported
+}
+
+func (b fakeGroupExecBackend) UpdatePlanStatus(context.Context, string, execstore.PlanStatus) (execstore.Plan, error) {
+	return execstore.Plan{}, execstore.ErrUnsupported
+}
+
+func (b fakeGroupExecBackend) AppendStep(context.Context, execstore.AppendStepParams) (execstore.Step, error) {
+	return execstore.Step{}, execstore.ErrUnsupported
+}
+
+func (b fakeGroupExecBackend) ListSteps(context.Context, string) ([]execstore.Step, error) {
+	return nil, execstore.ErrUnsupported
+}
+
+// stubGroupSignalSink is a no-I/O signal sink for the host-config tests.
+type stubGroupSignalSink struct{}
+
+func (stubGroupSignalSink) Emit(context.Context, runflow.SignalDraft) (runflow.SignalID, error) {
+	return "signal-1", nil
+}
+
+// stubGroupModel is a no-I/O model for the host-config tests.
+type stubGroupModel struct{}
+
+func (stubGroupModel) Generate(context.Context, runflow.GenerateRequest, func(string) error) (runflow.GenerateResult, error) {
+	return runflow.GenerateResult{Text: "stub"}, nil
+}
+
+// groupWorkspaceFixture writes a two-file group workspace for the host tests.
+func groupWorkspaceFixture(t *testing.T) (dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	for _, name := range []string{"alpha.txt", "beta.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(name+" body\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	return dir
+}
+
+// TestSelectGroupHostStaysNotConfigured proves the group surface is fail-closed:
+// missing host flags, no PostgreSQL signal writer and a backend without an exec
+// layer all leave the route explicitly not configured.
+func TestSelectGroupHostStaysNotConfigured(t *testing.T) {
+	scope := sessioninput.Scope("dev:local")
+	model := stubGroupModel{}
+
+	config, line := selectGroupHost("", "", "", fakeGroupExecBackend{execLayer: true}, stubGroupSignalSink{}, model, scope)
+	if config != nil {
+		t.Fatalf("selectGroupHost with no flags = %T; want nil", config)
+	}
+	for _, want := range []string{"not configured", "--group-workspace-root", "--group-file-a", "--group-file-b"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("missing-flags line = %q; want it to name %q", line, want)
+		}
+	}
+
+	dir := groupWorkspaceFixture(t)
+	config, line = selectGroupHost(dir, "alpha.txt", "beta.txt", fakeGroupExecBackend{execLayer: true}, nil, model, scope)
+	if config != nil || !strings.Contains(line, "signal_log") {
+		t.Fatalf("nil sink config = %T, line = %q; want not configured naming the signal writer", config, line)
+	}
+
+	backend, err := sqlitestore.Open(filepath.Join(t.TempDir(), "agent.db"))
+	if err != nil {
+		t.Fatalf("sqlitestore.Open: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+	config, line = selectGroupHost(dir, "alpha.txt", "beta.txt", backend, stubGroupSignalSink{}, model, scope)
+	if config != nil || !strings.Contains(line, "exec layer requires PostgreSQL") {
+		t.Fatalf("SQLite config = %T, line = %q; want not configured naming the exec layer", config, line)
+	}
+}
+
+// TestSelectGroupHostBuildsSurface proves the complete host configuration
+// assembles an enabled group surface and reports the bounded startup line S3
+// asserts on.
+func TestSelectGroupHostBuildsSurface(t *testing.T) {
+	dir := groupWorkspaceFixture(t)
+	config, line := selectGroupHost(dir, "alpha.txt", "beta.txt",
+		fakeGroupExecBackend{execLayer: true}, stubGroupSignalSink{}, stubGroupModel{},
+		sessioninput.Scope("dev:local"))
+	if config == nil {
+		t.Fatalf("selectGroupHost returned nil; line = %q", line)
+	}
+	if config.Runner == nil || config.Signals == nil {
+		t.Fatalf("group host config = %+v; want a runner and a signal sink", config)
+	}
+	for _, want := range []string{"group run: enabled", "workers=2", "worker_timeout="} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("startup line = %q; want it to contain %q", line, want)
+		}
+	}
+	if strings.Contains(line, dir) {
+		t.Fatalf("startup line echoes the absolute workspace path: %q", line)
 	}
 }
