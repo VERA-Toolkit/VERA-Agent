@@ -42,8 +42,9 @@ const (
 		RETURNING ` + execPlanColumns
 
 	// execPlanLockSQL serializes AppendStep's seq assignment per plan. The lock
-	// key is the 64-bit hash of the plan id, so appends to different plans do
-	// not block each other.
+	// key hashes the canonical (lowercase hyphenated) plan id text, so the
+	// accepted 32-hex and hyphenated spellings of one plan take the same lock
+	// while appends to different plans do not block each other.
 	execPlanLockSQL = `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))`
 
 	// nextExecStepSeqSQL assigns the next contiguous per-plan seq. It is safe
@@ -74,12 +75,24 @@ func (s *Store) CreatePlan(ctx context.Context, params execstore.CreatePlanParam
 	if err != nil {
 		return execstore.Plan{}, fmt.Errorf("pgstore: generate plan id: %w", err)
 	}
+	projectUUID, err := execUUID(params.ProjectID)
+	if err != nil {
+		return execstore.Plan{}, err
+	}
+	projectTaskUUID, err := execOptionalUUID(params.ProjectTaskID)
+	if err != nil {
+		return execstore.Plan{}, err
+	}
+	assigneeUUID, err := execOptionalUUID(params.AssigneeID)
+	if err != nil {
+		return execstore.Plan{}, err
+	}
 	row := s.pool.pool.QueryRow(ctx, insertExecPlanSQL,
 		pgtype.UUID{Bytes: raw, Valid: true},
-		execUUID(params.ProjectID),
-		execOptionalUUID(params.ProjectTaskID),
+		projectUUID,
+		projectTaskUUID,
 		params.OwnerSubjectID,
-		execOptionalUUID(params.AssigneeID),
+		assigneeUUID,
 		params.Goal,
 		string(execstore.PlanDraft),
 	)
@@ -95,13 +108,18 @@ func (s *Store) UpdatePlanStatus(ctx context.Context, planID string, status exec
 	if err := execstore.ValidateUpdatePlanStatus(planID, status); err != nil {
 		return execstore.Plan{}, err
 	}
-	row := s.pool.pool.QueryRow(ctx, updateExecPlanStatusSQL, execUUID(planID), string(status))
+	planUUID, err := execUUID(planID)
+	if err != nil {
+		return execstore.Plan{}, err
+	}
+	row := s.pool.pool.QueryRow(ctx, updateExecPlanStatusSQL, planUUID, string(status))
 	return scanExecPlan(row)
 }
 
 // AppendStep implements execstore.Store by appending exactly one step row. A
-// per-plan advisory lock assigns the next contiguous seq; the intra-schema
-// foreign key refuses a step whose plan does not exist.
+// per-plan advisory lock keyed by the canonical plan id assigns the next
+// contiguous seq; the intra-schema foreign key refuses a step whose plan does
+// not exist.
 func (s *Store) AppendStep(ctx context.Context, params execstore.AppendStepParams) (execstore.Step, error) {
 	if s == nil || s.pool == nil || s.pool.pool == nil {
 		return execstore.Step{}, ErrNotConnected
@@ -112,6 +130,10 @@ func (s *Store) AppendStep(ctx context.Context, params execstore.AppendStepParam
 	stepID, err := storeid.NewUUIDv4()
 	if err != nil {
 		return execstore.Step{}, fmt.Errorf("pgstore: generate step id: %w", err)
+	}
+	planUUID, err := execUUID(params.PlanID)
+	if err != nil {
+		return execstore.Step{}, err
 	}
 
 	tx, err := s.pool.pool.Begin(ctx)
@@ -125,8 +147,9 @@ func (s *Store) AppendStep(ctx context.Context, params execstore.AppendStepParam
 		}
 	}()
 
-	planUUID := execUUID(params.PlanID)
-	if _, err := tx.Exec(ctx, execPlanLockSQL, params.PlanID); err != nil {
+	// The lock parameter is the canonical text form, so two textual spellings
+	// of the same plan serialize instead of both computing MAX(seq)+1.
+	if _, err := tx.Exec(ctx, execPlanLockSQL, formatUUID(planUUID.Bytes)); err != nil {
 		return execstore.Step{}, classifyExecErr(err)
 	}
 	var seq int
@@ -160,7 +183,11 @@ func (s *Store) ListSteps(ctx context.Context, planID string) ([]execstore.Step,
 	if err := execstore.ValidateListStepsPlanID(planID); err != nil {
 		return nil, err
 	}
-	rows, err := s.pool.pool.Query(ctx, listExecStepsSQL, execUUID(planID))
+	planUUID, err := execUUID(planID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.pool.pool.Query(ctx, listExecStepsSQL, planUUID)
 	if err != nil {
 		return nil, classifyExecErr(err)
 	}
@@ -263,15 +290,20 @@ func classifyExecErr(err error) error {
 }
 
 // execUUID converts a validated canonical UUID string to the uuid column type.
-func execUUID(value string) pgtype.UUID {
-	b, _ := storeid.ParseUUID(value)
-	return pgtype.UUID{Bytes: b, Valid: true}
+// The request validation rejects malformed ids first; a parse failure is still
+// returned explicitly instead of becoming a zero UUID with a swallowed error.
+func execUUID(value string) (pgtype.UUID, error) {
+	raw, err := parseUUID(value)
+	if err != nil {
+		return pgtype.UUID{}, fmt.Errorf("%w: %v", execstore.ErrInvalid, err)
+	}
+	return pgtype.UUID{Bytes: raw, Valid: true}, nil
 }
 
 // execOptionalUUID converts an optional validated UUID string; empty is NULL.
-func execOptionalUUID(value string) pgtype.UUID {
+func execOptionalUUID(value string) (pgtype.UUID, error) {
 	if value == "" {
-		return pgtype.UUID{}
+		return pgtype.UUID{}, nil
 	}
 	return execUUID(value)
 }

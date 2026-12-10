@@ -11,8 +11,6 @@ import (
 
 const (
 	planUUID   = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
-	planUUID2  = "f47ac10b-58cc-4372-a567-0e02b2c3d480"
-	stepUUID   = "9b2f8c1e-4d3a-4b6e-8f01-2c3d4e5f6a7b"
 	missingID  = ""
 	badUUIDStr = "not-a-uuid"
 )

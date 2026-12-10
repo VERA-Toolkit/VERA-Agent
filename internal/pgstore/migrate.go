@@ -267,6 +267,9 @@ var migrations = []migration{
 			`COMMENT ON COLUMN exec.task_plans.status IS 'Frozen doc19 §六/§七 vocabulary: draft/approved/in_progress/completed/failed/cancelled. Only the supervisor writes this column (internal/execstore.UpdatePlanStatus is the single writable plan path).'`,
 			`COMMENT ON COLUMN exec.task_plans.project_id IS 'doc19 §七 declares REFERENCES projects(project_id). Deliberately unenforced during bootstrap (no projects table in the agent library); stage-4 中台 takeover decides the final reference.'`,
 			`COMMENT ON COLUMN exec.task_plans.owner_subject_id IS 'doc19 §七 declares REFERENCES subjects(subject_id). Deliberately unenforced during bootstrap (no subjects table in the agent library); stage-4 中台 takeover decides the final reference.'`,
+			// The UNIQUE (plan_id, seq) constraint already builds the same
+			// btree index on (plan_id, seq), so no separate CREATE INDEX is
+			// declared here (a duplicate index would only add write cost).
 			`CREATE TABLE IF NOT EXISTS exec.task_steps (
 				step_id uuid PRIMARY KEY,
 				plan_id uuid NOT NULL REFERENCES exec.task_plans(plan_id),
@@ -279,9 +282,8 @@ var migrations = []migration{
 				CONSTRAINT exec_task_steps_seq_chk CHECK (seq >= 1),
 				CONSTRAINT exec_task_steps_status_chk CHECK (status IN ('pending','in_progress','done','failed','skipped'))
 			)`,
-			`CREATE INDEX IF NOT EXISTS exec_task_steps_plan_idx ON exec.task_steps (plan_id, seq)`,
 			`COMMENT ON TABLE exec.task_steps IS 'Bootstrap exec-layer step log (doc19 §六 2026-12-10 approval; doc19 §七 shape). Append-only: the only writable path is internal/execstore.AppendStep, which assigns a contiguous seq; there is no UPDATE or DELETE path for a step in this library.'`,
-			`COMMENT ON COLUMN exec.task_steps.seq IS 'Contiguous per-plan step sequence: AppendStep assigns MAX(seq)+1 under a per-plan advisory lock, starting at 1. UNIQUE (plan_id, seq) is the durable invariant.'`,
+			`COMMENT ON COLUMN exec.task_steps.seq IS 'Contiguous per-plan step sequence: AppendStep assigns MAX(seq)+1 under a per-plan advisory lock keyed by the canonical plan id text, starting at 1. UNIQUE (plan_id, seq) is the durable invariant.'`,
 			`COMMENT ON COLUMN exec.task_steps.status IS 'Frozen doc19 §六/§七 vocabulary: pending/in_progress/done/failed/skipped. A step row is never updated in place by this library; AppendStep only appends new rows.'`,
 		},
 	},

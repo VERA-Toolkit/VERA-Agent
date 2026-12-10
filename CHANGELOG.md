@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- Add the bootstrap exec layer behind `internal/execstore` and PostgreSQL
+  schema v8 (#388): `exec.task_plans` holds the supervisor-owned plan (status
+  `draft`/`approved`/`in_progress`/`completed`/`failed`/`cancelled`) and
+  `exec.task_steps` is append-only with a per-plan contiguous `seq`
+  (`pending`/`in_progress`/`done`/`failed`/`skipped`). `AppendStep` takes a
+  per-plan advisory lock keyed by the canonical plan id text, so the accepted
+  32-hex and hyphenated spellings of one plan serialize instead of racing
+  `MAX(seq)+1` into `UNIQUE (plan_id, seq)`. The migrated columns keep the
+  doc19 §七 shapes but declare no cross-schema foreign key (the agent library
+  has none of the referenced projects/project_tasks/subjects tables; the
+  bootstrap delta is recorded in doc19 §六), and the only enforced reference
+  is the intra-schema step -> plan foreign key. `task_plans.status` has
+  exactly one writable path; a step row is never updated or deleted. The
+  single-user SQLite backend has no exec layer and refuses every exec call
+  with `execstore.ErrUnsupported` (`Capabilities.ExecLayer=false`), and the
+  exec family is deliberately outside the shared `storecontract.Run` suite
+  because the two backends do not have equivalent semantics. Tests: bootstrap
+  vocabulary/validation coverage, a structural scan bounding the three step
+  SQL constants to INSERT/SELECT text, schema-shape assertions (v8 appends a
+  schema and two tables without touching v1-v7), and a PostgreSQL-gated
+  integration test driving a real plan/step round trip (status update,
+  contiguous per-plan seq, append-only read-back, invalid-request rejection).
+
 - Emit the full per-turn signal trace for an M2 run (#377): with the optional
   `runflow.SignalSink` injected, one `trace_id` (UUID) is generated per started
   turn and shared by a linear causal chain — `client_input_accepted`,

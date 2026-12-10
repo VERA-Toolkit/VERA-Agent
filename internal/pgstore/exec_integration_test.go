@@ -271,8 +271,13 @@ func TestExecInvalidRequestsAreRejectedBeforeWrite(t *testing.T) {
 }
 
 // TestExecStepStatementsHaveNoMutationPath is the structural half of "step is
-// append-only": the only SQL the exec store issues against exec.task_steps is an
-// INSERT and a SELECT. There is no UPDATE or DELETE statement text to reach.
+// append-only": it scans exactly the three package-level step SQL constants
+// below (insertExecStepSQL, listExecStepsSQL, nextExecStepSeqSQL) and refuses
+// any UPDATE/DELETE/DROP/TRUNCATE/ALTER text in them. The bounded scope is
+// those three constants only — the package's exported exec interface declares
+// no step update/delete operation, and the behavioral half is the
+// PostgreSQL-gated append-only test above; this scan does not prove that no
+// future inline SQL string could bypass it.
 func TestExecStepStatementsHaveNoMutationPath(t *testing.T) {
 	for name, stmt := range map[string]string{
 		"insertExecStepSQL":  insertExecStepSQL,

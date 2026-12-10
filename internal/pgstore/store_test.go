@@ -171,7 +171,7 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	if SchemaVersion != 8 {
 		t.Fatalf("SchemaVersion = %d; want 8", SchemaVersion)
 	}
-	var v2, v3, v4, v5, v6, v7, v8 *migration
+	var v2, v3, v4, v5, v6, v7 *migration
 	for i := range migrations {
 		switch migrations[i].version {
 		case 2:
@@ -186,8 +186,6 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 			v6 = &migrations[i]
 		case 7:
 			v7 = &migrations[i]
-		case 8:
-			v8 = &migrations[i]
 		}
 	}
 	if v2 == nil {
@@ -338,7 +336,18 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 			t.Fatalf("v7 migration contains %q:\n%s", forbidden, joinedV7)
 		}
 	}
+}
 
+// TestExecLayerMigrationShape pins the v8 bootstrap exec schema: the doc19 §七
+// tables with the §六 bootstrap deltas (no cross-schema foreign key, no
+// duplicate (plan_id, seq) index) and no destructive statement.
+func TestExecLayerMigrationShape(t *testing.T) {
+	var v8 *migration
+	for i := range migrations {
+		if migrations[i].version == 8 {
+			v8 = &migrations[i]
+		}
+	}
 	if v8 == nil {
 		t.Fatal("v8 migration not found")
 	}
@@ -367,15 +376,24 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 			t.Fatalf("v8 migration missing %q:\n%s", want, joinedV8)
 		}
 	}
-	// Bootstrap boundary (doc19 §六): the agent bootstrap library has none of
-	// the middle-platform tables doc19 §七 references, so v8 must not declare a
-	// cross-schema foreign key that could not be created. The only enforced
-	// reference is the intra-schema step -> plan foreign key. This checks the
-	// CREATE TABLE statements, not the explanatory comments that quote the §七
-	// references.
-	var v8DDL strings.Builder
+	// The UNIQUE (plan_id, seq) constraint already builds the (plan_id, seq)
+	// index, so v8 must not declare a second explicit one.
+	if strings.Contains(joinedV8, "exec_task_steps_plan_idx") {
+		t.Fatalf("v8 migration declares a redundant (plan_id, seq) index:\n%s", joinedV8)
+	}
+	// Bootstrap boundary (doc19 §六): the agent library has no
+	// projects/project_tasks/subjects tables, so v8 must not declare a
+	// cross-schema foreign key. Only the intra-schema step -> plan reference is
+	// enforced. Comments are excluded because they quote the §七 references.
+	var v8DDL, v8Exec strings.Builder
 	for _, stmt := range v8.statements {
-		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt)), "CREATE TABLE") {
+		upper := strings.ToUpper(strings.TrimSpace(stmt))
+		if strings.HasPrefix(upper, "COMMENT") {
+			continue
+		}
+		v8Exec.WriteString(stmt)
+		v8Exec.WriteString("\n")
+		if strings.HasPrefix(upper, "CREATE TABLE") {
 			v8DDL.WriteString(stmt)
 			v8DDL.WriteString("\n")
 		}
@@ -388,18 +406,7 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	if !strings.Contains(v8DDL.String(), "REFERENCES exec.task_plans(plan_id)") {
 		t.Fatalf("v8 migration is missing the enforced intra-schema step -> plan reference:\n%s", v8DDL.String())
 	}
-	// v8 is append-only: it creates one new schema and two new tables (plus
-	// their indexes/comments). It must not delete, drop, truncate or alter any
-	// pre-existing table or column. COMMENT statements are excluded: they quote
-	// the append-only contract in prose ("no UPDATE or DELETE path").
-	var v8Exec strings.Builder
-	for _, stmt := range v8.statements {
-		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt)), "COMMENT") {
-			continue
-		}
-		v8Exec.WriteString(stmt)
-		v8Exec.WriteString("\n")
-	}
+	// v8 is append-only: it must not delete, drop, truncate or alter anything.
 	for _, forbidden := range []string{"DELETE ", "DROP ", "TRUNCATE", "ALTER TABLE AGENT.", "ALTER TABLE SIGNAL.", "ALTER TABLE EXEC.", "ALTER COLUMN"} {
 		if strings.Contains(strings.ToUpper(v8Exec.String()), forbidden) {
 			t.Fatalf("v8 migration contains %q:\n%s", forbidden, v8Exec.String())

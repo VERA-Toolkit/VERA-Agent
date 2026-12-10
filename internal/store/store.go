@@ -41,7 +41,10 @@ type Capabilities struct {
 	// (task plans and append-only steps at all). Unlike the two durability flags
 	// this is a support capability: the single-user SQLite bootstrap backend has
 	// no exec layer and refuses every exec call with execstore.ErrUnsupported,
-	// so a caller that checks this flag never sees a silent success.
+	// so a caller that checks this flag never sees a silent success. The exec
+	// family is deliberately outside the shared storecontract.Run contract:
+	// the two backends do not have equivalent semantics (PostgreSQL really
+	// supports it, SQLite explicitly refuses), so that suite does not cover it.
 	ExecLayer bool
 }
 
