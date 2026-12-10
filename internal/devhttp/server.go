@@ -97,6 +97,12 @@ type Config struct {
 	// surface is process-local (a restart loses tasks and results) and is wired
 	// only from owner-injected host configuration.
 	M3 *M3HostConfig
+	// Group is the optional development-only group-run surface (POST
+	// /group/runs, ADR-053 stage 3). nil disables it: the route answers 503
+	// not_configured. It is wired only when the host flags, the PostgreSQL
+	// signal audit writer and the PostgreSQL exec layer are all present, so the
+	// SQLite bootstrap path can never expose a group run with no durable state.
+	Group *GroupHostConfig
 	// InstanceID is the running Agent process-instance identity (it changes when
 	// the process restarts). The logical Agent instance is a separate, stable
 	// name and is not represented by this field. GET /health returns exactly this
@@ -158,6 +164,9 @@ func (c Config) Validate() error {
 	if err := c.M3.validate(); err != nil {
 		return err
 	}
+	if err := c.Group.validate(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -187,6 +196,8 @@ func NewHandler(c Config) (http.Handler, error) {
 	h.registerReviewRoutes(mux, "/api")
 	h.registerM3Routes(mux, "")
 	h.registerM3Routes(mux, "/api")
+	h.registerGroupRoutes(mux, "")
+	h.registerGroupRoutes(mux, "/api")
 	return h.wrap(mux), nil
 }
 

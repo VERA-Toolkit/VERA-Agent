@@ -42,6 +42,7 @@ curl -sS -X POST http://127.0.0.1:<port>/sessions/inputs \
 | M1 turn/run | `/runs*` | 显式 turn、SSE 事件流与 Last-Event-ID 续读、Stop、历史读取 |
 | M2 只读工具 | 工具 seam | `list_files` / `search_text` / `read_file`，固定 root + 范围许可，零执行越界 |
 | M3 受控修改 | `/m3/*` | worktree/写域/候选 diff/前核/固定验证/五类证据/人审决定（仅显式启用） |
+| 阶段 3 组运行 | `POST /group/runs` | 1 确定性主管 + 2 只读 worker 的同步组运行：组内消息全量入同一外部 trace 子树，plan/steps 写回 `exec` 两张表（仅显式启用 + PostgreSQL） |
 | 审计链路 | `internal/signallog` | `signal.signal_log` 只追加写入：全局链哈希、trace_seq、payload 元数据白名单、月度分区 |
 | turn 信号链 | `internal/runsignals` | PostgreSQL 路径按 turn 生成 `trace_id`，写线性因果链（输入接纳 → turn 开始 → 每轮 dispatch/reply → 终态） |
 | 持久化 | `internal/store.Backend` | PostgreSQL（durable）或单用户 SQLite bootstrap（run 事实进程内，review 决定 durable） |
@@ -96,10 +97,154 @@ M2 主 service（`POST /sessions/{id}/turns`）在 PostgreSQL 路径上为每个
 
 每个打开的 M3 任务还绑定一个任务专属 run service：`POST /m3/tasks/{id}/turns` 起一个 turn（复用 runflow 状态机），`/m3/tasks/{id}/runs/{rid}`、`/events`、`/stop` 读/停该 run。该 run 的模型工具表 = 任务的 3 个只读工具 + 3 个编译写工具（写窗口即该任务的 detached worktree 与写域，模型不可选）；写提案先过 permit + 参数校验，结果按既有 disposition + paired synthetic result 回填，`write_failed` 按 unknown 如实上报。模型结束编辑后宿主自动对同一 candidate 跑前核：通过则自动固定验证并留下证据等待人审决定，未通过则以 `precheck_failed` 结束且保留前核证据。M2 主 service、`/sessions|/runs` 路由与 P00-01 不受影响；模型没有前核/验证工具，不能跳过。
 
+## Agent group run (development only, PostgreSQL only)
+
+阶段 3（ADR-053）的最小 agent group：一个确定性主管 + 固定 2 个 worker，同步完成
+dispatch → 执行 → collect → 聚合，并把组内每条消息写进**调用方 trace** 的
+`signal.signal_log` 子树、把进度/结果写回 `exec.task_plans`/`exec.task_steps`。
+实现位于顶层包 `group/`；本节的 HTTP 面只是开发宿主对它的进程外入口。
+
+### 启用与宿主配置（请求体不能放宽）
+
+只有同时满足以下条件才启用；任一不满足则整面显式 `503 refused/not_configured`：
+
+| 条件 | 来源 |
+|---|---|
+| 显式开发 opt-in | `--dev-unauthenticated`（既有要求） |
+| 组 workspace root（绝对路径） | `--group-workspace-root` |
+| worker-1 读的 workspace 相对文件 | `--group-file-a` |
+| worker-2 读的 workspace 相对文件 | `--group-file-b` |
+| PostgreSQL 后端（signal_log 写入 + `exec` 层） | `VERA_AGENT_PG_DSN` + `vera-agent-maintain -migrate`（schema v8） |
+| 模型调用 | 既有 Router 环境变量（`VERA_AGENT_ROUTER_*`），由 managedcall 适配 |
+
+- **SQLite bootstrap 路径显式不启用**：bootstrap 没有 `exec` 层也没有 signal schema，组无法
+  审计也无处落进度，因此该面在 SQLite 上必须 fail-closed（不注册/503），不会静默成功。
+- workspace root、两个文件、permit scope、模型都来自宿主配置；请求体**只**有
+  `trace_id` 与 `goal`。两个 roster 文件在启动时校验为 root 内的可读普通文件。
+- 启动日志（S3/驱动用它做 setup 断言）：
+  - 启用：`group run: enabled (development-only, synchronous; workers=2, worker_timeout=1m30s; PostgreSQL exec layer and signal audit)`
+  - 未启用：`group run: not configured (<missing flag / backend reason>)`
+
+### HTTP 面
+
+`POST /group/runs`（同样镜像在 `/api/group/runs`）：
+
+```json
+{"trace_id":"11111111-2222-4333-8444-555555555555","goal":"read both files and report their contents"}
+```
+
+- `trace_id`：调用方生成的 UUID；组**不新开 trace**。非法 UUID → `400 invalid/invalid_trace_id`。
+- `goal`：非空、≤4096 字节；非法 → `400 invalid/invalid_goal`。未知字段 → `400 invalid/unknown_field`。
+- 宿主在调用组之前，用阶段 2 同形信封代写**外部请求信号**（`client_input_accepted`、
+  `source=client`、`destination=vera-agent`、`topic=input`、`parent=NULL`），把 writer 分配的
+  `signal_id` 作为组入口的 `parent_signal_id`。**这是对 S3 票面「调用方先写外部请求信号」的
+  已知偏离**：Python 驱动没有 Go writer、又不能自开 trace，因此由宿主在调用方给定 trace_id
+  下代写；组本身既不新开 trace、也不补写外部信号。外部信号写失败 → `503 refused/unavailable
+  group_request_signal_failed`，组不会无审计根运行。
+
+成功与「组真的跑了但 worker 失败/超时」都返回 200，用 `outcome` 区分：
+
+```json
+{
+  "outcome": "completed",
+  "trace_id": "11111111-2222-4333-8444-555555555555",
+  "request_signal_id": "0f5f....",
+  "plan_id": "9a8b....",
+  "step_ids": ["...", "..."],
+  "worker_run_ids": ["<worker-1 runflow run id>", "<worker-2 runflow run id>"],
+  "aggregate": "worker-1: beta hello\nworker-2: alpha hello\n",
+  "outcomes": [
+    {"task_id":"worker-1","status":"completed","run_id":"...","content_length":12,"content_sha256":"sha256:..."},
+    {"task_id":"worker-2","status":"completed","run_id":"...","content_length":11,"content_sha256":"sha256:..."}
+  ]
+}
+```
+
+- `outcome=failed` 时 `reason` ∈ `worker_failed` / `worker_timed_out`；`plan_id`/`step_ids`
+  仍是已落盘的失败事实（plan 终态 `failed`，缺失/失败的 step 记 `failed`）。invalid 请求 →
+  400；存储/审计失败 → `503 refused/unavailable group_run_failed`。
+- `step_ids` 是 `exec.task_steps` 的**追加顺序**（第一个 collect 先落，可能与 roster 顺序不同）；
+  `outcomes` 按 roster 顺序。`aggregate` 有界（32 KiB，超出截断），是唯一的正文面。
+
+### signal_log 词汇与父链（AC2 口径）
+
+一次成功组 run 在外部 trace 上恰好 7 条信号，`trace_seq` 由 writer 分配为 1..7（无洞、无重复），
+线程/进程不可自算：
+
+| seq | event / status | parent | 说明 |
+|---|---|---|---|
+| 1 | `client_input_accepted` / `accepted` | NULL | 外部请求信号（宿主代写；`source=client`,`topic=input`） |
+| 2 | `task_dispatched` / `dispatched` | seq 1 | worker-1 派发 |
+| 3 | `task_progress` / `in_progress` | seq 2 | worker-1 开始（阶段 3 由内存 fabric/主管记录） |
+| 4 | `task_dispatched` / `dispatched` | seq 1 | worker-2 派发（与 seq 2 同父，不是链） |
+| 5 | `task_progress` / `in_progress` | seq 4 | worker-2 开始 |
+| 6-7 | `task_collected` / `completed`\|`failed`\|`timed_out` | seq 2 或 4 | 各自 worker 的回收；成功时带 `content_sha256`/`content_length` |
+
+- 组消息固定信封：`channel_type=agent`、`source=vera-agent`、`destination=vera-agent`、
+  `topic=group`、`priority=P1`。
+- payload 只含闭集白名单键（`event`/`status`/`reason`/`duration_ms`/`content_length`/
+  `content_sha256`），**没有** task/plan/step/worker 键：任务身份只由父链 + `exec` 表表达；
+  文件正文、worker 终答与 goal 正文绝不入链。
+- `trace_seq` 由 append-only writer 在全局链锁 + per-trace 锁内分配；并发 worker 不会撞 seq，
+  但**先后顺序不由调用方决定**，因此不要断言 collect 之间/与 dispatch 的严格 seq 先后（只断言
+  树形父链与 1..N 无洞）。
+- bootstrap 期组内事件/状态词（`task_dispatched`/`task_progress`/`task_collected`；
+  `dispatched`/`in_progress`/`completed`/`failed`/`timed_out`）**尚未冻结**：它们只是本模块的
+  Go 字面量，阶段 4 中台接管评审可重定，不要当作闭集或跨阶段冻结词汇。
+
+### exec 写回（AC3 口径）
+
+- 主管唯一写 `exec.task_plans.status`（`draft` → `in_progress` → `completed`/`failed`）；一次
+  run 恰好 1 行 plan。
+- 执行 worker 只为自己的结果 `AppendStep`（append-only）：每个交付结果 1 行，共 2 行，`seq` 由
+  store 在 per-plan advisory lock 下分配为 1、2，`status` ∈ `done`/`failed`；`result jsonb` 只放
+  结构化摘要（`outcome`/`reason`/`content_length`/`content_sha256`/`run_id`），不放正文。
+- 主管先取消并**等待所有 worker goroutine 结束**（含它们各自的 step 追加），再做补齐 step、
+  `ListSteps` 校验与 plan finalize：因此 `Run` 返回后不会再追加任何 step。主管只为「没有自己
+  step 行的未交付 worker」（join 超时、调用方取消、或 worker 的 step 写失败）补一条 bounded
+  failed step；已有自己 step 行但结果未被回收的 worker 复用该行，**不重复补**，保证每个子任务
+  恰好 1 行、append-only 日志无洞；任何已提交 step 都不会被重写。主管随后 `ListSteps` 读回校验：
+  恰好 2 行、`seq` 连续。
+- 任何返回路径（含 dispatch / collect / settle / validate / plan 更新失败）都落 plan 终态
+  （成功 `completed`，失败或取消 `failed`）；不会留下 `in_progress` 或 `draft` 的 plan。
+
+### 门禁与并发复现
+
+- 常规门禁：`bash scripts/check.sh`（gofmt / vet / test / build；PG 腿无 DSN 时显式 SKIP）。
+- 并发实现（`group` 的 transport goroutine/channel、worker 取消与 step 追加时序）的固定复现命令：
+  `go test ./group/... -race -count=1`。
+- PG 端到端：`VERA_TEST_PG_DSN=... go test ./internal/devhttp -run TestGroupRunPostgresEndToEnd -v`
+  （无 DSN 显式 SKIP；计数断言按 plan owner 收窄，不与并发测试包互相干扰）。
+
+### S3 驱动契约（不改 Go 也能写 `scripts/acceptance/real_group.py`）
+
+1. 建一次性 Agent PG 库（不要复用共享库），`vera-agent-maintain -migrate` 到 v8 并 `-check`。
+2. 用既有 realstack 骨架起栈，Agent 追加宿主参数：`--group-workspace-root <绝对目录>
+   --group-file-a <文件名> --group-file-b <文件名>`；Agent 用 PostgreSQL 与真实 Router 环境变量。
+   断言 Agent 日志出现 `group run: enabled`；`--setup-only` 阶段 `exec.task_plans`/`task_steps` 计数应不变。
+3. 建临时 workspace 目录并放两个文件（例如 `a.txt`/`b.txt`），文件内容就是两个 worker 的预期终答。
+4. 调用方生成 trace UUID，`POST <agent_url>/group/runs`，body 仅 `{"trace_id","goal"}`；读响应 JSON，
+   记 `trace_id`/`request_signal_id`/`plan_id`/`step_ids`/`worker_run_ids`/`aggregate`/`outcomes`。
+5. 读回信号：`SELECT signal_id::text, trace_id::text, COALESCE(parent_signal_id::text,''), trace_seq,
+   channel_type, source, COALESCE(destination,''), COALESCE(topic,''), priority,
+   convert_from(payload,'UTF8') FROM signal.signal_log WHERE trace_id = '<trace>'::uuid
+   ORDER BY trace_seq ASC`（`payload` 是 bytea，必须 `convert_from`）。
+   断言：7 行、seq=1..7、seq 1 parent 空且 `client_input_accepted`、两条 dispatch 同父、progress/collect
+   父为各自 dispatch、payload 键 ⊆ 白名单且不含两个文件正文/goal/worker 终答、无 secret 形状。
+6. 读回执行层：按响应 `plan_id` 查 `exec.task_plans`（1 行、`status=completed`、`goal` 等于请求 goal）
+   与 `exec.task_steps`（2 行、`seq`=1,2、`status=done`、`result->>'outcome'='completed'`）。
+7. 退出码沿用 realstack：0 证据完整 / 1 run 或断言失败 / 2 setup error（缺 key/DSN/容器、缺 seam、迁移失败）。
+
+组 run 当前是**进程内同步**执行：一个 HTTP 请求跑完整个组；没有 `/runs/{id}/events` 面，读回一律
+走响应 JSON + `signal.signal_log` + `exec` 表。
+
 ## Limits and non-goals
 
 - **Development-only**：无认证生命周期、无隔离、无多用户、无 TLS；只绑 loopback，access file 是唯一访问依据。
 - 本仓不实现 Client、Router 或生产编排；也不宣称「模型声称完成即完成」。
+- 组运行是阶段 3 最小面：主管是代码策略（不用模型）、roster 固定 2 人、peer 直连/广播只有接口位
+  尚无路由；`task_progress` 由内存 fabric/主管记录（worker 无 audit handle），真实 provider 只在宿主
+  注入 managedcall 适配时生效。`GroupComm` 的内存实现是阶段 3 的物理载体，阶段 4 换中台实现不改调用方。
 - assembly criteria 消费尚未实现：模块内没有真实调用点，因此不预建接口；未来按真实调用方再建。
 
 ## Layout
@@ -109,7 +254,7 @@ cmd/
   vera-agent-dev/      # 开发宿主（HTTP）
   vera-agent-maintain/ # schema 迁移/检查/过期清理/signal 分区
 internal/
-  devhttp/             # HTTP 路由、中间件、M1/M2/M3 接线
+  devhttp/             # HTTP 路由、中间件、M1/M2/M3 与组运行接线
   runflow/             # turn/run 状态机、SSE、工具循环
   sessioninput/        # P00-01 会话输入合同
   managedcall/         # 受管调用客户端
@@ -119,6 +264,7 @@ internal/
   execstore/           # exec 层域 seam（task plan/只追加 step）；PG 实现，SQLite 显式 Unsupported
   m3workspace/ m3precheck/ m3verify/ m3review/  # M3 受控修改
   tools/               # 只读工具
+group/                 # 阶段 3 组运行时：GroupComm、确定性主管、runflow worker（顶层公开包）
 ```
 
 ## Documentation

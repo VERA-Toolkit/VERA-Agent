@@ -62,7 +62,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/VERA-Toolkit/VERA-Agent/group"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/execstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
@@ -79,6 +81,15 @@ import (
 const (
 	dsnEnv        = "VERA_AGENT_PG_DSN"
 	sqlitePathEnv = "VERA_AGENT_SQLITE_PATH"
+)
+
+// Bootstrap exec-plan identities (doc19 §六): the middleware projects/subjects
+// tables do not exist in this library yet, so a group plan carries explicit
+// placeholders and never a fabricated business identity.
+const (
+	bootstrapPlanProjectID    = "00000000-0000-4000-8000-000000000389"
+	bootstrapPlanOwnerSubject = "vera-agent-dev-supervisor"
+	groupWorkerTimeout        = 90 * time.Second
 )
 
 func main() {
@@ -109,6 +120,12 @@ func run(args []string) int {
 		"path to the task-level fixed-verification manifest JSON; empty leaves the /m3 surface not configured")
 	m3PrecheckReviewer := fs.String("m3-precheck-reviewer", "none",
 		"development-only deterministic M3 precheck reviewer: none|accept|reject|needs-human|unavailable")
+	groupWorkspaceRoot := fs.String("group-workspace-root", "",
+		"absolute directory of the group workers' fixed M2 read-only root; empty leaves the /group run surface not configured")
+	groupFileA := fs.String("group-file-a", "",
+		"group workspace relative file read by roster worker 1; empty leaves the /group run surface not configured")
+	groupFileB := fs.String("group-file-b", "",
+		"group workspace relative file read by roster worker 2; empty leaves the /group run surface not configured")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -228,6 +245,16 @@ func run(args []string) int {
 		m3Config.RunCounters = runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls}
 	}
 
+	// Stage-3 group run surface: the dev-only POST /group/runs entry. Everything
+	// a request must not widen (workspace, roster files, permit scope, model) is
+	// host configuration selected here. The surface requires the PostgreSQL
+	// backend twice: the group audit chain needs the signal_log writer and the
+	// progress state needs the exec layer, which the SQLite bootstrap backend
+	// explicitly does not have. An incomplete configuration leaves the route in
+	// the explicit 503 not_configured state instead of a half-enabled surface.
+	groupConfig, groupLine := selectGroupHost(*groupWorkspaceRoot, *groupFileA, *groupFileB,
+		backend, signalSink, model, startupGrant.Scope)
+
 	listener, err := net.Listen("tcp", *addr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "listen: %v\n", err)
@@ -252,6 +279,7 @@ func run(args []string) int {
 		Runs:          runService,
 		Reviews:       backend,
 		M3:            m3Config,
+		Group:         groupConfig,
 		InstanceID:    instanceID,
 		HostAllowlist: hostAllowlist,
 		Access:        accessFile,
@@ -307,6 +335,7 @@ func run(args []string) int {
 	log.Printf("%s", signalLine)
 	log.Printf("%s", toolSeam.StatusLine())
 	log.Printf("%s", m3Line)
+	log.Printf("%s", groupLine)
 	log.Printf("listening on http://%s", listener.Addr().String())
 	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, "serve failed")
@@ -404,6 +433,81 @@ func selectM3Host(worktreeBase, targetRepo, manifestPath, reviewerVerdict string
 		Reviewer:       reviewer,
 	}, line
 }
+
+// groupExecBackend is the minimal persistence surface the group host needs: the
+// exec-layer store plus the capability flag that says whether the backend really
+// supports it. *pgstore.Store satisfies it through store.Backend; a test can
+// build a small fake without a database.
+type groupExecBackend interface {
+	execstore.Store
+	Capabilities() store.Capabilities
+}
+
+// selectGroupHost assembles the optional stage-3 group-run surface. Every item is
+// host configuration: the workspace root, the two roster files, the permit scope,
+// the model and the PostgreSQL exec/audit seams. A missing or unusable item
+// leaves the whole /group surface explicitly not configured (one startup log line
+// names the reason), never a half-enabled one: the group must never run without
+// its audit root or without durable progress state.
+func selectGroupHost(workspaceRoot, fileA, fileB string, backend groupExecBackend,
+	signals runflow.SignalSink, model runflow.Model, scope sessioninput.Scope) (*devhttp.GroupHostConfig, string) {
+	var missing []string
+	if strings.TrimSpace(workspaceRoot) == "" {
+		missing = append(missing, "--group-workspace-root")
+	}
+	if strings.TrimSpace(fileA) == "" {
+		missing = append(missing, "--group-file-a")
+	}
+	if strings.TrimSpace(fileB) == "" {
+		missing = append(missing, "--group-file-b")
+	}
+	if len(missing) > 0 {
+		return nil, "group run: not configured (missing " + strings.Join(missing, ", ") + ")"
+	}
+	if signals == nil {
+		return nil, "group run: not configured (no PostgreSQL signal_log writer; the group audit chain requires PostgreSQL)"
+	}
+	if backend == nil || !backend.Capabilities().ExecLayer {
+		return nil, "group run: not configured (the exec layer requires PostgreSQL; the SQLite bootstrap backend has none)"
+	}
+	roster := []group.Member{
+		{ID: groupWorkerOne, File: fileA},
+		{ID: groupWorkerTwo, File: fileB},
+	}
+	runner, err := group.NewRunner(group.Config{
+		Roster:         roster,
+		NewWorker:      groupWorkerFactory(model, scope, workspaceRoot, backend),
+		Signals:        signals,
+		Exec:           backend,
+		Scope:          scope,
+		WorkspaceRoot:  workspaceRoot,
+		WorkerTimeout:  groupWorkerTimeout,
+		ProjectID:      bootstrapPlanProjectID,
+		OwnerSubjectID: bootstrapPlanOwnerSubject,
+	})
+	if err != nil {
+		return nil, "group run: not configured (group configuration is unusable: " + err.Error() + ")"
+	}
+	line := "group run: enabled (development-only, synchronous; workers=2, worker_timeout=" +
+		groupWorkerTimeout.String() + "; PostgreSQL exec layer and signal audit)"
+	return &devhttp.GroupHostConfig{Runner: runner, Signals: signals}, line
+}
+
+// groupWorkerFactory builds the runflow-backed worker of one roster member. The
+// model, permit scope, workspace and exec store are host-bound; a request can
+// never name or widen them. The worker deliberately runs without a signal sink so
+// its turn cannot open a second trace.
+func groupWorkerFactory(model runflow.Model, scope sessioninput.Scope, workspaceRoot string, steps execstore.Store) group.WorkerFactory {
+	return func(group.Member) (group.Worker, error) {
+		return group.NewRunflowWorker(model, scope, workspaceRoot, steps)
+	}
+}
+
+// groupWorkerOne and groupWorkerTwo are the fixed stage-3 roster ids.
+const (
+	groupWorkerOne = "worker-1"
+	groupWorkerTwo = "worker-2"
+)
 
 // validateM3TargetRepo validates that targetRepo is the root of a real Git work
 // tree and returns its resolved real path. The comparison mirrors

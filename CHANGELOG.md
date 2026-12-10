@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- Add the stage-3 agent-group runtime in the top-level `group` package (#389,
+  ADR-053): a deterministic supervisor splits a fixed two-member roster, the
+  `CloserComm` seam (dispatch/collect/progress/broadcast + lifecycle `Close`)
+  carries the subtasks over the in-process transport, and each member runs one
+  real runflow worker over the compiled read-only tool table. One group run
+  writes its dispatch/progress/collect messages into the caller-supplied trace
+  (two dispatch siblings under the external request signal, progress/collect
+  parented on their own dispatch), creates exactly one `exec.task_plans` row
+  whose status only the supervisor writes, and appends exactly one
+  `exec.task_steps` row per member (the worker appends its own; the supervisor
+  appends only a bounded failed row for a member that has no row of its own).
+  The supervisor closes and joins the transport before it settles missing
+  subtasks, validates the step log and finalizes the plan, so a join timeout or
+  cancellation cannot append a late step and every return path, including the
+  dispatch/collect/validate/store error arms, leaves a terminal plan status
+  instead of `draft`/`in_progress`. A completed result without the worker's own
+  step row is rejected as a protocol violation instead of fabricating a done
+  step. The optional dev-only `POST /group/runs` surface (enabled only with the
+  PostgreSQL backend, a group workspace root, two roster files and the existing
+  Router env vars) assembles the production entry; SQLite bootstrap refuses the
+  surface explicitly. Tests: the same caller suite over the in-process comm and
+  a scripted fake comm, failure/timeout/cancellation arms with real runflow
+  workers, error-arm plan finalization, and a PostgreSQL-gated
+  `internal/devhttp` end-to-end test driving the real HTTP route, writer and exec
+  store and reading the trace subtree and exec rows back.
+
 - Add the bootstrap exec layer behind `internal/execstore` and PostgreSQL
   schema v8 (#388): `exec.task_plans` holds the supervisor-owned plan (status
   `draft`/`approved`/`in_progress`/`completed`/`failed`/`cancelled`) and
