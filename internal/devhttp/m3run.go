@@ -15,8 +15,9 @@ package devhttp
 // record and one paired synthetic result. When the model ends its editing run the
 // host automatically runs the same-candidate precheck; a passed candidate moves
 // to the host-configured fixed verification and keeps its evidence for the human
-// review_decision, a failed one marks the run gate precheck_failed. The model has
-// no precheck or verification tool, so it cannot skip either step.
+// review_decision, a failed one marks the run gate precheck_failed with one of
+// the bounded reasons precheck_failed / precheck_needs_human / precheck_unknown.
+// The model has no precheck or verification tool, so it cannot skip either step.
 //
 // The task-bound run facts live in the task service's in-memory store, exactly
 // like the tasks themselves: closing the task closes the service, and a restart
@@ -81,6 +82,18 @@ const (
 	m3GateRunStopped = "run_stopped"
 	m3GateRunFailed  = "run_failed"
 	m3GateRunUnknown = "run_unknown"
+)
+
+// m3PrecheckReason* is the closed gate reason vocabulary of a non-passed
+// automatic precheck (#354). The three reasons keep the precheck outcome
+// dimension: a deterministic or semantic refusal, a candidate a human must sign
+// (D4), and an unconfirmed semantic outcome. Failed checklist ids and semantic
+// finding text never become the gate reason, so the wire stays bounded and a
+// reader can branch on it without walking the evidence document.
+const (
+	m3PrecheckReasonFailed     = m3GatePrecheckFailed
+	m3PrecheckReasonNeedsHuman = "precheck_needs_human"
+	m3PrecheckReasonUnknown    = "precheck_unknown"
 )
 
 // m3RunGate verification vocabulary. Every gate carries exactly one of these
@@ -402,59 +415,17 @@ func (h *handler) m3StartTaskTurn(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusServiceUnavailable, "not_configured", "precheck_reviewer_not_configured")
 		return
 	}
-	var req m3TurnRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
+	req, content, ok := m3DecodeTurnRequest(w, r)
+	if !ok {
 		return
 	}
-	if !m3ValidRunOperationID(req.OperationID) {
-		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_operation_id")
+	started, replayed, gate, ok := h.m3LaunchTaskTurn(w, r, run, req, content)
+	if !ok {
 		return
 	}
-	if strings.TrimSpace(req.Instruction) == "" || len(req.Instruction) > m3MaxTurnInstructionBytes {
-		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_instruction")
-		return
-	}
-	content, err := sessioninput.BodyContent(req.Instruction)
-	if err != nil {
-		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_instruction")
-		return
-	}
-
-	run.mu.Lock()
-	if run.closed {
-		run.mu.Unlock()
-		writeRefused(w, http.StatusServiceUnavailable, "not_configured", "m3_task_closed")
-		return
-	}
-	if run.lastRunID != "" && run.gate.Status == m3GateRunning && run.lastOperation != req.OperationID {
-		run.mu.Unlock()
-		writeRefused(w, http.StatusConflict, "conflict", "run_in_progress")
-		return
-	}
-	started, startErr := run.svc.StartTurn(r.Context(), run.scope, run.session, req.OperationID, runflow.AdmittedInput{
-		OperationID: m3RunInputOperationID(req.OperationID),
-		Scope:       run.scope,
-		Session:     run.session,
-		Content:     content,
-	})
-	if startErr != nil {
-		run.mu.Unlock()
-		h.writeM3RunError(w, startErr)
-		return
-	}
-	replayed := started.Replayed
-	if !replayed {
-		run.lastRunID = started.Turn.RunID
-		run.lastOperation = req.OperationID
-		run.gate = m3RunGate{Status: m3GateRunning}
-	}
-	gate := run.gate
-	run.mu.Unlock()
 	if !replayed {
 		go h.m3WatchTaskRun(state, run, started.Turn.RunID)
 	}
-
 	view, err := run.svc.GetRun(r.Context(), run.scope, started.Turn.RunID)
 	if err != nil {
 		h.writeM3RunError(w, err)
@@ -470,6 +441,68 @@ func (h *handler) m3StartTaskTurn(w http.ResponseWriter, r *http.Request) {
 		Outcome: outcome,
 		Run:     m3RunViewOf(state.task.ID(), view, gate),
 	})
+}
+
+// m3DecodeTurnRequest validates one turn-start body and turns its instruction
+// into the admitted input content. The body is decoded once here; the run never
+// re-parses or re-encodes the instruction.
+func m3DecodeTurnRequest(w http.ResponseWriter, r *http.Request) (m3TurnRequest, sessioninput.Content, bool) {
+	var req m3TurnRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
+		return m3TurnRequest{}, sessioninput.Content{}, false
+	}
+	if !m3ValidRunOperationID(req.OperationID) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_operation_id")
+		return m3TurnRequest{}, sessioninput.Content{}, false
+	}
+	if strings.TrimSpace(req.Instruction) == "" || len(req.Instruction) > m3MaxTurnInstructionBytes {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_instruction")
+		return m3TurnRequest{}, sessioninput.Content{}, false
+	}
+	content, err := sessioninput.BodyContent(req.Instruction)
+	if err != nil {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_instruction")
+		return m3TurnRequest{}, sessioninput.Content{}, false
+	}
+	return req, content, true
+}
+
+// m3LaunchTaskTurn starts one turn through the task-bound run service and
+// records the in-flight gate fact. It refuses a closed service and a second
+// concurrent turn itself. A replayed turn returns the original run and its gate
+// without starting a second watcher.
+func (h *handler) m3LaunchTaskTurn(w http.ResponseWriter, r *http.Request, run *m3RunHost, req m3TurnRequest, content sessioninput.Content) (runflow.StartResult, bool, m3RunGate, bool) {
+	run.mu.Lock()
+	if run.closed {
+		run.mu.Unlock()
+		writeRefused(w, http.StatusServiceUnavailable, "not_configured", "m3_task_closed")
+		return runflow.StartResult{}, false, m3RunGate{}, false
+	}
+	if run.lastRunID != "" && run.gate.Status == m3GateRunning && run.lastOperation != req.OperationID {
+		run.mu.Unlock()
+		writeRefused(w, http.StatusConflict, "conflict", "run_in_progress")
+		return runflow.StartResult{}, false, m3RunGate{}, false
+	}
+	started, err := run.svc.StartTurn(r.Context(), run.scope, run.session, req.OperationID, runflow.AdmittedInput{
+		OperationID: m3RunInputOperationID(req.OperationID),
+		Scope:       run.scope,
+		Session:     run.session,
+		Content:     content,
+	})
+	if err != nil {
+		run.mu.Unlock()
+		h.writeM3RunError(w, err)
+		return runflow.StartResult{}, false, m3RunGate{}, false
+	}
+	if !started.Replayed {
+		run.lastRunID = started.Turn.RunID
+		run.lastOperation = req.OperationID
+		run.gate = m3RunGate{Status: m3GateRunning}
+	}
+	gate := run.gate
+	run.mu.Unlock()
+	return started, started.Replayed, gate, true
 }
 
 // m3GetTaskRun reads the durable facts of one task-bound run plus the gate of the
@@ -541,9 +574,10 @@ func (h *handler) m3StreamTaskRunEvents(w http.ResponseWriter, r *http.Request) 
 	h.serveRunEventStream(w, r, stream)
 }
 
-// m3StopTaskRun records one idempotent Stop for a task-bound run. It never claims
-// more than is known: stop-requested is not stopped, and a terminal run is not
-// rewritten.
+// m3StopTaskRun records one idempotent Stop for a task-bound run. It reuses the
+// same Stop precheck, error vocabulary and receipt rendering as the M2 run stop
+// route, so the two cannot drift; the route itself stays under /m3 and keeps its
+// shape.
 func (h *handler) m3StopTaskRun(w http.ResponseWriter, r *http.Request) {
 	_, run, ok := h.m3TaskRunSeam(w, r)
 	if !ok {
@@ -554,38 +588,22 @@ func (h *handler) m3StopTaskRun(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_run_id")
 		return
 	}
-	var req m3StopRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
+	operationID, ok := decodeStopRequest(w, r, m3ValidRunOperationID)
+	if !ok {
 		return
 	}
-	if !m3ValidRunOperationID(req.OperationID) {
-		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_operation_id")
-		return
-	}
-	receipt, err := run.svc.Stop(r.Context(), run.scope, runflow.RunID(runID), req.OperationID)
+	receipt, err := run.svc.Stop(r.Context(), run.scope, runflow.RunID(runID), operationID)
 	if err != nil {
-		h.writeM3RunReadError(w, err)
+		h.writeStopError(w, err)
 		return
 	}
-	state := ""
-	if view, getErr := run.svc.GetRun(r.Context(), run.scope, runflow.RunID(runID)); getErr == nil {
-		state = string(view.Turn.State)
-	}
-	status := http.StatusOK
-	switch receipt.Outcome {
-	case runflow.StopRequested, runflow.StopUnknown:
-		status = http.StatusAccepted
-	}
-	writeJSON(w, status, stopRunResponse{
-		Outcome: string(receipt.Outcome),
-		Run:     stopRunJSON{RunID: string(receipt.RunID), State: state},
-	})
+	writeStopReceipt(w, r, run.svc, run.scope, runflow.RunID(runID), receipt)
 }
 
-// writeM3RunReadError maps a run read/stop failure onto the closed branch set.
-// An unknown run is the normal gap; a malformed request is a 400 and everything
-// else is host storage unavailability.
+// writeM3RunReadError maps a run read failure onto the closed branch set. An
+// unknown run is the normal gap; a malformed request is a 400 and everything
+// else is host storage unavailability. The Stop route uses the shared Stop
+// vocabulary instead.
 func (h *handler) writeM3RunReadError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, runflow.ErrNotFound):
@@ -708,33 +726,21 @@ func m3VerificationOf(result *m3verify.Result) string {
 	return string(m3verify.OutcomeFailed)
 }
 
-// m3RunPrecheckReason returns one bounded machine-readable precheck reason code.
+// m3RunPrecheckReason maps one non-passed precheck result onto the closed gate
+// reason vocabulary. The precheck outcome decides the reason; a nil result is
+// the same bounded refusal as a failed one. The result's Reasons carry failed
+// checklist ids and semantic detail, so they are deliberately not forwarded.
 func m3RunPrecheckReason(result *m3precheck.Result) string {
-	if result == nil {
-		return "precheck_failed"
+	switch {
+	case result == nil:
+		return m3PrecheckReasonFailed
+	case result.Outcome == m3precheck.OutcomeNeedsHuman:
+		return m3PrecheckReasonNeedsHuman
+	case result.Outcome == m3precheck.OutcomeUnknown:
+		return m3PrecheckReasonUnknown
+	default:
+		return m3PrecheckReasonFailed
 	}
-	for _, reason := range result.Reasons {
-		if bounded := m3RunReasonToken(reason); bounded != "" {
-			return bounded
-		}
-	}
-	return "precheck_failed"
-}
-
-// m3RunReasonToken keeps a short machine-readable token and refuses anything
-// that could carry free-form text into the gate fact.
-func m3RunReasonToken(value string) string {
-	if value == "" || len(value) > 48 {
-		return ""
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '.' || c == '-' {
-			continue
-		}
-		return ""
-	}
-	return value
 }
 
 // m3AutoAttemptID is the host-assigned attempt id of the automatic verification.
@@ -794,10 +800,6 @@ func m3RunViewOf(taskID string, view runflow.TurnView, gate m3RunGate) m3RunView
 type m3TurnRequest struct {
 	OperationID string `json:"operation_id"`
 	Instruction string `json:"instruction"`
-}
-
-type m3StopRequest struct {
-	OperationID string `json:"operation_id"`
 }
 
 type m3RunStartResponse struct {

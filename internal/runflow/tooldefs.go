@@ -12,11 +12,12 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
 )
 
-// ToolDefinition is the provider-ready declaration of one compiled read-only
-// tool: its Chat tool name, its description and a JSON Schema for its
-// parameters. It is a read-only projection of the compiled table, never a
-// second source of truth: the table still owns validation and execution, and a
-// definition can only describe a tool the table already exposes.
+// ToolDefinition is the provider-ready declaration of one compiled tool: its
+// Chat tool name, its description and a JSON Schema for its parameters. It is a
+// projection of the compiled table, never a second source of truth: the table
+// still owns validation and execution, and a definition can only describe a tool
+// the table already exposes. The M2 host projects the read-only table; the M3
+// task-bound host projects its compiled write tools through the same shape.
 type ToolDefinition struct {
 	Name        string
 	Description string

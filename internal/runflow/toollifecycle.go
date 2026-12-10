@@ -123,7 +123,7 @@ func (s *Service) settleToolCall(turn Turn, live *liveRun, batchID string, input
 		disposition, reason = ToolExpired, ToolReasonProposalSettled
 		result = SettleRefused(proposal, disposition, reason)
 	default:
-		// The action admission point was crossed: the read-only call runs to
+		// The action admission point was crossed: the call runs to
 		// completion. A Stop accepted from here on lets this call settle
 		// honestly and is reported by the turn terminal, never by rewriting
 		// this call.

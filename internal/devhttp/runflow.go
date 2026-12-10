@@ -199,43 +199,56 @@ func (h *handler) listTurns(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// stopRun records one idempotent Stop. The response never claims more than is
-// known: stop-requested is not stopped, and a terminal run is not rewritten.
-func (h *handler) stopRun(w http.ResponseWriter, r *http.Request) {
-	runID := r.PathValue("id")
-	if !validUUID(runID) {
-		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_run_id")
-		return
-	}
+// decodeStopRequest decodes one idempotent Stop body for the M2 /runs/{id}/stop
+// route and the task-bound M3 run stop route. The missing operation id is the
+// shared P00-01 refusal (400 invalid/missing_field); bound is the route-specific
+// operation-id bound, and a non-empty id it refuses is the shared 400
+// invalid/invalid_operation_id. A nil bound accepts every non-empty id. The two
+// routes therefore cannot drift into different vocabularies for the same
+// malformed request (#354).
+func decodeStopRequest(w http.ResponseWriter, r *http.Request, bound func(string) bool) (string, bool) {
 	var req stopRunRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
-		return
+		return "", false
 	}
 	if req.OperationID == "" {
 		writeRefused(w, http.StatusBadRequest, "invalid", "missing_field")
-		return
+		return "", false
 	}
-	if h.cfg.Runs == nil {
+	if bound != nil && !bound(req.OperationID) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_operation_id")
+		return "", false
+	}
+	return req.OperationID, true
+}
+
+// writeStopError maps a Stop failure onto the one shared Stop error vocabulary.
+// An unknown run is the normal gap, a malformed stop is 400 invalid/invalid_stop,
+// a replay conflict is 409 operation_mismatch, and everything else is host
+// storage unavailability. The M2 route and the task-bound M3 route share it, so
+// their reason codes cannot drift apart (#354).
+func (h *handler) writeStopError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, runflow.ErrNotFound):
+		writeRunGap(w)
+	case errors.Is(err, runflow.ErrInvalid):
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_stop")
+	case errors.Is(err, runflow.ErrConflict):
+		writeRefused(w, http.StatusConflict, "conflict", "operation_mismatch")
+	default:
 		h.writeRunStorageUnavailable(w)
-		return
 	}
-	scope := h.access(r).GrantedScope
-	receipt, err := h.cfg.Runs.Stop(r.Context(), scope, runflow.RunID(runID), req.OperationID)
-	if err != nil {
-		if errors.Is(err, runflow.ErrNotFound) {
-			writeRunGap(w)
-			return
-		}
-		if errors.Is(err, runflow.ErrInvalid) {
-			writeRefused(w, http.StatusBadRequest, "invalid", "invalid_stop")
-			return
-		}
-		h.writeRunFlowError(w, err)
-		return
-	}
+}
+
+// writeStopReceipt renders the one shared idempotent Stop receipt for the M2 and
+// the task-bound M3 route. The run state is read back from the same service; a
+// failed read never turns the receipt into a failure, because the receipt only
+// reports what the accepted Stop call established. stop-requested and unknown
+// are 202 accepted; a terminal run keeps 200 and its durable state.
+func writeStopReceipt(w http.ResponseWriter, r *http.Request, runs RunFlow, scope sessioninput.Scope, runID runflow.RunID, receipt runflow.StopReceipt) {
 	state := ""
-	if view, err := h.cfg.Runs.GetRun(r.Context(), scope, runflow.RunID(runID)); err == nil {
+	if view, err := runs.GetRun(r.Context(), scope, runID); err == nil {
 		state = string(view.Turn.State)
 	}
 	status := http.StatusOK
@@ -247,6 +260,31 @@ func (h *handler) stopRun(w http.ResponseWriter, r *http.Request) {
 		Outcome: string(receipt.Outcome),
 		Run:     stopRunJSON{RunID: string(receipt.RunID), State: state},
 	})
+}
+
+// stopRun records one idempotent Stop. The response never claims more than is
+// known: stop-requested is not stopped, and a terminal run is not rewritten.
+func (h *handler) stopRun(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	if !validUUID(runID) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_run_id")
+		return
+	}
+	operationID, ok := decodeStopRequest(w, r, nil)
+	if !ok {
+		return
+	}
+	if h.cfg.Runs == nil {
+		h.writeRunStorageUnavailable(w)
+		return
+	}
+	scope := h.access(r).GrantedScope
+	receipt, err := h.cfg.Runs.Stop(r.Context(), scope, runflow.RunID(runID), operationID)
+	if err != nil {
+		h.writeStopError(w, err)
+		return
+	}
+	writeStopReceipt(w, r, h.cfg.Runs, scope, runflow.RunID(runID), receipt)
 }
 
 // streamRunEvents serves the per-run SSE event stream. Replay is bounded; a

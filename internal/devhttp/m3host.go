@@ -411,6 +411,25 @@ func m3TaskViewOf(state *m3TaskState) m3TaskView {
 	}
 }
 
+// m3OpenCleanupTimeout bounds the worktree cleanup of an open that failed after
+// the worktree was created. It is a local development-host bound, not a wire
+// value.
+const m3OpenCleanupTimeout = 15 * time.Second
+
+// m3CleanupUnboundTask removes the worktree of a task whose task-bound run seam
+// could not be assembled. It never reuses the request context: the client may
+// already be gone, and the cleanup must still run. The cleanup runs on a
+// detached context with a bounded timeout, so a stuck Git child cannot hold the
+// handler open forever either (#354).
+func m3CleanupUnboundTask(task *m3workspace.Task, requestCtx context.Context) error {
+	if task == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(requestCtx), m3OpenCleanupTimeout)
+	defer cancel()
+	return task.Close(ctx)
+}
+
 // m3OpenTask opens one detached worktree at the requested baseline commit and
 // records it under its task id. It creates nothing for a duplicate open and
 // keeps no half-open reservation.
@@ -459,7 +478,7 @@ func (h *handler) m3OpenTask(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.M3.RunModel != nil {
 		runHost, runErr := buildM3RunHost(task, h.access(r).GrantedScope, h.cfg.M3.RunModel, h.cfg.M3.RunCounters)
 		if runErr != nil {
-			_ = task.Close(r.Context())
+			_ = m3CleanupUnboundTask(task, r.Context())
 			h.m3.abortOpen(req.TaskID)
 			h.writeM3StorageUnknown(w, "m3-run")
 			return

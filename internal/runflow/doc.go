@@ -25,14 +25,17 @@
 //     already-finished and its history is not rewritten.
 //
 // M2-B tool lifecycle (model tool calls, approval, disposition, supplementary
-// input fence and Stop ordering) lives here too, on top of the M2-A read-only
-// execution seam (internal/tools):
+// input fence and Stop ordering) lives here too, on top of the tool execution
+// seam:
 //
 //   - GenerateResult may carry complete tool proposals; a result with no tool
 //     calls keeps the M1 text path unchanged;
-//   - the host injects a ToolExecutor and a ToolPermit. A permit-covered
-//     read-only call inside the fixed root is admitted automatically; a call
-//     outside the root is unavailable, never an interactive approval;
+//   - the host injects a ToolExecutor and a ToolPermit. A permit-covered call
+//     inside the fixed root is admitted automatically; a call outside the root
+//     is unavailable, never an interactive approval. The M2 host's executor
+//     exposes the compiled read-only table; the M3 task-bound host exposes a
+//     table that also carries its compiled write tools, and this package's
+//     lifecycle is identical for both;
 //   - every proposal carries a version and a content fingerprint covering the
 //     tool, its compiled version, canonical arguments, permit version/root and
 //     input epoch. An approval is bound to the fingerprint and version, so a

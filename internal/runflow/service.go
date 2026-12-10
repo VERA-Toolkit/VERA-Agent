@@ -18,7 +18,7 @@ import (
 
 // Counters is the injectable zero-call counter set the run increments for model
 // calls. Tool calls stay at zero in M1 (no tools exist); the counter is carried
-// so a read-only path can prove it never triggers either.
+// so a run that takes no tool path can prove it never triggers one either.
 type Counters struct {
 	ModelCalls *atomic.Int64
 	ToolCalls  *atomic.Int64
@@ -51,12 +51,14 @@ type Config struct {
 	// before it is told to read the history snapshot instead. Zero means
 	// DefaultReplayLimit.
 	ReplayLimit int
-	// ToolExecutor is the M2-A read-only execution seam. When nil no tool call
-	// can execute and every proposal is closed as unavailable; the M1 text
-	// path is unchanged.
+	// ToolExecutor is the tool execution seam. When nil no tool call can
+	// execute and every proposal is closed as unavailable; the M1 text path is
+	// unchanged. The M2 host injects the compiled read-only table; the M3
+	// task-bound host injects the task's read-only table plus its compiled write
+	// tools.
 	ToolExecutor ToolExecutor
-	// ToolPermit is the host-injected read-only range permit. It is required
-	// for a tool call to be admitted; a model never supplies one.
+	// ToolPermit is the host-injected range permit. It is required for a tool
+	// call to be admitted; a model never supplies one.
 	ToolPermit *ToolPermit
 	// ToolDefinitions are the provider-ready declarations of the permit-covered
 	// tools, built once by the host from the compiled tool table. They are
@@ -411,8 +413,9 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		batches, err := s.executeToolRound(turn, live, round, result.Text, result.ToolCalls)
 		if err != nil {
 			// A tool call whose durable record cannot be written must not be
-			// reported to the model as executable. Fail closed; the read-only
-			// tool has no external side effect to compensate.
+			// reported to the model as executable. Fail closed; the call's
+			// external side effect (if the tool has one) cannot be confirmed,
+			// so the run must not claim a clean non-execution.
 			genErr = NewModelFailure("tool_record_storage", err)
 			break
 		}
@@ -764,8 +767,9 @@ type liveRun struct {
 	// always committed seq order.
 	publishMu sync.Mutex
 
-	// mu guards the replay window and the subscriber set.
+	// mu guards the replay window, the subscriber set and the shutdown flag.
 	mu          sync.Mutex
+	closed      bool
 	events      []Event
 	lastSeq     int64
 	subs        map[chan Event]struct{}
@@ -855,6 +859,10 @@ func (l *liveRun) lag(afterSeq int64) int64 {
 }
 
 // subscribe atomically snapshots the replay window and registers a subscriber.
+// A live run that has already shut down (everything was closed and the run was
+// removed) hands back a closed continuation channel instead of registering a
+// subscriber that nobody would ever signal; that keeps a subscription taken
+// during shutdown from parking its consumer forever (#354).
 func (l *liveRun) subscribe(afterSeq int64) ([]Event, int64, chan Event) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -869,7 +877,7 @@ func (l *liveRun) subscribe(afterSeq int64) ([]Event, int64, chan Event) {
 		oldest = l.events[0].Seq
 	}
 	ch := make(chan Event, 256)
-	if l.terminalLocked() {
+	if l.closed || l.terminalLocked() {
 		// The stream is already over: hand back the window and a closed
 		// continuation instead of registering a subscriber that would never be
 		// signalled.
@@ -896,10 +904,14 @@ func (l *liveRun) unsubscribe(ch chan Event) {
 	}
 }
 
-// closeAll closes every subscriber channel. It is safe to call repeatedly.
+// closeAll marks the run shut down and closes every subscriber channel. Once
+// closed, a later subscribe returns an already-closed channel, so the shutdown
+// and the subscription path can never race into one open channel that nobody
+// owns. It is safe to call repeatedly.
 func (l *liveRun) closeAll() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.closed = true
 	for ch := range l.subs {
 		close(ch)
 		delete(l.subs, ch)
