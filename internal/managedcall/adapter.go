@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // Bounded, client-visible failure classes. A provider message, credential or

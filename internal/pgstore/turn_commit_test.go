@@ -9,8 +9,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // TestTurnCommitErrorIsNeverAContractConflict is the regression for #253: a

@@ -19,9 +19,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/runsignals"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/signallog"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // This file is the S3 acceptance proof (#377): one real M2 run over the real

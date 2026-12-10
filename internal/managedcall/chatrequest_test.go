@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // decodeChat decodes the request bytes buildChatRequest produced.

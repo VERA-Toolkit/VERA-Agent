@@ -15,9 +15,9 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/group"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/runsignals"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/signallog"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // This file is the S2 (#389) PostgreSQL end-to-end proof of ADR-053 stage 3: one

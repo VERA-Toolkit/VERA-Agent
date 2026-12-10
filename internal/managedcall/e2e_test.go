@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall/managedtest"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 func storeEvents(t *testing.T, store *runflow.MemoryStore, runID runflow.RunID) []runflow.Event {

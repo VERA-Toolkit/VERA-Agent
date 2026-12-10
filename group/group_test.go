@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/execstore"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 
 	"github.com/VERA-Toolkit/VERA-Agent/group"
 )

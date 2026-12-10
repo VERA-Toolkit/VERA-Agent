@@ -39,7 +39,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // M3HostConfig is the host-only configuration of the /m3 surface. Every value is

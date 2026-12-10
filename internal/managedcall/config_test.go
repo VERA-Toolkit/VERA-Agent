@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 func TestLoadConfigFailsClosedAndNeverEchoesValues(t *testing.T) {

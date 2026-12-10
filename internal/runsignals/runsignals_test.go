@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/signallog"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // validDraft is a minimal envelope with a whitelisted payload.

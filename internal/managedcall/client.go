@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // Router operations of the development-only model chain (#262). They are

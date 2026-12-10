@@ -11,9 +11,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // Store implements runflow.Store as the durable authority for turn/run facts.

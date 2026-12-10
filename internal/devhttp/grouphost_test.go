@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/group"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // The group host tests pin the development-only /group/runs surface without a

@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // DefaultToolRootRef is the opaque, non-secret root reference used when the

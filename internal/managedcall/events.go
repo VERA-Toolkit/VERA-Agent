@@ -11,7 +11,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // Event types of the VERA-owned projection. They are not the provider's SSE

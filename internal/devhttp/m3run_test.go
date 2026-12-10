@@ -27,9 +27,9 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // m3RunBoundToolNames is the exact task-bound tool surface: the compiled
@@ -659,7 +659,7 @@ func boundedGateReason(value string) bool {
 // leak-freedom, not the subscribe/closeAll race itself: the deterministic
 // red-on-old-implementation proof for that race is
 // TestClosedLiveRunHandsOutClosedSubscription and
-// TestCloseAllConcurrentSubscribeNeverLeavesAnOpenChannel in internal/runflow.
+// TestCloseAllConcurrentSubscribeNeverLeavesAnOpenChannel in kernel/runflow.
 func TestM3TaskCloseShutsDownTaskRun(t *testing.T) {
 	modelStarted := make(chan struct{})
 	release := make(chan struct{})
