@@ -52,17 +52,42 @@ func newRunState(trace runflow.TraceID, parent runflow.SignalID, planID string, 
 
 // supervise is the deterministic stage-3 supervisor of ADR-053 §二: it splits
 // the fixed roster into two subtasks, dispatches them in parallel, collects both
-// outcomes and aggregates them. The plan is always finalized (completed or
-// failed) before Run returns, even when a worker failed or timed out.
-func (r *Runner) supervise(ctx context.Context, comm GroupComm, trace runflow.TraceID, parent runflow.SignalID, goal string, res RunResult) (RunResult, error) {
+// outcomes and aggregates them. The plan is always finalized (completed, failed
+// or, on a caller cancellation, failed as the honest terminal of a cancelled
+// run) before Run returns, even when dispatch, collect, settlement, validation
+// or the transport itself fails.
+//
+// Lifecycle: the transport is quiesced (Close cancels the workers and waits until
+// their own step appends are durable) before the supervisor appends a missing
+// step, validates the step log or finalizes the plan. Run therefore never appends
+// a step after it returned, and the durable step count of one plan stays exactly
+// one row per roster member.
+func (r *Runner) supervise(ctx context.Context, comm CloserComm, trace runflow.TraceID, parent runflow.SignalID, goal string, res RunResult) (result RunResult, err error) {
 	state := newRunState(trace, parent, res.PlanID, r.now, r.cfg.Roster)
 	completed := false
+	// Defer order is LIFO: the transport is closed (cancel + join) before the
+	// terminal plan write, so no early return can finalize a plan while a worker
+	// could still append a step row.
+	defer func() {
+		if finalErr := r.finalizePlan(ctx, result.PlanID, completed); finalErr != nil {
+			err = errors.Join(err, finalErr)
+		}
+	}()
+	defer func() {
+		if closeErr := comm.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("group: close the group comm: %w", closeErr))
+		}
+	}()
 
-	var err error
 	if err = r.dispatchAll(ctx, comm, state, goal); err != nil {
 		return res, err
 	}
 	joinErr := r.collectAll(ctx, comm, state)
+	// Settle only after the transport joined: the worker goroutines may still be
+	// appending their own step row after a join timeout or cancellation.
+	if closeErr := comm.Close(); closeErr != nil {
+		joinErr = errors.Join(joinErr, fmt.Errorf("group: close the group comm: %w", closeErr))
+	}
 	if joinErr != nil && !isJoinInterruption(joinErr) {
 		return res, joinErr
 	}
@@ -72,13 +97,8 @@ func (r *Runner) supervise(ctx context.Context, comm GroupComm, trace runflow.Tr
 	if err = r.validateSteps(ctx, state); err != nil {
 		return res, err
 	}
-	res, completed, err = r.buildResult(res, state)
-	if finalErr := r.finalizePlan(ctx, res.PlanID, completed); finalErr != nil {
-		if err == nil {
-			err = finalErr
-		}
-	}
-	return res, err
+	result, completed, err = r.buildResult(res, state)
+	return result, err
 }
 
 // dispatchAll writes the two dispatch messages (both parented on the external
@@ -134,9 +154,11 @@ func (r *Runner) collectAll(ctx context.Context, comm GroupComm, state *runState
 }
 
 // settleUncollected records every subtask that delivered no result within the
-// join window as timed out (or failed when the caller cancelled the run). It uses
-// a finalize context so the state writes still land after the join window
-// expired.
+// join window as timed out (or failed when the caller cancelled the run). It runs
+// after the transport was closed, so every worker step append is already durable:
+// a subtask whose worker appended its own step but whose result never reached the
+// supervisor reuses that row instead of appending a second one. The state writes
+// use a detached context so they still land after the join window expired.
 func (r *Runner) settleUncollected(ctx context.Context, state *runState, joinErr error) error {
 	pending := state.pending(r.cfg.Roster)
 	if len(pending) == 0 {
@@ -144,16 +166,44 @@ func (r *Runner) settleUncollected(ctx context.Context, state *runState, joinErr
 	}
 	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeTimeout)
 	defer cancel()
+	existing, err := r.durableSteps(settleCtx, state)
+	if err != nil {
+		return err
+	}
 	for _, id := range pending {
 		missing := Result{TaskID: id, Err: fmt.Errorf("%w: join window expired", ErrWorkerTimeout)}
 		if errors.Is(joinErr, context.Canceled) && !errors.Is(joinErr, context.DeadlineExceeded) {
 			missing.Err = fmt.Errorf("%w: run cancelled", ErrWorkerFailed)
+		}
+		if stepID, ok := existing[id]; ok {
+			// The worker's own row is the honest one: record the timeout outcome
+			// against it and never append a duplicate failed row.
+			missing.StepID = stepID
 		}
 		if err := r.settleResult(settleCtx, state, missing); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// durableSteps reads the step log back and maps every subtask that already owns a
+// step row to that row id. It is the no-duplicate guard of the timeout arm: the
+// supervisor never appends a second row for a subtask that already has one.
+func (r *Runner) durableSteps(ctx context.Context, state *runState) (map[TaskID]string, error) {
+	steps, err := r.cfg.Exec.ListSteps(ctx, state.planID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: list steps: %v", ErrStore, err)
+	}
+	owners := make(map[TaskID]string, len(steps))
+	for _, step := range steps {
+		taskID, err := r.stepOwner(state, step)
+		if err != nil {
+			return nil, err
+		}
+		owners[taskID] = step.StepID
+	}
+	return owners, nil
 }
 
 // settleResult writes the collect message of one subtask and appends its exec
@@ -168,6 +218,12 @@ func (r *Runner) settleResult(ctx context.Context, state *runState, result Resul
 	if state.settled[result.TaskID] {
 		return fmt.Errorf("%w: duplicate result for subtask %q", ErrProtocol, result.TaskID)
 	}
+	if result.StepID == "" && result.Err == nil {
+		// A completed result without the worker's own step is an unreachable
+		// state: the production worker always appends its step before it
+		// delivers. Fail closed instead of fabricating a done step.
+		return fmt.Errorf("%w: completed result of subtask %q has no step", ErrProtocol, result.TaskID)
+	}
 	state.settled[result.TaskID] = true
 	outcome := Outcome{TaskID: result.TaskID, RunID: result.RunID, Status: OutcomeCompleted}
 	if result.Err != nil {
@@ -181,9 +237,9 @@ func (r *Runner) settleResult(ctx context.Context, state *runState, result Resul
 		return err
 	}
 	if result.StepID == "" {
-		// A worker that delivered a result without its own step row (or never
-		// delivered one, on the timeout path) cannot leave a silent gap in the
-		// append-only step log: the supervisor appends the bounded failed step.
+		// A worker that failed or timed out before appending its own step cannot
+		// leave a silent gap in the append-only step log: the supervisor appends
+		// the bounded failed step.
 		stepID, err := r.appendSupervisorStep(ctx, state, result.TaskID, outcome)
 		if err != nil {
 			return err

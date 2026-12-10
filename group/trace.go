@@ -45,13 +45,6 @@ const (
 	SignalStatusInProgress = "in_progress"
 )
 
-// Bounded collect reasons. A worker error is never forwarded verbatim into the
-// append-only chain: an unreviewed error text could carry file content.
-const (
-	reasonWorkerFailed  = "worker_failed"
-	reasonWorkerTimeout = "worker_timeout"
-)
-
 // groupSignal is the a-priori part of one group message. The emitter adds the
 // trace id, the parent link and the fixed channel/source/destination/topic/
 // priority envelope.

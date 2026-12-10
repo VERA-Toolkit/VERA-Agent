@@ -35,6 +35,12 @@ const groupIntegrationGoal = "read both group files and report their contents"
 // groupIntegrationProjectID is the bootstrap placeholder plan project identity.
 const groupIntegrationProjectID = "00000000-0000-4000-8000-000000000389"
 
+// groupIntegrationOwnerSubjectID is the plan owner identity of this test. The
+// exec row counts are narrowed to it: the PG-gated suites share one database and
+// `go test ./...` runs packages concurrently, so a whole-table delta would be
+// perturbed by internal/pgstore/exec_integration_test.go (spec-2 of #389).
+const groupIntegrationOwnerSubjectID = "group-integration-supervisor"
+
 // newGroupRunner assembles the production group entry over the real PostgreSQL
 // exec store and the real signal writer, with deterministic fake-model workers
 // over the real read-only tool table.
@@ -56,7 +62,7 @@ func newGroupRunner(t *testing.T, workspaceRoot string, sink *runsignals.Sink, s
 		WorkspaceRoot:  workspaceRoot,
 		WorkerTimeout:  30 * time.Second,
 		ProjectID:      groupIntegrationProjectID,
-		OwnerSubjectID: "group-integration-supervisor",
+		OwnerSubjectID: groupIntegrationOwnerSubjectID,
 	})
 	if err != nil {
 		t.Fatalf("group.NewRunner: %v", err)
@@ -204,15 +210,22 @@ func tracePayload(t *testing.T, signal storedTraceSignal) map[string]any {
 	return payload
 }
 
-// execCounts returns the current exec row counts, so the test asserts the delta
-// of one run instead of assuming it is the only run on the database.
+// execCounts returns the current exec row counts of this test's plans, so the
+// test asserts the delta of one run instead of assuming it is the only run on the
+// database. The count is narrowed by the plan owner subject: the PG-gated package
+// suites share the database and run concurrently, and a whole-table count would
+// be perturbed by plans/steps written by internal/pgstore/exec_integration_test.go.
 func execCounts(t *testing.T, reader *pgxpool.Pool) (plans, steps int) {
 	t.Helper()
 	ctx := context.Background()
-	if err := reader.QueryRow(ctx, `SELECT count(*) FROM exec.task_plans`).Scan(&plans); err != nil {
+	if err := reader.QueryRow(ctx, `SELECT count(*) FROM exec.task_plans WHERE owner_subject_id = $1`,
+		groupIntegrationOwnerSubjectID).Scan(&plans); err != nil {
 		t.Fatalf("count plans: %v", err)
 	}
-	if err := reader.QueryRow(ctx, `SELECT count(*) FROM exec.task_steps`).Scan(&steps); err != nil {
+	if err := reader.QueryRow(ctx, `SELECT count(*)
+		FROM exec.task_steps AS step
+		JOIN exec.task_plans AS plan ON plan.plan_id = step.plan_id
+		WHERE plan.owner_subject_id = $1`, groupIntegrationOwnerSubjectID).Scan(&steps); err != nil {
 		t.Fatalf("count steps: %v", err)
 	}
 	return plans, steps

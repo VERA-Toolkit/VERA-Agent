@@ -14,8 +14,8 @@ import (
 // This file holds the bounded exec-step rendering shared by the two writers of a
 // group step: the worker appends its own step when it delivers an outcome
 // (ADR-053 §六: the executing agent only appends step rows), and the supervisor
-// appends the honest failed step of a worker that never delivered. Neither path
-// ever rewrites a committed step.
+// appends the honest failed step of a worker that has no step row of its own.
+// Neither path ever rewrites a committed step.
 
 // stepOutcome is the bounded JSON result of one exec step. It never carries file
 // body text or the model completion.

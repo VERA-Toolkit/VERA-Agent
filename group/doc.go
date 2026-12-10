@@ -21,8 +21,12 @@
 //     the supervisor creates one exec.task_plans row and is the only writer of
 //     its status; the executing agent appends its own exec.task_steps row when
 //     it delivers an outcome, and the supervisor appends exactly one honest
-//     failed step for a worker that never delivered (join timeout or
-//     cancellation). A committed step is never rewritten.
+//     failed step only when the worker has no row of its own (join timeout,
+//     cancellation or a failed worker step write). The supervisor closes and
+//     joins the transport before it settles, validates and finalizes, so every
+//     plan ends with exactly one step row per roster member and a terminal
+//     status, and no step is appended after Run returned. A committed step is
+//     never rewritten.
 //
 // # Trace semantics (ADR-053 §五, grill D4)
 //

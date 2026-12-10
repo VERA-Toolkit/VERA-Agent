@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,8 +39,10 @@ const (
 type Config struct {
 	// Comm is the optional GroupComm transport. nil makes each run build the
 	// in-process implementation from Roster and NewWorker (the production path);
-	// a test injects its own implementation and owns its lifecycle.
-	Comm GroupComm
+	// a test injects its own implementation. A comm is single-run: Run consumes
+	// the transport of one run and closes it before returning, so the in-flight
+	// workers have stopped and joined before the plan is finalized.
+	Comm CloserComm
 	// Roster is the explicit, fixed roster of the group: exactly two members,
 	// each reading one workspace file (grill D2).
 	Roster []Member
@@ -179,13 +180,14 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	if err := validateGoal(req.Goal); err != nil {
 		return RunResult{}, err
 	}
-	comm, owned, err := r.commForRun()
+	comm, err := r.commForRun()
 	if err != nil {
 		return RunResult{}, err
 	}
-	if owned {
-		defer func() { _ = comm.(io.Closer).Close() }()
-	}
+	// Every transport of a run is owned by the run: close it on every return
+	// path, including the plan-creation failures below. Closing cancels and
+	// joins the workers, so no worker step append can outlive Run.
+	defer func() { _ = comm.Close() }()
 	result := RunResult{
 		TraceID:         traceID,
 		RequestSignalID: parentID,
@@ -204,22 +206,25 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	}
 	result.PlanID = plan.PlanID
 	if _, err := r.cfg.Exec.UpdatePlanStatus(ctx, plan.PlanID, execstore.PlanInProgress); err != nil {
-		return result, fmt.Errorf("%w: mark plan in progress: %v", ErrStore, err)
+		// The plan exists, so it must not be left in draft: make the single
+		// terminal write attempt and report both failures.
+		updateErr := fmt.Errorf("%w: mark plan in progress: %v", ErrStore, err)
+		if finalErr := r.finalizePlan(ctx, plan.PlanID, false); finalErr != nil {
+			return result, errors.Join(updateErr, finalErr)
+		}
+		return result, updateErr
 	}
 	return r.supervise(ctx, comm, runflow.TraceID(traceID), runflow.SignalID(parentID), req.Goal, result)
 }
 
-// commForRun resolves the transport of one run. The runner owns the in-process
-// implementation it builds; an injected implementation stays owned by the caller.
-func (r *Runner) commForRun() (GroupComm, bool, error) {
+// commForRun resolves the transport of one run. The runner builds the in-process
+// implementation when the host did not inject one; either way the transport is
+// closed by Run.
+func (r *Runner) commForRun() (CloserComm, error) {
 	if r.cfg.Comm != nil {
-		return r.cfg.Comm, false, nil
+		return r.cfg.Comm, nil
 	}
-	comm, err := NewMemoryComm(r.cfg.Roster, r.cfg.NewWorker)
-	if err != nil {
-		return nil, false, err
-	}
-	return comm, true, nil
+	return NewMemoryComm(r.cfg.Roster, r.cfg.NewWorker)
 }
 
 // validateRosterFiles resolves the host workspace root and proves every roster

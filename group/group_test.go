@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"testing"
 	"time"
@@ -27,15 +26,16 @@ import (
 const suiteGoal = "read both group files and report their contents"
 
 // commBuilder builds one GroupComm implementation and returns the worker texts
-// the aggregate is expected to carry.
-type commBuilder func(t *testing.T, env *suiteEnv) (comm group.GroupComm, wantTexts [2]string)
+// the aggregate is expected to carry. The transport is a CloserComm: Run
+// cancels and joins it before it settles missing subtasks.
+type commBuilder func(t *testing.T, env *suiteEnv) (comm group.CloserComm, wantTexts [2]string)
 
 // commBuilders returns one builder per implementation under test.
 func commBuilders() map[string]commBuilder {
 	return map[string]commBuilder{
 		// The in-process implementation over real runflow workers: the worker
 		// turn reads the workspace file through the compiled M2 table.
-		"memory": func(t *testing.T, env *suiteEnv) (group.GroupComm, [2]string) {
+		"memory": func(t *testing.T, env *suiteEnv) (group.CloserComm, [2]string) {
 			factory := func(member group.Member) (group.Worker, error) {
 				return group.NewRunflowWorker(newReadFileModel(member.File), testScope, env.dir, env.exec)
 			}
@@ -46,7 +46,7 @@ func commBuilders() map[string]commBuilder {
 			return comm, env.texts
 		},
 		// The scripted fake implementation: no worker runs, results are injected.
-		"fake": func(t *testing.T, env *suiteEnv) (group.GroupComm, [2]string) {
+		"fake": func(t *testing.T, env *suiteEnv) (group.CloserComm, [2]string) {
 			texts := [2]string{"alpha scripted answer", "beta scripted answer"}
 			return newScriptedComm(t, env.roster, texts, env.exec), texts
 		},
@@ -70,11 +70,8 @@ func runCallerSuite(t *testing.T, build commBuilder) {
 	t.Helper()
 	env := newSuiteEnv(t)
 	comm, wantTexts := build(t, env)
-	t.Cleanup(func() {
-		if closer, ok := comm.(io.Closer); ok {
-			_ = closer.Close()
-		}
-	})
+	t.Cleanup(func() { _ = comm.Close() })
+	assertLiveCommLifecycle(t, env, comm)
 	runner := mustRunner(t, env, comm)
 	res, err := runner.Run(context.Background(), group.RunRequest{
 		TraceID:        env.trace,
@@ -91,15 +88,28 @@ func runCallerSuite(t *testing.T, build commBuilder) {
 }
 
 // mustRunner builds the runner under test and fails the test on a config error.
-func mustRunner(t *testing.T, env *suiteEnv, comm group.GroupComm) *group.Runner {
+func mustRunner(t *testing.T, env *suiteEnv, comm group.CloserComm) *group.Runner {
 	t.Helper()
 	return mustRunnerWithTimeout(t, env, comm, 5*time.Second)
 }
 
 // mustRunnerWithTimeout builds a runner with an explicit join window.
-func mustRunnerWithTimeout(t *testing.T, env *suiteEnv, comm group.GroupComm, timeout time.Duration) *group.Runner {
+func mustRunnerWithTimeout(t *testing.T, env *suiteEnv, comm group.CloserComm, timeout time.Duration) *group.Runner {
 	t.Helper()
 	runner, err := group.NewRunner(env.configOf(comm, timeout))
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	return runner
+}
+
+// newProductionRunner builds the runner with the production in-process transport:
+// Config.Comm stays nil, so Run builds and owns the memory comm from NewWorker.
+func newProductionRunner(t *testing.T, env *suiteEnv, factory group.WorkerFactory, timeout time.Duration) *group.Runner {
+	t.Helper()
+	cfg := env.configOf(nil, timeout)
+	cfg.NewWorker = factory
+	runner, err := group.NewRunner(cfg)
 	if err != nil {
 		t.Fatalf("NewRunner: %v", err)
 	}
@@ -299,9 +309,10 @@ func assertExecSteps(t *testing.T, steps []execstore.Step, env *suiteEnv, res gr
 	}
 }
 
-// assertCommLifecycle exercises the seam's non-dispatch methods and the closed
-// contract through the interface only.
-func assertCommLifecycle(t *testing.T, env *suiteEnv, comm group.GroupComm) {
+// assertLiveCommLifecycle exercises the seam's non-dispatch methods before the
+// run consumes the transport. The runner closes the comm on every Run path, so
+// these can only be asserted on a live comm.
+func assertLiveCommLifecycle(t *testing.T, env *suiteEnv, comm group.CloserComm) {
 	t.Helper()
 	ctx := context.Background()
 	if err := comm.Progress(ctx, group.Progress{TaskID: group.TaskID(env.roster[0].ID)}); err != nil {
@@ -310,12 +321,15 @@ func assertCommLifecycle(t *testing.T, env *suiteEnv, comm group.GroupComm) {
 	if err := comm.Broadcast(ctx, group.Message{Topic: "group"}); err != nil {
 		t.Fatalf("Broadcast on a live comm: %v", err)
 	}
-	closer, ok := comm.(io.Closer)
-	if !ok {
-		t.Fatalf("the tested comm %T does not expose a lifecycle Close", comm)
-	}
-	if err := closer.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+}
+
+// assertCommLifecycle proves the transport lifecycle through the seam: Run
+// closed the comm, Close stays idempotent and a closed comm refuses dispatches.
+func assertCommLifecycle(t *testing.T, env *suiteEnv, comm group.CloserComm) {
+	t.Helper()
+	ctx := context.Background()
+	if err := comm.Close(); err != nil {
+		t.Fatalf("Close on the already consumed comm: %v", err)
 	}
 	err := comm.Dispatch(ctx, group.Task{ID: group.TaskID(env.roster[0].ID)})
 	if !errors.Is(err, group.ErrClosed) {
@@ -459,4 +473,220 @@ func TestNewRunnerRejectsUnsafeConfiguration(t *testing.T) {
 	if _, err := group.NewRunner(valid); err != nil {
 		t.Fatalf("the unmutated configuration was rejected: %v", err)
 	}
+}
+
+// assertPlanFailed proves the single terminal plan write of an error arm: one
+// plan row whose durable status and last status transition are both failed.
+func assertPlanFailed(t *testing.T, env *suiteEnv) {
+	t.Helper()
+	plans, _, transitions, _ := env.exec.snapshot()
+	if len(plans) != 1 {
+		t.Fatalf("exec plans = %d; want 1", len(plans))
+	}
+	if plans[0].Status != execstore.PlanFailed {
+		t.Fatalf("plan status = %q; want failed", plans[0].Status)
+	}
+	if len(transitions) == 0 || transitions[len(transitions)-1] != execstore.PlanFailed {
+		t.Fatalf("plan transitions = %v; want a final failed write", transitions)
+	}
+}
+
+// TestGroupRunFinalizesPlanOnErrorArm is std-1 of the #389 review: every error
+// return path of a group run still writes the single terminal plan status. The
+// audit sink, the worker step write, the step read and the in-progress status
+// write are each made to fail; the plan must end failed, never draft/in_progress.
+func TestGroupRunFinalizesPlanOnErrorArm(t *testing.T) {
+	injected := errors.New("injected failure")
+	tests := []struct {
+		name  string
+		setup func(env *suiteEnv)
+		want  error
+		steps int
+	}{
+		{
+			name:  "audit sink failure",
+			setup: func(env *suiteEnv) { env.sink.emitErr = injected },
+			want:  injected,
+			steps: 0,
+		},
+		{
+			name:  "worker step write failure",
+			setup: func(env *suiteEnv) { env.exec.appendErr = injected },
+			want:  injected,
+			steps: 0,
+		},
+		{
+			name:  "step read failure",
+			setup: func(env *suiteEnv) { env.exec.listErr = injected },
+			want:  group.ErrStore,
+			steps: 2,
+		},
+		{
+			name:  "mark in progress failure",
+			setup: func(env *suiteEnv) { env.exec.updateErrOnce = injected },
+			want:  group.ErrStore,
+			steps: 0,
+		},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			env := newSuiteEnv(t)
+			comm := newScriptedComm(t, env.roster, [2]string{"alpha answer", "beta answer"}, env.exec)
+			t.Cleanup(func() { _ = comm.Close() })
+			test.setup(env)
+			runner := mustRunner(t, env, comm)
+			_, err := runner.Run(context.Background(), group.RunRequest{
+				TraceID: env.trace, ParentSignalID: env.parent, Goal: suiteGoal,
+			})
+			if !errors.Is(err, test.want) {
+				t.Fatalf("Run error = %v; want %v", err, test.want)
+			}
+			assertPlanFailed(t, env)
+			_, steps, _, _ := env.exec.snapshot()
+			if len(steps) != test.steps {
+				t.Fatalf("exec steps = %d; want %d", len(steps), test.steps)
+			}
+		})
+	}
+}
+
+// TestGroupRunCompletedResultWithoutStepFailsClosed is spec-1 of the #389
+// review: a completed result without the worker's own step row is an unreachable
+// state, so the supervisor fails closed instead of appending a fabricated done
+// step.
+func TestGroupRunCompletedResultWithoutStepFailsClosed(t *testing.T) {
+	env := newSuiteEnv(t)
+	comm := newScriptedComm(t, env.roster, [2]string{"alpha answer", "beta answer"}, env.exec)
+	comm.incomplete[group.TaskID(env.roster[1].ID)] = true
+	t.Cleanup(func() { _ = comm.Close() })
+	runner := mustRunner(t, env, comm)
+
+	_, err := runner.Run(context.Background(), group.RunRequest{
+		TraceID: env.trace, ParentSignalID: env.parent, Goal: suiteGoal,
+	})
+	if !errors.Is(err, group.ErrProtocol) {
+		t.Fatalf("Run error = %v; want ErrProtocol", err)
+	}
+	assertPlanFailed(t, env)
+	_, steps, _, _ := env.exec.snapshot()
+	if len(steps) != 1 {
+		t.Fatalf("exec steps = %d; want 1 (only the delivered worker's own row)", len(steps))
+	}
+	if strings.Contains(steps[0].Description, env.roster[1].ID) {
+		t.Fatalf("supervisor fabricated a step for the incomplete worker: %q", steps[0].Description)
+	}
+}
+
+// TestGroupRunRealWorkerTimeoutKeepsTwoSteps is std-2 of the #389 review: the
+// production worker (real runflow service, real step append) is joined by the
+// supervisor before it settles, validates or finalizes, so a join timeout or a
+// caller cancellation still leaves exactly two step rows and no late append.
+func TestGroupRunRealWorkerTimeoutKeepsTwoSteps(t *testing.T) {
+	t.Run("join timeout", func(t *testing.T) {
+		env := newSuiteEnv(t)
+		parked := newParkedModel()
+		factory := func(member group.Member) (group.Worker, error) {
+			if member.File == env.files[1] {
+				return group.NewRunflowWorker(parked, testScope, env.dir, env.exec)
+			}
+			return group.NewRunflowWorker(newReadFileModel(member.File), testScope, env.dir, env.exec)
+		}
+		runner := newProductionRunner(t, env, factory, 150*time.Millisecond)
+		res, err := runner.Run(context.Background(), group.RunRequest{
+			TraceID: env.trace, ParentSignalID: env.parent, Goal: suiteGoal,
+		})
+		if !errors.Is(err, group.ErrWorkerTimeout) {
+			t.Fatalf("Run error = %v; want ErrWorkerTimeout", err)
+		}
+		assertPlanFailed(t, env)
+		assertTwoStepRows(t, env, res, [2]execstore.StepStatus{execstore.StepDone, execstore.StepFailed})
+		assertNoLateStep(t, env)
+	})
+
+	t.Run("caller cancellation", func(t *testing.T) {
+		env := newSuiteEnv(t)
+		parked := [2]*parkedModel{newParkedModel(), newParkedModel()}
+		factory := func(member group.Member) (group.Worker, error) {
+			for index, file := range env.files {
+				if member.File == file {
+					return group.NewRunflowWorker(parked[index], testScope, env.dir, env.exec)
+				}
+			}
+			return nil, group.ErrInvalid
+		}
+		runner := newProductionRunner(t, env, factory, 5*time.Second)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var res group.RunResult
+		var runErr error
+		done := make(chan struct{})
+		go func() {
+			res, runErr = runner.Run(ctx, group.RunRequest{
+				TraceID: env.trace, ParentSignalID: env.parent, Goal: suiteGoal,
+			})
+			close(done)
+		}()
+		select {
+		case <-parked[0].started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the parked worker never started its turn")
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Run did not return after the caller cancelled")
+		}
+		if !errors.Is(runErr, group.ErrWorkerFailed) {
+			t.Fatalf("Run error = %v; want ErrWorkerFailed", runErr)
+		}
+		assertPlanFailed(t, env)
+		assertTwoStepRows(t, env, res, [2]execstore.StepStatus{execstore.StepFailed, execstore.StepFailed})
+		assertNoLateStep(t, env)
+	})
+}
+
+// assertTwoStepRows proves the durable one-row-per-subtask invariant of a failed
+// run: exactly two rows, one per roster member, in the given statuses, and the
+// response step ids are exactly those durable rows.
+func assertTwoStepRows(t *testing.T, env *suiteEnv, res group.RunResult, want [2]execstore.StepStatus) {
+	t.Helper()
+	_, steps, _, _ := env.exec.snapshot()
+	if len(steps) != 2 {
+		t.Fatalf("exec steps = %d; want exactly one row per roster member (2): %+v", len(steps), steps)
+	}
+	seen := make(map[string]bool, len(env.roster))
+	for _, step := range steps {
+		for index, member := range env.roster {
+			if !strings.Contains(step.Description, member.ID) {
+				continue
+			}
+			if seen[member.ID] {
+				t.Fatalf("subtask %q has more than one step row: %+v", member.ID, steps)
+			}
+			seen[member.ID] = true
+			if step.Status != want[index] {
+				t.Fatalf("subtask %q step status = %q; want %q", member.ID, step.Status, want[index])
+			}
+		}
+	}
+	if len(seen) != len(env.roster) {
+		t.Fatalf("steps cover %d roster members; want %d: %+v", len(seen), len(env.roster), steps)
+	}
+	if len(res.StepIDs) != 2 || res.StepIDs[0] == res.StepIDs[1] {
+		t.Fatalf("result step ids = %v; want exactly the two durable row ids", res.StepIDs)
+	}
+}
+
+// assertNoLateStep proves Run returned only after the transport and every worker
+// were joined: a short wait must not add a step row or rewrite the plan.
+func assertNoLateStep(t *testing.T, env *suiteEnv) {
+	t.Helper()
+	time.Sleep(150 * time.Millisecond)
+	_, steps, _, _ := env.exec.snapshot()
+	if len(steps) != 2 {
+		t.Fatalf("exec steps after Run returned = %d; want 2 (a worker appended a late step)", len(steps))
+	}
+	assertPlanFailed(t, env)
 }

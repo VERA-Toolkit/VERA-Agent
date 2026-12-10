@@ -188,6 +188,9 @@ dispatch → 执行 → collect → 聚合，并把组内每条消息写进**调
 - `trace_seq` 由 append-only writer 在全局链锁 + per-trace 锁内分配；并发 worker 不会撞 seq，
   但**先后顺序不由调用方决定**，因此不要断言 collect 之间/与 dispatch 的严格 seq 先后（只断言
   树形父链与 1..N 无洞）。
+- bootstrap 期组内事件/状态词（`task_dispatched`/`task_progress`/`task_collected`；
+  `dispatched`/`in_progress`/`completed`/`failed`/`timed_out`）**尚未冻结**：它们只是本模块的
+  Go 字面量，阶段 4 中台接管评审可重定，不要当作闭集或跨阶段冻结词汇。
 
 ### exec 写回（AC3 口径）
 
@@ -196,10 +199,22 @@ dispatch → 执行 → collect → 聚合，并把组内每条消息写进**调
 - 执行 worker 只为自己的结果 `AppendStep`（append-only）：每个交付结果 1 行，共 2 行，`seq` 由
   store 在 per-plan advisory lock 下分配为 1、2，`status` ∈ `done`/`failed`；`result jsonb` 只放
   结构化摘要（`outcome`/`reason`/`content_length`/`content_sha256`/`run_id`），不放正文。
-- 主管只为「未交付的 worker」（join 超时、调用方取消、或 worker 的 step 写失败）补一条
-  bounded failed step，保证 append-only 日志无洞；任何已提交 step 都不会被重写。主管随后
-  `ListSteps` 读回校验：恰好 2 行、`seq` 连续。
-- 失败/超时也落 plan 终态与对应的 failed step，不会留下 `in_progress` 的 plan。
+- 主管先取消并**等待所有 worker goroutine 结束**（含它们各自的 step 追加），再做补齐 step、
+  `ListSteps` 校验与 plan finalize：因此 `Run` 返回后不会再追加任何 step。主管只为「没有自己
+  step 行的未交付 worker」（join 超时、调用方取消、或 worker 的 step 写失败）补一条 bounded
+  failed step；已有自己 step 行但结果未被回收的 worker 复用该行，**不重复补**，保证每个子任务
+  恰好 1 行、append-only 日志无洞；任何已提交 step 都不会被重写。主管随后 `ListSteps` 读回校验：
+  恰好 2 行、`seq` 连续。
+- 任何返回路径（含 dispatch / collect / settle / validate / plan 更新失败）都落 plan 终态
+  （成功 `completed`，失败或取消 `failed`）；不会留下 `in_progress` 或 `draft` 的 plan。
+
+### 门禁与并发复现
+
+- 常规门禁：`bash scripts/check.sh`（gofmt / vet / test / build；PG 腿无 DSN 时显式 SKIP）。
+- 并发实现（`group` 的 transport goroutine/channel、worker 取消与 step 追加时序）的固定复现命令：
+  `go test ./group/... -race -count=1`。
+- PG 端到端：`VERA_TEST_PG_DSN=... go test ./internal/devhttp -run TestGroupRunPostgresEndToEnd -v`
+  （无 DSN 显式 SKIP；计数断言按 plan owner 收窄，不与并发测试包互相干扰）。
 
 ### S3 驱动契约（不改 Go 也能写 `scripts/acceptance/real_group.py`）
 

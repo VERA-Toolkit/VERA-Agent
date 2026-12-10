@@ -33,8 +33,10 @@ type memoryComm struct {
 
 // NewMemoryComm builds the in-process GroupComm over one explicit roster. The
 // roster is the supervisor's dispatch table: a Task whose id is not a member is
-// refused by Dispatch instead of being silently dropped.
-func NewMemoryComm(roster []Member, factory WorkerFactory) (GroupComm, error) {
+// refused by Dispatch instead of being silently dropped. The returned value is a
+// CloserComm: the supervisor closes it after the collect phase and before it
+// settles missing subtasks, so a timeout can never race a worker step append.
+func NewMemoryComm(roster []Member, factory WorkerFactory) (CloserComm, error) {
 	if factory == nil {
 		return nil, fmt.Errorf("%w: worker factory is required", ErrInvalid)
 	}
@@ -62,7 +64,7 @@ func NewMemoryComm(roster []Member, factory WorkerFactory) (GroupComm, error) {
 	}, nil
 }
 
-var _ GroupComm = (*memoryComm)(nil)
+var _ CloserComm = (*memoryComm)(nil)
 
 // Dispatch accepts one subtask and starts its worker goroutine. It returns once
 // the goroutine is running; it never waits for the subtask result.
@@ -148,8 +150,10 @@ func (c *memoryComm) Broadcast(_ context.Context, msg Message) error {
 	return nil
 }
 
-// Close cancels every in-flight worker, waits for them and marks the comm
-// closed. It is idempotent and safe to call from a defer.
+// Close cancels every in-flight worker, waits until every worker returned
+// (including its own step append), and marks the comm closed. It is idempotent
+// and safe to call from a defer; the supervisor calls it before it appends a
+// missing step, validates the step log or finalizes the plan.
 func (c *memoryComm) Close() error {
 	c.mu.Lock()
 	if c.closed {

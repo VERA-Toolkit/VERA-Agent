@@ -98,7 +98,9 @@ var _ Worker = (*runflowWorker)(nil)
 // event, read the final answer back from the turn summary, and append the
 // worker's own exec step (ADR-053 §六: the executing agent only appends step
 // rows). A cancelled ctx or a non-completed terminal state is a bounded failure,
-// never a completed result with empty text.
+// never a completed result with empty text. The step append deliberately uses a
+// context detached from ctx: the transport's Close waits for Run to return, so
+// this append is durable before the supervisor settles, validates and finalizes.
 func (w *runflowWorker) Run(ctx context.Context, task Task) (Result, error) {
 	result := w.runTurn(ctx, task)
 	stepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizeTimeout)

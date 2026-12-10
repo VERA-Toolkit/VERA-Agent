@@ -159,9 +159,7 @@ func TestMemoryCommRefusesUnknownTaskAndUseAfterClose(t *testing.T) {
 	if _, err := comm.Collect(emptyCtx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Collect with nothing to collect = %v; want ctx deadline", err)
 	}
-	if closer, ok := comm.(interface{ Close() error }); !ok {
-		t.Fatal("the in-process comm does not expose a lifecycle Close")
-	} else if err := closer.Close(); err != nil {
+	if err := comm.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if err := comm.Dispatch(ctx, group.Task{ID: "worker-1"}); !errors.Is(err, group.ErrClosed) {

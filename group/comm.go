@@ -5,6 +5,7 @@ package group
 import (
 	"context"
 	"errors"
+	"io"
 )
 
 // TaskID identifies one roster member inside a group run. It is the stable,
@@ -69,6 +70,18 @@ type GroupComm interface {
 	Progress(ctx context.Context, event Progress) error
 	// Broadcast records one group-level broadcast message.
 	Broadcast(ctx context.Context, msg Message) error
+}
+
+// CloserComm is the GroupComm a group run consumes. The transport owns the
+// in-flight worker goroutines, so the lifecycle is part of the seam instead of a
+// hidden io.Closer type assertion: Close stops every in-flight worker, waits
+// until their own step appends are durable, and is idempotent. The supervisor
+// closes the transport before it settles missing subtasks, validates the step
+// log and finalizes the plan, so a reported timeout can never be followed by a
+// late worker step append (ADR-053 §六: exactly one step row per subtask).
+type CloserComm interface {
+	GroupComm
+	io.Closer
 }
 
 // Worker executes exactly one dispatched subtask. It is the execution seam the

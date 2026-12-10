@@ -42,14 +42,18 @@ func newUUID(t *testing.T) string {
 // the ids it gets back as parent links, it never parses them, so the writer's
 // UUID identity stays the production writer's business.
 type recordingSink struct {
-	mu     sync.Mutex
-	next   int
-	drafts []runflow.SignalDraft
+	mu      sync.Mutex
+	next    int
+	drafts  []runflow.SignalDraft
+	emitErr error
 }
 
 func (s *recordingSink) Emit(_ context.Context, draft runflow.SignalDraft) (runflow.SignalID, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.emitErr != nil {
+		return "", s.emitErr
+	}
 	s.next++
 	s.drafts = append(s.drafts, draft)
 	return runflow.SignalID(fmt.Sprintf("signal-%04d", s.next)), nil
@@ -65,13 +69,16 @@ func (s *recordingSink) all() []runflow.SignalDraft {
 // the same observable contract as the PostgreSQL store (plan created as draft,
 // single status writer, append-only contiguous step seq) without a database.
 type fakeExecStore struct {
-	mu          sync.Mutex
-	planSeq     int
-	stepSeq     int
-	plans       map[string]execstore.Plan
-	steps       map[string][]execstore.Step
-	transitions []execstore.PlanStatus
-	creates     []execstore.CreatePlanParams
+	mu            sync.Mutex
+	planSeq       int
+	stepSeq       int
+	plans         map[string]execstore.Plan
+	steps         map[string][]execstore.Step
+	transitions   []execstore.PlanStatus
+	creates       []execstore.CreatePlanParams
+	appendErr     error
+	listErr       error
+	updateErrOnce error
 }
 
 func newFakeExecStore() *fakeExecStore {
@@ -110,6 +117,11 @@ func (s *fakeExecStore) UpdatePlanStatus(_ context.Context, planID string, statu
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.updateErrOnce != nil {
+		err := s.updateErrOnce
+		s.updateErrOnce = nil
+		return execstore.Plan{}, err
+	}
 	plan, ok := s.plans[planID]
 	if !ok {
 		return execstore.Plan{}, execstore.ErrNotFound
@@ -126,6 +138,9 @@ func (s *fakeExecStore) AppendStep(_ context.Context, params execstore.AppendSte
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.appendErr != nil {
+		return execstore.Step{}, s.appendErr
+	}
 	if _, ok := s.plans[params.PlanID]; !ok {
 		return execstore.Step{}, execstore.ErrNotFound
 	}
@@ -148,6 +163,9 @@ func (s *fakeExecStore) ListSteps(_ context.Context, planID string) ([]execstore
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
 	return append([]execstore.Step(nil), s.steps[planID]...), nil
 }
 
@@ -179,27 +197,29 @@ func newUUIDLocked() string {
 // publishes (the join window has to expire). Like a real worker it appends its
 // own exec step before publishing a delivered result (ADR-053 §六).
 type scriptedComm struct {
-	mu       sync.Mutex
-	roster   map[group.TaskID]group.Member
-	texts    map[group.TaskID]string
-	failures map[group.TaskID]error
-	hanging  map[group.TaskID]bool
-	exec     execstore.Store
-	results  chan group.Result
-	closed   bool
-	progress []group.Progress
-	messages []group.Message
+	mu         sync.Mutex
+	roster     map[group.TaskID]group.Member
+	texts      map[group.TaskID]string
+	failures   map[group.TaskID]error
+	hanging    map[group.TaskID]bool
+	incomplete map[group.TaskID]bool
+	exec       execstore.Store
+	results    chan group.Result
+	closed     bool
+	progress   []group.Progress
+	messages   []group.Message
 }
 
 func newScriptedComm(t *testing.T, roster []group.Member, texts [2]string, exec execstore.Store) *scriptedComm {
 	t.Helper()
 	comm := &scriptedComm{
-		roster:   make(map[group.TaskID]group.Member, len(roster)),
-		texts:    make(map[group.TaskID]string, len(roster)),
-		failures: make(map[group.TaskID]error),
-		hanging:  make(map[group.TaskID]bool),
-		exec:     exec,
-		results:  make(chan group.Result, len(roster)),
+		roster:     make(map[group.TaskID]group.Member, len(roster)),
+		texts:      make(map[group.TaskID]string, len(roster)),
+		failures:   make(map[group.TaskID]error),
+		hanging:    make(map[group.TaskID]bool),
+		incomplete: make(map[group.TaskID]bool),
+		exec:       exec,
+		results:    make(chan group.Result, len(roster)),
 	}
 	for index, member := range roster {
 		id := group.TaskID(member.ID)
@@ -209,7 +229,7 @@ func newScriptedComm(t *testing.T, roster []group.Member, texts [2]string, exec 
 	return comm
 }
 
-var _ group.GroupComm = (*scriptedComm)(nil)
+var _ group.CloserComm = (*scriptedComm)(nil)
 
 func (c *scriptedComm) Dispatch(ctx context.Context, task group.Task) error {
 	c.mu.Lock()
@@ -225,6 +245,12 @@ func (c *scriptedComm) Dispatch(ctx context.Context, task group.Task) error {
 		return nil
 	}
 	result := group.Result{TaskID: task.ID, Text: c.texts[task.ID], RunID: "run-" + string(task.ID), Err: c.failures[task.ID]}
+	if c.incomplete[task.ID] {
+		// Simulate an unreachable transport: a completed result with no worker
+		// step row. The supervisor must fail closed, never fabricate a done step.
+		c.results <- result
+		return nil
+	}
 	stepID, err := c.appendStep(ctx, task, member, result)
 	if err != nil {
 		return err
@@ -383,6 +409,32 @@ func (m failingModel) Generate(context.Context, runflow.GenerateRequest, func(st
 	return runflow.GenerateResult{}, runflow.NewModelFailure("group_test_model_failed", nil)
 }
 
+// parkedModel is the deterministic fake model of a hanging worker: it signals
+// once when a worker turn starts and then blocks until the worker context is
+// cancelled or the run is stopped. It is the real-worker fixture of the
+// timeout/cancellation tests: the worker really runs (real runflow service, real
+// step append) and only the join window/ctx ends the turn.
+type parkedModel struct {
+	started chan struct{}
+	once    sync.Once
+}
+
+func newParkedModel() *parkedModel {
+	return &parkedModel{started: make(chan struct{})}
+}
+
+var _ runflow.Model = (*parkedModel)(nil)
+
+func (m *parkedModel) Generate(ctx context.Context, req runflow.GenerateRequest, emit func(string) error) (runflow.GenerateResult, error) {
+	m.once.Do(func() { close(m.started) })
+	select {
+	case <-ctx.Done():
+		return runflow.GenerateResult{}, ctx.Err()
+	case <-req.Stop:
+		return runflow.GenerateResult{}, runflow.ErrStopRequested
+	}
+}
+
 // suiteEnv is the shared fixture of the caller suite: one workspace with two
 // files, the caller-supplied trace/parent identities and the recording seams.
 type suiteEnv struct {
@@ -442,8 +494,8 @@ func newWorkerExec(t *testing.T) (*fakeExecStore, string) {
 }
 
 // configOf builds the group.Config under test. The comm is injected, so the
-// runner never builds one and the suite owns its lifecycle.
-func (e *suiteEnv) configOf(comm group.GroupComm, timeout time.Duration) group.Config {
+// runner does not build one; the runner consumes (closes) it on every Run path.
+func (e *suiteEnv) configOf(comm group.CloserComm, timeout time.Duration) group.Config {
 	return group.Config{
 		Comm:           comm,
 		Roster:         e.roster,
