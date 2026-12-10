@@ -13,15 +13,17 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
 )
 
-// This file defines the M2-B tool lifecycle vocabulary on top of the M2-A
-// read-only execution seam (internal/tools): the model-facing tool-call
-// proposal, the host range permit, the precheck/approval binding, the per-call
-// dispositions and the synthetic tool result that closes every call.
+// This file defines the M2-B tool lifecycle vocabulary on top of the tool
+// execution seam: the model-facing tool-call proposal, the host range permit,
+// the precheck/approval binding, the per-call dispositions and the synthetic
+// tool result that closes every call. The M2 host injects the compiled read-only
+// table (internal/tools); the M3 task-bound host injects the task's read-only
+// table plus its compiled write tools, and this vocabulary does not change.
 //
 // The contract follows the 2026-12-05 M2 grill decisions D5-D8:
 //
-//   - approval is a range permit for read-only calls inside the fixed root;
-//     every proposal still carries a version and a fingerprint, so a changed
+//   - approval is a range permit for calls inside the fixed root; every
+//     proposal still carries a version and a fingerprint, so a changed
 //     proposal can never ride an old decision;
 //   - denied, unavailable and expired are distinct outcomes; a call outside the
 //     fixed root is unavailable, never an interactive approval;
@@ -213,8 +215,8 @@ type ToolApproval struct {
 }
 
 // RangeApproval returns the automatic allow decision for a permit-covered
-// read-only proposal. It still carries the fingerprint and version, so it is a
-// binding, not a global boolean.
+// proposal. It still carries the fingerprint and version, so it is a binding,
+// not a global boolean.
 func RangeApproval(proposal ToolProposal) ToolApproval {
 	return ToolApproval{
 		ToolCallID:      proposal.ToolCallID,

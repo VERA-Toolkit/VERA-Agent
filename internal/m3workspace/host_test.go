@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -103,6 +104,59 @@ func TestCloseRemovesWorktreeAndIsIdempotent(t *testing.T) {
 	result := task.Tools().Execute(ToolCreateFile, []byte(`{"path":"readme.txt","content":"x","expected_version":"absent"}`))
 	if result.OK || result.Error == nil || result.Error.Code != CodeWriteFailed {
 		t.Fatalf("write on a closed task = %+v", result)
+	}
+}
+
+// TestConcurrentCloseAndReadsStayConsistent exercises the task lifecycle from
+// several goroutines: concurrent Closes must all succeed (Close is idempotent)
+// while concurrent reads either observe the open task or the closed-task
+// refusal, never a half-closed worktree. It is the m3workspace part of the
+// run-lifecycle -race coverage (#354).
+func TestConcurrentCloseAndReadsStayConsistent(t *testing.T) {
+	repo := initTestRepo(t)
+	baseline := headOf(t, repo)
+	host := newTestHost(t)
+	task := openTestTaskAt(t, host, repo, baseline, WriteSet{Allow: []string{"readme.txt"}})
+	worktree := task.Worktree()
+
+	const closers = 4
+	const readers = 8
+	closeResults := make(chan error, closers)
+	readResults := make(chan error, readers)
+	var wg sync.WaitGroup
+	wg.Add(closers + readers)
+	for i := 0; i < closers; i++ {
+		go func() {
+			defer wg.Done()
+			closeResults <- task.Close(context.Background())
+		}()
+	}
+	for i := 0; i < readers; i++ {
+		go func() {
+			defer wg.Done()
+			_, err := task.Candidate(context.Background())
+			readResults <- err
+		}()
+	}
+	wg.Wait()
+	close(closeResults)
+	close(readResults)
+
+	for err := range closeResults {
+		if err != nil {
+			t.Fatalf("concurrent Close: %v", err)
+		}
+	}
+	for err := range readResults {
+		if err != nil && !errors.Is(err, ErrTaskClosed) {
+			t.Fatalf("concurrent Candidate = %v; want a candidate or ErrTaskClosed", err)
+		}
+	}
+	if _, err := os.Stat(worktree); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("worktree directory still exists after the concurrent closes (err=%v)", err)
+	}
+	if registered := registeredWorktrees(t, host, repo); containsPath(registered, worktree) {
+		t.Fatalf("worktree is still registered after the concurrent closes: %v", registered)
 	}
 }
 

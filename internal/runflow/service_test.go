@@ -981,3 +981,59 @@ func TestModelReceivesAdmittedInputAndStopSignal(t *testing.T) {
 		t.Fatal("model did not receive the accepted-Stop signal")
 	}
 }
+
+// TestClosedLiveRunHandsOutClosedSubscription pins the shutdown side of the live
+// subscriber set: a subscription taken after closeAll must be handed a closed
+// channel instead of registering one nobody will ever close. Without this, a
+// watcher that opens its stream while the service is shutting down waits
+// forever and leaks its goroutine (#354).
+func TestClosedLiveRunHandsOutClosedSubscription(t *testing.T) {
+	live := newLiveRun(8)
+	live.prime(Event{Seq: 1, Type: EventTurnStarted})
+	live.closeAll()
+
+	_, _, ch := live.subscribe(0)
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatal("a subscription taken after closeAll delivered an event")
+		}
+	default:
+		t.Fatal("a subscription taken after closeAll is still open; its consumer would block forever")
+	}
+}
+
+// TestCloseAllConcurrentSubscribeNeverLeavesAnOpenChannel stresses the
+// subscribe/closeAll interleaving that the run lifecycle race hits: every
+// channel handed out concurrently with the shutdown must end up closed, so no
+// consumer can wait forever.
+func TestCloseAllConcurrentSubscribeNeverLeavesAnOpenChannel(t *testing.T) {
+	const subscriptions = 32
+	live := newLiveRun(8)
+	live.prime(Event{Seq: 1, Type: EventTurnStarted})
+
+	channels := make(chan chan Event, subscriptions)
+	var wg sync.WaitGroup
+	wg.Add(subscriptions)
+	for i := 0; i < subscriptions; i++ {
+		go func() {
+			defer wg.Done()
+			_, _, ch := live.subscribe(0)
+			channels <- ch
+		}()
+	}
+	live.closeAll()
+	wg.Wait()
+	close(channels)
+
+	for ch := range channels {
+		select {
+		case _, ok := <-ch:
+			if ok {
+				t.Fatal("a subscription survived the concurrent closeAll")
+			}
+		default:
+			t.Fatal("a subscription handed out around closeAll is still open")
+		}
+	}
+}

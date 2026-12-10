@@ -11,11 +11,13 @@ package devhttp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -44,33 +46,22 @@ var m3RunBoundToolNames = []string{
 // reviewer because the automatic gate always runs the semantic half.
 func newM3RunTestEnv(t *testing.T, model runflow.Model, verdict m3precheck.Verdict) *m3TestEnv {
 	t.Helper()
-	repo, baseline := m3TestRepo(t)
-	base := t.TempDir()
-	host, err := m3workspace.NewHost(base)
-	if err != nil {
-		t.Fatalf("m3workspace.NewHost: %v", err)
-	}
-	verifier := m3verify.New(nil)
-	reviewer := m3precheck.NewFakeSemanticModel(verdict)
-	cfg := validConfig(t, &fakeGate{}, writeAccessFile(t, testScope, time.Now().Add(time.Hour)))
-	cfg.M3 = &M3HostConfig{
-		Host:           host,
-		TargetRepo:     repo,
-		Verifier:       verifier,
-		VerifyManifest: m3verify.Manifest{Entries: []m3verify.Entry{m3HostHelperEntry(t)}},
-		Reviewer:       reviewer,
-		RunModel:       model,
-	}
-	handler, err := NewHandler(cfg)
-	if err != nil {
-		t.Fatalf("NewHandler: %v", err)
-	}
-	return &m3TestEnv{handler: handler, repo: repo, baseline: baseline, base: base, verifier: verifier, reviewer: reviewer}
+	return newM3RunTestEnvWithReviewer(t, model, m3precheck.NewFakeSemanticModel(verdict),
+		m3verify.Manifest{Entries: []m3verify.Entry{m3HostHelperEntry(t)}})
 }
 
 // newM3RunTestEnvWithManifest is newM3RunTestEnv with an explicit verification
 // entry, so a test can drive a failing or erroring fixed verification.
 func newM3RunTestEnvWithManifest(t *testing.T, model runflow.Model, verdict m3precheck.Verdict, entry m3verify.Entry) *m3TestEnv {
+	t.Helper()
+	return newM3RunTestEnvWithReviewer(t, model, m3precheck.NewFakeSemanticModel(verdict),
+		m3verify.Manifest{Entries: []m3verify.Entry{entry}})
+}
+
+// newM3RunTestEnvWithReviewer is the shared M3 run fixture: a real temporary
+// target repository, a real worktree base, the given deterministic semantic
+// reviewer and the given fixed-verification manifest.
+func newM3RunTestEnvWithReviewer(t *testing.T, model runflow.Model, reviewer m3precheck.SemanticModel, manifest m3verify.Manifest) *m3TestEnv {
 	t.Helper()
 	repo, baseline := m3TestRepo(t)
 	base := t.TempDir()
@@ -79,13 +70,12 @@ func newM3RunTestEnvWithManifest(t *testing.T, model runflow.Model, verdict m3pr
 		t.Fatalf("m3workspace.NewHost: %v", err)
 	}
 	verifier := m3verify.New(nil)
-	reviewer := m3precheck.NewFakeSemanticModel(verdict)
 	cfg := validConfig(t, &fakeGate{}, writeAccessFile(t, testScope, time.Now().Add(time.Hour)))
 	cfg.M3 = &M3HostConfig{
 		Host:           host,
 		TargetRepo:     repo,
 		Verifier:       verifier,
-		VerifyManifest: m3verify.Manifest{Entries: []m3verify.Entry{entry}},
+		VerifyManifest: manifest,
 		Reviewer:       reviewer,
 		RunModel:       model,
 	}
@@ -93,7 +83,11 @@ func newM3RunTestEnvWithManifest(t *testing.T, model runflow.Model, verdict m3pr
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
 	}
-	return &m3TestEnv{handler: handler, repo: repo, baseline: baseline, base: base, verifier: verifier, reviewer: reviewer}
+	env := &m3TestEnv{handler: handler, repo: repo, baseline: baseline, base: base, verifier: verifier}
+	if fake, ok := reviewer.(*m3precheck.FakeSemanticModel); ok {
+		env.reviewer = fake
+	}
+	return env
 }
 
 // m3GateOf returns the gate object of one run view.
@@ -517,8 +511,8 @@ func TestM3TaskBoundRunPrecheckFailureKeepsEvidence(t *testing.T) {
 	if got := m3StringField(t, failedGate, "status"); got != m3GatePrecheckFailed {
 		t.Fatalf("run gate = %q; want %q", got, m3GatePrecheckFailed)
 	}
-	if got := m3StringField(t, failedGate, "reason"); got != "diff_present" {
-		t.Fatalf("gate reason = %q; want diff_present", got)
+	if got := m3StringField(t, failedGate, "reason"); got != m3PrecheckReasonFailed {
+		t.Fatalf("gate reason = %q; want the bounded %q (no checklist id)", got, m3PrecheckReasonFailed)
 	}
 	if got := m3StringField(t, failedGate, "verification"); got != m3VerificationNotRun {
 		t.Fatalf("gate verification = %q; want %q", got, m3VerificationNotRun)
@@ -540,6 +534,308 @@ func TestM3TaskBoundRunPrecheckFailureKeepsEvidence(t *testing.T) {
 	verifyClass := m3EvidenceClassOf(t, classes, string(m3review.EvidenceVerification))
 	if verifyClass["status"] != m3EvidenceMissing {
 		t.Fatalf("verification evidence = %v; want missing for a precheck_failed run", verifyClass)
+	}
+}
+
+// TestM3TaskBoundRunGateReasonsAreBounded proves the automatic precheck gate no
+// longer flattens every non-passed outcome into one reason: a deterministic or
+// semantic refusal is precheck_failed, a candidate a human must sign is
+// precheck_needs_human, and an unconfirmed semantic outcome is precheck_unknown.
+// The failed checklist ids themselves never become the gate reason (#354).
+func TestM3TaskBoundRunGateReasonsAreBounded(t *testing.T) {
+	artifactCall := []runflow.ToolCall{
+		m3ToolCall(t, "call-create", m3workspace.ToolCreateFile, map[string]string{
+			"path": "artifact.txt", "content": "artifact\n", "expected_version": "absent",
+		}),
+	}
+	cases := []struct {
+		name     string
+		model    runflow.Model
+		reviewer m3precheck.SemanticModel
+		want     string
+	}{
+		{
+			name:     "deterministic checklist failure",
+			model:    m3RunToolModel(t, nil, "nothing to edit"),
+			reviewer: m3precheck.NewFakeSemanticModel(m3precheck.VerdictAccept),
+			want:     m3PrecheckReasonFailed,
+		},
+		{
+			name:     "semantic needs_human",
+			model:    m3RunToolModel(t, artifactCall, "created"),
+			reviewer: m3precheck.NewFakeSemanticModel(m3precheck.VerdictNeedsHuman),
+			want:     m3PrecheckReasonNeedsHuman,
+		},
+		{
+			name:  "semantic unknown",
+			model: m3RunToolModel(t, artifactCall, "created"),
+			reviewer: &m3precheck.FakeSemanticModel{
+				Model: "same-model:fake",
+				Err:   errors.New("reviewer unavailable"),
+			},
+			want: m3PrecheckReasonUnknown,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newM3RunTestEnvWithReviewer(t, tc.model, tc.reviewer,
+				m3verify.Manifest{Entries: []m3verify.Entry{m3HostHelperEntry(t)}})
+			taskID := "task-gate-" + strings.ReplaceAll(tc.name, " ", "-")
+			m3HostOpen(t, env.handler, "", taskID, env.baseline, []string{"artifact.txt"})
+			started := m3RunStart(t, env.handler, taskID, "turn-1", "edit the artifact")
+			final := waitM3RunGate(t, env.handler, taskID, runIDOf(t, started))
+			gate := m3GateOf(t, final)
+			if got := m3StringField(t, gate, "status"); got != m3GatePrecheckFailed {
+				t.Fatalf("gate status = %q; want %q", got, m3GatePrecheckFailed)
+			}
+			if got := m3StringField(t, gate, "reason"); got != tc.want {
+				t.Fatalf("gate reason = %q; want %q", got, tc.want)
+			}
+			if got := m3StringField(t, gate, "verification"); got != m3VerificationNotRun {
+				t.Fatalf("gate verification = %q; want %q", got, m3VerificationNotRun)
+			}
+			assertStatus(t, do(t, env.handler, http.MethodDelete, "/m3/tasks/"+taskID, ""), http.StatusOK)
+		})
+	}
+}
+
+// TestM3RunPrecheckReason pins the closed gate reason vocabulary: the precheck
+// outcome dimension decides the reason, never the failed checklist ids or
+// free-form result text.
+func TestM3RunPrecheckReason(t *testing.T) {
+	cases := []struct {
+		name   string
+		result *m3precheck.Result
+		want   string
+	}{
+		{name: "nil result", result: nil, want: m3PrecheckReasonFailed},
+		{name: "failed", result: &m3precheck.Result{
+			Outcome: m3precheck.OutcomeFailed, Reasons: []string{"diff_present"},
+		}, want: m3PrecheckReasonFailed},
+		{name: "needs human", result: &m3precheck.Result{
+			Outcome: m3precheck.OutcomeNeedsHuman, Reasons: []string{"semantic_needs_human"},
+		}, want: m3PrecheckReasonNeedsHuman},
+		{name: "unknown", result: &m3precheck.Result{
+			Outcome: m3precheck.OutcomeUnknown, Reasons: []string{"semantic_call_failed"},
+		}, want: m3PrecheckReasonUnknown},
+		{name: "passed is never treated as a refusal reason", result: &m3precheck.Result{
+			Outcome: m3precheck.OutcomePassed,
+		}, want: m3PrecheckReasonFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := m3RunPrecheckReason(tc.result)
+			if got != tc.want {
+				t.Fatalf("m3RunPrecheckReason = %q; want %q", got, tc.want)
+			}
+			if !boundedGateReason(got) {
+				t.Fatalf("gate reason %q is not a bounded machine token", got)
+			}
+		})
+	}
+}
+
+// boundedGateReason reports whether value is a short lowercase machine token, so
+// a checklist id or free-form text can never ride the gate wire.
+func boundedGateReason(value string) bool {
+	if value == "" || len(value) > 48 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// TestM3TaskCloseShutsDownTaskRun proves the task-bound run lifecycle is
+// explicitly shutting down while a run is in flight (#354): closing the task
+// while the model is still running cancels the run, closes the live SSE
+// subscription on the same run, and leaves no watcher goroutine behind. The
+// stream assertion would hang on an implementation whose close and subscribe
+// paths can still race into an unowned open channel.
+func TestM3TaskCloseShutsDownTaskRun(t *testing.T) {
+	modelStarted := make(chan struct{})
+	release := make(chan struct{})
+	model := newE2EModel(func(_ runflow.GenerateRequest, _ func(string) error) (runflow.GenerateResult, error) {
+		close(modelStarted)
+		<-release
+		return runflow.GenerateResult{}, runflow.ErrStopRequested
+	})
+	env := newM3RunTestEnv(t, model, m3precheck.VerdictAccept)
+	m3HostOpen(t, env.handler, "", "task-close-run", env.baseline, []string{"readme.txt"})
+	server := httptest.NewServer(env.handler)
+	defer server.Close()
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
+	started := m3RunStart(t, env.handler, "task-close-run", "turn-1", "edit the readme")
+	runID := runIDOf(t, started)
+	select {
+	case <-modelStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the task-bound model never started")
+	}
+
+	// Open the real SSE route on the live run. The response headers arrive only
+	// after the route subscribed to the live event stream, so the client request
+	// below returns with the subscription established.
+	sseCtx, cancelSSE := context.WithCancel(context.Background())
+	defer cancelSSE()
+	sseRequest, err := http.NewRequestWithContext(sseCtx, http.MethodGet,
+		server.URL+"/m3/tasks/task-close-run/runs/"+runID+"/events", nil)
+	if err != nil {
+		t.Fatalf("build SSE request: %v", err)
+	}
+	sseRequest.Host = testHost
+	sseRequest.Header.Set(InstanceHeader, testInstance)
+	sseResponse, err := client.Do(sseRequest)
+	if err != nil {
+		t.Fatalf("SSE request: %v", err)
+	}
+	defer sseResponse.Body.Close()
+
+	// Close while the run is still blocked. The service close cancels the run
+	// and waits for its goroutine, so the handler is explicitly still in progress
+	// when the assertion below runs.
+	closeCode := make(chan int, 1)
+	closeErr := make(chan error, 1)
+	go func() {
+		request, buildErr := http.NewRequest(http.MethodDelete, server.URL+"/m3/tasks/task-close-run", nil)
+		if buildErr != nil {
+			closeErr <- buildErr
+			return
+		}
+		request.Host = testHost
+		request.Header.Set(InstanceHeader, testInstance)
+		response, doErr := client.Do(request)
+		if doErr != nil {
+			closeErr <- doErr
+			return
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+		closeCode <- response.StatusCode
+	}()
+	select {
+	case code := <-closeCode:
+		t.Fatalf("task close returned %d while the run was still in flight", code)
+	case doErr := <-closeErr:
+		t.Fatalf("task close request: %v", doErr)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case code := <-closeCode:
+		if code != http.StatusOK {
+			t.Fatalf("task close status = %d; want 200", code)
+		}
+	case doErr := <-closeErr:
+		t.Fatalf("task close request: %v", doErr)
+	case <-time.After(10 * time.Second):
+		t.Fatal("task close did not finish after the run was released")
+	}
+
+	// The shutdown closes the SSE stream instead of leaving the subscriber
+	// waiting forever.
+	sseEnded := make(chan error, 1)
+	go func() {
+		_, copyErr := io.Copy(io.Discard, sseResponse.Body)
+		sseEnded <- copyErr
+	}()
+	select {
+	case copyErr := <-sseEnded:
+		if copyErr != nil {
+			t.Fatalf("read the SSE stream: %v", copyErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the SSE stream was not closed by the task close")
+	}
+
+	waitM3WatcherExit(t)
+}
+
+// waitM3WatcherExit asserts that the task-bound run watcher goroutine exited
+// after the task close; a watcher parked on a subscription that the shutdown
+// never closed is exactly the leak this pins (#354).
+func waitM3WatcherExit(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if !goroutineStackContains("m3WatchTaskRun") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	buffer := make([]byte, 1<<20)
+	n := runtime.Stack(buffer, true)
+	t.Fatalf("task close leaked the run watcher goroutine:\n%s", buffer[:n])
+}
+
+// goroutineStackContains reports whether any live goroutine's stack mentions
+// fragment.
+func goroutineStackContains(fragment string) bool {
+	buffer := make([]byte, 1<<20)
+	n := runtime.Stack(buffer, true)
+	return strings.Contains(string(buffer[:n]), fragment)
+}
+
+// TestM3TaskBoundRunStopSharesTheStopVocabulary proves the task-bound Stop route
+// shares the M2 Stop precheck vocabulary (#354): a missing operation id is the
+// P00-01 invalid/missing_field refusal and an operation id beyond the run bound
+// is invalid/invalid_operation_id, exactly like the M2 route. The /m3 route
+// shape itself is unchanged.
+func TestM3TaskBoundRunStopSharesTheStopVocabulary(t *testing.T) {
+	env := newM3RunTestEnv(t, m3RunToolModel(t, nil, "no edit"), m3precheck.VerdictAccept)
+	m3HostOpen(t, env.handler, "", "task-stop-vocab", env.baseline, []string{"readme.txt"})
+	base := "/m3/tasks/task-stop-vocab/runs/11111111-1111-4111-8111-111111111111/stop"
+
+	assertRefused(t, do(t, env.handler, http.MethodPost, base, `{}`),
+		http.StatusBadRequest, "invalid", "missing_field")
+	overBound, err := json.Marshal(map[string]string{"operation_id": strings.Repeat("a", m3MaxRunOperationIDBytes+1)})
+	if err != nil {
+		t.Fatalf("marshal over-bound stop body: %v", err)
+	}
+	assertRefused(t, do(t, env.handler, http.MethodPost, base, string(overBound)),
+		http.StatusBadRequest, "invalid", "invalid_operation_id")
+}
+
+// TestM3OpenCleanupUsesDetachedContext pins the failed-open cleanup contract: a
+// task whose task-bound run seam could not be assembled is removed with a
+// bounded detached context, so a client cancellation of the open request cannot
+// skip the worktree cleanup (#354).
+func TestM3OpenCleanupUsesDetachedContext(t *testing.T) {
+	repo, baseline := m3TestRepo(t)
+	host, err := m3workspace.NewHost(t.TempDir())
+	if err != nil {
+		t.Fatalf("m3workspace.NewHost: %v", err)
+	}
+	task, err := host.Open(context.Background(), m3workspace.TaskSpec{
+		TaskID:         "task-open-cleanup",
+		TargetRepo:     repo,
+		BaselineCommit: baseline,
+		WriteSet:       m3workspace.WriteSet{Allow: []string{"readme.txt"}},
+	})
+	if err != nil {
+		t.Fatalf("open task: %v", err)
+	}
+	worktree := task.Worktree()
+
+	requestCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := m3CleanupUnboundTask(task, requestCtx); err != nil {
+		t.Fatalf("cleanup with a canceled request context: %v", err)
+	}
+	if _, statErr := os.Stat(worktree); !os.IsNotExist(statErr) {
+		t.Fatalf("worktree %s still exists after the cleanup: %v", worktree, statErr)
+	}
+	// The cleanup is idempotent: the task is closed and a repeated call is a
+	// no-op instead of a second failure.
+	if err := m3CleanupUnboundTask(task, requestCtx); err != nil {
+		t.Fatalf("second cleanup: %v", err)
 	}
 }
 
