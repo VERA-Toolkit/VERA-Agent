@@ -651,12 +651,15 @@ func boundedGateReason(value string) bool {
 	return true
 }
 
-// TestM3TaskCloseShutsDownTaskRun proves the task-bound run lifecycle is
-// explicitly shutting down while a run is in flight (#354): closing the task
-// while the model is still running cancels the run, closes the live SSE
-// subscription on the same run, and leaves no watcher goroutine behind. The
-// stream assertion would hang on an implementation whose close and subscribe
-// paths can still race into an unowned open channel.
+// TestM3TaskCloseShutsDownTaskRun pins the HTTP-level shutdown scope of the
+// task-bound run lifecycle (#354): closing the task while the model is still
+// running cancels the run, closes the live SSE subscription on the same run, and
+// leaves no watcher goroutine behind. The watcher and the SSE subscription are
+// established before the close here, so this test proves shutdown behaviour and
+// leak-freedom, not the subscribe/closeAll race itself: the deterministic
+// red-on-old-implementation proof for that race is
+// TestClosedLiveRunHandsOutClosedSubscription and
+// TestCloseAllConcurrentSubscribeNeverLeavesAnOpenChannel in internal/runflow.
 func TestM3TaskCloseShutsDownTaskRun(t *testing.T) {
 	modelStarted := make(chan struct{})
 	release := make(chan struct{})
@@ -697,9 +700,13 @@ func TestM3TaskCloseShutsDownTaskRun(t *testing.T) {
 	}
 	defer sseResponse.Body.Close()
 
-	// Close while the run is still blocked. The service close cancels the run
-	// and waits for its goroutine, so the handler is explicitly still in progress
-	// when the assertion below runs.
+	// Close while the run is still blocked. The model goroutine is
+	// deterministically parked inside Generate, and the service close cancels
+	// then waits for that goroutine, so the close response cannot arrive yet. The
+	// 50ms window below is only a scheduling grace for the close request to reach
+	// the handler (a slow scheduler delays the check, it cannot make the blocked
+	// run finish); the shutdown proof itself is the SSE close plus the
+	// watcher-exit assertion.
 	closeCode := make(chan int, 1)
 	closeErr := make(chan error, 1)
 	go func() {
