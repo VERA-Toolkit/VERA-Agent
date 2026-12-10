@@ -69,7 +69,7 @@
 //
 // # Dependency direction
 //
-// This package imports internal/runflow, internal/tools, internal/execstore,
+// This package imports kernel/runflow, internal/tools, internal/execstore,
 // internal/sessioninput and internal/storeid. It never imports internal/pgstore,
 // internal/signallog, internal/devhttp or cmd: the host assembles the PostgreSQL
 // writer and the exec store, and the dev-only HTTP surface (internal/devhttp)

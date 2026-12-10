@@ -255,9 +255,11 @@ dispatch → 执行 → collect → 聚合，并把组内每条消息写进**调
 cmd/
   vera-agent-dev/      # 开发宿主（HTTP）
   vera-agent-maintain/ # schema 迁移/检查/过期清理/signal 分区
+kernel/
+  doc.go               # 最小 agent 内核边界：不变量、非目标与依赖方向
+  runflow/             # 内核实现：turn/run 状态机、SSE、工具循环、Stop/恢复
 internal/
   devhttp/             # HTTP 路由、中间件、M1/M2/M3 与组运行接线
-  runflow/             # turn/run 状态机、SSE、工具循环
   sessioninput/        # P00-01 会话输入合同
   managedcall/         # 受管调用客户端
   signallog/           # signal.signal_log 只追加写入（链哈希/payload 守卫/月度分区）
@@ -267,6 +269,7 @@ internal/
   m3workspace/ m3precheck/ m3verify/ m3review/  # M3 受控修改
   tools/               # 只读工具
 group/                 # 阶段 3 组运行时：GroupComm、确定性主管、runflow worker（顶层公开包）
+runtime/               # ADR-094 已批准占位（group → runtime → contracts，暂无接口；执行实现驻 kernel/runflow）
 ```
 
 ## Documentation

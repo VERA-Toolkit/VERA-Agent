@@ -16,8 +16,8 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/signallog"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // Sink implements runflow.SignalSink over a signallog writer.

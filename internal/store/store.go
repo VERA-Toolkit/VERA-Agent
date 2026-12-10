@@ -24,8 +24,8 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/execstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // Capabilities reports which persistence domains a backend stores durably or

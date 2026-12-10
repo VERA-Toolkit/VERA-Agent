@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/execstore"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // workerPermitVersion is the fixed permit version of every group worker: one

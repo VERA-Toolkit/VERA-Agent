@@ -17,10 +17,10 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 const parseableDSN = "postgres://nobody@127.0.0.1:1/nope?sslmode=disable"

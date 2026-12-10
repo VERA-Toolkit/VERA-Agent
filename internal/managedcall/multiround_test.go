@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall/managedtest"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // roundTestExecutor is the deterministic M2 read-only executor for the

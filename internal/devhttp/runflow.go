@@ -11,8 +11,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // RunFlow is the minimal turn/run seam the development host consumes.

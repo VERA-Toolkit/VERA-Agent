@@ -35,10 +35,10 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // Bounds and fixed values of the task-bound run wire. They are local development

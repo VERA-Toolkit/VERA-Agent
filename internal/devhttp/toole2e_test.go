@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // This file is the M2-C1 host-wiring end-to-end proof (#275): the real

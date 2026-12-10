@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // The bounded signal vocabulary of a group run. A group run never opens a trace

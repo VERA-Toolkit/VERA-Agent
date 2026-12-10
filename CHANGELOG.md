@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Move the minimal-agent implementation into the top-level `kernel/` boundary
+  (#421, ADR-094 §二): `internal/runflow` is now `kernel/runflow` under the same
+  package name and API, so the turn/run state machine, SSE stream, tool
+  lifecycle and Stop/recovery reads live where the kernel doc says the kernel
+  implementation lives. `kernel/doc.go` now records the boundary, the non-goals
+  and the allowed group → kernel direction, and `kernel/boundary_test.go`
+  mechanically guards it: the kernel root and `kernel/runflow` must not import
+  `group`/`devhttp`/`cmd`, `group` may only reach `kernel/runflow` from the
+  kernel, and the old `internal/runflow` directory must not come back. Behavior,
+  wire contracts and test expectations are unchanged; the group layer, the dev
+  host and the stores only changed import paths.
+
 - Add the stage-3 agent-group runtime in the top-level `group` package (#389,
   ADR-053): a deterministic supervisor splits a fixed two-member roster, the
   `CloserComm` seam (dispatch/collect/progress/broadcast + lifecycle `Close`)

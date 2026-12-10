@@ -26,10 +26,10 @@ import (
 	// The pure-Go SQLite driver: no CGO, matching the client's existing choice.
 	_ "modernc.org/sqlite"
 
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // SchemaVersion is the internal bootstrap schema version this backend creates.

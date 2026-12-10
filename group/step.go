@@ -8,7 +8,7 @@ import (
 	"fmt"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/execstore"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // This file holds the bounded exec-step rendering shared by the two writers of a

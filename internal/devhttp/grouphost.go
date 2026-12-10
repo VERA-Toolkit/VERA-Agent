@@ -11,8 +11,8 @@ import (
 	"strings"
 
 	"github.com/VERA-Toolkit/VERA-Agent/group"
-	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 // This file is the development-only group-run entry surface of stage 3
