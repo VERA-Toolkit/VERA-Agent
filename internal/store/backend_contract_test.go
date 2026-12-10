@@ -16,7 +16,7 @@ import (
 // package's test binary does not import the two drivers.
 func TestBackendCapabilityZeroValueIsNonDurable(t *testing.T) {
 	var capabilities store.Capabilities
-	if capabilities.DurableRuns || capabilities.DurableReviews {
-		t.Fatalf("zero Capabilities = %+v; want both false", capabilities)
+	if capabilities.DurableRuns || capabilities.DurableReviews || capabilities.ExecLayer {
+		t.Fatalf("zero Capabilities = %+v; want all false", capabilities)
 	}
 }

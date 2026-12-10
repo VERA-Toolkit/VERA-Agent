@@ -24,4 +24,7 @@ func TestBootstrapCapabilities(t *testing.T) {
 	if !capabilities.DurableReviews {
 		t.Fatal("SQLite bootstrap records durable review decisions")
 	}
+	if capabilities.ExecLayer {
+		t.Fatal("SQLite bootstrap must not claim an exec layer")
+	}
 }

@@ -27,7 +27,10 @@ import "errors"
 // agent.run_events and agent.run_stops. Version 6 adds the M3 human review
 // decision facts in agent.review_decisions. Version 7 adds the bootstrap
 // signal.signal_log parent partitioned table and its shared schema (doc19 §六).
-const SchemaVersion = 7
+// Version 8 adds the bootstrap exec layer (doc19 §六): the shared exec schema
+// with exec.task_plans and exec.task_steps (doc19 §七 shapes; cross-schema
+// references intentionally unenforced during bootstrap).
+const SchemaVersion = 8
 
 // WireSchemaVersion is the schema_version the P00-01 HTTP contract reserves for
 // the agent-postgres backend. It is frozen by docs/contracts/p00-01 (receipts and

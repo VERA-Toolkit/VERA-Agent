@@ -40,17 +40,27 @@ func SessionTitle(b [16]byte) string {
 	return "Session " + hex.EncodeToString(b[:4])
 }
 
-// ParseSessionID converts a SessionRef back to raw UUID bytes.
-func ParseSessionID(s sessioninput.SessionRef) ([16]byte, error) {
+// ParseUUID parses the canonical hyphenated text form (or the 32 hex digit
+// form) of a UUID into its raw bytes.
+func ParseUUID(s string) ([16]byte, error) {
 	var b [16]byte
-	cleaned := strings.ReplaceAll(string(s), "-", "")
+	cleaned := strings.ReplaceAll(s, "-", "")
 	if len(cleaned) != 32 {
-		return b, fmt.Errorf("storeid: session reference %q is not a uuid", s)
+		return b, fmt.Errorf("storeid: %q is not a uuid", s)
 	}
 	d, err := hex.DecodeString(cleaned)
 	if err != nil {
-		return b, fmt.Errorf("storeid: session reference %q is not a uuid: %w", s, err)
+		return b, fmt.Errorf("storeid: %q is not a uuid: %w", s, err)
 	}
 	copy(b[:], d)
+	return b, nil
+}
+
+// ParseSessionID converts a SessionRef back to raw UUID bytes.
+func ParseSessionID(s sessioninput.SessionRef) ([16]byte, error) {
+	b, err := ParseUUID(string(s))
+	if err != nil {
+		return [16]byte{}, fmt.Errorf("storeid: session reference is not a uuid: %w", err)
+	}
 	return b, nil
 }

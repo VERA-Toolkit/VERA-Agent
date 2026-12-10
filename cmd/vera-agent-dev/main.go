@@ -298,6 +298,11 @@ func run(args []string) int {
 	} else {
 		log.Printf("review decisions: process-local in-memory")
 	}
+	if capabilities.ExecLayer {
+		log.Printf("exec layer: task plans and append-only steps (%s)", source)
+	} else {
+		log.Printf("exec layer: unavailable (%s); the agent group requires PostgreSQL", source)
+	}
 	log.Printf("%s", modelLine)
 	log.Printf("%s", signalLine)
 	log.Printf("%s", toolSeam.StatusLine())

@@ -55,7 +55,7 @@ VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
   go run ./cmd/vera-agent-maintain -migrate
 ```
 
-`-migrate` 追加 schema v7：创建 `signal` schema 与按月 RANGE 分区的 `signal.signal_log` 父表，并幂等确保当月与下月分区。只补分区时用 `-signal-partitions`（正常启动从不隐式建分区或迁移）：
+`-migrate` 追加 schema 到 v8：v7 创建 `signal` schema 与按月 RANGE 分区的 `signal.signal_log` 父表并幂等确保当月与下月分区；v8 追加 bootstrap 执行层 `exec` schema 与 `exec.task_plans`/`exec.task_steps` 两表（bootstrap 不建跨 schema FK，差量见 doc19 §六）。`-check` 等值校验库已到最新 schema 版本。SQLite bootstrap 没有 exec 层：其上的 exec 调用显式返回 `execstore.ErrUnsupported`，不会静默成功。只补 signal 分区时用 `-signal-partitions`（正常启动从不隐式建分区或迁移）：
 
 ```bash
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
@@ -116,6 +116,7 @@ internal/
   signallog/           # signal.signal_log 只追加写入（链哈希/payload 守卫/月度分区）
   runsignals/          # runflow.SignalSink 适配：turn trace → signal_log
   store/ pgstore/ sqlitestore/  # 持久化 seam 与两后端
+  execstore/           # exec 层域 seam（task plan/只追加 step）；PG 实现，SQLite 显式 Unsupported
   m3workspace/ m3precheck/ m3verify/ m3review/  # M3 受控修改
   tools/               # 只读工具
 ```

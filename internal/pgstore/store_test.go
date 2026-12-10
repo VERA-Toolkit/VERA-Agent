@@ -168,8 +168,8 @@ func TestSessionTitleFormat(t *testing.T) {
 }
 
 func TestSchemaVersionAndMigrations(t *testing.T) {
-	if SchemaVersion != 7 {
-		t.Fatalf("SchemaVersion = %d; want 7", SchemaVersion)
+	if SchemaVersion != 8 {
+		t.Fatalf("SchemaVersion = %d; want 8", SchemaVersion)
 	}
 	var v2, v3, v4, v5, v6, v7 *migration
 	for i := range migrations {
@@ -197,8 +197,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	if v4 == nil {
 		t.Fatal("v4 migration not found")
 	}
-	if migrations[len(migrations)-1].version != 7 {
-		t.Fatalf("last migration version = %d; want 7", migrations[len(migrations)-1].version)
+	if migrations[len(migrations)-1].version != 8 {
+		t.Fatalf("last migration version = %d; want 8", migrations[len(migrations)-1].version)
 	}
 
 	joinedV2 := strings.Join(v2.statements, "\n")
@@ -334,6 +334,82 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	for _, forbidden := range []string{"DELETE ", "DROP ", "ALTER TABLE AGENT.", "ALTER TABLE SIGNAL.", "TRUNCATE"} {
 		if strings.Contains(strings.ToUpper(joinedV7), forbidden) {
 			t.Fatalf("v7 migration contains %q:\n%s", forbidden, joinedV7)
+		}
+	}
+}
+
+// TestExecLayerMigrationShape pins the v8 bootstrap exec schema: the doc19 §七
+// tables with the §六 bootstrap deltas (no cross-schema foreign key, no
+// duplicate (plan_id, seq) index) and no destructive statement.
+func TestExecLayerMigrationShape(t *testing.T) {
+	var v8 *migration
+	for i := range migrations {
+		if migrations[i].version == 8 {
+			v8 = &migrations[i]
+		}
+	}
+	if v8 == nil {
+		t.Fatal("v8 migration not found")
+	}
+	joinedV8 := strings.Join(v8.statements, "\n")
+	for _, want := range []string{
+		"CREATE SCHEMA IF NOT EXISTS exec",
+		"CREATE TABLE IF NOT EXISTS exec.task_plans",
+		"CREATE TABLE IF NOT EXISTS exec.task_steps",
+		"project_id uuid NOT NULL",
+		"project_task_id uuid",
+		"owner_subject_id text NOT NULL",
+		"assignee_id uuid",
+		"goal text NOT NULL",
+		"status text NOT NULL DEFAULT 'draft'",
+		"created_at timestamptz NOT NULL DEFAULT now()",
+		"updated_at timestamptz NOT NULL DEFAULT now()",
+		"REFERENCES exec.task_plans(plan_id)",
+		"seq integer NOT NULL",
+		"description text NOT NULL",
+		"status text NOT NULL DEFAULT 'pending'",
+		"result jsonb",
+		"UNIQUE (plan_id, seq)",
+		"exec_task_steps_plan_seq_uq",
+	} {
+		if !strings.Contains(joinedV8, want) {
+			t.Fatalf("v8 migration missing %q:\n%s", want, joinedV8)
+		}
+	}
+	// The UNIQUE (plan_id, seq) constraint already builds the (plan_id, seq)
+	// index, so v8 must not declare a second explicit one.
+	if strings.Contains(joinedV8, "exec_task_steps_plan_idx") {
+		t.Fatalf("v8 migration declares a redundant (plan_id, seq) index:\n%s", joinedV8)
+	}
+	// Bootstrap boundary (doc19 §六): the agent library has no
+	// projects/project_tasks/subjects tables, so v8 must not declare a
+	// cross-schema foreign key. Only the intra-schema step -> plan reference is
+	// enforced. Comments are excluded because they quote the §七 references.
+	var v8DDL, v8Exec strings.Builder
+	for _, stmt := range v8.statements {
+		upper := strings.ToUpper(strings.TrimSpace(stmt))
+		if strings.HasPrefix(upper, "COMMENT") {
+			continue
+		}
+		v8Exec.WriteString(stmt)
+		v8Exec.WriteString("\n")
+		if strings.HasPrefix(upper, "CREATE TABLE") {
+			v8DDL.WriteString(stmt)
+			v8DDL.WriteString("\n")
+		}
+	}
+	for _, forbidden := range []string{"REFERENCES PROJECTS", "REFERENCES PROJECT_TASKS", "REFERENCES SUBJECTS", "REFERENCES PUBLIC."} {
+		if strings.Contains(strings.ToUpper(v8DDL.String()), forbidden) {
+			t.Fatalf("v8 migration declares an unenforceable cross-schema reference %q:\n%s", forbidden, v8DDL.String())
+		}
+	}
+	if !strings.Contains(v8DDL.String(), "REFERENCES exec.task_plans(plan_id)") {
+		t.Fatalf("v8 migration is missing the enforced intra-schema step -> plan reference:\n%s", v8DDL.String())
+	}
+	// v8 is append-only: it must not delete, drop, truncate or alter anything.
+	for _, forbidden := range []string{"DELETE ", "DROP ", "TRUNCATE", "ALTER TABLE AGENT.", "ALTER TABLE SIGNAL.", "ALTER TABLE EXEC.", "ALTER COLUMN"} {
+		if strings.Contains(strings.ToUpper(v8Exec.String()), forbidden) {
+			t.Fatalf("v8 migration contains %q:\n%s", forbidden, v8Exec.String())
 		}
 	}
 }

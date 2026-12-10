@@ -9,5 +9,5 @@ import "github.com/VERA-Toolkit/VERA-Agent/internal/store"
 // backend implements the whole seam lives next to the maintenance methods in
 // backend.go.
 func (s *Store) Capabilities() store.Capabilities {
-	return store.Capabilities{DurableRuns: true, DurableReviews: true}
+	return store.Capabilities{DurableRuns: true, DurableReviews: true, ExecLayer: true}
 }

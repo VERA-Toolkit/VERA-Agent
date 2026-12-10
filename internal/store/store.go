@@ -22,34 +22,47 @@ import (
 	"context"
 	"time"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/execstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 )
 
-// Capabilities reports which persistence domains a backend stores durably. The
-// zero value is "nothing durable", so a backend must opt in explicitly.
+// Capabilities reports which persistence domains a backend stores durably or
+// supports. The zero value is "nothing durable and no exec layer", so a backend
+// must opt in explicitly.
 type Capabilities struct {
 	// DurableRuns reports whether turn/run facts survive a process restart.
 	DurableRuns bool
 	// DurableReviews reports whether human review decisions survive a process
 	// restart.
 	DurableReviews bool
+	// ExecLayer reports whether the backend implements the bootstrap exec layer
+	// (task plans and append-only steps at all). Unlike the two durability flags
+	// this is a support capability: the single-user SQLite bootstrap backend has
+	// no exec layer and refuses every exec call with execstore.ErrUnsupported,
+	// so a caller that checks this flag never sees a silent success. The exec
+	// family is deliberately outside the shared storecontract.Run contract:
+	// the two backends do not have equivalent semantics (PostgreSQL really
+	// supports it, SQLite explicitly refuses), so that suite does not cover it.
+	ExecLayer bool
 }
 
 // Backend is one connected persistence backend. It combines the session-input,
-// turn/run and review decision contracts with the maintenance and lifecycle
-// operations every concrete backend must offer. Consumers depend on this
-// interface only and never on a concrete backend.
+// turn/run, review decision and exec-layer contracts with the maintenance and
+// lifecycle operations every concrete backend must offer. Consumers depend on
+// this interface only and never on a concrete backend.
 //
 // ExpireInputs marks admission facts older than olderThan as expired; it never
 // deletes a fact. A non-empty scope limits the sweep to facts admitted in that
 // scope. Check verifies readiness without migrating. Capabilities reports which
-// domains are durable; Close releases the resources owned by the backend.
+// domains are durable and supported; Close releases the resources owned by the
+// backend.
 type Backend interface {
 	sessioninput.Store
 	runflow.Store
 	m3review.Store
+	execstore.Store
 
 	// ExpireInputs tombstones admission facts accepted before now-olderThan
 	// and returns the number of rows newly marked. An empty scope is the
