@@ -6,6 +6,7 @@ import (
 	"errors"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,8 +15,18 @@ import (
 
 const modulePath = "github.com/VERA-Toolkit/VERA-Agent"
 
-// importsIn parses the non-test .go files directly in dir and returns one entry
-// per imported package path, valued by the importing file name.
+// Guard scope. Every Go package physically under kernel/ is scanned, and
+// _test.go files are included, so a host-layer import cannot hide in a test
+// seam either. The blanket rule is the one-way dependency: no package under
+// kernel/ may import group, devhttp or cmd. The kernel root additionally may not
+// import internal/**; kernel subpackages may import internal seams
+// (kernel/runflow currently imports internal/{sessioninput,storeid,tools}),
+// which is the known residual tracked for contract extraction — that is why the
+// internal/** ban is not blanket-applied. A new kernel subpackage needs no edit
+// here: the walk picks its package directory up.
+
+// importsIn parses every .go file in dir (test files included) and returns one
+// imported package path -> importing file name entry.
 func importsIn(t *testing.T, dir string) map[string]string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -26,7 +37,7 @@ func importsIn(t *testing.T, dir string) map[string]string {
 	imports := map[string]string{}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") {
 			continue
 		}
 		file, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, parser.ImportsOnly)
@@ -45,24 +56,55 @@ func isPathUnder(pkg, dir string) bool {
 	return pkg == dir || strings.HasPrefix(pkg, dir+"/")
 }
 
-func TestKernelRootDoesNotImportHostOrGroup(t *testing.T) {
-	forbidden := []string{modulePath + "/internal", modulePath + "/group", modulePath + "/devhttp", modulePath + "/cmd"}
-	for pkg, file := range importsIn(t, ".") {
-		for _, dir := range forbidden {
-			if isPathUnder(pkg, dir) {
-				t.Errorf("kernel/%s imports %s; the kernel root must not depend on %s**", file, pkg, dir)
+// kernelPackageDirs returns every directory under the current package directory
+// that contains at least one .go file, including "." itself.
+func kernelPackageDirs(t *testing.T) []string {
+	t.Helper()
+	dirs := []string{"."}
+	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() || path == "." {
+			return err
+		}
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".go") {
+				dirs = append(dirs, path)
+				break
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk kernel packages: %v", err)
+	}
+	return dirs
+}
+
+// hostLayers are the packages the kernel must never depend on: the group layer
+// and the dev host assemble the kernel, so the dependency is one-way.
+func hostLayers() []string {
+	return []string{modulePath + "/group", modulePath + "/devhttp", modulePath + "/internal/devhttp", modulePath + "/cmd"}
+}
+
+func TestKernelPackagesDoNotImportHostLayers(t *testing.T) {
+	for _, dir := range kernelPackageDirs(t) {
+		for pkg, file := range importsIn(t, dir) {
+			for _, host := range hostLayers() {
+				if isPathUnder(pkg, host) {
+					t.Errorf("kernel/%s imports %s; no package under kernel/ may depend on %s", filepath.Join(dir, file), pkg, host)
+				}
 			}
 		}
 	}
 }
 
-func TestKernelRunflowDoesNotImportHostOrGroup(t *testing.T) {
-	forbidden := []string{modulePath + "/group", modulePath + "/internal/devhttp", modulePath + "/cmd"}
-	for pkg, file := range importsIn(t, "runflow") {
-		for _, dir := range forbidden {
-			if isPathUnder(pkg, dir) {
-				t.Errorf("kernel/runflow/%s imports %s; the kernel implementation must not depend on %s", file, pkg, dir)
-			}
+func TestKernelRootDoesNotImportInternal(t *testing.T) {
+	for pkg, file := range importsIn(t, ".") {
+		if isPathUnder(pkg, modulePath+"/internal") {
+			t.Errorf("kernel/%s imports %s; the kernel root must not depend on internal/**", file, pkg)
 		}
 	}
 }

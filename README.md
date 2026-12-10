@@ -269,7 +269,7 @@ internal/
   m3workspace/ m3precheck/ m3verify/ m3review/  # M3 受控修改
   tools/               # 只读工具
 group/                 # 阶段 3 组运行时：GroupComm、确定性主管、runflow worker（顶层公开包）
-runtime/               # ADR-094 已批准占位：group → runtime → contracts，暂无接口
+runtime/               # ADR-094 已批准占位（group → runtime → contracts，暂无接口；执行实现驻 kernel/runflow）
 ```
 
 ## Documentation

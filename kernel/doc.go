@@ -27,9 +27,15 @@
 // # Boundary
 //
 // Direction: group → kernel/runflow is allowed; the kernel never imports group,
-// internal/devhttp or cmd. This is mechanically guarded by boundary_test.go, and
-// a change that breaks it fails the test rather than merging as a documentation
-// claim.
+// internal/devhttp or cmd. This is mechanically guarded by boundary_test.go,
+// which walks every package under kernel/ (test files included); the kernel root
+// additionally must not import internal/**.
+//
+// Known residual, deliberately not claimed as solved here: kernel/runflow still
+// imports the module-internal seams it was built on (internal/sessioninput,
+// internal/storeid, internal/tools), and some of its exported signatures mention
+// those types. Extracting those seams into a kernel-owned contract is deferred
+// per ADR-094 §二, so only the host-layer direction is closed by this boundary.
 //
 // Naming: "kernel" is the kernel of the VERA-Agent module, not the VERA-Core
 // module (which holds shared primitives and contracts) and not an Agent
