@@ -229,6 +229,62 @@ var migrations = []migration{
 			`COMMENT ON COLUMN signal.signal_log.created_at IS 'Receive-order key for the global bootstrap chain. The writer keeps it strictly increasing, so ORDER BY created_at is an exact chain order.'`,
 		},
 	},
+	{
+		version: 8,
+		statements: []string{
+			// Bootstrap exec-layer carry (doc19 §六, 2026-12-10 approval). This
+			// is the second shared schema after `signal`: the exec layer tables
+			// are created here and are written by vera-agent (the supervisor
+			// owns task_plans status; workers only append task_steps). The
+			// stage-4 中台 takeover owns the final referential-integrity
+			// contract.
+			//
+			// Bootstrap boundary, stated honestly: doc19 §七 declares
+			// project_id -> projects(project_id), project_task_id ->
+			// project_tasks(task_id) and owner_subject_id ->
+			// subjects(subject_id). The agent bootstrap library has none of
+			// those middle-platform tables, so this migration keeps the column
+			// shapes but deliberately declares NO cross-schema foreign key: a
+			// foreign key here would fail to create. The only enforced reference
+			// is the intra-schema task_steps.plan_id -> task_plans.plan_id.
+			// bootstrap callers pass placeholder project/subject identities
+			// until the stage-4 review decides the real ownership.
+			`CREATE SCHEMA IF NOT EXISTS exec`,
+			`CREATE TABLE IF NOT EXISTS exec.task_plans (
+				plan_id uuid PRIMARY KEY,
+				project_id uuid NOT NULL,
+				project_task_id uuid,
+				owner_subject_id text NOT NULL,
+				assignee_id uuid,
+				goal text NOT NULL,
+				status text NOT NULL DEFAULT 'draft',
+				created_at timestamptz NOT NULL DEFAULT now(),
+				updated_at timestamptz NOT NULL DEFAULT now(),
+				CONSTRAINT exec_task_plans_status_chk CHECK (status IN ('draft','approved','in_progress','completed','failed','cancelled')),
+				CONSTRAINT exec_task_plans_goal_chk CHECK (goal <> '')
+			)`,
+			`COMMENT ON TABLE exec.task_plans IS 'Bootstrap exec-layer plan (doc19 §六 2026-12-10 approval; doc19 §七 shape). Bootstrap carry: project_id/project_task_id/owner_subject_id keep the §七 column shapes but have no foreign key because the agent library has no projects/subjects tables yet. Stage-4 中台 takeover owns the final contract.'`,
+			`COMMENT ON COLUMN exec.task_plans.status IS 'Frozen doc19 §六/§七 vocabulary: draft/approved/in_progress/completed/failed/cancelled. Only the supervisor writes this column (internal/execstore.UpdatePlanStatus is the single writable plan path).'`,
+			`COMMENT ON COLUMN exec.task_plans.project_id IS 'doc19 §七 declares REFERENCES projects(project_id). Deliberately unenforced during bootstrap (no projects table in the agent library); stage-4 中台 takeover decides the final reference.'`,
+			`COMMENT ON COLUMN exec.task_plans.owner_subject_id IS 'doc19 §七 declares REFERENCES subjects(subject_id). Deliberately unenforced during bootstrap (no subjects table in the agent library); stage-4 中台 takeover decides the final reference.'`,
+			`CREATE TABLE IF NOT EXISTS exec.task_steps (
+				step_id uuid PRIMARY KEY,
+				plan_id uuid NOT NULL REFERENCES exec.task_plans(plan_id),
+				seq integer NOT NULL,
+				description text NOT NULL,
+				status text NOT NULL DEFAULT 'pending',
+				result jsonb,
+				updated_at timestamptz NOT NULL DEFAULT now(),
+				CONSTRAINT exec_task_steps_plan_seq_uq UNIQUE (plan_id, seq),
+				CONSTRAINT exec_task_steps_seq_chk CHECK (seq >= 1),
+				CONSTRAINT exec_task_steps_status_chk CHECK (status IN ('pending','in_progress','done','failed','skipped'))
+			)`,
+			`CREATE INDEX IF NOT EXISTS exec_task_steps_plan_idx ON exec.task_steps (plan_id, seq)`,
+			`COMMENT ON TABLE exec.task_steps IS 'Bootstrap exec-layer step log (doc19 §六 2026-12-10 approval; doc19 §七 shape). Append-only: the only writable path is internal/execstore.AppendStep, which assigns a contiguous seq; there is no UPDATE or DELETE path for a step in this library.'`,
+			`COMMENT ON COLUMN exec.task_steps.seq IS 'Contiguous per-plan step sequence: AppendStep assigns MAX(seq)+1 under a per-plan advisory lock, starting at 1. UNIQUE (plan_id, seq) is the durable invariant.'`,
+			`COMMENT ON COLUMN exec.task_steps.status IS 'Frozen doc19 §六/§七 vocabulary: pending/in_progress/done/failed/skipped. A step row is never updated in place by this library; AppendStep only appends new rows.'`,
+		},
+	},
 }
 
 // Migrate applies pending schema migrations under an advisory lock and records
