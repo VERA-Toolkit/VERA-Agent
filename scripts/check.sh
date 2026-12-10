@@ -11,4 +11,10 @@ fi
 go vet ./...
 go test ./...
 go build ./...
-printf 'CHECKS_PASS (formatting, vet, test, build; PostgreSQL integration tests skip without VERA_TEST_PG_DSN/VERA_TEST_PG_APP_DSN)\n'
+# Say whether the PG-gated tests had a DSN instead of a fixed "skip" sentence:
+# a fixed sentence reads as "skipped" even on a run where they actually ran.
+if [[ -n "${VERA_TEST_PG_DSN:-}${VERA_TEST_PG_APP_DSN:-}" ]]; then
+  printf 'CHECKS_PASS (formatting, vet, test, build; PG DSNs set: PostgreSQL integration tests ran where a DSN is required)\n'
+else
+  printf 'CHECKS_PASS (formatting, vet, test, build; no PG DSN: PostgreSQL integration tests were skipped with an explicit SKIP)\n'
+fi
