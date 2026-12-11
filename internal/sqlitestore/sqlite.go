@@ -59,12 +59,14 @@ const DefaultFileName = "vera-agent.db"
 
 // DefaultBootstrapTimeout bounds how long Open waits for the bootstrap DDL. The
 // bound exists so a broken open fails explicitly instead of hanging startup
-// forever; it is a load-tolerance budget, not a tight deadline. 30s matches the
+// forever; it is a load-tolerance budget, not a tight deadline. 30s is the
 // development acceptance harness's own startup discovery budget (it waits 30s
-// for the host's "listening on" line), so the host may use the observer's whole
-// window; a bootstrap that still needs longer is a runner-observed setup error
-// regardless of this value. The previous hard-coded 10s expired under ordinary
-// parallel load (CPU 66-85%, #417/#423), which is why the default widened.
+// for the host's "listening on" line), so it is the largest window the observer
+// can ever see: the host still has to finish the bootstrap and its remaining
+// startup inside that budget, which means the usable margin is smaller than 30s,
+// and a bootstrap that overruns the observer's budget is a runner-observed setup
+// error regardless of this value. The previous hard-coded 10s expired under
+// ordinary parallel load (CPU 66-85%, #417/#423), which is why it widened.
 const DefaultBootstrapTimeout = 30 * time.Second
 
 // MaxBootstrapTimeout is the largest bootstrap deadline a caller may configure.
@@ -110,7 +112,8 @@ var _ store.Backend = (*Store)(nil)
 // path is replaced by DefaultFileName. Open performs the bootstrap DDL itself;
 // it does not depend on any external migration chain. The bootstrap is bounded
 // by DefaultBootstrapTimeout; a host that earns a different bounded window (for
-// example a loaded or slow development disk) uses OpenWithBootstrapTimeout.
+// example a loaded or slow development disk) uses OpenWithBootstrapTimeout, and
+// a host that must abort the open when it shuts down uses OpenContext.
 func Open(path string) (*Store, error) {
 	return OpenWithBootstrapTimeout(path, DefaultBootstrapTimeout)
 }
@@ -119,10 +122,21 @@ func Open(path string) (*Store, error) {
 // must be positive and at most MaxBootstrapTimeout: a non-positive value would
 // mean "no deadline", and an unbounded wait is exactly what this bound exists to
 // prevent, so both ends are configuration errors instead of silently clamped
-// behavior. A bootstrap that misses the deadline fails with ErrBootstrapTimeout
-// wrapping context.DeadlineExceeded; every other bootstrap failure keeps its
-// own class and message.
+// behavior. It has no parent context; use OpenContext to tie the bootstrap to
+// the caller's lifetime as well.
 func OpenWithBootstrapTimeout(path string, timeout time.Duration) (*Store, error) {
+	return OpenContext(context.Background(), path, timeout)
+}
+
+// OpenContext is OpenWithBootstrapTimeout bound to a parent context. Cancelling
+// the parent (for example the dev host's SIGINT context) aborts the bootstrap
+// instead of waiting out the deadline, so a bounded startup is also a
+// cancellable one. A parent cancellation is reported as the parent's own error
+// wrapped in the bootstrap schema stage, and is NOT promoted to
+// ErrBootstrapTimeout; only the bootstrap's own expired deadline is classified
+// as a bootstrap timeout. A parent deadline that fires is reported like an
+// expired bootstrap deadline, because both mean the bootstrap ran out of time.
+func OpenContext(ctx context.Context, path string, timeout time.Duration) (*Store, error) {
 	if timeout <= 0 || timeout > MaxBootstrapTimeout {
 		return nil, fmt.Errorf("sqlitestore: bootstrap timeout %s is outside (0, %s]", timeout, MaxBootstrapTimeout)
 	}
@@ -143,12 +157,19 @@ func OpenWithBootstrapTimeout(path string, timeout time.Duration) (*Store, error
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := bootstrap(ctx, db); err != nil {
 		_ = db.Close()
-		if errors.Is(err, context.DeadlineExceeded) {
+		// Classify from the bounded context, not only from the driver error: a
+		// parent cancellation and the bootstrap's own deadline are different
+		// outcomes even when the driver reports both through the context.
+		switch {
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
 			return nil, fmt.Errorf("%w (deadline %s): %w", ErrBootstrapTimeout, timeout, err)
+		case errors.Is(ctx.Err(), context.Canceled):
+			return nil, fmt.Errorf("sqlitestore: bootstrap schema cancelled by its caller: %w (bootstrap: %w)",
+				context.Canceled, err)
 		}
 		return nil, err
 	}

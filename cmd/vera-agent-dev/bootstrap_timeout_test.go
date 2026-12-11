@@ -57,17 +57,22 @@ func TestSelectBootstrapTimeoutOverride(t *testing.T) {
 }
 
 // TestSelectBootstrapTimeoutRejectsUnusableValues pins that a typo or an
-// effectively unbounded value is an explicit startup error naming the variable,
-// never a silent clamp and never an infinite wait.
+// effectively unbounded value is an explicit startup error naming the variable
+// and echoing the rejected value, with the failure class distinguishable
+// (unparsable vs out of range) and the time.ParseDuration cause preserved, never
+// a silent clamp and never an infinite wait (review std-1).
 func TestSelectBootstrapTimeoutRejectsUnusableValues(t *testing.T) {
 	cases := []struct {
-		name string
-		raw  string
+		name  string
+		raw   string
+		wants []string
 	}{
-		{name: "not a duration", raw: "banana"},
-		{name: "zero", raw: "0s"},
-		{name: "negative", raw: "-5s"},
-		{name: "above maximum", raw: "11m"},
+		{name: "not a duration", raw: "banana", wants: []string{
+			"not a Go duration", `"banana"`, "invalid duration",
+		}},
+		{name: "zero", raw: "0s", wants: []string{"outside the allowed window", `"0s"`}},
+		{name: "negative", raw: "-5s", wants: []string{"outside the allowed window", `"-5s"`}},
+		{name: "above maximum", raw: "11m", wants: []string{"outside the allowed window", `"11m"`}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -77,6 +82,11 @@ func TestSelectBootstrapTimeoutRejectsUnusableValues(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), sqliteBootstrapTimeoutEnv) {
 				t.Fatalf("error = %q; want it to name %s", err, sqliteBootstrapTimeoutEnv)
+			}
+			for _, want := range tc.wants {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error = %q; want it to contain %q", err, want)
+				}
 			}
 		})
 	}
@@ -124,8 +134,8 @@ func TestOpenBackendAcceptsUsableBootstrapTimeoutOverride(t *testing.T) {
 }
 
 // TestOpenBackendRejectsUnusableBootstrapTimeoutOverride proves an unusable
-// value fails startup with a message naming the variable; it is not ignored in
-// favour of the default.
+// value fails startup with a message naming the variable, echoing the rejected
+// value and keeping the parse cause; it is not ignored in favour of the default.
 func TestOpenBackendRejectsUnusableBootstrapTimeoutOverride(t *testing.T) {
 	t.Setenv(dsnEnv, "")
 	t.Setenv(sqlitePathEnv, filepath.Join(t.TempDir(), "agent.db"))
@@ -136,7 +146,36 @@ func TestOpenBackendRejectsUnusableBootstrapTimeoutOverride(t *testing.T) {
 		_ = backend.Close()
 		t.Fatal("openBackend with an unparsable bootstrap window = nil error; want a configuration error")
 	}
-	if !strings.Contains(err.Error(), sqliteBootstrapTimeoutEnv) {
-		t.Fatalf("error = %q; want it to name %s", err, sqliteBootstrapTimeoutEnv)
+	for _, want := range []string{sqliteBootstrapTimeoutEnv, `"banana"`, "invalid duration"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q; want it to contain %q", err, want)
+		}
+	}
+}
+
+// TestOpenBackendHonorsCancelledParentContext proves openBackend passes its
+// context through to the SQLite bootstrap: a cancelled parent fails the open
+// promptly as a cancellation, not as a bootstrap timeout, so SIGINT does not
+// have to wait out the deadline (review std-2).
+func TestOpenBackendHonorsCancelledParentContext(t *testing.T) {
+	t.Setenv(dsnEnv, "")
+	t.Setenv(sqlitePathEnv, filepath.Join(t.TempDir(), "agent.db"))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	backend, _, _, _, err := openBackend(ctx)
+	if err == nil {
+		_ = backend.Close()
+		t.Fatal("openBackend with a cancelled parent = nil error; want the cancellation")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v; want it to keep context.Canceled", err)
+	}
+	if errors.Is(err, sqlitestore.ErrBootstrapTimeout) {
+		t.Fatal("a parent cancellation was classified as a bootstrap timeout")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("cancelled open took %s; the bootstrap did not react to the host context", elapsed)
 	}
 }

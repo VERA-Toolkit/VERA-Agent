@@ -613,7 +613,9 @@ func selectSignalSink(signalDB signallog.DB) (runflow.SignalSink, string) {
 // bootstrap store is opened (creating the file and schema on first use), so the
 // Agent runs with no external service. The SQLite bootstrap deadline comes from
 // sqlitestore.DefaultBootstrapTimeout unless
-// VERA_AGENT_SQLITE_BOOTSTRAP_TIMEOUT selects another bounded window.
+// VERA_AGENT_SQLITE_BOOTSTRAP_TIMEOUT selects another bounded window, and the
+// bootstrap is bound to ctx so SIGINT cancels it instead of waiting out the
+// deadline.
 func openBackend(ctx context.Context) (store.Backend, signallog.DB, string, string, error) {
 	dsn := os.Getenv(dsnEnv)
 	if dsn == "" {
@@ -625,7 +627,7 @@ func openBackend(ctx context.Context) (store.Backend, signallog.DB, string, stri
 		if err != nil {
 			return nil, nil, "", "", err
 		}
-		b, err := sqlitestore.OpenWithBootstrapTimeout(path, timeout)
+		b, err := sqlitestore.OpenContext(ctx, path, timeout)
 		if err != nil {
 			return nil, nil, "", "", err
 		}
@@ -655,8 +657,10 @@ func openBackend(ctx context.Context) (store.Backend, signallog.DB, string, stri
 // sqlitestore.MaxBootstrapTimeout: an unusable value is an explicit startup
 // error naming the variable, never a silent clamp or a silently ignored typo,
 // because the knob exists to bound startup failures (and an unbounded deadline
-// would make a stuck open look like a hang). The value is a duration only, so
-// it carries no secret; the error still echoes it to make the typo obvious.
+// would make a stuck open look like a hang). The two failure classes stay
+// distinguishable: an unparsable value reports the time.ParseDuration cause, an
+// out-of-range value reports the allowed window. Both echo the variable and the
+// rejected value; the value is a duration, so echoing it carries no secret.
 func selectBootstrapTimeout(getenv func(string) string) (time.Duration, error) {
 	raw := strings.TrimSpace(getenv(sqliteBootstrapTimeoutEnv))
 	if raw == "" {
@@ -664,10 +668,11 @@ func selectBootstrapTimeout(getenv func(string) string) (time.Duration, error) {
 	}
 	timeout, err := time.ParseDuration(raw)
 	if err != nil {
-		return 0, fmt.Errorf("%s must be a Go duration such as 30s or 2m", sqliteBootstrapTimeoutEnv)
+		return 0, fmt.Errorf("%s is not a Go duration (for example 30s or 2m), got %q: %w",
+			sqliteBootstrapTimeoutEnv, raw, err)
 	}
 	if timeout <= 0 || timeout > sqlitestore.MaxBootstrapTimeout {
-		return 0, fmt.Errorf("%s must be in (0, %s], got %q",
+		return 0, fmt.Errorf("%s is outside the allowed window (0, %s], got %q",
 			sqliteBootstrapTimeoutEnv, sqlitestore.MaxBootstrapTimeout, raw)
 	}
 	return timeout, nil
