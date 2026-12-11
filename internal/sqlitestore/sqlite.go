@@ -57,6 +57,27 @@ func WireSchemaVersionFor(_ int) int { return WireSchemaVersion }
 // configured. It lives in the process working directory.
 const DefaultFileName = "vera-agent.db"
 
+// DefaultBootstrapTimeout bounds how long Open waits for the bootstrap DDL. The
+// bound exists so a broken open fails explicitly instead of hanging startup
+// forever; it is a load-tolerance budget, not a tight deadline. 30s matches the
+// development acceptance harness's own startup discovery budget (it waits 30s
+// for the host's "listening on" line), so the host may use the observer's whole
+// window; a bootstrap that still needs longer is a runner-observed setup error
+// regardless of this value. The previous hard-coded 10s expired under ordinary
+// parallel load (CPU 66-85%, #417/#423), which is why the default widened.
+const DefaultBootstrapTimeout = 30 * time.Second
+
+// MaxBootstrapTimeout is the largest bootstrap deadline a caller may configure.
+// The deadline must never be effectively unlimited: past this bound a stuck open
+// looks like a hung process instead of an explicit startup failure.
+const MaxBootstrapTimeout = 10 * time.Minute
+
+// ErrBootstrapTimeout marks an open whose bootstrap DDL did not finish within
+// its deadline. Open wraps it together with context.DeadlineExceeded, so a
+// slow/hung bootstrap stays distinguishable from an unusable path or a real SQL
+// error without hiding the driver's own message.
+var ErrBootstrapTimeout = errors.New("sqlitestore: bootstrap schema did not finish before its deadline")
+
 // StatusLine is printed by startup so the bootstrap status of this backend is
 // never mistaken for the PostgreSQL authority.
 const StatusLine = "bootstrap store: sqlite, single user, non-production; PostgreSQL remains the acceptance anchor"
@@ -87,8 +108,24 @@ var _ store.Backend = (*Store)(nil)
 
 // Open opens (and, on first use, bootstraps) the SQLite file at path. An empty
 // path is replaced by DefaultFileName. Open performs the bootstrap DDL itself;
-// it does not depend on any external migration chain.
+// it does not depend on any external migration chain. The bootstrap is bounded
+// by DefaultBootstrapTimeout; a host that earns a different bounded window (for
+// example a loaded or slow development disk) uses OpenWithBootstrapTimeout.
 func Open(path string) (*Store, error) {
+	return OpenWithBootstrapTimeout(path, DefaultBootstrapTimeout)
+}
+
+// OpenWithBootstrapTimeout is Open with an explicit bootstrap deadline. timeout
+// must be positive and at most MaxBootstrapTimeout: a non-positive value would
+// mean "no deadline", and an unbounded wait is exactly what this bound exists to
+// prevent, so both ends are configuration errors instead of silently clamped
+// behavior. A bootstrap that misses the deadline fails with ErrBootstrapTimeout
+// wrapping context.DeadlineExceeded; every other bootstrap failure keeps its
+// own class and message.
+func OpenWithBootstrapTimeout(path string, timeout time.Duration) (*Store, error) {
+	if timeout <= 0 || timeout > MaxBootstrapTimeout {
+		return nil, fmt.Errorf("sqlitestore: bootstrap timeout %s is outside (0, %s]", timeout, MaxBootstrapTimeout)
+	}
 	if strings.TrimSpace(path) == "" {
 		path = DefaultFileName
 	}
@@ -106,10 +143,13 @@ func Open(path string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if err := bootstrap(ctx, db); err != nil {
 		_ = db.Close()
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w (deadline %s): %w", ErrBootstrapTimeout, timeout, err)
+		}
 		return nil, err
 	}
 	return &Store{db: db, path: path, MemoryStore: runflow.NewMemoryStore()}, nil

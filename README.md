@@ -26,6 +26,21 @@ VERA_AGENT_SQLITE_PATH="$PWD/agent.db" \
 
 启动日志会打印实际 `http://127.0.0.1:<port>` 与 instance id。
 
+SQLite bootstrap 的启动 DDL 由有限 deadline 约束（默认 `sqlitestore.DefaultBootstrapTimeout`
+= 30s，与验收 runner 等待启动行的 30s 窗口一致；旧实现硬编码 10s，并行负载下会被误判为
+启动失败，#417/#423）。超时仍显式失败：`Open` 返回包装了
+`sqlitestore.ErrBootstrapTimeout` 与 `context.DeadlineExceeded` 的错误，不是无界等待。慢盘/
+高负载下可用 `VERA_AGENT_SQLITE_BOOTSTRAP_TIMEOUT` 设定另一个**有限**窗口（Go duration，
+上限 `sqlitestore.MaxBootstrapTimeout` = 10m）；非法值/非正值在启动时显式报错而非静默忽略：
+
+```bash
+VERA_AGENT_SQLITE_BOOTSTRAP_TIMEOUT=45s VERA_AGENT_SQLITE_PATH="$PWD/agent.db" \
+  go run ./cmd/vera-agent-dev --dev-unauthenticated --addr 127.0.0.1:0 \
+  --agent-instance dev-1 --access-file "$PWD/access.json"
+```
+
+超时只影响本机开发宿主的 bootstrap 启动；P00-01 wire、schema 与 PostgreSQL 生产/验收路径不变。
+
 ```bash
 curl -sS http://127.0.0.1:<port>/health
 # 首次输入创建会话（不需要先传 session id）
