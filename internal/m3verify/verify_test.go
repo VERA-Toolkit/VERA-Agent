@@ -270,6 +270,36 @@ func TestVerifyRecordsMissingCheckEntry(t *testing.T) {
 	}
 }
 
+func TestNewNotRunResultIsAnUnboundAttemptRecord(t *testing.T) {
+	at := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
+	result := NewNotRunResult("task-1", "attempt-cancel", "cancelled_before_candidate", at)
+	if result.SchemaVersion != schemaVersion || result.TaskID != "task-1" || result.AttemptID != "attempt-cancel" {
+		t.Fatalf("document header = %+v", result)
+	}
+	if result.Outcome != OutcomeNotRun {
+		t.Fatalf("outcome = %s; want %s", result.Outcome, OutcomeNotRun)
+	}
+	if len(result.Reasons) != 1 || result.Reasons[0] != "cancelled_before_candidate" {
+		t.Fatalf("reasons = %v", result.Reasons)
+	}
+	if len(result.Entries) != 0 {
+		t.Fatalf("entries = %v; want none (no entry ran)", result.Entries)
+	}
+	if !result.Candidate.Zero() {
+		t.Fatalf("candidate = %+v; a cancelled read must not fabricate a binding", result.Candidate)
+	}
+	if result.CandidateStillCurrent {
+		t.Fatal("an attempt that never read a candidate claimed the candidate is still current")
+	}
+	want := at.Format(time.RFC3339Nano)
+	if result.StartedAt != want || result.FinishedAt != want {
+		t.Fatalf("timestamps = %s/%s; want the observation time %s", result.StartedAt, result.FinishedAt, want)
+	}
+	if result.ResultSHA256 == "" || result.ResultSHA256 != result.digest() {
+		t.Fatalf("result digest = %q; want its own canonical digest", result.ResultSHA256)
+	}
+}
+
 func TestVerifyReleaseFailureIsUnknownAndUnresolved(t *testing.T) {
 	task, candidate := candidateFixture(t)
 	manifest := Manifest{Entries: []Entry{helperEntry(t, "check", EntryKindCheckScript, "exit0", 30*time.Second)}}

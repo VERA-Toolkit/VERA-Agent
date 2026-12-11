@@ -103,6 +103,12 @@ type EntryResult struct {
 
 // Result is the durable fixed-verification document bound to one candidate and
 // one attempt. A consumer must refuse it when the live candidate key changed.
+//
+// One host-recorded exception exists: NewNotRunResult builds the attempt fact of
+// a request the host cancelled before it could read a candidate. Its Candidate
+// key is zero (Candidate.Zero()) and such a document is an attempt record, not a
+// result bound to a candidate; a Verify-produced result always carries the
+// candidate the caller published.
 type Result struct {
 	SchemaVersion         int                      `json:"schema_version"`
 	TaskID                string                   `json:"task_id"`
@@ -159,6 +165,33 @@ func (r *Result) digest() string {
 	}
 	sum := sha256.Sum256(body)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// NewNotRunResult builds the verification fact of an attempt the Verifier never
+// ran because the host itself cancelled the request (the client disconnected
+// while the candidate was being read, #418). It is deliberately not produced by
+// Verify: Verify's own success, failure, timeout and cancellation semantics and
+// its termination evidence are unchanged. The document carries no candidate
+// binding — a candidate key is never fabricated — so a consumer must treat it as
+// an attempt record, not as a result bound to the live candidate; the zero
+// Candidate key is the reverse-inference convention consumers use to tell the
+// two apart (see Result). at is the observation time of the cancellation.
+func NewNotRunResult(taskID, attemptID, reason string, at time.Time) *Result {
+	observed := at.UTC().Format(time.RFC3339Nano)
+	result := &Result{
+		SchemaVersion:         schemaVersion,
+		TaskID:                taskID,
+		AttemptID:             attemptID,
+		Entries:               make([]EntryResult, 0),
+		Outcome:               OutcomeNotRun,
+		Reasons:               []string{reason},
+		Unresolved:            make([]string, 0),
+		CandidateStillCurrent: false,
+		StartedAt:             observed,
+		FinishedAt:            observed,
+	}
+	result.ResultSHA256 = result.digest()
+	return result
 }
 
 // Request is one host fixed-verification request.
