@@ -81,6 +81,12 @@ import (
 const (
 	dsnEnv        = "VERA_AGENT_PG_DSN"
 	sqlitePathEnv = "VERA_AGENT_SQLITE_PATH"
+	// sqliteBootstrapTimeoutEnv bounds the SQLite bootstrap DDL on the dev host.
+	// It is named after the existing store-selection variables (VERA_AGENT_*)
+	// because the acceptance runner configures the store through the environment,
+	// not through host flags; a duration string such as "30s" or "2m" is accepted
+	// and an unset variable keeps sqlitestore.DefaultBootstrapTimeout.
+	sqliteBootstrapTimeoutEnv = "VERA_AGENT_SQLITE_BOOTSTRAP_TIMEOUT"
 )
 
 // Bootstrap exec-plan identities (doc19 §六): the middleware projects/subjects
@@ -605,7 +611,11 @@ func selectSignalSink(signalDB signallog.DB) (runflow.SignalSink, string) {
 // VERA_AGENT_PG_DSN set, the PostgreSQL backend is connected and
 // readiness-checked exactly as before. With it unset, the single-user SQLite
 // bootstrap store is opened (creating the file and schema on first use), so the
-// Agent runs with no external service.
+// Agent runs with no external service. The SQLite bootstrap deadline comes from
+// sqlitestore.DefaultBootstrapTimeout unless
+// VERA_AGENT_SQLITE_BOOTSTRAP_TIMEOUT selects another bounded window, and the
+// bootstrap is bound to ctx so SIGINT cancels it instead of waiting out the
+// deadline.
 func openBackend(ctx context.Context) (store.Backend, signallog.DB, string, string, error) {
 	dsn := os.Getenv(dsnEnv)
 	if dsn == "" {
@@ -613,12 +623,16 @@ func openBackend(ctx context.Context) (store.Backend, signallog.DB, string, stri
 		if path == "" {
 			path = sqlitestore.DefaultFileName
 		}
-		b, err := sqlitestore.Open(path)
+		timeout, err := selectBootstrapTimeout(os.Getenv)
+		if err != nil {
+			return nil, nil, "", "", err
+		}
+		b, err := sqlitestore.OpenContext(ctx, path, timeout)
 		if err != nil {
 			return nil, nil, "", "", err
 		}
 		log.Printf("%s", sqlitestore.StatusLine)
-		log.Printf("bootstrap store file: %s", b.Path())
+		log.Printf("bootstrap store file: %s; bootstrap deadline: %s", b.Path(), timeout)
 		return b, nil, sqlitestore.SourceLabel, sqlitestore.StatusLine, nil
 	}
 
@@ -635,6 +649,33 @@ func openBackend(ctx context.Context) (store.Backend, signallog.DB, string, stri
 		return nil, nil, "", "", fmt.Errorf("%w (run the explicit maintenance command with -migrate before starting this host)", err)
 	}
 	return pool.NewStore(), pool, pgstore.SourceLabel, "PostgreSQL", nil
+}
+
+// selectBootstrapTimeout resolves the SQLite bootstrap deadline from the dev
+// host's environment. An empty value keeps sqlitestore.DefaultBootstrapTimeout.
+// A non-empty value must be a positive Go duration no larger than
+// sqlitestore.MaxBootstrapTimeout: an unusable value is an explicit startup
+// error naming the variable, never a silent clamp or a silently ignored typo,
+// because the knob exists to bound startup failures (and an unbounded deadline
+// would make a stuck open look like a hang). The two failure classes stay
+// distinguishable: an unparsable value reports the time.ParseDuration cause, an
+// out-of-range value reports the allowed window. Both echo the variable and the
+// rejected value; the value is a duration, so echoing it carries no secret.
+func selectBootstrapTimeout(getenv func(string) string) (time.Duration, error) {
+	raw := strings.TrimSpace(getenv(sqliteBootstrapTimeoutEnv))
+	if raw == "" {
+		return sqlitestore.DefaultBootstrapTimeout, nil
+	}
+	timeout, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s is not a Go duration (for example 30s or 2m), got %q: %w",
+			sqliteBootstrapTimeoutEnv, raw, err)
+	}
+	if timeout <= 0 || timeout > sqlitestore.MaxBootstrapTimeout {
+		return 0, fmt.Errorf("%s is outside the allowed window (0, %s], got %q",
+			sqliteBootstrapTimeoutEnv, sqlitestore.MaxBootstrapTimeout, raw)
+	}
+	return timeout, nil
 }
 
 // hostWireConfig completes the wire-facing configuration of the development

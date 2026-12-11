@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Make the dev SQLite bootstrap deadline load-tolerant (#423). `Open` still
+  bounds the bootstrap DDL so a stuck open fails explicitly, but the bound is no
+  longer a hard-coded 10s constant: `sqlitestore.DefaultBootstrapTimeout` is
+  30s (the development acceptance harness's own startup discovery window, and
+  3x the old limit that expired under ordinary parallel load at CPU 66-85% in
+  #417/#423; the host still has to finish its remaining startup inside that
+  window, so the usable margin is smaller). The same default governs the SQLite
+  path of `vera-agent-maintain`; the dev host additionally reads
+  `VERA_AGENT_SQLITE_BOOTSTRAP_TIMEOUT` as a bounded override (positive Go
+  duration, at most `sqlitestore.MaxBootstrapTimeout` = 10m; an unusable value
+  fails startup explicitly, echoing the variable, the rejected value and the
+  parse cause, instead of being silently ignored or clamped). An expired
+  deadline is reported as `sqlitestore.ErrBootstrapTimeout` wrapping
+  `context.DeadlineExceeded`, so a slow/hung bootstrap stays distinguishable
+  from an unusable path or a real SQL error, and `OpenContext` ties the
+  bootstrap to the caller's context so a shutdown cancels it instead of waiting
+  out the deadline (a parent cancellation is not classified as a bootstrap
+  timeout). No route, wire, schema or PostgreSQL change; the SQLite bootstrap
+  stays non-production and is not an acceptance anchor.
+
 - Classify a cancelled M3 verify candidate read instead of reporting 503
   `unknown/storage` (#418). A client that disconnects while the host reads the
   live candidate cancels the Git child; the host now classifies that read once:
