@@ -161,6 +161,32 @@ func (r *Result) digest() string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+// NewNotRunResult builds the verification fact of an attempt the Verifier never
+// ran because the host itself cancelled the request (the client disconnected
+// while the candidate was being read, #418). It is deliberately not produced by
+// Verify: Verify's own success, failure, timeout and cancellation semantics and
+// its termination evidence are unchanged. The document carries no candidate
+// binding — a candidate key is never fabricated — so a consumer must treat it as
+// an attempt record, not as a result bound to the live candidate. at is the
+// observation time of the cancellation.
+func NewNotRunResult(taskID, attemptID, reason string, at time.Time) *Result {
+	observed := at.UTC().Format(time.RFC3339Nano)
+	result := &Result{
+		SchemaVersion:         schemaVersion,
+		TaskID:                taskID,
+		AttemptID:             attemptID,
+		Entries:               make([]EntryResult, 0),
+		Outcome:               OutcomeNotRun,
+		Reasons:               []string{reason},
+		Unresolved:            make([]string, 0),
+		CandidateStillCurrent: false,
+		StartedAt:             observed,
+		FinishedAt:            observed,
+	}
+	result.ResultSHA256 = result.digest()
+	return result
+}
+
 // Request is one host fixed-verification request.
 type Request struct {
 	Task      *m3workspace.Task

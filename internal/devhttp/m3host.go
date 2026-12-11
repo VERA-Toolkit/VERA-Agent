@@ -380,20 +380,68 @@ func (h *handler) writeM3OpenError(w http.ResponseWriter, err error) {
 	}
 }
 
-// m3LiveCandidate recomputes the live candidate of one task. A task that closed
-// concurrently reads as an unknown task; every other failure is host
-// infrastructure.
-func (h *handler) m3LiveCandidate(w http.ResponseWriter, r *http.Request, state *m3TaskState) (*m3workspace.Candidate, bool) {
+// m3CandidateFailure classifies a failed live candidate read. The Git commands
+// run under the request context, so a client that disconnects mid-read cancels
+// them; that is a request cancellation, never host storage infrastructure, and
+// the two must not share an error surface (#418).
+type m3CandidateFailure int
+
+const (
+	// m3CandidateReadOK means the read produced a candidate.
+	m3CandidateReadOK m3CandidateFailure = iota
+	// m3CandidateTaskClosed means the task closed concurrently.
+	m3CandidateTaskClosed
+	// m3CandidateRequestCancelled means the client cancelled the request while the
+	// candidate was being read.
+	m3CandidateRequestCancelled
+	// m3CandidateStorage means the read failed for a host infrastructure reason.
+	m3CandidateStorage
+)
+
+// m3LiveCandidate recomputes the live candidate of one task and classifies a
+// failed read without writing the response, because the verify route records the
+// cancelled attempt before it answers. A task that closed concurrently reads as
+// an unknown task; a request the client cancelled reads as itself; every other
+// failure is host infrastructure.
+func m3LiveCandidate(state *m3TaskState, r *http.Request) (*m3workspace.Candidate, m3CandidateFailure) {
 	candidate, err := state.task.Candidate(r.Context())
-	if err != nil {
-		if errors.Is(err, m3workspace.ErrTaskClosed) {
-			writeM3UnknownTask(w)
-			return nil, false
-		}
-		h.writeM3StorageUnknown(w, "m3-candidate")
-		return nil, false
+	if err == nil {
+		return candidate, m3CandidateReadOK
 	}
-	return candidate, true
+	switch {
+	case errors.Is(err, m3workspace.ErrTaskClosed):
+		return nil, m3CandidateTaskClosed
+	case r.Context().Err() != nil:
+		return nil, m3CandidateRequestCancelled
+	default:
+		return nil, m3CandidateStorage
+	}
+}
+
+// m3StatusClientClosed is the status of a request the client cancelled before the
+// host could answer. 499 "Client Closed Request" is the nginx convention and has
+// no net/http constant; the /m3 wire is a local development host wire, not a
+// frozen public contract, so the host defines it here.
+const m3StatusClientClosed = 499
+
+// writeM3Cancelled writes the explicit cancellation branch. It never reports the
+// storage failure class: a disconnect is not a storage fault. The client is
+// already gone, so the branch is for the host log and for wire assertions.
+func (h *handler) writeM3Cancelled(w http.ResponseWriter, kind string) {
+	log.Printf("devhttp: M3 request cancelled during the candidate read (kind=%s)", kind)
+	writeRefused(w, m3StatusClientClosed, "cancelled", "request_cancelled")
+}
+
+// writeM3CandidateFailure writes the branch of a failed candidate read.
+func (h *handler) writeM3CandidateFailure(w http.ResponseWriter, failure m3CandidateFailure) {
+	switch failure {
+	case m3CandidateTaskClosed:
+		writeM3UnknownTask(w)
+	case m3CandidateRequestCancelled:
+		h.writeM3Cancelled(w, "m3-candidate")
+	default:
+		h.writeM3StorageUnknown(w, "m3-candidate")
+	}
 }
 
 // m3TaskViewOf renders the bounded task view. worktree_head is the recorded
@@ -554,8 +602,9 @@ func (h *handler) m3Candidate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	candidate, ok := h.m3LiveCandidate(w, r, state)
-	if !ok {
+	candidate, failure := m3LiveCandidate(state, r)
+	if failure != m3CandidateReadOK {
+		h.writeM3CandidateFailure(w, failure)
 		return
 	}
 	manifest, err := candidate.Manifest()
@@ -584,8 +633,9 @@ func (h *handler) m3Precheck(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusServiceUnavailable, "not_configured", "precheck_reviewer_not_configured")
 		return
 	}
-	candidate, ok := h.m3LiveCandidate(w, r, state)
-	if !ok {
+	candidate, failure := m3LiveCandidate(state, r)
+	if failure != m3CandidateReadOK {
+		h.writeM3CandidateFailure(w, failure)
 		return
 	}
 	result, err := m3precheck.Run(r.Context(), m3precheck.Request{
@@ -628,8 +678,12 @@ func (h *handler) m3Verify(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_owner")
 		return
 	}
-	candidate, ok := h.m3LiveCandidate(w, r, state)
-	if !ok {
+	candidate, failure := m3LiveCandidate(state, r)
+	if failure != m3CandidateReadOK {
+		if failure == m3CandidateRequestCancelled {
+			h.m3RecordCancelledVerify(state, req.AttemptID)
+		}
+		h.writeM3CandidateFailure(w, failure)
 		return
 	}
 	result, err := h.cfg.M3.Verifier.Verify(r.Context(), m3verify.Request{
@@ -649,6 +703,20 @@ func (h *handler) m3Verify(w http.ResponseWriter, r *http.Request) {
 	}
 	h.m3.recordVerify(state.task.ID(), state, result, h.now())
 	writeJSON(w, http.StatusOK, m3VerifyResponse{Outcome: "verified", Result: result})
+}
+
+// m3CancelledVerifyReason is the verification reason of an attempt the host
+// cancelled before it could read a candidate. No entry ran and no candidate
+// binding exists; the recorded document is the not_run attempt fact (#418).
+const m3CancelledVerifyReason = "cancelled_before_candidate"
+
+// m3RecordCancelledVerify records the cancelled attempt before the response, so
+// the attempt is readable through /evidence even though the client is gone and
+// the previous attempt's result is no longer presented as the latest fact.
+func (h *handler) m3RecordCancelledVerify(state *m3TaskState, attemptID string) {
+	observedAt := h.now()
+	h.m3.recordVerify(state.task.ID(), state,
+		m3verify.NewNotRunResult(state.task.ID(), attemptID, m3CancelledVerifyReason, observedAt), observedAt)
 }
 
 // m3Evidence assembles the five evidence classes from the live candidate and the
@@ -672,12 +740,7 @@ func (h *handler) m3Evidence(w http.ResponseWriter, r *http.Request) {
 			func(result *m3precheck.Result) bool { return result.Binds(input.liveKey) },
 			input.liveOK,
 		),
-		string(m3review.EvidenceVerification): m3BoundResultClass(
-			input.verification,
-			func(result *m3verify.Result) string { return result.ResultSHA256 },
-			func(result *m3verify.Result) bool { return result.Binds(input.liveKey) },
-			input.liveOK,
-		),
+		string(m3review.EvidenceVerification):       m3VerificationEvidenceClass(input),
 		string(m3review.EvidenceUnknownCleanupCost): h.m3UnknownCleanupEvidenceClass(input),
 		string(m3review.EvidenceLimitsUncovered):    h.m3LimitsEvidenceClass(state, input),
 	}
@@ -763,6 +826,22 @@ func m3BoundResultClass[T any](result *T, digestOf func(*T) string, binds func(*
 	return class
 }
 
+// m3VerificationEvidenceClass renders the verification class. A recorded attempt
+// that never bound a candidate — the host cancelled the request before the
+// candidate could be read — is unknown rather than stale: the attempt is
+// readable, but it cannot be compared with the live candidate and must not be
+// shown as an older result for a newer candidate (#418).
+func m3VerificationEvidenceClass(input m3EvidenceInput) m3EvidenceClass {
+	if result := input.verification; result != nil && result.Candidate.Zero() {
+		return m3EvidenceClass{Status: m3EvidenceUnknown, Digest: result.ResultSHA256, Content: result}
+	}
+	return m3BoundResultClass(input.verification,
+		func(result *m3verify.Result) string { return result.ResultSHA256 },
+		func(result *m3verify.Result) bool { return result.Binds(input.liveKey) },
+		input.liveOK,
+	)
+}
+
 // m3UnknownCleanupEvidenceClass builds the unknown_cleanup_cost class: this
 // task's unresolved responsibility objects plus the termination evidence of the
 // most recent verification. It is missing only when the task produced neither.
@@ -802,6 +881,10 @@ func (h *handler) m3LimitsEvidenceClass(state *m3TaskState, input m3EvidenceInpu
 	case input.precheck == nil || input.verification == nil:
 		status = m3EvidenceMissing
 	case !input.liveOK:
+		status = m3EvidenceUnknown
+	case input.verification.Candidate.Zero():
+		// An attempt that never bound a candidate keeps the limits coverage
+		// unknown: the recorded attempt is readable but cannot be compared.
 		status = m3EvidenceUnknown
 	case !input.precheck.Binds(input.liveKey) || !input.verification.Binds(input.liveKey):
 		status = m3EvidenceStale
