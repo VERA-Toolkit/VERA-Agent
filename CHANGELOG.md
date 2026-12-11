@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Classify a cancelled M3 verify candidate read instead of reporting 503
+  `unknown/storage` (#418). A client that disconnects while the host reads the
+  live candidate cancels the Git child; the host now classifies that read once:
+  a task that closed concurrently stays the 404 `unknown_task` gap, a request
+  context cancellation is `499 refused/cancelled/request_cancelled` (dev `/m3`
+  only, the client is already gone), and only a real infrastructure failure
+  stays the unchanged 503 `unknown/storage`. The verify route records the
+  cancelled attempt before it answers as a `not_run` verification document
+  (`reason=cancelled_before_candidate`, no candidate binding, no entries), so
+  `/evidence` no longer serves the previous attempt as the latest fact and the
+  unbound record reads as verification `unknown` with its bounded
+  `result_sha256` instead of stale. `Verifier.Verify` success/failure/timeout/
+  cancellation semantics and termination evidence, the `/m3` route shape and
+  the P00-01 wire are unchanged. Main-repo `m3-controlled-change-delta.md`
+  §10.3/§10.4 and the acceptance early-cancel branch are re-pinned by
+  ch1bug/VERA#452 after the gitlink bump (README compatibility note #418).
+
 - Move the minimal-agent implementation into the top-level `kernel/` boundary
   (#421, ADR-094 §二): `internal/runflow` is now `kernel/runflow` under the same
   package name and API, so the turn/run state machine, SSE stream, tool

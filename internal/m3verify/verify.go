@@ -103,6 +103,12 @@ type EntryResult struct {
 
 // Result is the durable fixed-verification document bound to one candidate and
 // one attempt. A consumer must refuse it when the live candidate key changed.
+//
+// One host-recorded exception exists: NewNotRunResult builds the attempt fact of
+// a request the host cancelled before it could read a candidate. Its Candidate
+// key is zero (Candidate.Zero()) and such a document is an attempt record, not a
+// result bound to a candidate; a Verify-produced result always carries the
+// candidate the caller published.
 type Result struct {
 	SchemaVersion         int                      `json:"schema_version"`
 	TaskID                string                   `json:"task_id"`
@@ -167,8 +173,9 @@ func (r *Result) digest() string {
 // Verify: Verify's own success, failure, timeout and cancellation semantics and
 // its termination evidence are unchanged. The document carries no candidate
 // binding — a candidate key is never fabricated — so a consumer must treat it as
-// an attempt record, not as a result bound to the live candidate. at is the
-// observation time of the cancellation.
+// an attempt record, not as a result bound to the live candidate; the zero
+// Candidate key is the reverse-inference convention consumers use to tell the
+// two apart (see Result). at is the observation time of the cancellation.
 func NewNotRunResult(taskID, attemptID, reason string, at time.Time) *Result {
 	observed := at.UTC().Format(time.RFC3339Nano)
 	result := &Result{

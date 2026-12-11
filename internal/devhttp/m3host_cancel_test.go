@@ -10,14 +10,18 @@ package devhttp
 // reserved for a real infrastructure failure.
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
 )
 
 // withCancelledRequestContext cancels the request context before the handler
@@ -40,19 +44,29 @@ func TestM3HostVerifyCandidateReadCancellation(t *testing.T) {
 	env := newM3TestEnv(t, m3precheck.VerdictAccept)
 	m3HostOpen(t, env.handler, "", "task-cancel", env.baseline, []string{"readme.txt"})
 
-	// The same candidate-read window exists on the read-only candidate route; the
-	// cancellation classification is shared, so pin it there as well.
-	assertRefused(t, do(t, env.handler, http.MethodGet, "/m3/tasks/task-cancel/candidate", "", withCancelledRequestContext()),
-		499, "cancelled", "request_cancelled")
-
 	// Record one successful attempt first, so the evidence read can prove the
 	// cancelled attempt does not leave this older result as the latest fact.
 	previousRec := do(t, env.handler, http.MethodPost, "/m3/tasks/task-cancel/verify", m3HostVerifyBody(t, "attempt-ok", "agent-host"))
 	assertStatus(t, previousRec, http.StatusOK)
 	previousSHA := m3StringField(t, object(t, decodeBody(t, previousRec), "result"), "result_sha256")
 
+	// The cancelled verify request is the primary #418 window: it must answer the
+	// explicit cancellation branch, record the attempt and keep the category
+	// observable in the host log.
+	var cancelLog bytes.Buffer
+	previousLog := log.Writer()
+	log.SetOutput(&cancelLog)
+	defer log.SetOutput(previousLog)
 	cancelRec := do(t, env.handler, http.MethodPost, "/m3/tasks/task-cancel/verify", m3HostVerifyBody(t, "attempt-cancel", "agent-host"), withCancelledRequestContext())
 	assertRefused(t, cancelRec, 499, "cancelled", "request_cancelled")
+	for _, want := range []string{"kind=m3-verify", "attempt_id=attempt-cancel", "reason=cancelled_before_candidate"} {
+		if !strings.Contains(cancelLog.String(), want) {
+			t.Fatalf("cancellation log = %q; want it to contain %q", cancelLog.String(), want)
+		}
+	}
+	if strings.Contains(cancelLog.String(), "class=storage") {
+		t.Fatalf("cancellation log still reports class=storage: %q", cancelLog.String())
+	}
 
 	evidenceRec := do(t, env.handler, http.MethodGet, "/m3/tasks/task-cancel/evidence", "")
 	assertStatus(t, evidenceRec, http.StatusOK)
@@ -89,6 +103,61 @@ func TestM3HostVerifyCandidateReadCancellation(t *testing.T) {
 	}
 	if digest == previousSHA {
 		t.Fatalf("evidence digest still reports the previous successful attempt %s", previousSHA)
+	}
+
+	// The same candidate-read window exists on the read-only candidate route; the
+	// cancellation classification is shared, so pin it there as well.
+	assertRefused(t, do(t, env.handler, http.MethodGet, "/m3/tasks/task-cancel/candidate", "", withCancelledRequestContext()),
+		499, "cancelled", "request_cancelled")
+}
+
+// TestM3HostVerifyCancellationAfterRecordedResults pins the cancelled attempt as
+// the latest fact when the task already has a recorded precheck and a successful
+// verification: the limits class reports unknown (no candidate binding) and the
+// previous attempt's termination evidence is no longer the latest fact
+// (last-writer-wins, the task keeps one verification slot).
+func TestM3HostVerifyCancellationAfterRecordedResults(t *testing.T) {
+	env := newM3TestEnv(t, m3precheck.VerdictAccept)
+	m3HostOpen(t, env.handler, "", "task-cancel-latest", env.baseline, []string{"readme.txt", "artifact.txt"})
+	// A candidate with a real diff, so the precheck and verification actually
+	// cover the five evidence classes before the cancellation.
+	if ok := m3HostToolCall(t, env.handler, "", "task-cancel-latest", m3workspace.ToolCreateFile, map[string]string{
+		"path": "artifact.txt", "content": "artifact\n", "expected_version": "absent",
+	})["ok"]; ok != true {
+		t.Fatal("create artifact.txt failed")
+	}
+
+	precheckRec := do(t, env.handler, http.MethodPost, "/m3/tasks/task-cancel-latest/precheck", "{}")
+	assertStatus(t, precheckRec, http.StatusOK)
+	verifyRec := do(t, env.handler, http.MethodPost, "/m3/tasks/task-cancel-latest/verify", m3HostVerifyBody(t, "attempt-ok", "agent-host"))
+	assertStatus(t, verifyRec, http.StatusOK)
+
+	// Before the cancellation every class is present/passed.
+	before := m3DecodeEvidenceClasses(t, decodeBody(t, do(t, env.handler, http.MethodGet, "/m3/tasks/task-cancel-latest/evidence", "")))
+	if status := m3EvidenceClassOf(t, before, m3reviewKindLimits)["status"]; status != m3EvidencePresent {
+		t.Fatalf("limits status before cancellation = %v; want present", status)
+	}
+	if status := m3EvidenceClassOf(t, before, m3reviewKindUnknownCleanup)["status"]; status != m3EvidencePresent {
+		t.Fatalf("unknown_cleanup status before cancellation = %v; want present (passed attempt termination)", status)
+	}
+
+	cancelRec := do(t, env.handler, http.MethodPost, "/m3/tasks/task-cancel-latest/verify", m3HostVerifyBody(t, "attempt-cancel", "agent-host"), withCancelledRequestContext())
+	assertRefused(t, cancelRec, 499, "cancelled", "request_cancelled")
+
+	after := m3DecodeEvidenceClasses(t, decodeBody(t, do(t, env.handler, http.MethodGet, "/m3/tasks/task-cancel-latest/evidence", "")))
+	if status := m3EvidenceClassOf(t, after, m3reviewKindVerification)["status"]; status != m3EvidenceUnknown {
+		t.Fatalf("verification status after cancellation = %v; want unknown", status)
+	}
+	// The limits class reaches its zero-binding branch only when a precheck is
+	// recorded; the cancellation keeps the coverage unknown instead of stale.
+	if status := m3EvidenceClassOf(t, after, m3reviewKindLimits)["status"]; status != m3EvidenceUnknown {
+		t.Fatalf("limits status after cancellation = %v; want unknown (unbound attempt, uncovered not_run)", status)
+	}
+	// Documented residual: one latest-verification slot means the cancelled
+	// not_run attempt replaces the previous attempt, so its termination evidence is
+	// no longer reported.
+	if status := m3EvidenceClassOf(t, after, m3reviewKindUnknownCleanup)["status"]; status != m3EvidenceMissing {
+		t.Fatalf("unknown_cleanup status after cancellation = %v; want missing (last-writer-wins)", status)
 	}
 }
 

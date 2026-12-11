@@ -382,8 +382,12 @@ func (h *handler) writeM3OpenError(w http.ResponseWriter, err error) {
 
 // m3CandidateFailure classifies a failed live candidate read. The Git commands
 // run under the request context, so a client that disconnects mid-read cancels
-// them; that is a request cancellation, never host storage infrastructure, and
-// the two must not share an error surface (#418).
+// them; a request cancellation and a host storage failure must not share an
+// error surface (#418). The candidate read wraps its cause into
+// m3workspace.ErrCandidateInvalid, so the cancellation is observed through the
+// request context instead of errors.Is; when a real storage failure races a
+// disconnect the cancellation classification wins, which is acceptable because
+// the client is gone and no storage answer could be delivered.
 type m3CandidateFailure int
 
 const (
@@ -425,20 +429,23 @@ func m3LiveCandidate(state *m3TaskState, r *http.Request) (*m3workspace.Candidat
 const m3StatusClientClosed = 499
 
 // writeM3Cancelled writes the explicit cancellation branch. It never reports the
-// storage failure class: a disconnect is not a storage fault. The client is
-// already gone, so the branch is for the host log and for wire assertions.
-func (h *handler) writeM3Cancelled(w http.ResponseWriter, kind string) {
-	log.Printf("devhttp: M3 request cancelled during the candidate read (kind=%s)", kind)
+// storage failure class: a disconnect is not a storage fault. The route is part
+// of the log so a verify cancellation stays distinguishable from a read-only
+// route cancellation; the client itself is already gone.
+func (h *handler) writeM3Cancelled(w http.ResponseWriter, route string) {
+	log.Printf("devhttp: M3 request cancelled during the candidate read (kind=%s)", route)
 	writeRefused(w, m3StatusClientClosed, "cancelled", "request_cancelled")
 }
 
-// writeM3CandidateFailure writes the branch of a failed candidate read.
-func (h *handler) writeM3CandidateFailure(w http.ResponseWriter, failure m3CandidateFailure) {
+// writeM3CandidateFailure writes the branch of a failed candidate read. route
+// names the handler for the cancellation log; the wire stage stays
+// "m3-candidate", which is the candidate-read stage of every route.
+func (h *handler) writeM3CandidateFailure(w http.ResponseWriter, failure m3CandidateFailure, route string) {
 	switch failure {
 	case m3CandidateTaskClosed:
 		writeM3UnknownTask(w)
 	case m3CandidateRequestCancelled:
-		h.writeM3Cancelled(w, "m3-candidate")
+		h.writeM3Cancelled(w, route)
 	default:
 		h.writeM3StorageUnknown(w, "m3-candidate")
 	}
@@ -604,7 +611,7 @@ func (h *handler) m3Candidate(w http.ResponseWriter, r *http.Request) {
 	}
 	candidate, failure := m3LiveCandidate(state, r)
 	if failure != m3CandidateReadOK {
-		h.writeM3CandidateFailure(w, failure)
+		h.writeM3CandidateFailure(w, failure, "m3-candidate")
 		return
 	}
 	manifest, err := candidate.Manifest()
@@ -635,7 +642,7 @@ func (h *handler) m3Precheck(w http.ResponseWriter, r *http.Request) {
 	}
 	candidate, failure := m3LiveCandidate(state, r)
 	if failure != m3CandidateReadOK {
-		h.writeM3CandidateFailure(w, failure)
+		h.writeM3CandidateFailure(w, failure, "m3-precheck")
 		return
 	}
 	result, err := m3precheck.Run(r.Context(), m3precheck.Request{
@@ -683,7 +690,7 @@ func (h *handler) m3Verify(w http.ResponseWriter, r *http.Request) {
 		if failure == m3CandidateRequestCancelled {
 			h.m3RecordCancelledVerify(state, req.AttemptID)
 		}
-		h.writeM3CandidateFailure(w, failure)
+		h.writeM3CandidateFailure(w, failure, "m3-verify")
 		return
 	}
 	result, err := h.cfg.M3.Verifier.Verify(r.Context(), m3verify.Request{
@@ -711,10 +718,14 @@ func (h *handler) m3Verify(w http.ResponseWriter, r *http.Request) {
 const m3CancelledVerifyReason = "cancelled_before_candidate"
 
 // m3RecordCancelledVerify records the cancelled attempt before the response, so
-// the attempt is readable through /evidence even though the client is gone and
-// the previous attempt's result is no longer presented as the latest fact.
+// the attempt is readable through /evidence even though the client is gone. The
+// task keeps one latest-verification slot (last-writer-wins), so this not_run
+// attempt replaces the previous attempt as the latest fact: the old result's
+// termination evidence stops being reported by the evidence read, exactly like
+// any later attempt replacing an earlier one.
 func (h *handler) m3RecordCancelledVerify(state *m3TaskState, attemptID string) {
 	observedAt := h.now()
+	log.Printf("devhttp: M3 verify cancellation recorded (attempt_id=%s reason=%s)", attemptID, m3CancelledVerifyReason)
 	h.m3.recordVerify(state.task.ID(), state,
 		m3verify.NewNotRunResult(state.task.ID(), attemptID, m3CancelledVerifyReason, observedAt), observedAt)
 }
