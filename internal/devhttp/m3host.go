@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/execpolicy"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
@@ -75,8 +76,22 @@ type M3HostConfig struct {
 	// nil means the shell tool is not exposed at all (the default): the model
 	// never sees it and the permit never lists it. A non-nil grant is explicit
 	// host authorization for workspace-write plus the sandbox execution; a task
-	// whose write domain cannot be resolved fails the open closed.
+	// whose write domain cannot be resolved fails the open closed. The declared
+	// Tiers must also admit an execute effect and the grant write domain must be
+	// covered by the task write contract; otherwise every shell call is refused
+	// by the execution policy.
 	Shell *shelltool.Grant
+	// Tiers is the declared execution permission grant of the task-bound runs.
+	// nil means the derived default of a task contract: the contract explicitly
+	// grants workspace-write with its write domain, network is none and process
+	// is shared-host. The generic default without a contract is read-only /
+	// none / shared-host. A request or the model can never supply or widen it.
+	Tiers *execpolicy.Tiers
+	// Audit is the optional durable execution-policy audit sink (deny/suspend/
+	// allow decisions). nil falls back to the bounded in-memory sink and the
+	// startup declaration says the policy audit is not durable; it is never
+	// presented as a signal_log write.
+	Audit execpolicy.AuditSink
 }
 
 // validate rejects an incomplete M3 configuration. A nil config is the disabled
@@ -104,6 +119,11 @@ func (c *M3HostConfig) validate() error {
 	if c.Shell != nil {
 		if err := shelltool.ValidateGrant(*c.Shell); err != nil {
 			return fmt.Errorf("devhttp: M3 shell grant is invalid: %w", err)
+		}
+	}
+	if c.Tiers != nil {
+		if err := c.Tiers.ValidateForHost(); err != nil {
+			return fmt.Errorf("devhttp: M3 execution tiers are not usable: %w", err)
 		}
 	}
 	return nil
@@ -338,6 +358,17 @@ func (h *handler) m3Configured(w http.ResponseWriter) bool {
 	return false
 }
 
+// m3Tiers is the declared execution grant of the task-bound runs: the host
+// configuration when supplied, otherwise the task-contract derived default
+// (workspace-write with the task write domain, network none, shared-host). The
+// generic no-contract default is read-only / none / shared-host.
+func (h *handler) m3Tiers() execpolicy.Tiers {
+	if h.cfg.M3 != nil && h.cfg.M3.Tiers != nil {
+		return *h.cfg.M3.Tiers
+	}
+	return execpolicy.TaskContractTiers()
+}
+
 // m3TaskState resolves the task named in the path. It writes the malformed-id
 // refusal (400), the disabled-surface refusal (503) or the unknown-task gap
 // (404 itself).
@@ -543,7 +574,8 @@ func (h *handler) m3OpenTask(w http.ResponseWriter, r *http.Request) {
 	// surface. A seam that cannot be assembled fails the open closed instead of
 	// leaving a half-bound task behind.
 	if h.cfg.M3.RunModel != nil {
-		runHost, runErr := buildM3RunHost(task, h.access(r).GrantedScope, h.cfg.M3.RunModel, h.cfg.M3.RunCounters, h.cfg.M3.Shell)
+		runHost, runErr := buildM3RunHost(task, h.access(r).GrantedScope, h.cfg.M3.RunModel, h.cfg.M3.RunCounters,
+			h.m3Tiers(), h.m3Audit, h.cfg.M3.Shell)
 		if runErr != nil {
 			_ = m3CleanupUnboundTask(task, r.Context())
 			h.m3.abortOpen(req.TaskID)

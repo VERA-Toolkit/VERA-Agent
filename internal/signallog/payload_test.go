@@ -148,6 +148,7 @@ func TestPayloadRulesAreFixed(t *testing.T) {
 		"content_sha256", "content_length", "digest", "length", "media_type",
 		"prompt_tokens", "completion_tokens", "total_tokens",
 		"tool", "tool_call_id", "model", "attempt", "duration_ms",
+		"code", "axis", "target", "scope", "decision", "audit_event_id", "escalation", "enforcement",
 		"signal_id", "trace_id", "channel_type", "source", "destination", "topic", "priority",
 	}
 	if len(payloadAuditKeys) != len(wantKeys) {

@@ -162,7 +162,7 @@ func TestM3ShellDefaultDisabled(t *testing.T) {
 	if _, found := executor.Lookup(shelltool.ToolName); found {
 		t.Fatal("the default task-bound executor registered the shell tool")
 	}
-	_, precheck := runflow.PrecheckToolCall(m3ShellCall(t, []string{"ls"}), executor, permit, testScope, 0, 1)
+	_, precheck := runflow.PrecheckToolCall(context.Background(), m3ShellCall(t, []string{"ls"}), executor, permit, testScope, 0, 1, nil)
 	if precheck.Admitted {
 		t.Fatal("the default task-bound permit admitted a shell call")
 	}
@@ -183,7 +183,7 @@ func TestM3ShellRunsOnlyThroughTheDecisionSurface(t *testing.T) {
 		Scope: testScope, Version: m3RunPermitVersion,
 		RootRef: permit.RootRef, Tools: append([]string(nil), m3RunBoundToolNames...),
 	}
-	_, deniedPrecheck := runflow.PrecheckToolCall(m3ShellCall(t, []string{"ls"}), executor, withoutShell, testScope, 0, 1)
+	_, deniedPrecheck := runflow.PrecheckToolCall(context.Background(), m3ShellCall(t, []string{"ls"}), executor, withoutShell, testScope, 0, 1, nil)
 	if deniedPrecheck.Admitted || deniedPrecheck.Reason != runflow.ToolReasonToolNotPermitted {
 		t.Fatalf("precheck = %+v; want denied/tool_not_permitted", deniedPrecheck)
 	}
@@ -192,7 +192,7 @@ func TestM3ShellRunsOnlyThroughTheDecisionSurface(t *testing.T) {
 	}
 
 	// Permitted: admitted, executed once, closed as executed.
-	proposal, precheck := runflow.PrecheckToolCall(m3ShellCall(t, []string{"ls", "-la"}), executor, permit, testScope, 0, 1)
+	proposal, precheck := runflow.PrecheckToolCall(context.Background(), m3ShellCall(t, []string{"ls", "-la"}), executor, permit, testScope, 0, 1, nil)
 	if !precheck.Admitted {
 		t.Fatalf("shell precheck = %+v; want admitted", precheck)
 	}
@@ -225,7 +225,7 @@ func TestM3ShellRunsOnlyThroughTheDecisionSurface(t *testing.T) {
 func TestM3ShellStructuralRefusalKeepsCode(t *testing.T) {
 	backend := &devhttpShellBackend{}
 	_, executor, permit := m3ShellFixture(t, backend)
-	proposal, precheck := runflow.PrecheckToolCall(m3ShellCall(t, []string{"echo", "a|b"}), executor, permit, testScope, 0, 1)
+	proposal, precheck := runflow.PrecheckToolCall(context.Background(), m3ShellCall(t, []string{"echo", "a|b"}), executor, permit, testScope, 0, 1, nil)
 	if !precheck.Admitted {
 		t.Fatalf("shape-valid shell call precheck = %+v; want admitted", precheck)
 	}
@@ -250,7 +250,7 @@ func TestM3ShellStructuralRefusalKeepsCode(t *testing.T) {
 func TestM3ShellSandboxUnavailableFailsClosed(t *testing.T) {
 	backend := &devhttpShellBackend{probeErr: errors.New("podman is not running")}
 	_, executor, permit := m3ShellFixture(t, backend)
-	proposal, precheck := runflow.PrecheckToolCall(m3ShellCall(t, []string{"ls"}), executor, permit, testScope, 0, 1)
+	proposal, precheck := runflow.PrecheckToolCall(context.Background(), m3ShellCall(t, []string{"ls"}), executor, permit, testScope, 0, 1, nil)
 	if !precheck.Admitted {
 		t.Fatalf("precheck = %+v; want admitted (the refusal is at the execution boundary)", precheck)
 	}

@@ -64,6 +64,7 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/group"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/execpolicy"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/execstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
@@ -126,6 +127,10 @@ func run(args []string) int {
 		"path to the task-level fixed-verification manifest JSON; empty leaves the /m3 surface not configured")
 	m3PrecheckReviewer := fs.String("m3-precheck-reviewer", "none",
 		"development-only deterministic M3 precheck reviewer: none|accept|reject|needs-human|unavailable")
+	m3FileTier := fs.String("m3-file-tier", "",
+		"declared M3 execution file tier: read-only|workspace-write; empty derives workspace-write from the task contract (the generic default without a contract is read-only)")
+	m3NetworkTier := fs.String("m3-network-tier", "",
+		"declared M3 execution network tier: none|allowlist; empty means none (allowlist is declared but has no egress enforcement, so network effects are refused)")
 	groupWorkspaceRoot := fs.String("group-workspace-root", "",
 		"absolute directory of the group workers' fixed M2 read-only root; empty leaves the /group run surface not configured")
 	groupFileA := fs.String("group-file-a", "",
@@ -249,6 +254,18 @@ func run(args []string) int {
 		// stays enabled.
 		m3Config.RunModel = model
 		m3Config.RunCounters = runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls}
+		// Declare the execution permission tiers and the policy audit seam at
+		// startup. A declared tier this phase cannot enforce fails the whole /m3
+		// surface closed instead of silently narrowing it; without PostgreSQL the
+		// policy audit is the bounded in-memory fallback, declared honestly.
+		tiers, tiersLine, tiersErr := selectM3Tiers(*m3FileTier, *m3NetworkTier)
+		if tiersErr != nil {
+			m3Config, m3Line = nil, "M3 host surface: not configured ("+tiersErr.Error()+")"
+		} else {
+			m3Config.Tiers = tiers
+			m3Config.Audit = devhttp.NewSignalPolicyAudit(signalDB)
+			m3Line += "; " + tiersLine + "; " + devhttp.PolicyAuditLine(m3Config.Audit)
+		}
 	}
 
 	// Stage-3 group run surface: the dev-only POST /group/runs entry. Everything
@@ -438,6 +455,28 @@ func selectM3Host(worktreeBase, targetRepo, manifestPath, reviewerVerdict string
 		VerifyManifest: manifest,
 		Reviewer:       reviewer,
 	}, line
+}
+
+// selectM3Tiers parses the declared execution permission tiers of the
+// task-bound runs. Empty flags mean the task-contract derived default:
+// workspace-write (the task contract explicitly grants its write domain),
+// network none and process shared-host. The generic no-contract default
+// (execpolicy.DefaultTiers) is read-only / none / shared-host. A value outside
+// the closed set, or one this phase cannot enforce, fails the M3 surface closed
+// at startup instead of being silently narrowed.
+func selectM3Tiers(fileValue, networkValue string) (*execpolicy.Tiers, string, error) {
+	if strings.TrimSpace(fileValue) == "" && strings.TrimSpace(networkValue) == "" {
+		tiers := execpolicy.TaskContractTiers()
+		return &tiers, "execution policy: tiers " + tiers.String() + " (derived: the task contract grants workspace-write); enforcement " + execpolicy.EnforcementStatement(tiers), nil
+	}
+	tiers, err := execpolicy.ParseTiers(fileValue, networkValue, string(execpolicy.ProcessSharedHost))
+	if err != nil {
+		return nil, "", fmt.Errorf("execution tier flags are not in the closed set: %v", err)
+	}
+	if err := tiers.ValidateForHost(); err != nil {
+		return nil, "", fmt.Errorf("execution tier flags are not usable: %v", err)
+	}
+	return &tiers, "execution policy: tiers " + tiers.String() + " (declared); enforcement " + execpolicy.EnforcementStatement(tiers), nil
 }
 
 // groupExecBackend is the minimal persistence surface the group host needs: the

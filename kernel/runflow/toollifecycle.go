@@ -22,16 +22,17 @@ type pendingToolCall struct {
 // executeToolRound runs one model tool round: precheck the complete proposal
 // set, serially execute each admitted call at its action point, and persist one
 // tool_call.settled record per call plus one tool_batch.settled record. It
-// returns the batch summary the next model call receives; the summary carries
-// the round's assistant text and complete proposals so the model adapter can
-// replay a properly paired Chat history instead of the raw admitted text.
-func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, text string, calls []ToolCall) ([]ToolBatchSummary, error) {
+// returns the batch summary the next model call receives and how many calls
+// actually executed: a round whose calls were all refused does not consume the
+// tool-round budget (ADR-059 Q3 "a refusal does not consume the retry budget"),
+// the absolute refusal-round bound in the run loop still terminates it.
+func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, text string, calls []ToolCall) ([]ToolBatchSummary, int, error) {
 	batchID := fmt.Sprintf("%s:tool:%d", turn.RunID, round+1)
 	inputEpoch := live.inputEpochValue()
 
 	pending := make([]pendingToolCall, 0, len(calls))
 	for index, call := range calls {
-		proposal, precheck := PrecheckToolCall(call, s.cfg.ToolExecutor, s.permit, turn.Scope, inputEpoch, live.nextProposalVersion())
+		proposal, precheck := PrecheckToolCall(s.ctx, call, s.cfg.ToolExecutor, s.permit, turn.Scope, inputEpoch, live.nextProposalVersion(), s.cfg.ToolPolicy)
 		if index >= maxToolCallsPerProposal {
 			// The bound is a precheck refusal: the call is never executed, but
 			// it still gets a record so no proposed call disappears.
@@ -70,7 +71,7 @@ func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, text str
 	for _, record := range records {
 		draft := EventDraft{Type: EventToolCallSettled, At: s.now(), Payload: record}
 		if _, err := s.appendAndPublish(turn, live, draft, nil); err != nil {
-			return nil, fmt.Errorf("runflow: persist tool call record: %w", err)
+			return nil, 0, fmt.Errorf("runflow: persist tool call record: %w", err)
 		}
 	}
 	batchRecord := toolBatchRecord{
@@ -83,7 +84,7 @@ func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, text str
 	}
 	draft := EventDraft{Type: EventToolBatchSettled, At: s.now(), Payload: batchRecord}
 	if _, err := s.appendAndPublish(turn, live, draft, nil); err != nil {
-		return nil, fmt.Errorf("runflow: persist tool batch record: %w", err)
+		return nil, 0, fmt.Errorf("runflow: persist tool batch record: %w", err)
 	}
 	return []ToolBatchSummary{{
 		BatchID: batchID,
@@ -91,7 +92,7 @@ func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, text str
 		Text:    text,
 		Calls:   append([]ToolCall(nil), calls...),
 		Results: results,
-	}}, nil
+	}}, executed, nil
 }
 
 // settleToolCall closes one prechecked proposal. The order of the checks is the
@@ -109,7 +110,13 @@ func (s *Service) settleToolCall(turn Turn, live *liveRun, batchID string, input
 	switch {
 	case !call.precheck.Admitted:
 		disposition, reason = call.precheck.Disposition, call.precheck.Reason
-		result = SettleRefused(proposal, disposition, reason)
+		if call.precheck.Refusal != nil {
+			// The host policy decided this call before its action point; the
+			// durable record carries the full closed refusal, not just a code.
+			result = SettlePolicyRefusal(proposal, disposition, *call.precheck.Refusal)
+		} else {
+			result = SettleRefused(proposal, disposition, reason)
+		}
 	case s.stopRequested(turn.RunID):
 		// Stop won the race to the action admission point: the call never runs.
 		disposition, reason = ToolCancelled, ToolReasonStopBeforeAction

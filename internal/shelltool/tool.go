@@ -266,6 +266,43 @@ func (t *Tool) Valid(arguments json.RawMessage) bool {
 	return refusal == nil
 }
 
+// Check is the validate-only decision entrance: it runs the same closed-shape,
+// structural command and cwd decision as Run, and returns the same Refusal,
+// without touching the backend or mutating the proposal. The execution-policy
+// face (#468) uses it to refuse a structurally invalid command at precheck time
+// instead of only at the execution boundary; Run repeats the check, so an
+// admitted command can never be decided differently than it is executed.
+func (t *Tool) Check(arguments json.RawMessage) *Refusal {
+	_, refusal := t.prepare(arguments)
+	return refusal
+}
+
+// Available reports the current sandbox availability fact. It re-probes a
+// previously failed backend once, exactly like Run, so a transient failure does
+// not permanently disable the tool.
+func (t *Tool) Available(ctx context.Context) (bool, string) {
+	if reason := t.availabilityReason(ctx); reason != "" {
+		return false, reason
+	}
+	return true, ""
+}
+
+// WriteDomain is the resolved, workspace-relative slash write domain of the
+// grant ("." is the whole workspace). The policy face compares it against the
+// task write contract before a command is admitted.
+func (t *Tool) WriteDomain() string { return t.writeDomainRel }
+
+// CommandTarget returns a bounded, non-secret summary of one shell proposal for
+// a refusal/audit target: the direct command name when the argument object has
+// the closed shape, otherwise "". It never returns the full command line.
+func CommandTarget(arguments json.RawMessage) string {
+	proposal, refusal := decodeCommand(arguments)
+	if refusal != nil || len(proposal.Argv) == 0 {
+		return ""
+	}
+	return proposal.Argv[0]
+}
+
 // Run is the decision face and execution entry of one shell call. It validates
 // the command structure, resolves cwd inside the granted write domain, checks
 // the sandbox availability fact and only then assembles the frozen sandbox spec

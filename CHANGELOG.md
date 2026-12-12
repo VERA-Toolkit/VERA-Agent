@@ -2,6 +2,56 @@
 
 ## Unreleased
 
+- Add SL1-b execution permission tiers and the unified refusal interface to the
+  M3 task-bound run (#468). The new `internal/execpolicy` package is the closed
+  decision vocabulary: the three independent axes (`file`: `read-only` /
+  `workspace-write` / `danger-full-access`, `network`: `none` / `allowlist` /
+  `full`, `process`: `shared-host` / `isolated`), one deterministic `Decider`
+  and the eight design refusal codes
+  (`FORBIDDEN_WRITE_DOMAIN`/`FORBIDDEN_TOOL`/`NETWORK_DENIED`/
+  `SANDBOX_UNAVAILABLE`/`APPROVAL_REQUIRED`/`INVALID_REQUEST`/
+  `POLICY_UNAVAILABLE`/`REFUSED_UNKNOWN`). Every refusal carries
+  code/axis/action/target/scope/message/hint/escalation/audit_event_id, with a
+  deterministic machine-readable hint; unknown input, an unreadable policy and a
+  decision that cannot be audited all fail closed (`POLICY_UNAVAILABLE` /
+  `REFUSED_UNKNOWN`), and `danger-full-access` is never dispatched. The M3 host
+  now decides **all** tool calls (read/write/shell) through one
+  `runflow.ToolPolicy` face at precheck time: the host adapter classifies the
+  compiled tool, delegates shell structure/cwd checks to the new validate-only
+  `shelltool.Check`, and the runflow precheck hands the policy a detached copy of
+  the canonical arguments, so the decision cannot mutate what is executed
+  (ADR-059 Q6). A read-only tier now filters the write tools and the shell tool
+  out of the permit and the model-visible declarations instead of advertising
+  tools the grant cannot use. The shell write domain is intersected with the task
+  contract: `m3workspace.WriteSet.CoversSubtree` requires a directory allow rule
+  of the manifest to cover the mountable domain, so a host grant wider than the
+  task contract is refused `FORBIDDEN_WRITE_DOMAIN` (the S3 partial is closed;
+  per-file exclusions inside a mounted domain remain a documented partial).
+  Deny/suspend/allow decisions are written to `signal.signal_log` through the new
+  `devhttp.NewSignalPolicyAudit` sink (the payload guard whitelist gained the
+  shared `code`/`axis`/`target`/`scope`/`decision`/`audit_event_id`/
+  `escalation`/`enforcement` keys; the audit event id is the signal id) — the
+  sink is wired only on the PostgreSQL path, and without it the host keeps a
+  bounded in-memory fallback that the startup log explicitly declares
+  non-durable, never a signal_log write. `partial` stays visible in the audit
+  `enforcement` field and in the shell output, and `execpolicy.RequiresFull`
+  provides the machine check that a partial axis is not consumed as full.
+  A refused-only tool round no longer consumes the `MaxToolRounds` retry budget
+  (ADR-059 Q3): only a round that executed at least one call counts, with a new
+  absolute `MaxRefusedToolRounds` bound (default 4) so a model that keeps
+  proposing refused calls still terminates. The dev host gained
+  `--m3-file-tier` / `--m3-network-tier` (no credential material) and logs the
+  declared tiers plus the enforcement statement at startup; the default is the
+  task-contract derived `workspace-write`, the generic no-contract default stays
+  `read-only`/`none`/`shared-host`, `network allowlist` is accepted as a declared
+  closed-set value but every execution/network effect is refused `NETWORK_DENIED`
+  (no egress enforcement exists) and `full`/`isolated`/`danger-full-access` fail
+  startup closed. Known partials/remaining: allowlist egress implementation,
+  execve-level interception, per-file write-set exclusions inside a mounted shell
+  domain, M2's read-only service is structurally read-only but does not share the
+  policy object, and the #93/#94 input/output scans; S5 owns the real provider
+  run and acceptance.
+
 - Add the SL1-b bounded shell tool to the M3 task-bound ReAct run (#467). The
   `shell` tool is **off by default**: only an injected `M3HostConfig.Shell`
   grant (a task-worktree-relative write domain plus a sandbox backend) puts its

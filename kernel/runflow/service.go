@@ -60,6 +60,12 @@ type Config struct {
 	// ToolPermit is the host-injected range permit. It is required for a tool
 	// call to be admitted; a model never supplies one.
 	ToolPermit *ToolPermit
+	// ToolPolicy is the optional host policy decision face. When set, every
+	// registered, permitted and shape-valid call is decided by it before its
+	// action admission point; the host writes the allow/deny/suspend audit event
+	// and the refusal is carried into the durable record. nil keeps the M2
+	// lifecycle exactly as it was.
+	ToolPolicy ToolPolicy
 	// ToolDefinitions are the provider-ready declarations of the permit-covered
 	// tools, built once by the host from the compiled tool table. They are
 	// carried to every model round so a continuing adapter can replay the Chat
@@ -67,8 +73,12 @@ type Config struct {
 	// request byte-for-byte unchanged.
 	ToolDefinitions []ToolDefinition
 	// MaxToolRounds bounds how many model tool rounds one run may take. Zero
-	// means DefaultMaxToolRounds.
+	// means DefaultMaxToolRounds. A round whose calls were all refused does not
+	// consume this budget (ADR-059 Q3); MaxRefusedToolRounds bounds that case.
 	MaxToolRounds int
+	// MaxRefusedToolRounds bounds how many tool rounds may be refused without
+	// executing anything. Zero means DefaultMaxRefusedToolRounds.
+	MaxRefusedToolRounds int
 	// Signals is the optional append-only audit seam of the turn trace. When
 	// nil no trace id is generated and no signal is written; that is the
 	// unconfigured behavior of the SQLite bootstrap path. When set, one trace
@@ -98,8 +108,11 @@ type Service struct {
 	clockMu       sync.Mutex
 	lastTurnStart time.Time
 
-	// maxToolRounds bounds one run's ReAct tool rounds.
-	maxToolRounds int
+	// maxToolRounds bounds one run's ReAct tool rounds that actually executed a
+	// call. maxRefusedToolRounds bounds the all-refused rounds: a refusal does
+	// not consume the retry budget, but it cannot loop without bound either.
+	maxToolRounds        int
+	maxRefusedToolRounds int
 	// permit is the host range permit, cloned at construction so a caller
 	// cannot mutate it after the service starts.
 	permit *ToolPermit
@@ -131,6 +144,13 @@ func NewService(cfg Config) (*Service, error) {
 	if maxToolRounds < 1 {
 		return nil, fmt.Errorf("%w: max tool rounds must be positive", ErrInvalid)
 	}
+	maxRefusedToolRounds := cfg.MaxRefusedToolRounds
+	if maxRefusedToolRounds == 0 {
+		maxRefusedToolRounds = DefaultMaxRefusedToolRounds
+	}
+	if maxRefusedToolRounds < 1 {
+		return nil, fmt.Errorf("%w: max refused tool rounds must be positive", ErrInvalid)
+	}
 	permit := cfg.ToolPermit.clone()
 	if permit != nil {
 		if permit.Scope == "" || permit.Version < 1 {
@@ -139,14 +159,15 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
-		cfg:           cfg,
-		now:           func() time.Time { return now().UTC() },
-		replayLimit:   replayLimit,
-		maxToolRounds: maxToolRounds,
-		permit:        permit,
-		ctx:           ctx,
-		cancel:        cancel,
-		live:          make(map[RunID]*liveRun),
+		cfg:                  cfg,
+		now:                  func() time.Time { return now().UTC() },
+		replayLimit:          replayLimit,
+		maxToolRounds:        maxToolRounds,
+		maxRefusedToolRounds: maxRefusedToolRounds,
+		permit:               permit,
+		ctx:                  ctx,
+		cancel:               cancel,
+		live:                 make(map[RunID]*liveRun),
 	}, nil
 }
 
@@ -363,6 +384,14 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		result      GenerateResult
 		genErr      error
 		toolBatches []ToolBatchSummary
+		// executedToolRounds counts the rounds that executed at least one call;
+		// refusedToolRounds counts the rounds where every call was refused. A
+		// refusal does not consume the tool-round retry budget (ADR-059 Q3), so
+		// only the first counter is bounded by maxToolRounds; the second is the
+		// absolute termination bound of a model that keeps proposing refused
+		// calls.
+		executedToolRounds int
+		refusedToolRounds  int
 	)
 	for round := 0; ; round++ {
 		attempt := round + 1
@@ -410,7 +439,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		if genErr != nil || len(result.ToolCalls) == 0 {
 			break
 		}
-		batches, err := s.executeToolRound(turn, live, round, result.Text, result.ToolCalls)
+		batches, executed, err := s.executeToolRound(turn, live, round, result.Text, result.ToolCalls)
 		if err != nil {
 			// A tool call whose durable record cannot be written must not be
 			// reported to the model as executable. Fail closed; the call's
@@ -420,11 +449,16 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 			break
 		}
 		toolBatches = append(toolBatches, batches...)
+		if executed > 0 {
+			executedToolRounds++
+		} else {
+			refusedToolRounds++
+		}
 		if s.stopRequested(turn.RunID) {
 			genErr = ErrStopRequested
 			break
 		}
-		if round+1 >= s.maxToolRounds {
+		if executedToolRounds >= s.maxToolRounds || refusedToolRounds >= s.maxRefusedToolRounds {
 			genErr = NewModelFailure(ToolReasonRoundLimit, nil)
 			break
 		}
