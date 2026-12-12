@@ -22,3 +22,110 @@ jobs:
           cache: false # No external dependencies or go.sum in bootstrap.
       - name: Format, vet, test and build
         run: bash scripts/check.sh
+
+  # PostgreSQL-gated M1 runflow tests (issue #248). The `go` job above runs with
+  # no DSN, so the PG-gated tests there must SKIP explicitly. This job supplies a
+  # throwaway local PostgreSQL service and proves the durability facts for real:
+  # TestRunFlowPostgresDurability and TestRunFlowPostgresStopAndRecovery, plus
+  # the #257 TestRunFlowPostgresConflictRecovery regression.
+  pg:
+    name: PostgreSQL-gated M1 runflow
+    runs-on: ubuntu-latest
+    # A hung database or test must not hold the workflow; the run itself is
+    # seconds plus the Go build and the one-off `-migrate`.
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: off
+      # Throwaway credentials for this job's ephemeral service container only;
+      # they are not secrets and grant nothing outside the runner.
+      PGPASSWORD: vera_ci_only
+      VERA_TEST_PG_DSN: postgres://vera:vera_ci_only@127.0.0.1:5432/vera_agent?sslmode=disable
+      VERA_TEST_PG_APP_DSN: postgres://vera_agent_app:vera_ci_only@127.0.0.1:5432/vera_agent?sslmode=disable
+    services:
+      postgres:
+        # Same release line as the local/acceptance PostgreSQL containers
+        # (scripts/acceptance/README.md).
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vera
+          POSTGRES_PASSWORD: vera_ci_only
+          POSTGRES_DB: vera_agent
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vera -d vera_agent"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false # No external dependencies or go.sum in bootstrap.
+      - name: Migrate the schema with the maintenance/admin role
+        # `vera-agent-maintain -migrate` is the documented migration entry point
+        # (normal Agent startup never migrates). The pgstore tests re-run the
+        # same idempotent migration on their own.
+        run: VERA_AGENT_PG_DSN="$VERA_TEST_PG_DSN" go run ./cmd/vera-agent-maintain -migrate
+      - name: Provision the restricted app role and verify both DSNs
+        # The admin DSN is a superuser; the app DSN is the non-superuser runtime
+        # role the dev HTTP tests require, with the M1 runflow write surface
+        # (SELECT/INSERT/UPDATE, no DELETE; maintenance stays admin-only).
+        run: |
+          set -euo pipefail
+          psql -h 127.0.0.1 -U vera -d vera_agent -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE vera_agent_app LOGIN PASSWORD 'vera_ci_only';
+          GRANT CONNECT ON DATABASE vera_agent TO vera_agent_app;
+          GRANT USAGE ON SCHEMA agent, signal, exec TO vera_agent_app;
+          GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA agent TO vera_agent_app;
+          GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA signal TO vera_agent_app;
+          GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA exec TO vera_agent_app;
+          SQL
+          psql "$VERA_TEST_PG_DSN" -v ON_ERROR_STOP=1 -tAc \
+            "SELECT 'admin schema version ' || max(version) FROM agent.schema_migrations"
+          psql "$VERA_TEST_PG_APP_DSN" -v ON_ERROR_STOP=1 -tAc \
+            "SELECT 'app role ' || current_user || ' reads schema version ' || max(version) FROM agent.schema_migrations"
+      - name: Run the PostgreSQL-gated M1 runflow tests
+        # -v keeps the full per-test output (including the first failing
+        # assertion) in the job log; the explicit SKIP/PASS assertions below
+        # make "no DSN reached the tests" a failure instead of a false green.
+        run: |
+          set -uo pipefail
+          out="$(go test ./internal/pgstore/... -run 'TestRunFlowPostgres' -v -count=1 -timeout 10m 2>&1)"
+          status=$?
+          printf '%s\n' "$out"
+          if [ "$status" -ne 0 ]; then
+            printf 'go test failed (exit %s); schema/migration evidence follows in the next step\n' "$status" >&2
+            exit "$status"
+          fi
+          case "$out" in
+            *'--- SKIP'*)
+              printf 'PG-gated tests were skipped even though the DSNs are set; a SKIP is not a PASS\n' >&2
+              exit 1
+              ;;
+          esac
+          for name in TestRunFlowPostgresDurability TestRunFlowPostgresStopAndRecovery; do
+            case "$out" in
+              *"--- PASS: $name"*) ;;
+              *)
+                printf 'required PG-gated test did not report PASS: %s\n' "$name" >&2
+                exit 1
+                ;;
+            esac
+          done
+      - name: PostgreSQL schema and server evidence on failure
+        if: failure()
+        # Keep the migration version, the applied migration rows, the agent
+        # tables and the tail of the PostgreSQL server log so a red run names
+        # the migration/assertion instead of only "exit code 1".
+        run: |
+          set +e
+          echo '--- agent.schema_migrations ---'
+          psql -h 127.0.0.1 -U vera -d vera_agent -c \
+            'SELECT version, applied_at FROM agent.schema_migrations ORDER BY version'
+          echo '--- agent schema tables ---'
+          psql -h 127.0.0.1 -U vera -d vera_agent -c '\dt agent.*'
+          echo '--- postgres service log (tail) ---'
+          docker logs --tail 120 "${{ job.services.postgres.id }}" 2>&1 || true

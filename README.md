@@ -67,6 +67,32 @@ curl -sS -X POST http://127.0.0.1:<port>/sessions/inputs \
 
 模型调用统一走 `internal/managedcall`：P1 准入、dispatch、Stop，只消费 VERA 自己的 SSE 投影，不直连 `/chat/completions`、不持有供方凭据。
 
+## PostgreSQL-gated tests (CI job `PostgreSQL-gated M1 runflow`)
+
+普通 `bash scripts/check.sh` 不连数据库：PG 测试在无 DSN 时**显式 SKIP**（每个用例打印 `SKIP (PostgreSQL integration): VERA_TEST_PG_DSN is not set ...`），SKIP 不是 PASS。
+
+CI（`.github/workflows/go.yml`）有两个 job：`go` 保持无 DSN（因此上面的 SKIP 行为是常态），`pg`（显示名 **PostgreSQL-gated M1 runflow**）起一次性的 `postgres:16-alpine` service，迁移 schema、建受限 app role，然后真跑 M1 turn/run 持久化测试。
+
+| 变量 | 用途 |
+|---|---|
+| `VERA_TEST_PG_DSN` | admin/owner DSN：迁移与建表；CI 中为 service 超级用户 |
+| `VERA_TEST_PG_APP_DSN` | 受限 app role DSN（非超级用户）：dev HTTP 面/运行期写面；CI 中 `CREATE ROLE` + `GRANT CONNECT/USAGE` + `SELECT/INSERT/UPDATE`（维护写仍只走 admin） |
+
+本地复现（先用维护命令把库迁到当前 schema，再建受限 app role 并导出两个 DSN）：
+
+```bash
+VERA_AGENT_PG_DSN='postgres://admin@127.0.0.1:5432/vera_agent?sslmode=disable' \
+  go run ./cmd/vera-agent-maintain -migrate
+
+VERA_TEST_PG_DSN='postgres://admin@127.0.0.1:5432/vera_agent?sslmode=disable' \
+VERA_TEST_PG_APP_DSN='postgres://app@127.0.0.1:5432/vera_agent?sslmode=disable' \
+  go test ./internal/pgstore/... -run 'TestRunFlowPostgres' -v -count=1 -timeout 10m
+```
+
+- 覆盖：`TestRunFlowPostgresDurability`（服务重建后 turn/消息/replay 仍在）、`TestRunFlowPostgresStopAndRecovery`（Stop 事实持久化 + 崩溃后 unknown 恢复）、`TestRunFlowPostgresConflictRecovery`（#257 并发冲突恢复）。
+- CI 用两条显式断言防止假绿：输出里出现 `--- SKIP`、或缺少 `TestRunFlowPostgresDurability`/`TestRunFlowPostgresStopAndRecovery` 的 `--- PASS`，job 都判红。
+- 失败排查：先读 `-v` 输出里的**首个失败断言**；再核对 `agent.schema_migrations` 的最大版本等于二进制里的 `pgstore.SchemaVersion`（当前 8）。job 失败时会额外打印 `agent.schema_migrations`、`agent` 表清单与 PostgreSQL service 日志尾部。版本不符先重跑 `-migrate`，不要改测试。
+
 ## Run with PostgreSQL and a real Router (advanced)
 
 ```bash
