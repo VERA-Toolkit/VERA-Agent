@@ -60,7 +60,7 @@ curl -sS -X POST http://127.0.0.1:<port>/sessions/inputs \
 | M1 turn/run | `/runs*` | 显式 turn、SSE 事件流与 Last-Event-ID 续读、Stop、历史读取 |
 | M2 只读工具 | 工具 seam | `list_files` / `search_text` / `read_file`，固定 root + 范围许可，零执行越界 |
 | M3 受控修改 | `/m3/*` | worktree/写域/候选 diff/前核/固定验证/五类证据/人审决定（仅显式启用） |
-| SL1-b 有界 shell | M3 任务 run 工具面 | `shell` 工具：argv 级、一次性 podman 容器、只读根 + 写域挂载；默认不启用，需宿主 grant + 沙箱可用（仅显式启用） |
+| SL1-b 有界 shell | M3 任务 run 工具面 | `shell` 工具：argv 级、一次性 podman 容器、只读根 + 写域挂载；默认不启用，需宿主 grant + 沙箱可用（dev host 用 `--m3-shell-write-domain` / `--m3-shell-backend` 显式启用） |
 | SL1-b 执行权限档位 | M3 任务 run 工具面 | `read-only`/`workspace-write` × `none`/`allowlist` × `shared-host`；所有工具同一判定面、统一 8 类机读拒因、deny/suspend/allow 审计（仅显式启用） |
 | 阶段 3 组运行 | `POST /group/runs` | 1 确定性主管 + 2 只读 worker 的同步组运行：组内消息全量入同一外部 trace 子树，plan/steps 写回 `exec` 两张表（仅显式启用 + PostgreSQL） |
 | 审计链路 | `internal/signallog` | `signal.signal_log` 只追加写入：全局链哈希、trace_seq、payload 元数据白名单、月度分区 |
@@ -164,7 +164,7 @@ M2 主 service（`POST /sessions/{id}/turns`）在 PostgreSQL 路径上为每个
 
 ## Bounded shell tool (M3 task-bound, development only)
 
-SL1-b 的有界 shell 工具（#467）让模型在 M3 任务 run 中提议**一条 argv 级命令**，由开发宿主在一次性 podman 容器中执行。它**默认不启用**：`M3HostConfig.Shell` 为 nil 时 `shell` 工具既不在 permit 里也不在模型可见工具表中，模型连提议都做不到。传入 host-only grant（含任务 worktree 内的写域 + 注入的 sandbox backend）后才启用；无授权或沙箱不可用一律结构化拒绝，**不降级为宿主裸执行**。本票只到宿主配置层（`M3HostConfig.Shell`），命令行档位 flag 与执行期判定属 S4（#468，见下节）；S4 起 shell 的结构/策略拒绝在 precheck 阶段以统一拒因闭集返回，写域还必须被任务 WriteSet 的目录规则覆盖。
+SL1-b 的有界 shell 工具（#467）让模型在 M3 任务 run 中提议**一条 argv 级命令**，由开发宿主在一次性 podman 容器中执行。它**默认不启用**：`M3HostConfig.Shell` 为 nil 时 `shell` 工具既不在 permit 里也不在模型可见工具表中，模型连提议都做不到。传入 host-only grant（含任务 worktree 内的写域 + 注入的 sandbox backend）后才启用；无授权或沙箱不可用一律结构化拒绝，**不降级为宿主裸执行**。宿主配置层最初只到 `M3HostConfig.Shell`（#467）；#473 起 dev host 用 `--m3-shell-write-domain` / `--m3-shell-backend` 把它暴露成命令行入口（见下「dev host 启用面」）。执行期判定属 S4（#468，见下节）：shell 的结构/策略拒绝在 precheck 阶段以统一拒因闭集返回，写域还必须被任务 WriteSet 的目录规则覆盖。
 
 | 项 | 承诺 | 不承诺 / 已知 partial |
 |---|---|---|
@@ -184,7 +184,46 @@ SL1-b 的有界 shell 工具（#467）让模型在 M3 任务 run 中提议**一�
 GOWORK=off VERA_TEST_PODMAN=1 go test ./internal/sandbox -run TestPodmanSandboxIntegration -count=1 -v -timeout 10m
 ```
 
-未设 `VERA_TEST_PODMAN=1` 时该用例显式 `SKIP`（不是 PASS）；需要本机 podman machine 运行且 `docker.io/library/alpine:latest` 已存在。用例覆盖：只读命令成功、写域外写被只读挂载拒绝、写域内写成功、超时被杀且清理无残留。
+未设 `VERA_TEST_PODMAN=1` 时该用例显式 `SKIP`（不是 PASS）；需要本机 podman machine 运行且 `docker.io/library/alpine:latest` 已存在。用例覆盖：只读命令成功、写域外写被只读挂载拒绝、写域内写成功、超时被杀且清理无残留。dev host 接线层的同门控腿是 `cmd/vera-agent-dev` 的 `TestSelectM3ShellPodmanIntegration`（同样无 env 显式 SKIP）。
+
+### dev host 启用面（#473）
+
+`cmd/vera-agent-dev` 提供两个 **host-only** flag，把 `M3HostConfig.Shell` 从「只能在 Go 内注入」变成命令行入口。两者都不提供时与旧行为完全一致：不构造 backend、不 probe、`shell` 不在模型工具表与 permit 里。
+
+| flag | 取值 | 说明 |
+|---|---|---|
+| `--m3-shell-write-domain` | `task-worktree-relative dir`；空 = 不启用 | 授予 shell 的 `workspace-write` 写域。启动时以 `--m3-target-repo` 为根校验：必须存在且是目录；`/` 与 `\` 统一规范化成同一个相对域；绝对路径、`..` 越界、symlink/junction 解析逃逸、文件、缺失一律启动即拒。任务打开时 devhttp 再针对该任务的 detached worktree 解析同一相对域（worktree 里不存在则任务 open 失败闭，不静默缩小） |
+| `--m3-shell-backend` | `none`（默认）/ `podman` | 沙箱后端。仅 `podman` 实现；其他值启动即拒。启动时对所选 backend 做一次 probe：失败即 fail-closed（`exit 1`），**不**启动成「已配置但永远拒」的死 shell |
+| 组合校验 | — | 只给写域不给 backend、只给 backend 不给写域、给了 shell flag 但 `/m3` 未配置、shell 与不可执行档位（如 `--m3-file-tier danger-full-access`）冲突 → **启动显式失败**（配置类 `exit 2`），不静默禁用 |
+
+接线：仅当写域非空且 backend=`podman` 时，启动构造 `sandbox.NewPodmanBackend`、用 `shelltool.NewTool`（root=dev host 仓库 worktree 的 `--m3-target-repo`）校验写域并 probe，然后注入 `M3HostConfig.Shell`（grant = 规范化写域 + backend）。任务 run 的工具表/permits 由 devhttp 的 `buildM3ShellTool` 从该 grant 构造，**模型看不到 `--m3-shell-*` 的任何值**。
+
+启动日志始终声明 shell 状态（即使默认关），示例（合法组合）：
+
+```
+M3 host surface: enabled (...); execution policy: tiers file=workspace-write network=none process=shared-host (derived: ...); enforcement file=partial network=full process=partial cleanup=partial; execution policy audit: in-memory only (...); M3 shell tool: enabled (backend=podman; write_domain=internal/admission; file=partial network=full process=partial cleanup=partial)
+```
+
+默认关时同一位置是 `M3 shell tool: disabled (empty --m3-shell-write-domain; the model tool table and permit carry no shell)`。`file=partial` 只在 shell 挂载真能执行时出现（workspace-write + network `none`）；read-only 或 allowlist 下 shell 调用在执行前被拒，文件轴仍 `full`。
+
+**S5 阶段 B 真实 run 命令模板（host 侧）**：真实 run 由主仓 acceptance 驱动；驱动把下列 host flag 透传进 Agent 进程（主仓 `real_m3.py` 的透传属主仓改动，不在本仓）。零调用 preflight 通过后再花预算：
+
+```bash
+# 前置：podman machine 已启动，alpine digest-pinned 镜像已存在；access.json 由 owner 注入
+VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
+VERA_AGENT_ROUTER_BASE_URL='http://127.0.0.1:8080' \
+VERA_AGENT_ROUTER_CREDENTIAL='<owner-injected>' \
+VERA_AGENT_ROUTER_MODEL='deepseek-flash' \
+  go run ./cmd/vera-agent-dev --dev-unauthenticated --addr 127.0.0.1:0 \
+  --agent-instance dev-sl1b --access-file "$PWD/access.json" \
+  --m3-worktree-base "$PWD/.m3-worktrees" \
+  --m3-target-repo "$PWD/modules/vera-router" \
+  --m3-verify-manifest "$PWD/verify-manifest.json" \
+  --m3-file-tier workspace-write --m3-network-tier none \
+  --m3-shell-write-domain internal/admission --m3-shell-backend podman
+```
+
+写域必须同时被任务 `write_set.allow` 的目录规则覆盖，否则每个 shell 调用在策略面得到 `FORBIDDEN_WRITE_DOMAIN`（真实拒因，但拿不到执行证据）。真实 provider 调用、证据包与预算由 S5 承担，本仓 #473 只做 host 启用面，零 provider、零真实 run。
 
 **已知缺口（#468 S4 已关闭部分见下节）**：S4（#468）已把权限档位闭集、统一 8 类拒因（含 precheck 阶段的
 结构化拒因与独立 `hint`）、deny/suspend/allow 写 signal_log、拒绝不消耗工具轮次预算、shell 写域与任务
@@ -319,9 +358,11 @@ junction 回退，宿主建不了 link 时显式 SKIP）证明「策略词法放
 |---|---|
 | `--m3-file-tier` | `read-only` / `workspace-write`；空 = 保留任务合同基线 `workspace-write`（无合同默认 read-only） |
 | `--m3-network-tier` | `none` / `allowlist`；空 = 保留基线 `none`。`allowlist` 可声明但无法执行网络效应，调用被 `NETWORK_DENIED` |
+| `--m3-shell-write-domain` | shell 的 `workspace-write` 写域（task-worktree-relative，必须在 `--m3-target-repo` 中存在）；空 = 不启用 shell（#473） |
+| `--m3-shell-backend` | `none`（默认）/ `podman`；仅 `podman` 实现；启动 probe 失败即 fail-closed（#473） |
 | 单轴声明 | 以任务合同基线为底只覆盖非空轴；只声明 network 不会把 file 轴降成 read-only（`OverrideTiers` + `TestSelectM3Tiers` 四情形断言） |
 | `M3HostConfig.Tiers` / `M3HostConfig.Audit` | 宿主配置层入口（进程模型/测试用）；`Audit=nil` 回退有界内存审计 |
-| 启动日志 | `M3 host surface: enabled (...); execution policy: tiers ...; execution policy audit: ...` |
+| 启动日志 | `M3 host surface: enabled (...); execution policy: tiers ...; execution policy audit: ...; M3 shell tool: enabled 或 disabled ...`（shell 行始终声明，含写域/backend/逐轴 enforcement） |
 
 已知 partial / 未做：allowlist egress 实现；execve 级第二层拦截；shell 写域内逐文件 exclude 过滤（挂载粒度，
 已按 partial 上报）；M2 主 service 只有只读工具（read-only 结构性成立，未接同一策略对象）；turn 级 Stop
