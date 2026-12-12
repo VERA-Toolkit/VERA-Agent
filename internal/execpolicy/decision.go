@@ -105,6 +105,12 @@ type Decider struct {
 	Sandbox  Sandbox
 	Audit    AuditSink
 	Scope    string
+	// FilePartial reports whether a directory-granularity execution mount is
+	// exposed. When it is, the per-file write-set filters cannot run inside the
+	// mount, so every refusal and audit event reports the file axis as partial
+	// instead of full (ADR-068 §二: partial stays visible and is never consumed
+	// as full).
+	FilePartial bool
 	// Now and NewEventID are injectable for deterministic tests. Nil means the
 	// system clock and NewEventID.
 	Now        func() time.Time
@@ -162,10 +168,12 @@ func (d *Decider) Refuse(ctx context.Context, req Request, code Code, target, me
 }
 
 // decideWrite applies the file tier to a create/patch/delete effect and checks
-// the target against the task write contract.
+// the target against the task write contract. A write under a tier that does not
+// grant workspace-write is the design's "tier crossing": it needs a human
+// approval (APPROVAL_REQUIRED, policy axis), never a silent elevation.
 func (d *Decider) decideWrite(ctx context.Context, req Request) Decision {
 	if !d.Tiers.SupportsWrites() {
-		return d.refuse(ctx, req, CodeApprovalRequired, AxisFile, req.Target,
+		return d.refuse(ctx, req, CodeApprovalRequired, AxisPolicy, req.Target,
 			"writing needs a workspace-write grant from a human-approved task contract")
 	}
 	if strings.TrimSpace(req.Target) == "" {
@@ -299,7 +307,15 @@ func (d *Decider) newRefusal(code Code, axis Axis, req Request, target, message,
 		Hint:         boundedText(hint, maxHintBytes),
 		Escalation:   EscalationOf(code),
 		AuditEventID: eventID,
+		Enforcement:  d.statement(),
 	}
+}
+
+// statement is the per-axis enforcement fact of this grant and mount shape. It
+// is attached to every refusal and audit event, so the model and the audit chain
+// see the same partial facts (ADR-068 §二).
+func (d *Decider) statement() string {
+	return EnforcementStatement(d.Tiers, d.FilePartial)
 }
 
 // event builds the shared audit event of one decision.
@@ -311,7 +327,7 @@ func (d *Decider) event(eventID string, req Request, refusal *Refusal, decision 
 		Scope:       boundedText(d.Scope, maxScopeBytes),
 		Decision:    decision,
 		Tiers:       d.Tiers,
-		Enforcement: EnforcementStatement(d.Tiers),
+		Enforcement: d.statement(),
 		At:          d.now(),
 	}
 	if refusal != nil {

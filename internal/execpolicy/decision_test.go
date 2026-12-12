@@ -91,6 +91,12 @@ func requireRefusal(t *testing.T, decision Decision, code Code, sink *recordingS
 	if decision.Refusal.Escalation != EscalationOf(code) {
 		t.Fatalf("escalation = %v; want the code's %v", decision.Refusal.Escalation, EscalationOf(code))
 	}
+	if decision.Refusal.Axis != DefaultAxis(code) {
+		t.Fatalf("axis = %q; want the code's default axis %q", decision.Refusal.Axis, DefaultAxis(code))
+	}
+	if !strings.Contains(decision.Refusal.Enforcement, "process=partial") {
+		t.Fatalf("refusal enforcement = %q; want the per-axis statement (partial must stay visible)", decision.Refusal.Enforcement)
+	}
 	if sink != nil {
 		if len(sink.events) == 0 {
 			t.Fatalf("%s refusal was not audited", code)
@@ -98,6 +104,9 @@ func requireRefusal(t *testing.T, decision Decision, code Code, sink *recordingS
 		event := sink.events[len(sink.events)-1]
 		if event.Code != code || event.Decision != decision.Refusal.Decision() || event.EventID != decision.Refusal.AuditEventID {
 			t.Fatalf("audit event = %+v; want code %s decision %s id %s", event, code, decision.Refusal.Decision(), decision.Refusal.AuditEventID)
+		}
+		if event.Enforcement != decision.Refusal.Enforcement {
+			t.Fatalf("audit enforcement = %q; refusal enforcement = %q; want the same fact", event.Enforcement, decision.Refusal.Enforcement)
 		}
 		if !strings.Contains(event.Enforcement, "process=partial") {
 			t.Fatalf("audit event enforcement = %q; want the partial process fact", event.Enforcement)
@@ -123,7 +132,9 @@ func TestDecideReadIsAllowed(t *testing.T) {
 }
 
 // TestDecideWriteTierMatrix proves the file tier matrix: workspace-write admits
-// a write inside the contract, read-only refuses it as an approval requirement.
+// a write inside the contract, read-only refuses it as an approval requirement on
+// the policy axis (never the file axis), so a tier crossing names the correct
+// axis and stays a suspend decision.
 func TestDecideWriteTierMatrix(t *testing.T) {
 	decider, _, sink := decisionFixture(t)
 	allowed := decider.Decide(context.Background(), Request{Tool: "create_file", Effect: EffectWrite, Target: "src/a.go"})
@@ -134,8 +145,31 @@ func TestDecideWriteTierMatrix(t *testing.T) {
 	readOnly := &Decider{Tiers: DefaultTiers(), Contract: fakeContract{}, Audit: sink, Scope: "scope"}
 	refusal := requireRefusal(t, readOnly.Decide(context.Background(), Request{Tool: "create_file", Effect: EffectWrite, Target: "src/a.go"}),
 		CodeApprovalRequired, sink)
+	if refusal.Axis != AxisPolicy {
+		t.Fatalf("tier-crossing axis = %q; want policy (design §4)", refusal.Axis)
+	}
 	if refusal.Decision() != DecisionSuspend {
 		t.Fatalf("a tier-elevation refusal decision = %q; want suspend", refusal.Decision())
+	}
+}
+
+// TestRefusalsCarryPartialFileEnforcement proves an exposed directory-mount
+// shell makes the file axis partial in refusals and audit events, so a consumer
+// cannot read the refusal path as a full file boundary (ADR-068 §二).
+func TestRefusalsCarryPartialFileEnforcement(t *testing.T) {
+	sink := &recordingSink{}
+	decider := &Decider{
+		Tiers:       TaskContractTiers(),
+		Contract:    fakeContract{},
+		Sandbox:     &fakeSandbox{available: true},
+		Audit:       sink,
+		Scope:       "scope",
+		FilePartial: true,
+	}
+	refusal := requireRefusal(t, decider.Decide(context.Background(), Request{Tool: "create_file", Effect: EffectWrite, Target: "docs/x.md"}),
+		CodeForbiddenWriteDomain, sink)
+	if !strings.Contains(refusal.Enforcement, "file=partial") {
+		t.Fatalf("refusal enforcement = %q; want file=partial when a directory mount is exposed", refusal.Enforcement)
 	}
 }
 

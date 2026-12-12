@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/execpolicy"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/execstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall"
@@ -488,6 +489,63 @@ func (b fakeGroupExecBackend) AppendStep(context.Context, execstore.AppendStepPa
 
 func (b fakeGroupExecBackend) ListSteps(context.Context, string) ([]execstore.Step, error) {
 	return nil, execstore.ErrUnsupported
+}
+
+// TestSelectM3Tiers pins the startup tier declaration: empty flags keep the
+// task-contract baseline, and a single declared axis never silently resets
+// another axis to the generic default. It also pins the enforcement statement
+// shape (an exposed shell mount makes the file axis partial).
+func TestSelectM3Tiers(t *testing.T) {
+	baseline := execpolicy.TaskContractTiers()
+	cases := []struct {
+		name        string
+		file        string
+		network     string
+		filePartial bool
+		want        execpolicy.Tiers
+		wantDerived bool
+	}{
+		{name: "all empty keeps the contract baseline", want: baseline, wantDerived: true},
+		{name: "only file downgrade", file: "read-only",
+			want: execpolicy.Tiers{File: execpolicy.FileReadOnly, Network: execpolicy.NetworkNone, Process: execpolicy.ProcessSharedHost}},
+		{name: "only network keeps workspace-write", network: "allowlist",
+			want: execpolicy.Tiers{File: execpolicy.FileWorkspaceWrite, Network: execpolicy.NetworkAllowlist, Process: execpolicy.ProcessSharedHost}},
+		{name: "both declared", file: "workspace-write", network: "none", want: baseline},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tiers, line, err := selectM3Tiers(tc.file, tc.network, tc.filePartial)
+			if err != nil {
+				t.Fatalf("selectM3Tiers = %v", err)
+			}
+			if tiers == nil || *tiers != tc.want {
+				t.Fatalf("tiers = %+v; want %+v", tiers, tc.want)
+			}
+			if !strings.Contains(line, tiers.String()) {
+				t.Fatalf("line = %q; want the declared tiers %q", line, tiers.String())
+			}
+			if gotDerived := strings.Contains(line, "derived"); gotDerived != tc.wantDerived {
+				t.Fatalf("line = %q; derived = %v; want %v", line, gotDerived, tc.wantDerived)
+			}
+			wantFile := "file=full"
+			if tc.filePartial {
+				wantFile = "file=partial"
+			}
+			if !strings.Contains(line, wantFile) || !strings.Contains(line, "process=partial") {
+				t.Fatalf("line = %q; want the enforcement statement with %s and process=partial", line, wantFile)
+			}
+		})
+	}
+	for name, values := range map[string][2]string{
+		"unknown file tier":  {"read-write", ""},
+		"danger full access": {"danger-full-access", ""},
+		"unknown network":    {"", "egress"},
+		"network full":       {"", "full"},
+	} {
+		if _, _, err := selectM3Tiers(values[0], values[1], false); err == nil {
+			t.Errorf("%s: selectM3Tiers accepted an unenforceable declaration", name)
+		}
+	}
 }
 
 // stubGroupSignalSink is a no-I/O signal sink for the host-config tests.

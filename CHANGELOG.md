@@ -20,9 +20,11 @@
   compiled tool, delegates shell structure/cwd checks to the new validate-only
   `shelltool.Check`, and the runflow precheck hands the policy a detached copy of
   the canonical arguments, so the decision cannot mutate what is executed
-  (ADR-059 Q6). A read-only tier now filters the write tools and the shell tool
-  out of the permit and the model-visible declarations instead of advertising
-  tools the grant cannot use. The shell write domain is intersected with the task
+  (ADR-059 Q6). A declared read-only tier keeps the task-contract tool face
+  visible but decides every write/shell call at the policy face, so a tier
+  crossing yields `APPROVAL_REQUIRED` (suspend, policy axis, escalation) or
+  `FORBIDDEN_TOOL` with an audit event instead of a generic permit/registration
+  denial outside the eight closed codes. The shell write domain is intersected with the task
   contract: `m3workspace.WriteSet.CoversSubtree` requires a directory allow rule
   of the manifest to cover the mountable domain, so a host grant wider than the
   task contract is refused `FORBIDDEN_WRITE_DOMAIN` (the S3 partial is closed;
@@ -33,24 +35,38 @@
   `escalation`/`enforcement` keys; the audit event id is the signal id) — the
   sink is wired only on the PostgreSQL path, and without it the host keeps a
   bounded in-memory fallback that the startup log explicitly declares
-  non-durable, never a signal_log write. `partial` stays visible in the audit
-  `enforcement` field and in the shell output, and `execpolicy.RequiresFull`
-  provides the machine check that a partial axis is not consumed as full.
-  A refused-only tool round no longer consumes the `MaxToolRounds` retry budget
-  (ADR-059 Q3): only a round that executed at least one call counts, with a new
-  absolute `MaxRefusedToolRounds` bound (default 4) so a model that keeps
-  proposing refused calls still terminates. The dev host gained
+  non-durable, never a signal_log write (its recorded/dropped summary is logged
+  at task close). `partial` stays visible in the audit `enforcement` field, in
+  the refusal itself and in the shell output: an exposed directory-granularity
+  shell mount reports the file axis as partial, never full.
+  A refused-only tool round (every call denied/unavailable before execution) no
+  longer consumes the `MaxToolRounds` retry budget (ADR-059 Q3); a round with an
+  expired replay, a cancellation or an unconfirmed execution is not a refusal and
+  still consumes the normal budget. A new absolute `MaxRefusedToolRounds` bound
+  (default 4) keeps a refused-call loop terminating. The dev host gained
   `--m3-file-tier` / `--m3-network-tier` (no credential material) and logs the
-  declared tiers plus the enforcement statement at startup; the default is the
-  task-contract derived `workspace-write`, the generic no-contract default stays
+  declared tiers plus the enforcement statement at startup; a single declared axis
+  keeps the task-contract baseline for the others (declaring only the network
+  tier does not downgrade the file tier), the default is the task-contract
+  derived `workspace-write`, the generic no-contract default stays
   `read-only`/`none`/`shared-host`, `network allowlist` is accepted as a declared
   closed-set value but every execution/network effect is refused `NETWORK_DENIED`
   (no egress enforcement exists) and `full`/`isolated`/`danger-full-access` fail
-  startup closed. Known partials/remaining: allowlist egress implementation,
-  execve-level interception, per-file write-set exclusions inside a mounted shell
-  domain, M2's read-only service is structurally read-only but does not share the
-  policy object, and the #93/#94 input/output scans; S5 owns the real provider
-  run and acceptance.
+  startup closed. The durable audit path is proven end to end by the
+  PostgreSQL-gated `TestSignalPolicyAuditPostgres` (real writer, three decisions,
+  direct `signal.signal_log` read-back; the CI PostgreSQL job requires a PASS and
+  treats a SKIP as red). Symlink/junction escapes are anchored to the execution
+  layer: the lexical policy face admits the path and `m3workspace`'s real-path
+  check refuses the resolved escape (`CodeSymlinkEscape`), covered by real-link
+  tests including a host-level S4 case (Windows `mklink /J` fallback, explicit
+  SKIP when the host cannot create a link). Known partials/remaining: allowlist
+  egress implementation, execve-level interception, per-file write-set exclusions
+  inside a mounted shell domain (reported as `partial`), the design §3.5
+  task-contract/durable tier-elevation trace is not implemented (host-level tiers
+  are declared at startup and carried by decision/audit events only), M2's
+  read-only service is structurally read-only but does not share the policy
+  object, and the #93/#94 input/output scans; S5 owns the real provider run and
+  acceptance.
 
 - Add the SL1-b bounded shell tool to the M3 task-bound ReAct run (#467). The
   `shell` tool is **off by default**: only an injected `M3HostConfig.Shell`

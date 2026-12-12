@@ -258,7 +258,7 @@ func run(args []string) int {
 		// startup. A declared tier this phase cannot enforce fails the whole /m3
 		// surface closed instead of silently narrowing it; without PostgreSQL the
 		// policy audit is the bounded in-memory fallback, declared honestly.
-		tiers, tiersLine, tiersErr := selectM3Tiers(*m3FileTier, *m3NetworkTier)
+		tiers, tiersLine, tiersErr := selectM3Tiers(*m3FileTier, *m3NetworkTier, m3Config.Shell != nil)
 		if tiersErr != nil {
 			m3Config, m3Line = nil, "M3 host surface: not configured ("+tiersErr.Error()+")"
 		} else {
@@ -457,26 +457,28 @@ func selectM3Host(worktreeBase, targetRepo, manifestPath, reviewerVerdict string
 	}, line
 }
 
-// selectM3Tiers parses the declared execution permission tiers of the
-// task-bound runs. Empty flags mean the task-contract derived default:
-// workspace-write (the task contract explicitly grants its write domain),
-// network none and process shared-host. The generic no-contract default
-// (execpolicy.DefaultTiers) is read-only / none / shared-host. A value outside
-// the closed set, or one this phase cannot enforce, fails the M3 surface closed
-// at startup instead of being silently narrowed.
-func selectM3Tiers(fileValue, networkValue string) (*execpolicy.Tiers, string, error) {
-	if strings.TrimSpace(fileValue) == "" && strings.TrimSpace(networkValue) == "" {
-		tiers := execpolicy.TaskContractTiers()
-		return &tiers, "execution policy: tiers " + tiers.String() + " (derived: the task contract grants workspace-write); enforcement " + execpolicy.EnforcementStatement(tiers), nil
-	}
-	tiers, err := execpolicy.ParseTiers(fileValue, networkValue, string(execpolicy.ProcessSharedHost))
+// selectM3Tiers applies the declared execution permission tiers of the
+// task-bound runs on top of the task-contract derived baseline. Empty flags keep
+// the baseline axis (the task contract explicitly grants its write domain,
+// network none and shared-host), so declaring one axis never silently resets
+// another to the generic default; filePartial selects the enforcement statement
+// shape (an exposed shell mount makes the file axis partial). The generic
+// no-contract default (execpolicy.DefaultTiers) is read-only / none /
+// shared-host. A value outside the closed set, or one this phase cannot enforce,
+// fails the M3 surface closed at startup instead of being silently narrowed.
+func selectM3Tiers(fileValue, networkValue string, filePartial bool) (*execpolicy.Tiers, string, error) {
+	tiers, err := execpolicy.OverrideTiers(execpolicy.TaskContractTiers(), fileValue, networkValue, "")
 	if err != nil {
 		return nil, "", fmt.Errorf("execution tier flags are not in the closed set: %v", err)
 	}
 	if err := tiers.ValidateForHost(); err != nil {
 		return nil, "", fmt.Errorf("execution tier flags are not usable: %v", err)
 	}
-	return &tiers, "execution policy: tiers " + tiers.String() + " (declared); enforcement " + execpolicy.EnforcementStatement(tiers), nil
+	derivation := "derived: the task contract grants workspace-write; empty flags keep the contract baseline"
+	if strings.TrimSpace(fileValue) != "" || strings.TrimSpace(networkValue) != "" {
+		derivation = "declared: empty axes keep the task-contract baseline"
+	}
+	return &tiers, "execution policy: tiers " + tiers.String() + " (" + derivation + "); enforcement " + execpolicy.EnforcementStatement(tiers, filePartial), nil
 }
 
 // groupExecBackend is the minimal persistence surface the group host needs: the

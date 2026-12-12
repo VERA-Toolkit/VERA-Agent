@@ -129,22 +129,24 @@ func (t Tiers) String() string {
 	return "file=" + string(t.File) + " network=" + string(t.Network) + " process=" + string(t.Process)
 }
 
-// ParseTiers parses the three closed flag values into a grant. An empty value
-// means "use the documented default of this caller": read-only for file,
-// none for network and shared-host for process.
-func ParseTiers(file, network, process string) (Tiers, error) {
-	tiers := DefaultTiers()
+// OverrideTiers applies the non-empty declared axis values on top of base and
+// validates the closed set. An empty value keeps the base axis, so a single
+// declared axis can never silently reset another axis to its generic default
+// (for example declaring only --m3-network-tier must not downgrade the file axis
+// from the task-contract workspace-write grant to read-only).
+func OverrideTiers(base Tiers, file, network, process string) (Tiers, error) {
+	overridden := base
 	if value := strings.TrimSpace(file); value != "" {
-		tiers.File = FileTier(value)
+		overridden.File = FileTier(value)
 	}
 	if value := strings.TrimSpace(network); value != "" {
-		tiers.Network = NetworkTier(value)
+		overridden.Network = NetworkTier(value)
 	}
 	if value := strings.TrimSpace(process); value != "" {
-		tiers.Process = ProcessTier(value)
+		overridden.Process = ProcessTier(value)
 	}
-	if err := tiers.Validate(); err != nil {
+	if err := overridden.Validate(); err != nil {
 		return Tiers{}, err
 	}
-	return tiers, nil
+	return overridden, nil
 }

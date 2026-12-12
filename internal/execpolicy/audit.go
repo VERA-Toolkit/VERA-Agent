@@ -108,22 +108,14 @@ func (m *MemoryAudit) Record(_ context.Context, event AuditEvent) error {
 	return nil
 }
 
-// Events returns a detached copy of the recorded events in append order.
-func (m *MemoryAudit) Events() []AuditEvent {
+// Stats reports how many events were recorded and how many the bounded ring
+// discarded. The development host logs this summary when a task closes, so the
+// fallback retention has a real consumer and its bounded drop is visible instead
+// of silent.
+func (m *MemoryAudit) Stats() (recorded, dropped int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]AuditEvent, len(m.events))
-	for index, event := range m.events {
-		out[index] = cloneAuditEvent(event)
-	}
-	return out
-}
-
-// Dropped is the number of oldest events the bounded ring discarded.
-func (m *MemoryAudit) Dropped() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.dropped
+	return len(m.events), m.dropped
 }
 
 func cloneAuditEvent(event AuditEvent) AuditEvent { return event }

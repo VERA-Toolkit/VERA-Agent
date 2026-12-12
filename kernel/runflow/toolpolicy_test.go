@@ -134,6 +134,24 @@ func TestInvalidPolicyRefusalFailsClosed(t *testing.T) {
 	}
 }
 
+// TestInventedPolicyRefusalCodeFailsClosed proves a structurally complete
+// refusal with a code outside the closed eight is still fail-closed: the kernel
+// carrier never lets an invented code enter the durable record as a refusal.
+func TestInventedPolicyRefusalCodeFailsClosed(t *testing.T) {
+	executor, _ := readOnlyExecutor(t)
+	policy := &scriptedPolicy{decide: func(proposal ToolProposal) *ToolRefusal {
+		return &ToolRefusal{
+			Code: "INVENTED_CODE", Axis: "policy", Action: proposal.Tool,
+			Scope: string(testScope), Message: "an invented code", Hint: "do_not_retry_without_review",
+			AuditEventID: "0f5f0a6e-1111-4222-8333-444455556666",
+		}
+	}}
+	_, precheck := PrecheckToolCall(context.Background(), readFileCall("call-1", "a.txt"), executor, readOnlyPermit(), testScope, 0, 1, policy)
+	if precheck.Admitted || precheck.Refusal == nil || precheck.Refusal.Code != "REFUSED_UNKNOWN" {
+		t.Fatalf("precheck = %+v; want the closed-set fail-closed refusal", precheck)
+	}
+}
+
 // TestPolicyRefusalIsPersistedInTheCallRecord proves a policy-denied call gets
 // one durable record whose payload carries the reason code, not an output.
 func TestPolicyRefusalIsPersistedInTheCallRecord(t *testing.T) {
@@ -215,6 +233,57 @@ func TestRefusedRoundCapStillTerminates(t *testing.T) {
 	failed := lastEventOfType(t, h.events(t, turn.RunID), EventTurnFailed)
 	if !strings.Contains(string(failed.Payload), ToolReasonRoundLimit) {
 		t.Fatalf("failure payload = %s; want %s", failed.Payload, ToolReasonRoundLimit)
+	}
+}
+
+// TestUnknownExecutionRoundConsumesTheToolRoundBudget proves the round-budget
+// classification is honest: an unconfirmed execution (ToolUnknown) is not a
+// refusal, so it consumes the normal tool-round budget instead of being treated
+// as a free "all refused" round.
+func TestUnknownExecutionRoundConsumesTheToolRoundBudget(t *testing.T) {
+	inner, _ := readOnlyExecutor(t)
+	executor := unknownExecutor{inner: inner}
+	model := newScriptedModel(
+		toolStep(readFileCall("call-1", "a.txt")),
+		textStep("answer"),
+	)
+	h := toolHarnessWithPolicy(t, model, executor, readOnlyPermit(), nil, 1, 4)
+	turn := h.start(t, testSession, "request-1", "input-1")
+	view := h.waitTerminal(t, turn.RunID)
+	if view.Turn.State != StateFailed {
+		t.Fatalf("state = %s; want failed on the tool-round bound (an unknown round is not a refusal)", view.Turn.State)
+	}
+	if got := h.modelCalls.Load(); got != 1 {
+		t.Fatalf("model calls = %d; want 1", got)
+	}
+	records := h.toolCallRecords(t, turn.RunID)
+	if len(records) != 1 || records[0].ToolDisposition != ToolUnknown {
+		t.Fatalf("records = %+v; want one unknown execution", records)
+	}
+}
+
+// TestExpiredReplayRoundConsumesTheToolRoundBudget proves an expired replay is
+// not counted as a refusal either: it consumes the normal tool-round budget, so
+// a model cannot loop an already-settled proposal for free.
+func TestExpiredReplayRoundConsumesTheToolRoundBudget(t *testing.T) {
+	executor, _ := readOnlyExecutor(t)
+	model := newScriptedModel(
+		toolStep(readFileCall("call-1", "a.txt")),
+		toolStep(readFileCall("call-2", "a.txt")),
+		textStep("answer"),
+	)
+	h := toolHarnessWithPolicy(t, model, executor, readOnlyPermit(), nil, 2, 4)
+	turn := h.start(t, testSession, "request-1", "input-1")
+	view := h.waitTerminal(t, turn.RunID)
+	if view.Turn.State != StateFailed {
+		t.Fatalf("state = %s; want failed on the tool-round bound (an expired replay is not a refusal)", view.Turn.State)
+	}
+	if got := h.modelCalls.Load(); got != 2 {
+		t.Fatalf("model calls = %d; want 2", got)
+	}
+	records := h.toolCallRecords(t, turn.RunID)
+	if len(records) != 2 || records[0].ToolDisposition != ToolExecuted || records[1].ToolDisposition != ToolExpired {
+		t.Fatalf("records = %+v; want executed then expired", records)
 	}
 }
 

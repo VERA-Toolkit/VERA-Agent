@@ -181,18 +181,20 @@ func (r *m3RunHost) setGate(runID runflow.RunID, gate m3RunGate) {
 }
 
 // buildM3RunHost assembles the task-bound run service: the compiled read-only
-// table rooted at the task worktree plus, when the declared tiers grant writes,
-// the task's compiled write table and, when the host granted it, the bounded
-// shell tool (one more tool name behind the same lifecycle), the task-level
-// permit covering exactly the exposed names, the provider-ready declarations
-// projected from the same compiled tables, and the single execution-policy
-// decision face. The read root is the write root: the detached worktree is the
-// only workspace this service can see.
+// table rooted at the task worktree plus the task's compiled write table and,
+// when the host granted it, the bounded shell tool (one more tool name behind
+// the same lifecycle), the task-level permit covering exactly the exposed
+// names, the provider-ready declarations projected from the same compiled
+// tables, and the single execution-policy decision face. The read root is the
+// write root: the detached worktree is the only workspace this service can see.
 //
-// A read-only tier filters the write tools and the shell tool out of the permit
-// and the model-visible declarations: a tool the declared grant cannot use is
-// not advertised. The compiled tables stay compiled; this is exposure filtering,
-// not a second tool table.
+// The declared tiers are an upper bound enforced (and explained) at the decision
+// face, not an exposure filter: the task contract's tool face stays visible so a
+// tier crossing produces one of the eight closed machine refusals with an audit
+// event (APPROVAL_REQUIRED for a write under a read-only tier, FORBIDDEN_TOOL for
+// the shell there), never a generic lifecycle denial that would fall outside the
+// documented refusal set. A read-only tier therefore keeps fail-closed behaviour
+// while the refusal is decided at the policy face.
 func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runflow.Model, counters runflow.Counters, tiers execpolicy.Tiers, audit execpolicy.AuditSink, shellGrant *shelltool.Grant) (*m3RunHost, error) {
 	if task == nil {
 		return nil, errors.New("devhttp: M3 task is required")
@@ -224,15 +226,11 @@ func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runf
 	if err != nil {
 		return nil, fmt.Errorf("devhttp: project the M3 task write declarations: %w", err)
 	}
-	exposedWriteDefinitions := writeDefinitions
-	if !tiers.SupportsWrites() {
-		exposedWriteDefinitions = nil
-	}
-	definitions := make([]runflow.ToolDefinition, 0, len(readDefinitions)+len(exposedWriteDefinitions)+1)
+	definitions := make([]runflow.ToolDefinition, 0, len(readDefinitions)+len(writeDefinitions)+1)
 	definitions = append(definitions, readDefinitions...)
-	definitions = append(definitions, exposedWriteDefinitions...)
+	definitions = append(definitions, writeDefinitions...)
 
-	shellTool, shellCtx, shellCancel, shellDefinition, err := buildM3ShellTool(task, tierShellGrant(shellGrant, tiers))
+	shellTool, shellCtx, shellCancel, shellDefinition, err := buildM3ShellTool(task, shellGrant)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +258,7 @@ func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runf
 		Counters:        counters,
 		ToolExecutor:    executor,
 		ToolPolicy:      policy,
-		ToolPermit:      m3RunPermit(task, scope, readDefinitions, exposedWriteDefinitions, shellName),
+		ToolPermit:      m3RunPermit(task, scope, readDefinitions, writeDefinitions, shellName),
 		ToolDefinitions: definitions,
 	})
 	if err != nil {
@@ -270,16 +268,6 @@ func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runf
 		return nil, fmt.Errorf("devhttp: build the M3 task-bound run service: %w", err)
 	}
 	return &m3RunHost{svc: svc, scope: scope, session: sessionRef, shellCancel: shellCancel}, nil
-}
-
-// tierShellGrant keeps the shell grant only when the declared tiers admit an
-// execute effect; a read-only task-bound run never builds or advertises a shell
-// tool even if the host configuration carries the grant.
-func tierShellGrant(grant *shelltool.Grant, tiers execpolicy.Tiers) *shelltool.Grant {
-	if grant == nil || !tiers.SupportsExecution() {
-		return nil
-	}
-	return grant
 }
 
 // toolDefinitionNames returns the declared tool names of one projected table.

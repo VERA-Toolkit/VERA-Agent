@@ -281,8 +281,9 @@ type ToolExecutor interface {
 
 // ToolRefusal is the host-policy refusal carried by a precheck denial. Its
 // fields are the closed execution-policy refusal set (#468): code, axis,
-// action, target, scope, message, hint, escalation and the audit event id. The
-// runflow lifecycle only carries it; the host policy owns its meaning.
+// action, target, scope, message, hint, escalation, audit event id and the
+// per-axis enforcement statement. The runflow lifecycle only carries it; the
+// host policy owns its meaning.
 type ToolRefusal struct {
 	Code         string
 	Axis         string
@@ -293,14 +294,39 @@ type ToolRefusal struct {
 	Hint         string
 	Escalation   bool
 	AuditEventID string
+	Enforcement  string
 }
 
-// Valid reports whether the refusal carries the required closed fields. A host
-// policy that returns an invalid refusal is treated as REFUSED_UNKNOWN by the
-// precheck: a malformed denial never becomes an admission.
+// closedPolicyRefusalCodes mirrors the eight closed execution-policy refusal
+// codes (#468). It is the kernel-side carrier check only: the host policy owns
+// the code's meaning, but a code outside this set must never enter a durable
+// record as if it were one of the eight (README "未列出的情况不新造 code").
+var closedPolicyRefusalCodes = map[string]bool{
+	"FORBIDDEN_WRITE_DOMAIN": true,
+	"FORBIDDEN_TOOL":         true,
+	"NETWORK_DENIED":         true,
+	"SANDBOX_UNAVAILABLE":    true,
+	"APPROVAL_REQUIRED":      true,
+	"INVALID_REQUEST":        true,
+	"POLICY_UNAVAILABLE":     true,
+	"REFUSED_UNKNOWN":        true,
+}
+
+// closedPolicyRefusalAxes is the closed axis vocabulary shared with the audit
+// events (#93/#94). cleanup is the fourth guarantee axis and never a refusal
+// axis, but the carrier accepts it so the guarantee statement can travel.
+var closedPolicyRefusalAxes = map[string]bool{
+	"file": true, "network": true, "process": true, "enforcement": true,
+	"policy": true, "input": true, "cleanup": true,
+}
+
+// Valid reports whether the refusal carries the required closed fields and a
+// code/axis inside the closed sets. A host policy that returns an invalid
+// refusal is treated as REFUSED_UNKNOWN by the precheck: a malformed denial
+// never becomes an admission.
 func (r ToolRefusal) Valid() bool {
-	return r.Code != "" && r.Axis != "" && r.Action != "" && r.Scope != "" &&
-		r.Message != "" && r.Hint != "" && r.AuditEventID != ""
+	return closedPolicyRefusalCodes[r.Code] && closedPolicyRefusalAxes[r.Axis] &&
+		r.Action != "" && r.Scope != "" && r.Message != "" && r.Hint != "" && r.AuditEventID != ""
 }
 
 // ToolPolicy is the optional single pre-execution policy decision face. The host
@@ -343,6 +369,7 @@ type ToolCallError struct {
 	Hint         string `json:"hint,omitempty"`
 	Escalation   bool   `json:"escalation,omitempty"`
 	AuditEventID string `json:"audit_event_id,omitempty"`
+	Enforcement  string `json:"enforcement,omitempty"`
 }
 
 // ToolBatchSummary is the paired result of one model tool round. Partial is the
@@ -543,8 +570,34 @@ func SettlePolicyRefusal(proposal ToolProposal, disposition ToolDisposition, ref
 			Hint:         refusal.Hint,
 			Escalation:   refusal.Escalation,
 			AuditEventID: refusal.AuditEventID,
+			Enforcement:  refusal.Enforcement,
 		},
 	}
+}
+
+// toolRoundStats is the honest outcome of one model tool round, used by the
+// round-budget accounting. Refused counts only calls the policy/lifecycle
+// refused before execution (denied or unavailable); expired replays, cancelled
+// calls and unconfirmed executions are neither executed nor refused, so a round
+// that contains one consumes the normal tool-round budget instead of being
+// treated as "all refused".
+type toolRoundStats struct {
+	Calls    int
+	Executed int
+	Refused  int
+}
+
+// allRefused reports whether the round contained at least one call and every
+// call was refused before execution. Only such a round is a "refusal round" that
+// does not consume the tool-round retry budget (ADR-059 Q3).
+func (s toolRoundStats) allRefused() bool {
+	return s.Calls > 0 && s.Executed == 0 && s.Refused == s.Calls
+}
+
+// refused reports whether one disposition is a refusal before execution: the
+// call never ran and the model is expected to propose a corrected call.
+func refused(disposition ToolDisposition) bool {
+	return disposition == ToolDenied || disposition == ToolUnavailable
 }
 
 // SettleExecution classifies one executor invocation into a disposition and its

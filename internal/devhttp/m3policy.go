@@ -83,6 +83,12 @@ func newM3ToolPolicy(tiers execpolicy.Tiers, contract m3WriteContract, scope str
 			Scope:    scope,
 			Audit:    audit,
 			Sandbox:  m3SandboxFact{tool: shell},
+			// An exposed shell tool writes through a directory-granularity bind
+			// mount: the per-file write-set filters cannot run inside it, so the
+			// file axis is partial in every refusal/audit of this run. Without a
+			// shell tool the file axis stays full (the compiled write tools check
+			// every path).
+			FilePartial: shell != nil,
 		},
 		shell:  shell,
 		reads:  make(map[string]bool, len(reads)),

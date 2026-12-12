@@ -105,8 +105,8 @@ go test ./internal/pgstore/... -run 'TestRunFlowPostgres' -v -count=1 -timeout 1
 go test ./internal/devhttp -run 'TestDevHTTPAgainstPostgres' -v -count=1 -timeout 10m
 ```
 
-- 覆盖：pgstore 腿（admin DSN）`TestRunFlowPostgresDurability`、`TestRunFlowPostgresStopAndRecovery`、`TestRunFlowPostgresConflictRecovery`（#257）；dev HTTP 腿（admin + 受限 app DSN）`TestDevHTTPAgainstPostgres` 实际执行 app role 的 INSERT/SELECT 面。
-- CI 对两条腿都做显式断言防止假绿：出现 `--- SKIP`、或缺少上述四个用例中任一的 `--- PASS`（`-run` 模式选不中也会被该断言抓到），job 判红。
+- 覆盖：pgstore 腿（admin DSN）`TestRunFlowPostgresDurability`、`TestRunFlowPostgresStopAndRecovery`、`TestRunFlowPostgresConflictRecovery`（#257）；dev HTTP 腿（admin + 受限 app DSN）`TestDevHTTPAgainstPostgres` 实际执行 app role 的 INSERT/SELECT 面；执行期权限审计腿（admin DSN）`TestSignalPolicyAuditPostgres` 用真实 signal_log writer 写 suspend/deny/allow 三行并回读。
+- CI 对三条腿都做显式断言防止假绿：出现 `--- SKIP`、或缺少上述五个用例中任一的 `--- PASS`（`-run` 模式选不中也会被该断言抓到），job 判红。
 - app role 的 `UPDATE agent.turns`/`agent.messages` 属 M1 运行期写面：其**语义**由 admin DSN 的 pgstore 腿验证，但 app-role 下的 UPDATE **授权**本 job 尚未执行；若后续把 M1 HTTP 面纳入 app-DSN 测试，需先验证该授权。
 - 失败排查：先读 `-v` 输出里的**首个失败断言**；再核对 `agent.schema_migrations` 的最大版本与二进制要求的 schema 版本（失败步会跑 `vera-agent-maintain -check` 给出精确差异）。job 失败时还会打印 `agent.schema_migrations`、`agent` 表清单与 PostgreSQL service 日志尾部。版本不符先重跑 `-migrate`，不要改测试。
 
@@ -214,6 +214,12 @@ SL1-b 的执行期权限档位（#468，S4）把「能读什么/能写哪里/能
 - 无任务合同 → 默认 `read-only` + `none` + `shared-host`；`workspace-write` 只由任务合同（M3 打开任务时
   显式给出的 WriteSet）授予，并带写域。M3 任务 run 的默认档位 = 任务合同派生的 `workspace-write`
   （日志注明 `derived`）；宿主可用 `--m3-file-tier read-only` 降档。
+- 单轴声明不重置其他轴：`--m3-file-tier`/`--m3-network-tier` 以任务合同基线为底、只覆盖非空轴；只声明
+  `--m3-network-tier` 不会把 file 轴静默降成 `read-only`（`execpolicy.OverrideTiers` + 启动行断言测试）。
+- **声明的档位是判定面上限，不是工具可见性过滤器**：任务合同的工具面仍然可见，跨档调用在策略面得到闭集
+  拒因（read-only 档位下写 → `APPROVAL_REQUIRED`（suspend/`escalation=true`），shell → `FORBIDDEN_TOOL`）
+  并留审计事件；不会在 permit/注册表处被提前挡成一个 8 码之外的通用生命周期拒因。降档依旧是 fail-closed：
+  拒因、审计与模型可见结果都走同一闭集。
 - 组合失败的显式性：不在闭集、`danger-full-access`、`network full`、`process isolated` 都在启动时
   失败并让整个 `/m3` 保持 `not_configured`，绝不静默映射成更弱的值。
 
@@ -229,7 +235,7 @@ SL1-b 的执行期权限档位（#468，S4）把「能读什么/能写哪里/能
 | 2 | `danger-full-access` | `POLICY_UNAVAILABLE`（永不下发） |
 | 3 | 未知工具/未知 effect | `REFUSED_UNKNOWN`（fail-closed） |
 | 4 | read | 允许（read-only/workspace-write 都可读） |
-| 5 | write | 档位不是 workspace-write → `APPROVAL_REQUIRED`（越档需人类批准；本宿主无批准通道 → 不执行、`escalation=true`）；目标不在任务写域/逃逸 → `FORBIDDEN_WRITE_DOMAIN` |
+| 5 | write | 档位不是 workspace-write → `APPROVAL_REQUIRED`（policy 轴：越档需人类批准；本宿主无批准通道 → 不执行、`escalation=true`）；目标不在任务写域/逃逸 → `FORBIDDEN_WRITE_DOMAIN` |
 | 6 | execute（shell） | 档位不允许 → `FORBIDDEN_TOOL`；声明网络档位非 `none` → `NETWORK_DENIED`；写域未被任务写域覆盖 → `FORBIDDEN_WRITE_DOMAIN`；沙箱不可用 → `SANDBOX_UNAVAILABLE`（不降级裸执行） |
 | 7 | network | 任何非 `none` 档位 → `NETWORK_DENIED`（本阶段无 egress enforcement） |
 
@@ -237,10 +243,18 @@ SL1-b 的执行期权限档位（#468，S4）把「能读什么/能写哪里/能
 `checkProposal.Arguments`），策略无法改动将被执行的参数；shell 的 sandbox spec 也只由已校验的 argv
 确定性派生。写测试（`TestPolicyCannotMutateTheExecutedArguments`）钉住这一点。
 
+**路径语义分层（AC 可核）**：策略面是**词法**判定，覆盖 `..`、绝对路径、Windows drive path 与 NUL；
+`junction`/`symlink` 的解析越界在执行边界由 `m3workspace.resolveWritePath` 的 real-path 双查拒绝
+（`CodeSymlinkEscape` → runflow `unavailable/root_outside`）。该 AC 的「junction/symlink 越界」锚在**执行层**：
+`internal/m3workspace/path_symlink_test.go` 覆盖真实 symlink 文件/目录/别名三种逃逸；S4 另加
+`TestM3PolicySymlinkEscapeIsDeniedAtTheExecutionBoundary`（host 真实 executor；Windows 下用 `mklink /J`
+junction 回退，宿主建不了 link 时显式 SKIP）证明「策略词法放行 → 执行层 real-path 拒绝、worktree 外零写入」。
+
 ### 拒因闭集（8 码，机读）
 
 每个拒因带 `code` / `axis` / `action` / `target` / `scope` / `message` / `hint` / `escalation` /
-`audit_event_id`；`hint` 是判定面确定性生成的机读改写 token（不是模型猜测）。
+`audit_event_id` / `enforcement`；`hint` 是判定面确定性生成的机读改写 token（不是模型猜测），
+`enforcement` 是同一次判定的逐轴 enforcement 事实（partial 在拒因上也可见，不只藏在已执行输出里）。
 
 | code | axis | 触发 | 默认行为 | escalation |
 |---|---|---|---|---|
@@ -253,13 +267,14 @@ SL1-b 的执行期权限档位（#468，S4）把「能读什么/能写哪里/能
 | `POLICY_UNAVAILABLE` | policy | 策略不可读、host 无写合同、决策无法写审计；均 fail-closed | 拒 | 是 |
 | `REFUSED_UNKNOWN` | policy | 未分类的拒绝（兜底） | 拒 | 是 |
 
-- 未列出的情况不新造 code：归 `REFUSED_UNKNOWN` 并记审计；host 返回结构不完整的拒因会被 runflow 转成
-  `REFUSED_UNKNOWN`，不会被当成放行。
+- 未列出的情况不新造 code：归 `REFUSED_UNKNOWN` 并记审计；host 返回结构不完整**或 code 不在闭集**的拒因
+  会被 runflow 转成 `REFUSED_UNKNOWN`（kernel 侧 `ToolRefusal.Valid` 校验闭集 code/axis），不会被当成放行。
 - 拒因进入 runflow 的 durable `tool_call.settled` 记录与成对 synthetic result（`error` 内新增
-  `axis`/`target`/`scope`/`hint`/`escalation`/`audit_event_id` 字段），模型看到的就是机读拒因。
-- **拒绝不消耗工具轮次预算**：全拒的一轮不计入 `MaxToolRounds`（ADR-059 Q3「拒绝不耗重试预算」），
-  但另设 `MaxRefusedToolRounds`（默认 4）作为绝对终止上限，防止模型无限提交被拒调用；任一上限达到时 turn 以
-  `tool_round_limit` fail-closed。
+  `axis`/`target`/`scope`/`hint`/`escalation`/`audit_event_id`/`enforcement` 字段），模型看到的就是机读拒因。
+- **拒绝不消耗工具轮次预算**：**全部调用都是在执行前被拒**的一轮不计入 `MaxToolRounds`（ADR-059 Q3
+  「拒绝不耗重试预算」）；含 expired 重放、cancel 或未确认执行（`unknown`）的轮次不属于「全拒」，照常消耗
+  正常轮次预算。另设 `MaxRefusedToolRounds`（默认 4）作为绝对终止上限，防止模型无限提交被拒调用；任一上限
+  达到时 turn 以 `tool_round_limit` fail-closed。
 
 ### 审计（deny / suspend / allow 写 signal_log）
 
@@ -271,7 +286,12 @@ SL1-b 的执行期权限档位（#468，S4）把「能读什么/能写哪里/能
 - **不可静默降级**：allow 决策写审计失败（或无 sink）→ 该调用转为 `POLICY_UNAVAILABLE` 拒绝，不产生
   「无审计的放行」；deny 决策的审计写失败保留拒绝并在宿主日志记显式 audit gap。
 - 未配置 PostgreSQL signal_log 时，M3 宿主使用**有界内存**审计（启动日志明写
-  `execution policy audit: in-memory only ... NOT durable`），不伪装成 signal_log 写入。
+  `execution policy audit: in-memory only ... NOT durable`），不伪装成 signal_log 写入；任务 close 时
+  用 `MemoryAudit.Stats()` 打印 `recorded/dropped`，被丢弃的事件不会静默。
+- **PG 端到端证据**：`TestSignalPolicyAuditPostgres`（PG-gated，无 `VERA_TEST_PG_DSN` 显式 SKIP）用真实
+  `signallog.Writer` 写 suspend/deny/allow 三行并回读 `signal.signal_log`，断言 signal id = audit event id、
+  同一 trace 的 seq 1..3、payload 字段齐全、enforcement 带 `file=partial`/`process=partial`；CI 的
+  `PostgreSQL-gated tests` job 显式要求该用例 PASS（SKIP 判红）。
 - 拒因 `code`/`axis`/`target`/`scope`/`decision`/`audit_event_id` 字段与 #93/#94 共享（payload 白名单已
   扩入这些键）；#93 输入侧扫描与 #94 输出侧内容分类不在本票。
 
@@ -279,26 +299,32 @@ SL1-b 的执行期权限档位（#468，S4）把「能读什么/能写哪里/能
 
 | 轴 | 本阶段承诺 | 明确不承诺 | enforcement 事实 |
 |---|---|---|---|
-| 文件 | 读写在任务写域内；写域外一律拒；`danger-full-access` 不下发 | 不承诺跨用户/跨进程隔离，不承诺已删文件可恢复 | 容器 bind mount + 判定面 = `full`；shell 写域内**逐文件** exclude/hard-deny 过滤不可在挂载内执行，属已知 partial |
+| 文件 | 读写在任务写域内；写域外一律拒；`danger-full-access` 不下发 | 不承诺跨用户/跨进程隔离，不承诺已删文件可恢复 | 无 shell 挂载时 = `full`（容器 bind mount + 逐文件写域判定）；暴露 shell 写域时挂载是目录粒度、**逐文件** exclude/hard-deny 过滤不可执行 → 报 `partial` |
 | 网络 | 默认 `none`；sandbox `--network none` | 不承诺 allowlist/DNS 级拦截、不承诺防数据外带 | `none` = `full`；allowlist/full 无 enforcement（显式拒绝） |
 | 进程/资源 | 超时/取消即 kill 容器并清理；输出有上限 | 不承诺内核级隔离/防逃逸（Phase 2 恒共享宿主） | 恒 `partial`，如实上报 |
 | 清理 | 任务结束/失败清理临时 worktree 与容器 | 不承诺崩溃后必然清理（启动时尽力 sweep） | 尽力而为 = `partial`，按实际结果上报 |
 
-`partial` 进审计事件（`enforcement` 字段）与工具输出（shell 结果 `enforcement`），消费方遇到 partial 不得
-当 full 用（`execpolicy.RequiresFull` 提供机读检查）。
+`partial` 进审计事件与**拒因**的 `enforcement` 字段（`internal/execpolicy/guarantee.go` 的
+`EnforcementStatement`，`Decider.FilePartial` 由「是否暴露目录粒度 shell 挂载」决定），也进已执行 shell
+输出的 `enforcement`；消费方按字段值判断，`partial` 不得当 full 用。
 
 ### 配置入口（不写密钥）
 
 | 入口 | 说明 |
 |---|---|
-| `--m3-file-tier` | `read-only` / `workspace-write`；空 = 任务合同派生 `workspace-write`（无合同默认 read-only） |
-| `--m3-network-tier` | `none` / `allowlist`；空 = `none`。`allowlist` 可声明但无法执行网络效应，调用被 `NETWORK_DENIED` |
+| `--m3-file-tier` | `read-only` / `workspace-write`；空 = 保留任务合同基线 `workspace-write`（无合同默认 read-only） |
+| `--m3-network-tier` | `none` / `allowlist`；空 = 保留基线 `none`。`allowlist` 可声明但无法执行网络效应，调用被 `NETWORK_DENIED` |
+| 单轴声明 | 以任务合同基线为底只覆盖非空轴；只声明 network 不会把 file 轴降成 read-only（`OverrideTiers` + `TestSelectM3Tiers` 四情形断言） |
 | `M3HostConfig.Tiers` / `M3HostConfig.Audit` | 宿主配置层入口（进程模型/测试用）；`Audit=nil` 回退有界内存审计 |
 | 启动日志 | `M3 host surface: enabled (...); execution policy: tiers ...; execution policy audit: ...` |
 
-已知 partial / 未做：allowlist egress 实现；execve 级第二层拦截；shell 写域内逐文件 exclude 过滤（挂载粒度）；
-M2 主 service 只有只读工具（read-only 结构性成立，未接同一策略对象）；turn 级 Stop 不中断已进入执行边界的
-shell（`ToolExecutor.Execute` 无 ctx）；#93/#94 的输入/输出侧扫描；真实 provider run 与 acceptance 由 S5 承担。
+已知 partial / 未做：allowlist egress 实现；execve 级第二层拦截；shell 写域内逐文件 exclude 过滤（挂载粒度，
+已按 partial 上报）；M2 主 service 只有只读工具（read-only 结构性成立，未接同一策略对象）；turn 级 Stop
+不中断已进入执行边界的 shell（`ToolExecutor.Execute` 无 ctx）；#93/#94 的输入/输出侧扫描；真实 provider run
+与 acceptance 由 S5 承担。
+**设计 §3.5「升档/降档留痕」明确未做**：档位是 host 级声明（启动日志 + 逐判定审计 `Tiers`），任务合同侧没有
+档位字段、也没有 durable 的升/降档记录；本票只落「判定事件 + 审计事件」两处，任务合同/绑定记录侧留痕属后续
+（S5/决策票）。
 
 
 

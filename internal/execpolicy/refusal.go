@@ -127,6 +127,12 @@ type Refusal struct {
 	Hint         string `json:"hint"`
 	Escalation   bool   `json:"escalation"`
 	AuditEventID string `json:"audit_event_id"`
+	// Enforcement is the per-axis enforcement statement of the grant at the
+	// moment of the decision (for example "file=partial network=full
+	// process=partial cleanup=partial"). It lands in the model-visible refusal
+	// and in the audit event, so a partial promise is visible on the refusal
+	// path too and is never consumed as full (ADR-068 §二).
+	Enforcement string `json:"enforcement,omitempty"`
 }
 
 // Error implements error so a refusal can be returned through ordinary Go error

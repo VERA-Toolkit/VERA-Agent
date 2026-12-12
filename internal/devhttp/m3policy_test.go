@@ -11,6 +11,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -75,18 +79,28 @@ func newM3PolicyRunTestEnv(t *testing.T, model runflow.Model, shell *shelltool.G
 	return &m3TestEnv{handler: handler, repo: repo, baseline: baseline, base: base, verifier: verifier, reviewer: reviewer}
 }
 
-// runOnePolicyCall opens one task, starts one turn with the given proposal and
-// returns the synthetic tool result the model received.
-func runOnePolicyCall(t *testing.T, env *m3TestEnv, model *e2eModel, taskID string, writeSet []string) runflow.ToolCallResult {
+// runPolicyCalls opens one task, starts one turn with the given proposals and
+// returns the synthetic tool results the model received.
+func runPolicyCalls(t *testing.T, env *m3TestEnv, model *e2eModel, taskID string, writeSet []string) []runflow.ToolCallResult {
 	t.Helper()
 	m3HostOpen(t, env.handler, "", taskID, env.baseline, writeSet)
 	started := m3RunStart(t, env.handler, taskID, "turn-1", "run the one proposed call")
 	waitM3RunGate(t, env.handler, taskID, runIDOf(t, started))
 	batch := model.request(1).ToolBatches[0]
-	if len(batch.Results) != 1 {
-		t.Fatalf("results = %d; want one", len(batch.Results))
+	if len(batch.Results) == 0 {
+		t.Fatal("the model received no synthetic tool result")
 	}
-	return batch.Results[0]
+	return batch.Results
+}
+
+// runOnePolicyCall is runPolicyCalls for a single proposal.
+func runOnePolicyCall(t *testing.T, env *m3TestEnv, model *e2eModel, taskID string, writeSet []string) runflow.ToolCallResult {
+	t.Helper()
+	results := runPolicyCalls(t, env, model, taskID, writeSet)
+	if len(results) != 1 {
+		t.Fatalf("results = %d; want one", len(results))
+	}
+	return results[0]
 }
 
 // requirePolicyRefusal asserts one synthetic result is the expected closed
@@ -233,31 +247,63 @@ func TestM3PolicyWriteOutsideWriteSetIsDenied(t *testing.T) {
 	}
 }
 
-// TestM3PolicyReadOnlyTierHidesWriteAndShellTools proves a declared read-only
-// tier does not advertise a tool the grant cannot use.
-func TestM3PolicyReadOnlyTierHidesWriteAndShellTools(t *testing.T) {
+// TestM3PolicyReadOnlyTierRoutesRefusalsThroughPolicy proves a declared
+// read-only tier keeps the closed refusal set: a write crossing the tier is
+// APPROVAL_REQUIRED (suspend, policy axis, escalation) and a shell call is
+// FORBIDDEN_TOOL, both decided at the policy face (never a generic permit /
+// unregistered denial) and both audited. The task contract's tool face stays
+// visible so the model receives the machine refusal instead of a missing tool.
+func TestM3PolicyReadOnlyTierRoutesRefusalsThroughPolicy(t *testing.T) {
 	backend := &devhttpShellBackend{}
-	model := m3RunToolModel(t, nil, "read only")
+	writeCall := m3ToolCall(t, "call-write", m3workspace.ToolCreateFile, map[string]string{
+		"path": "new.txt", "content": "hello", "expected_version": "absent",
+	})
+	shellCall := m3ShellCall(t, []string{"ls"})
+	model := m3RunToolModel(t, []runflow.ToolCall{writeCall, shellCall}, "read only")
+	audit := &recordingPolicyAudit{}
 	readOnly := execpolicy.DefaultTiers()
-	env := newM3PolicyRunTestEnv(t, model, &shelltool.Grant{WriteDomain: ".", Backend: backend}, &readOnly, nil)
-	m3HostOpen(t, env.handler, "", "task-read-only", env.baseline, []string{"**"})
-	started := m3RunStart(t, env.handler, "task-read-only", "turn-1", "inspect")
-	waitM3RunGate(t, env.handler, "task-read-only", runIDOf(t, started))
-	// The fake model's first request carries the provider tool declarations.
+	env := newM3PolicyRunTestEnv(t, model, &shelltool.Grant{WriteDomain: ".", Backend: backend}, &readOnly, audit)
+	results := runPolicyCalls(t, env, model, "task-read-only", []string{"**"})
+
+	// The declared read-only tier is an upper bound decided at the policy face,
+	// not an exposure filter: the task contract tool face is visible.
 	seen := modelToolNames(model.request(0).ToolDefinitions)
-	for _, hidden := range []string{m3workspace.ToolCreateFile, m3workspace.ToolPatchFile, m3workspace.ToolDeleteFile, shelltool.ToolName} {
-		if strings.Contains(seen, hidden) {
-			t.Fatalf("read-only tier advertised %q: %s", hidden, seen)
+	for _, visible := range []string{m3workspace.ToolCreateFile, m3workspace.ToolPatchFile, m3workspace.ToolDeleteFile, shelltool.ToolName} {
+		if !strings.Contains(seen, visible) {
+			t.Fatalf("read-only tier hid %q; a tier crossing must reach the policy face: %s", visible, seen)
 		}
 	}
+	if len(results) != 2 {
+		t.Fatalf("results = %d; want the write and shell refusals", len(results))
+	}
+	writeResult := results[0]
+	if writeResult.Reason != string(execpolicy.CodeApprovalRequired) || writeResult.Error == nil ||
+		!writeResult.Error.Escalation || writeResult.Error.Axis != string(execpolicy.AxisPolicy) {
+		t.Fatalf("write crossing result = %+v; want the escalating APPROVAL_REQUIRED on the policy axis", writeResult)
+	}
+	shellResult := results[1]
+	if shellResult.Reason != string(execpolicy.CodeForbiddenTool) {
+		t.Fatalf("shell at read-only result = %+v; want FORBIDDEN_TOOL", shellResult)
+	}
 	if _, _, runs := backend.counts(); runs != 0 {
-		t.Fatalf("read-only tier built and ran a shell tool: %d runs", runs)
+		t.Fatalf("read-only tier executed a shell command: %d runs", runs)
+	}
+	events := audit.snapshot()
+	if len(events) != 2 {
+		t.Fatalf("audit events = %d; want the write suspend and the shell deny", len(events))
+	}
+	if events[0].Decision != execpolicy.DecisionSuspend || string(events[0].Code) != string(execpolicy.CodeApprovalRequired) {
+		t.Fatalf("write audit = %+v; want the suspend decision", events[0])
+	}
+	if !strings.Contains(events[0].Enforcement, "process=partial") {
+		t.Fatalf("audit enforcement = %q; want the partial process fact", events[0].Enforcement)
 	}
 }
 
 // TestM3PolicyWriteAtReadOnlyTierNeedsApproval proves the tier-elevation refusal
-// is the closed APPROVAL_REQUIRED suspend decision; this development host has no
-// approval channel, so the call is closed fail-closed with escalation.
+// is the closed APPROVAL_REQUIRED suspend decision on the policy axis; this
+// development host has no approval channel, so the call is closed fail-closed
+// with escalation.
 func TestM3PolicyWriteAtReadOnlyTierNeedsApproval(t *testing.T) {
 	audit := &recordingPolicyAudit{}
 	policy := newM3ToolPolicy(execpolicy.DefaultTiers(), m3WriteContract{set: m3workspace.WriteSet{Allow: []string{"**"}}},
@@ -269,6 +315,9 @@ func TestM3PolicyWriteAtReadOnlyTierNeedsApproval(t *testing.T) {
 	refusal := policy.Decide(context.Background(), runflow.ToolProposal{Tool: m3workspace.ToolCreateFile, Arguments: arguments})
 	if refusal == nil || refusal.Code != string(execpolicy.CodeApprovalRequired) || !refusal.Escalation {
 		t.Fatalf("refusal = %+v; want an escalating APPROVAL_REQUIRED", refusal)
+	}
+	if refusal.Axis != string(execpolicy.AxisPolicy) {
+		t.Fatalf("tier-crossing axis = %q; want policy (design §4)", refusal.Axis)
 	}
 	events := audit.snapshot()
 	if len(events) != 1 || events[0].Decision != execpolicy.DecisionSuspend {
@@ -345,7 +394,7 @@ func TestPolicyAuditPayloadPassesTheSignalLogGuard(t *testing.T) {
 		Decision:    execpolicy.DecisionDeny,
 		Escalation:  false,
 		Tiers:       execpolicy.TaskContractTiers(),
-		Enforcement: execpolicy.EnforcementStatement(execpolicy.TaskContractTiers()),
+		Enforcement: execpolicy.EnforcementStatement(execpolicy.TaskContractTiers(), false),
 		At:          time.Now(),
 	}
 	payload, err := json.Marshal(policyAuditPayload(event))
@@ -375,6 +424,78 @@ func TestPolicyAuditPayloadPassesTheSignalLogGuard(t *testing.T) {
 
 // newRecordingPolicyAudit returns one recording sink for the declaration test.
 func newRecordingPolicyAudit() *recordingPolicyAudit { return &recordingPolicyAudit{} }
+
+// TestM3PolicySymlinkEscapeIsDeniedAtTheExecutionBoundary pins the layering of
+// the AC "Windows path semantics: .. / absolute / junction/symlink escape": the
+// lexical policy face admits a path that is lexically inside the write contract,
+// and the execution boundary (m3workspace real-path check) refuses the resolved
+// escape with CodeSymlinkEscape, so nothing is written outside the worktree.
+// Junction is covered on Windows through the same filepath.EvalSymlinks
+// resolution (mklink /J fallback when a plain symlink needs privilege); the
+// host skips explicitly when it can create neither.
+func TestM3PolicySymlinkEscapeIsDeniedAtTheExecutionBoundary(t *testing.T) {
+	task, executor, _ := m3WriteExecutorFixture(t, []string{"**"})
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("outside stays\n"), 0o644); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	linkDirOrSkip(t, outside, filepath.Join(task.Worktree(), "link-out"))
+
+	audit := &recordingPolicyAudit{}
+	policy := newM3ToolPolicy(execpolicy.TaskContractTiers(), m3WriteContract{set: task.WriteSet()},
+		m3RunRootRef(task.ID()), audit, nil,
+		[]string{"list_files", "read_file", "search_text"},
+		[]string{m3workspace.ToolCreateFile, m3workspace.ToolPatchFile, m3workspace.ToolDeleteFile})
+	call := m3ToolCall(t, "call-symlink", m3workspace.ToolCreateFile, map[string]string{
+		"path": "link-out/new.txt", "content": "escape", "expected_version": "absent",
+	})
+	proposal, precheck := runflow.PrecheckToolCall(context.Background(), call, executor, writePermitFor(task), testScope, 0, 1, policy)
+	if !precheck.Admitted {
+		t.Fatalf("precheck = %+v; the lexical policy path should be admitted (the real-path boundary decides)", precheck)
+	}
+	execution := executor.Execute(proposal.Tool, proposal.Arguments)
+	if execution.OK || execution.ErrorCode != "symlink_escape" {
+		t.Fatalf("execution = %+v; want the execution-layer symlink_escape refusal", execution)
+	}
+	disposition, reason, _ := runflow.SettleExecution(proposal, execution)
+	if disposition != runflow.ToolUnavailable || reason != runflow.ToolReasonRootOutside {
+		t.Fatalf("settled = %s/%s; want unavailable/%s", disposition, reason, runflow.ToolReasonRootOutside)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "new.txt")); !os.IsNotExist(err) {
+		t.Fatalf("a file escaped the worktree through the link: %v", err)
+	}
+}
+
+// linkDirOrSkip creates one directory link target -> link. A plain symlink is
+// tried first; on Windows a junction (mklink /J) is the unprivileged fallback.
+// When neither works the test skips explicitly instead of silently counting the
+// escape branch as covered.
+func linkDirOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err == nil {
+		return
+	}
+	if runtime.GOOS == "windows" {
+		if output, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err == nil {
+			return
+		} else {
+			t.Skipf("host cannot create a symlink or junction (%v; %s); escape coverage needs link support", err, strings.TrimSpace(string(output)))
+		}
+	}
+	t.Skip("host cannot create a symlink; symlink escape coverage needs symlink support")
+}
+
+// writePermitFor builds the task-bound write permit used by the execution-layer
+// escape test.
+func writePermitFor(task *m3workspace.Task) *runflow.ToolPermit {
+	return &runflow.ToolPermit{
+		Scope:   testScope,
+		Version: m3RunPermitVersion,
+		RootRef: m3RunRootRef(task.ID()),
+		Tools:   append([]string(nil), m3RunBoundToolNames...),
+	}
+}
 
 // errProbeDown is the scripted sandbox probe failure.
 var errProbeDown = errors.New("the sandbox backend probe failed")

@@ -75,28 +75,44 @@ func TestTiersValidateForHostRefusesWhatThisPhaseCannotEnforce(t *testing.T) {
 	}
 }
 
-// TestParseTiers proves the flag parser defaults only omitted axes and rejects
-// an unknown value instead of mapping it.
-func TestParseTiers(t *testing.T) {
-	tiers, err := ParseTiers("", "", "")
-	if err != nil || tiers != DefaultTiers() {
-		t.Fatalf("ParseTiers(empty) = %+v, %v; want the default grant", tiers, err)
+// TestOverrideTiersKeepsUndeclaredAxes proves a single declared axis never
+// silently resets another axis: the task-contract baseline stays for the axes
+// that were not declared.
+func TestOverrideTiersKeepsUndeclaredAxes(t *testing.T) {
+	baseline := TaskContractTiers()
+	cases := []struct {
+		name    string
+		file    string
+		network string
+		want    Tiers
+	}{
+		{name: "all empty keeps baseline", want: baseline},
+		{name: "only file", file: "read-only", want: Tiers{File: FileReadOnly, Network: NetworkNone, Process: ProcessSharedHost}},
+		{name: "only network keeps workspace-write", network: "allowlist", want: Tiers{File: FileWorkspaceWrite, Network: NetworkAllowlist, Process: ProcessSharedHost}},
+		{name: "both declared", file: "workspace-write", network: "none", want: baseline},
 	}
-	tiers, err = ParseTiers("workspace-write", "allowlist", "")
-	if err != nil || tiers.File != FileWorkspaceWrite || tiers.Network != NetworkAllowlist || tiers.Process != ProcessSharedHost {
-		t.Fatalf("ParseTiers(declared) = %+v, %v", tiers, err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tiers, err := OverrideTiers(baseline, tc.file, tc.network, "")
+			if err != nil {
+				t.Fatalf("OverrideTiers = %v", err)
+			}
+			if tiers != tc.want {
+				t.Fatalf("OverrideTiers = %+v; want %+v", tiers, tc.want)
+			}
+		})
 	}
-	// danger-full-access is a closed-set value, so the parser accepts it; the
+	// danger-full-access is a closed-set value, so the override accepts it; the
 	// host-startup validation is what refuses to dispatch it.
-	danger, err := ParseTiers("danger-full-access", "", "")
+	danger, err := OverrideTiers(baseline, "danger-full-access", "", "")
 	if err != nil {
-		t.Fatalf("ParseTiers(danger-full-access) = %v; want the closed-set value", err)
+		t.Fatalf("OverrideTiers(danger-full-access) = %v; want the closed-set value", err)
 	}
 	if err := danger.ValidateForHost(); err == nil {
 		t.Fatal("ValidateForHost accepted danger-full-access")
 	}
-	if _, err := ParseTiers("read-write", "", ""); !errors.Is(err, ErrTierInvalid) {
-		t.Fatalf("ParseTiers(unknown) = %v; want ErrTierInvalid", err)
+	if _, err := OverrideTiers(baseline, "read-write", "", ""); !errors.Is(err, ErrTierInvalid) {
+		t.Fatalf("OverrideTiers(unknown) = %v; want ErrTierInvalid", err)
 	}
 }
 
@@ -179,10 +195,32 @@ func TestRefusalValidationRequiresEveryField(t *testing.T) {
 }
 
 // TestGuaranteesAreCodeNotProse proves the four-axis guarantee statement is a
-// closed vocabulary and that partial is never silently upgraded to full.
+// closed vocabulary and that partial is never silently upgraded to full. An
+// exposed directory-granularity shell mount turns the file axis partial.
 func TestGuaranteesAreCodeNotProse(t *testing.T) {
 	tiers := TaskContractTiers()
-	guarantees := Guarantees(tiers)
+	assertGuarantees(t, Guarantees(tiers, false), EnforcementFull, EnforcementFull)
+	// A shell mount cannot filter individual files, so the file axis is partial.
+	assertGuarantees(t, Guarantees(tiers, true), EnforcementPartial, EnforcementFull)
+
+	if declaration := EnforcementStatement(tiers, false); !strings.Contains(declaration, "process=partial") || !strings.Contains(declaration, "file=full") {
+		t.Fatalf("enforcement statement %q does not expose the full file/partial process axes", declaration)
+	}
+	if declaration := EnforcementStatement(tiers, true); !strings.Contains(declaration, "file=partial") {
+		t.Fatalf("shell-mount enforcement statement %q does not expose the partial file axis", declaration)
+	}
+	allowlist := Tiers{File: FileWorkspaceWrite, Network: NetworkAllowlist, Process: ProcessSharedHost}
+	for _, guarantee := range Guarantees(allowlist, false) {
+		if guarantee.Axis == AxisNetwork && guarantee.Enforcement != EnforcementPartial {
+			t.Fatalf("allowlist network enforcement = %q; want partial", guarantee.Enforcement)
+		}
+	}
+}
+
+// assertGuarantees checks the four closed axes and the expected file/network
+// enforcement facts.
+func assertGuarantees(t *testing.T, guarantees []Guarantee, wantFile, wantNetwork Enforcement) {
+	t.Helper()
 	if len(guarantees) != 4 {
 		t.Fatalf("guarantees = %d axes; want the four design axes", len(guarantees))
 	}
@@ -196,11 +234,11 @@ func TestGuaranteesAreCodeNotProse(t *testing.T) {
 		}
 		axes[guarantee.Axis] = guarantee.Enforcement
 	}
-	if axes[AxisFile] != EnforcementFull {
-		t.Fatalf("workspace-write file enforcement = %q; want full", axes[AxisFile])
+	if axes[AxisFile] != wantFile {
+		t.Fatalf("file enforcement = %q; want %q", axes[AxisFile], wantFile)
 	}
-	if axes[AxisNetwork] != EnforcementFull {
-		t.Fatalf("network none enforcement = %q; want full", axes[AxisNetwork])
+	if axes[AxisNetwork] != wantNetwork {
+		t.Fatalf("network enforcement = %q; want %q", axes[AxisNetwork], wantNetwork)
 	}
 	if axes[AxisProcess] != EnforcementPartial {
 		t.Fatalf("process enforcement = %q; Phase 2 is shared-host and must be partial", axes[AxisProcess])
@@ -208,29 +246,16 @@ func TestGuaranteesAreCodeNotProse(t *testing.T) {
 	if axes[AxisCleanup] != EnforcementPartial {
 		t.Fatalf("cleanup enforcement = %q; best-effort cleanup must be partial", axes[AxisCleanup])
 	}
-	if err := RequiresFull(tiers, AxisProcess); err == nil {
-		t.Fatal("RequiresFull(process) = nil; a partial axis was consumed as full")
-	}
-	if err := RequiresFull(tiers, AxisFile); err != nil {
-		t.Fatalf("RequiresFull(file) = %v; want nil", err)
-	}
-	if declaration := EnforcementStatement(tiers); !strings.Contains(declaration, "process=partial") {
-		t.Fatalf("enforcement statement %q does not expose the partial process axis", declaration)
-	}
-	allowlist := Tiers{File: FileWorkspaceWrite, Network: NetworkAllowlist, Process: ProcessSharedHost}
-	guarantee, ok := GuaranteeFor(allowlist, AxisNetwork)
-	if !ok || guarantee.Enforcement != EnforcementPartial {
-		t.Fatalf("allowlist network enforcement = %+v; want partial", guarantee)
-	}
 }
 
 // TestMemoryAuditIsBoundedAndValidated proves the in-memory fallback is bounded,
-// validated and detached, so it can never be mistaken for a durable chain.
+// validated and publishes its drop count, so it can never be mistaken for a
+// durable chain and a dropped event is visible through Stats.
 func TestMemoryAuditIsBoundedAndValidated(t *testing.T) {
 	sink := NewMemoryAudit(2)
 	event := AuditEvent{
 		EventID: "e-1", Action: "read_file", Scope: "scope", Decision: DecisionAllow,
-		Tiers: DefaultTiers(), Enforcement: EnforcementStatement(DefaultTiers()), At: time.Now(),
+		Tiers: DefaultTiers(), Enforcement: EnforcementStatement(DefaultTiers(), false), At: time.Now(),
 	}
 	if err := sink.Record(nil, event); err != nil {
 		t.Fatalf("Record = %v", err)
@@ -246,11 +271,12 @@ func TestMemoryAuditIsBoundedAndValidated(t *testing.T) {
 			t.Fatalf("Record = %v", err)
 		}
 	}
-	if got := len(sink.Events()); got != 2 {
-		t.Fatalf("bounded sink kept %d events; want 2", got)
+	recorded, dropped := sink.Stats()
+	if recorded != 2 {
+		t.Fatalf("bounded sink recorded %d events; want 2", recorded)
 	}
-	if sink.Dropped() != 4 {
-		t.Fatalf("dropped = %d; want 4", sink.Dropped())
+	if dropped != 4 {
+		t.Fatalf("dropped = %d; want 4", dropped)
 	}
 	id, err := NewEventID()
 	if err != nil || len(id) != 36 {

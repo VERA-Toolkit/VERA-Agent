@@ -614,6 +614,14 @@ func (h *handler) m3CloseTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.m3.remove(state.task.ID(), state)
+	// When the policy audit is the bounded in-memory fallback, publish its
+	// summary at task close: the retention has a real consumer and a dropped
+	// event is visible instead of silent. The durable signal_log sink reports
+	// through the audit chain instead.
+	if memory, ok := h.m3Audit.(*execpolicy.MemoryAudit); ok {
+		recorded, dropped := memory.Stats()
+		log.Printf("devhttp: M3 execution-policy audit (in-memory, NOT durable): recorded=%d dropped=%d", recorded, dropped)
+	}
 	writeJSON(w, http.StatusOK, m3CloseResponse{Outcome: "closed"})
 }
 

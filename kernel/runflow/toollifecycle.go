@@ -22,11 +22,13 @@ type pendingToolCall struct {
 // executeToolRound runs one model tool round: precheck the complete proposal
 // set, serially execute each admitted call at its action point, and persist one
 // tool_call.settled record per call plus one tool_batch.settled record. It
-// returns the batch summary the next model call receives and how many calls
-// actually executed: a round whose calls were all refused does not consume the
-// tool-round budget (ADR-059 Q3 "a refusal does not consume the retry budget"),
-// the absolute refusal-round bound in the run loop still terminates it.
-func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, text string, calls []ToolCall) ([]ToolBatchSummary, int, error) {
+// returns the batch summary the next model call receives and the honest round
+// stats: a round whose calls were all refused before execution does not consume
+// the tool-round budget (ADR-059 Q3 "a refusal does not consume the retry
+// budget"), while a round that executed anything — or that contains an expired
+// replay, a cancellation or an unconfirmed execution — does. The absolute
+// refusal-round bound in the run loop still terminates a refused-call loop.
+func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, text string, calls []ToolCall) ([]ToolBatchSummary, toolRoundStats, error) {
 	batchID := fmt.Sprintf("%s:tool:%d", turn.RunID, round+1)
 	inputEpoch := live.inputEpochValue()
 
@@ -47,11 +49,14 @@ func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, text str
 	}
 
 	records := make([]toolCallRecord, 0, len(pending))
-	executed := 0
+	stats := toolRoundStats{Calls: len(pending)}
 	for _, call := range pending {
 		record := s.settleToolCall(turn, live, batchID, inputEpoch, call)
-		if record.ToolDisposition == ToolExecuted {
-			executed++
+		switch {
+		case record.ToolDisposition == ToolExecuted:
+			stats.Executed++
+		case refused(record.ToolDisposition):
+			stats.Refused++
 		}
 		records = append(records, record)
 	}
@@ -59,7 +64,7 @@ func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, text str
 	// partial is a batch-level fact only: a multi-call batch that executed some
 	// calls and did not execute others (or could not confirm one) is partial. A
 	// single call is never partial, and an all-refused batch is not partial.
-	partial := len(records) > 1 && executed > 0 && executed < len(records)
+	partial := len(records) > 1 && stats.Executed > 0 && stats.Executed < len(records)
 	dispositions := make(map[string]int, len(records))
 	results := make([]ToolCallResult, 0, len(records))
 	for index := range records {
@@ -71,20 +76,20 @@ func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, text str
 	for _, record := range records {
 		draft := EventDraft{Type: EventToolCallSettled, At: s.now(), Payload: record}
 		if _, err := s.appendAndPublish(turn, live, draft, nil); err != nil {
-			return nil, 0, fmt.Errorf("runflow: persist tool call record: %w", err)
+			return nil, toolRoundStats{}, fmt.Errorf("runflow: persist tool call record: %w", err)
 		}
 	}
 	batchRecord := toolBatchRecord{
 		BatchID:      batchID,
 		Round:        round + 1,
 		Calls:        len(records),
-		Executed:     executed,
+		Executed:     stats.Executed,
 		Partial:      partial,
 		Dispositions: dispositions,
 	}
 	draft := EventDraft{Type: EventToolBatchSettled, At: s.now(), Payload: batchRecord}
 	if _, err := s.appendAndPublish(turn, live, draft, nil); err != nil {
-		return nil, 0, fmt.Errorf("runflow: persist tool batch record: %w", err)
+		return nil, toolRoundStats{}, fmt.Errorf("runflow: persist tool batch record: %w", err)
 	}
 	return []ToolBatchSummary{{
 		BatchID: batchID,
@@ -92,7 +97,29 @@ func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, text str
 		Text:    text,
 		Calls:   append([]ToolCall(nil), calls...),
 		Results: results,
-	}}, executed, nil
+	}}, stats, nil
+}
+
+// toolRoundBudget tracks the two independent tool-round bounds of one run: the
+// executed-round budget (MaxToolRounds, a round that executed at least one call,
+// or that contained a non-refusal outcome) and the refusal-round budget
+// (MaxRefusedToolRounds, a round whose calls were all refused before execution).
+// It is a helper so the run loop keeps one readable line per round (doc21 §4.3).
+type toolRoundBudget struct {
+	executed    int
+	refused     int
+	maxExecuted int
+	maxRefused  int
+}
+
+// record consumes one round and reports whether a bound is now exhausted.
+func (b *toolRoundBudget) record(stats toolRoundStats) bool {
+	if stats.allRefused() {
+		b.refused++
+	} else {
+		b.executed++
+	}
+	return b.executed >= b.maxExecuted || b.refused >= b.maxRefused
 }
 
 // settleToolCall closes one prechecked proposal. The order of the checks is the

@@ -30,19 +30,19 @@ type Guarantee struct {
 	Enforcement Enforcement
 }
 
-// Guarantees returns the four-axis guarantee statement for one tier grant. The
-// values mirror design §5; the file axis is full only for a workspace-write
-// grant with a write domain, the network axis is full for `none` and partial
-// otherwise (no allowlist egress enforcement exists in this phase), process is
-// always partial (one shared host) and cleanup is always partial (best-effort
-// crash sweep).
-func Guarantees(t Tiers) []Guarantee {
+// Guarantees returns the four-axis guarantee statement for one tier grant.
+// filePartial reports whether an execution tool with a directory-granularity
+// mount is exposed: a mounted shell write domain cannot filter individual paths
+// against the write-set exclusions/hard-deny rules, so the file axis is then
+// honestly partial rather than full. The process axis is always partial (one
+// shared host) and cleanup is always partial (best-effort crash sweep).
+func Guarantees(t Tiers, filePartial bool) []Guarantee {
 	return []Guarantee{
 		{
 			Axis:        AxisFile,
 			Promise:     "reads and writes stay inside the task write contract; a write outside it is refused; danger-full-access is never dispatched",
-			NotPromise:  "no cross-user or cross-process isolation, and a deleted file is not promised recoverable",
-			Enforcement: fileEnforcement(t),
+			NotPromise:  "no cross-user or cross-process isolation, no per-file filtering inside a mounted shell write domain, and a deleted file is not promised recoverable",
+			Enforcement: fileEnforcement(t, filePartial),
 		},
 		{
 			Axis:        AxisNetwork,
@@ -65,13 +65,19 @@ func Guarantees(t Tiers) []Guarantee {
 	}
 }
 
-func fileEnforcement(t Tiers) Enforcement {
+// fileEnforcement is full only when no directory-granularity write mount is
+// exposed; an exposed shell write domain makes the per-file filter partial.
+func fileEnforcement(t Tiers, filePartial bool) Enforcement {
+	if filePartial {
+		return EnforcementPartial
+	}
 	if t.File == FileReadOnly || t.File == FileWorkspaceWrite {
 		return EnforcementFull
 	}
 	return EnforcementPartial
 }
 
+// networkEnforcement is full only for the enforced `none` tier.
 func networkEnforcement(t Tiers) Enforcement {
 	if t.Network == NetworkNone {
 		return EnforcementFull
@@ -80,49 +86,12 @@ func networkEnforcement(t Tiers) Enforcement {
 }
 
 // EnforcementStatement renders the per-axis enforcement facts as one bounded
-// token string for a startup log line, a refusal audit event and an output that
-// must expose partial.
-func EnforcementStatement(t Tiers) string {
-	guarantees := Guarantees(t)
+// token string for a startup log line, a refusal, an audit event and an output
+// that must expose partial.
+func EnforcementStatement(t Tiers, filePartial bool) string {
+	guarantees := Guarantees(t, filePartial)
 	return "file=" + string(guarantees[0].Enforcement) +
 		" network=" + string(guarantees[1].Enforcement) +
 		" process=" + string(guarantees[2].Enforcement) +
 		" cleanup=" + string(guarantees[3].Enforcement)
-}
-
-// RequiresFull reports whether a consumer that asks for axis == full can accept
-// the grant. It is the "partial is never consumed as full" check: a caller with
-// an absolute-boundary requirement must refuse a partial axis.
-func RequiresFull(t Tiers, axis Axis) error {
-	for _, guarantee := range Guarantees(t) {
-		if guarantee.Axis != axis {
-			continue
-		}
-		if guarantee.Enforcement != EnforcementFull {
-			return &GuaranteeError{Axis: axis, Enforcement: guarantee.Enforcement}
-		}
-		return nil
-	}
-	return &GuaranteeError{Axis: axis, Enforcement: Enforcement("unspecified")}
-}
-
-// GuaranteeError reports that a required full boundary is only partial.
-type GuaranteeError struct {
-	Axis        Axis
-	Enforcement Enforcement
-}
-
-// Error implements error.
-func (e *GuaranteeError) Error() string {
-	return "execpolicy: the " + string(e.Axis) + " axis is " + string(e.Enforcement) + ", not full"
-}
-
-// GuaranteeFor returns the guarantee of one axis, if the grant states it.
-func GuaranteeFor(t Tiers, axis Axis) (Guarantee, bool) {
-	for _, guarantee := range Guarantees(t) {
-		if guarantee.Axis == axis {
-			return guarantee, true
-		}
-	}
-	return Guarantee{}, false
 }
