@@ -11,12 +11,24 @@
 //
 //   - shell syntax in any argv token: pipes, redirections, command substitution,
 //     control flow, heredocs, process substitution, variable expansion, newlines;
-//   - shell interpreters and sandbox/host-control binaries (a second shell would
-//     re-introduce composition after the structure check);
+//   - shell interpreters and command-runner wrappers (a second shell or an
+//     `env`/`xargs`/`nice` style launcher would re-introduce composition after
+//     the structure check), plus sandbox/host-control binaries and network
+//     fetchers;
 //   - a cwd that is absolute, contains "..", escapes the write domain after
 //     symlink resolution or does not exist;
 //   - any command when the host did not grant the tool, or when the sandbox
 //     backend is not available (fail-closed, never a bare-host fallback).
+//
+// Scope honesty: the structural check sees the direct argv only. It does not
+// inspect the semantics of a command that spawns its own children (`find
+// -exec`, `awk 'BEGIN{system(...)}'`, a build tool, an interpreter) — that is
+// execve-level interception, a later layer — and it does not scan command
+// output for secrets. Both are recorded as known partials in README.
+//
+// The sweep of crash residue is a host-startup operation, not a task-open step:
+// NewTool deliberately never sweeps, so opening another task cannot kill a live
+// container.
 //
 // The decision face returns a machine-readable Refusal code plus a hint, and the
 // validated argv is never mutated afterwards: the sandbox spec is derived from

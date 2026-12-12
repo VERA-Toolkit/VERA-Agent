@@ -193,10 +193,13 @@ func validateCommandName(name string) *Refusal {
 }
 
 // forbiddenCommands is the compiled command deny list. It is intentionally
-// small: it covers a second shell/interpreter launcher, the sandbox and host
-// control planes, process signalling and network fetchers. Other interpreters
-// (for example python) stay argv-level and are bounded by the sandbox, not by
-// this structure check.
+// small and is matched against the direct argv[0] only: it covers a second
+// shell/interpreter launcher, command-runner wrappers that would execute another
+// command (nice/timeout/xargs/env/...), the sandbox and host control planes,
+// process signalling and network fetchers. Other interpreters (for example
+// python) and command-owned subprocess execution (find -exec, awk system(), a
+// Makefile) stay argv-level and are bounded by the sandbox, not by this
+// structure check; execve-level interception is a separate later layer.
 var forbiddenCommands = map[string]string{
 	// A second shell would re-introduce shell composition after the structure
 	// check, so the reviewed argv would no longer be the executed command.
@@ -204,8 +207,13 @@ var forbiddenCommands = map[string]string{
 	"zsh": "shell_interpreters", "ksh": "shell_interpreters", "fish": "shell_interpreters",
 	"busybox": "shell_interpreters", "pwsh": "shell_interpreters", "powershell": "shell_interpreters",
 	"cmd": "shell_interpreters", "cmd.exe": "shell_interpreters",
+	// Command-runner wrappers take another command as their argument; allowing
+	// one would re-open the composition path through a non-shell binary.
 	"env": "command_launchers", "xargs": "command_launchers", "eval": "command_launchers",
 	"exec": "command_launchers", "nohup": "command_launchers", "setsid": "command_launchers",
+	"nice": "command_launchers", "ionice": "command_launchers", "timeout": "command_launchers",
+	"stdbuf": "command_launchers", "chrt": "command_launchers", "taskset": "command_launchers",
+	"watch": "command_launchers", "flock": "command_launchers",
 	// The backend owns the container argv; a nested runtime or a namespace/mount
 	// tool would let a command escape the granted container.
 	"podman": "sandbox_control", "docker": "sandbox_control", "nerdctl": "sandbox_control",

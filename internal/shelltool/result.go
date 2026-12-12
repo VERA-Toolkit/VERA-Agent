@@ -49,14 +49,16 @@ func refusedResult(refusal Refusal) Result {
 }
 
 // runOutput is the canonical output of one executed attempt. Code is the
-// closed outcome vocabulary of internal/sandbox; the raw exit code and the
-// watchdog kill fact are reported next to it, so a killed command is never
-// reported as a success.
+// closed outcome vocabulary of internal/sandbox; the raw exit code, the
+// host-observed kill reason and the duration are reported next to it, so a
+// killed command is never reported as a success. There is deliberately no
+// fabricated signal number: the host kills the container, not a process whose
+// signal it observed, so the honest fact is kill_reason.
 type runOutput struct {
 	Code            string            `json:"code"`
 	ExitCode        int               `json:"exit_code"`
 	Killed          bool              `json:"killed"`
-	Signal          string            `json:"signal,omitempty"`
+	KillReason      string            `json:"kill_reason"`
 	DurationMS      int64             `json:"duration_ms"`
 	Stdout          string            `json:"stdout"`
 	Stderr          string            `json:"stderr"`
@@ -82,7 +84,6 @@ type enforcementOutput struct {
 // cleanupOutput is the observed cleanup fact of one run.
 type cleanupOutput struct {
 	ContainerRemoved bool     `json:"container_removed"`
-	ResidualSwept    bool     `json:"residual_swept"`
 	Notes            []string `json:"notes,omitempty"`
 }
 
@@ -93,7 +94,8 @@ type cleanupOutput struct {
 func (t *Tool) resultOf(outcome sandbox.RunResult) Result {
 	switch outcome.Classification {
 	case sandbox.CodeSandboxUnavailable:
-		t.markUnavailable("the sandbox backend is not available")
+		// Not sticky: the next call re-probes and may succeed again.
+		t.invalidateProbe()
 		return refusedResult(Refusal{
 			Code:    CodeSandboxUnavailable,
 			Hint:    HintSandbox,
@@ -113,10 +115,11 @@ func (t *Tool) resultOf(outcome sandbox.RunResult) Result {
 // outputOf renders the canonical output of one executed attempt.
 func outputOf(outcome sandbox.RunResult) runOutput {
 	killed := outcome.KillReason != sandbox.KillNormal
-	output := runOutput{
+	return runOutput{
 		Code:            outcome.Classification,
 		ExitCode:        outcome.ExitCode,
 		Killed:          killed,
+		KillReason:      string(outcome.KillReason),
 		DurationMS:      outcome.Duration.Milliseconds(),
 		Stdout:          string(outcome.Stdout.Text),
 		Stderr:          string(outcome.Stderr.Text),
@@ -134,14 +137,7 @@ func outputOf(outcome sandbox.RunResult) runOutput {
 		},
 		Cleanup: cleanupOutput{
 			ContainerRemoved: outcome.Cleanup.ContainerRemoved,
-			ResidualSwept:    outcome.Cleanup.ResidualSwept,
 			Notes:            append([]string(nil), outcome.Cleanup.Notes...),
 		},
 	}
-	if killed {
-		// The host killed the container; this is the host-observed termination,
-		// not a guess from the client exit code (spike §0 pitfall 3).
-		output.Signal = "SIGKILL"
-	}
-	return output
 }

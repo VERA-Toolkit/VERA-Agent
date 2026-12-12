@@ -29,9 +29,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
@@ -261,6 +263,12 @@ func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runf
 // the model cannot even propose one. A non-nil grant is host authorization; the
 // write domain is resolved against this task's worktree, and the host binds a
 // non-secret task label for sweeps.
+//
+// The shrink-write domain is the host grant's directory, not the task's
+// pattern-based WriteSet: a pattern manifest cannot be a bind-mount domain, so
+// S3 keeps the explicit host grant as the shell write authority (a documented
+// partial; S4's workspace-write tier unifies the two). The task worktree itself
+// stays read-only outside that directory.
 func buildM3ShellTool(task *m3workspace.Task, shellGrant *shelltool.Grant) (*shelltool.Tool, context.Context, context.CancelFunc, *runflow.ToolDefinition, error) {
 	if shellGrant == nil {
 		return nil, nil, nil, nil, nil
@@ -292,6 +300,34 @@ func m3ShellLabels(labels map[string]string, taskID string) map[string]string {
 	}
 	merged["vera.task_id"] = taskID
 	return merged
+}
+
+// hostShellSweepTimeout bounds the one host-startup residue sweep. The sandbox
+// backend already bounds each podman call; this only caps the whole sweep.
+const hostShellSweepTimeout = 30 * time.Second
+
+// sweepShellResidue performs the one host-startup sweep of label-owned shell
+// containers left behind by an earlier crashed host process (spike §5.3-8:
+// startup sweep for crash residue, best-effort cleanup is partial). It is
+// deliberately not part of a task open: a per-task sweep would remove another
+// task's live container, and the host can have several open tasks. A failed
+// sweep is logged and never blocks startup; every task still fails closed at
+// the sandbox boundary if the backend is unusable.
+func sweepShellResidue(cfg *M3HostConfig) {
+	if cfg == nil || cfg.Shell == nil || cfg.Shell.Backend == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), hostShellSweepTimeout)
+	defer cancel()
+	report, err := cfg.Shell.Backend.Sweep(ctx)
+	if err != nil {
+		log.Printf("devhttp: M3 shell residue sweep failed (best-effort): %v", err)
+		return
+	}
+	if report.Removed > 0 || report.SkippedActive > 0 {
+		log.Printf("devhttp: M3 shell residue sweep removed=%d skipped_active=%d notes=%v",
+			report.Removed, report.SkippedActive, report.Notes)
+	}
 }
 
 // m3RunPermit is the task-level permission surface of one task-bound run: the

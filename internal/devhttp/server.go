@@ -176,6 +176,10 @@ func NewHandler(c Config) (http.Handler, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
+	// The bounded shell sandbox sweeps its crash residue exactly once, here at
+	// host startup, never per task open: a per-task sweep would remove another
+	// open task's live container.
+	sweepShellResidue(c.M3)
 	maxListLimit := c.MaxListLimit
 	if maxListLimit == 0 {
 		maxListLimit = sessioninput.MaxSessionListLimit

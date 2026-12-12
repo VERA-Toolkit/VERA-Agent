@@ -8,6 +8,12 @@ package sandbox
 // (spike §0 pitfall 3), so a killed run is classified from what the host did,
 // never from the exit code. A non-zero exit after the command ended on its own
 // is a normal result of an executed command, not a sandbox failure.
+//
+// Exit code 125 is podman's own reserved failure code (usage error, image not
+// known, machine not up); a container command exiting 125 is indistinguishable
+// from a backend failure because podman propagates the container code. That is
+// the spike's classification basis (spike §5.2) and no stderr text is trusted
+// for it: CLI error text is localised and can change.
 
 // classifyAttempt returns the classification code of one attempt.
 func classifyAttempt(result RunResult, startErr error) string {
@@ -24,43 +30,13 @@ func classifyAttempt(result RunResult, startErr error) string {
 	if startErr != nil {
 		return CodeSandboxUnavailable
 	}
-	if result.ExitCode == 125 && backendErrorStream(result.Stderr.Text) {
-		// podman reports its own failures (missing machine, missing image, flag
-		// errors) as exit 125 with an "Error:" stderr line. The heuristic avoids
-		// disguising a backend failure as a command failure.
+	if result.ExitCode == 125 {
 		return CodeSandboxUnavailable
 	}
 	if result.ExitCode != 0 {
 		return CodeNonzeroExit
 	}
 	return CodeOK
-}
-
-// backendErrorStream reports whether a stderr capture starts with the podman
-// CLI error prefix.
-func backendErrorStream(stderr []byte) bool {
-	trimmed := trimSpaceBytes(stderr)
-	return len(trimmed) >= 6 && string(trimmed[:6]) == "Error:"
-}
-
-func trimSpaceBytes(value []byte) []byte {
-	start, end := 0, len(value)
-	for start < end && isSpaceByte(value[start]) {
-		start++
-	}
-	for end > start && isSpaceByte(value[end-1]) {
-		end--
-	}
-	return value[start:end]
-}
-
-func isSpaceByte(value byte) bool {
-	switch value {
-	case ' ', '\t', '\r', '\n':
-		return true
-	default:
-		return false
-	}
 }
 
 // Enforcement notes are the honest per-axis caveats carried by every run.

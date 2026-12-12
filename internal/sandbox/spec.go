@@ -197,10 +197,11 @@ type EnforcementFacts struct {
 	Notes   []string
 }
 
-// CleanupReport is the observed cleanup fact of one run.
+// CleanupReport is the observed cleanup fact of one run. The sweep fact is not
+// part of a run: sweeps are host-startup/periodic operations and never a
+// per-run result.
 type CleanupReport struct {
 	ContainerRemoved bool
-	ResidualSwept    bool
 	Notes            []string
 }
 
@@ -223,6 +224,11 @@ type RunResult struct {
 // Sweep removes label-owned residual containers. Cancellation is carried by the
 // context: a cancelled Run kills the container and removes it before it
 // returns.
+//
+// Sweep is a host-startup/periodic residue operation, never a per-run or
+// per-task step: it must not be called while another task's run is live. The
+// podman backend additionally skips containers of its own in-flight runs, but
+// that guard only covers one backend instance on one host.
 type Backend interface {
 	Probe(ctx context.Context) (BackendInfo, error)
 	Run(ctx context.Context, spec RunSpec) (RunResult, error)
@@ -237,11 +243,11 @@ type BackendInfo struct {
 // SweepReport is the outcome of one residue sweep.
 type SweepReport struct {
 	Removed int
-	Notes   []string
+	// SkippedActive is the number of label-owned containers left alone because
+	// they belong to a run this backend is still executing.
+	SkippedActive int
+	Notes         []string
 }
-
-// Version carries the compiled backend version of this seam.
-const Version = 1
 
 var (
 	runIDPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)

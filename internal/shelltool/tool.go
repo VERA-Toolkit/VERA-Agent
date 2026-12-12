@@ -171,17 +171,26 @@ type Tool struct {
 	outputCap      int64
 	labels         map[string]string
 
-	mu          sync.Mutex
-	unavailable bool
-	reason      string
-	notes       []string
+	mu sync.Mutex
+	// probeFailed records that the last sandbox availability probe failed. It
+	// is not a permanent disable: the next call re-probes, so a transient
+	// podman error does not brick the tool for the rest of the task.
+	probeFailed bool
 }
 
+// probeFailedReason is the fail-closed cause reported while the last probe
+// failed.
+const probeFailedReason = "the sandbox backend probe failed"
+
 // NewTool resolves the host workspace and write domain, checks the declared env
-// names against the governance process env, probes the sandbox backend and
-// sweeps label-owned residue. A probe failure does not fail the task open: the
-// tool stays exposed and every call is refused as sandbox_unavailable, which is
+// names against the governance process env, and probes the sandbox backend. A
+// probe failure does not fail the task open: the tool stays exposed and every
+// call is refused as sandbox_unavailable until a re-probe succeeds, which is
 // the honest fail-closed fact. A configuration error does fail the task open.
+//
+// NewTool never sweeps: the spike's sweep is a host-startup/periodic residue
+// operation, and running it per task would remove another task's live
+// container. The host performs the one startup sweep in devhttp.NewHandler.
 func NewTool(ctx context.Context, workspaceRoot string, grant Grant) (*Tool, error) {
 	if err := ValidateGrant(grant); err != nil {
 		return nil, err
@@ -214,35 +223,24 @@ func NewTool(ctx context.Context, workspaceRoot string, grant Grant) (*Tool, err
 		labels:         grant.Clone().Labels,
 	}
 	tool.probe(ctx)
-	tool.sweep(ctx)
 	return tool, nil
 }
 
-// probe records the sandbox availability fact. The fact is fail-closed: a
-// failed or empty probe leaves the tool exposed but refuses every call.
+// probe records the sandbox availability fact. A failed probe leaves the tool
+// exposed but refuses every call until a later re-probe succeeds.
 func (t *Tool) probe(ctx context.Context) {
-	if _, err := t.backend.Probe(ctx); err != nil {
-		t.mu.Lock()
-		defer t.mu.Unlock()
-		t.unavailable = true
-		t.reason = "the sandbox backend probe failed"
-	}
-}
-
-// sweep removes label-owned residue from an earlier crashed run. It is
-// best-effort: an unconfirmed sweep is a recorded note, not a silent success.
-func (t *Tool) sweep(ctx context.Context) {
-	report, err := t.backend.Sweep(ctx)
+	_, err := t.backend.Probe(ctx)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if err != nil {
-		t.notes = append(t.notes, "sandbox_residue_sweep_unconfirmed")
-		return
-	}
-	if report.Removed > 0 {
-		t.notes = append(t.notes, fmt.Sprintf("sandbox_residue_swept=%d", report.Removed))
-	}
-	t.notes = append(t.notes, report.Notes...)
+	t.probeFailed = err != nil
+}
+
+// invalidateProbe forgets a successful probe after a runtime backend failure,
+// so the next call re-probes instead of treating one failure as permanent.
+func (t *Tool) invalidateProbe() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.probeFailed = true
 }
 
 // Name is the model-facing tool name.
@@ -257,18 +255,6 @@ func (t *Tool) Description() string { return toolDescription }
 // Parameters is a copy of the closed JSON Schema of the tool parameters.
 func (t *Tool) Parameters() json.RawMessage {
 	return append(json.RawMessage(nil), toolParameters...)
-}
-
-// StatusLine describes the seam state for the startup log without copying an
-// absolute workspace path into the log.
-func (t *Tool) StatusLine() string {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	state := "available"
-	if t.unavailable {
-		state = "unavailable: " + t.reason
-	}
-	return fmt.Sprintf("shell tool: enabled (%s; write_domain=%s; image=%s)", state, t.writeDomainRel, t.imageRef)
 }
 
 // Valid reports whether the raw arguments have the closed shape of the shell
@@ -293,7 +279,7 @@ func (t *Tool) Run(ctx context.Context, arguments json.RawMessage) Result {
 	if refusal != nil {
 		return refusedResult(*refusal)
 	}
-	if reason := t.availabilityReason(); reason != "" {
+	if reason := t.availabilityReason(ctx); reason != "" {
 		return refusedResult(Refusal{Code: CodeSandboxUnavailable, Hint: HintSandbox, Message: reason})
 	}
 	spec, refusal := t.runSpec(prepared)
@@ -417,21 +403,24 @@ func (t *Tool) mounts() []sandbox.Mount {
 }
 
 // availabilityReason reports the current sandbox availability fact.
-func (t *Tool) availabilityReason() string {
+// availabilityReason reports the current sandbox availability fact. A failed
+// probe is not sticky: the call re-probes the backend once, so a transient
+// podman error, a usage error classified as 125 or a machine that came back
+// does not permanently disable the tool for the task.
+func (t *Tool) availabilityReason(ctx context.Context) string {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	if !t.unavailable {
+	failed := t.probeFailed
+	t.mu.Unlock()
+	if !failed {
 		return ""
 	}
-	return t.reason
-}
-
-// markUnavailable records a runtime fail-closed availability fact.
-func (t *Tool) markUnavailable(reason string) {
+	t.probe(ctx)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.unavailable = true
-	t.reason = reason
+	if !t.probeFailed {
+		return ""
+	}
+	return probeFailedReason
 }
 
 func cloneLabels(labels map[string]string) map[string]string {

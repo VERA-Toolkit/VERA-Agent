@@ -167,15 +167,15 @@ SL1-b 的有界 shell 工具（#467）让模型在 M3 任务 run 中提议**一�
 
 | 项 | 承诺 | 不承诺 / 已知 partial |
 |---|---|---|
-| 命令形态 | `argv` 数组直接 exec，无 shell；重定向/管道/命令替换/控制流/heredoc/换行/进程替换/变量展开在判定面结构性拒绝；`sh`/`bash`/`env`/`xargs`/`podman`/`mount`/`kill`/`curl` 等重开组合或越出容器的命令拒绝 | 不解析命令参数内容的语义（如 `python -c` 的程序正文不审）；拒绝命令集是编译期闭集，新增需理由 + 单测 |
-| 文件效应 | 任务 worktree 只读挂载 + 授权写域以同路径读写挂载；`cwd` 必须落在写域内（`..`、绝对路径、symlink 越界、缺失目录均拒）；容器根只读 + `/tmp` tmpfs | Windows drvfs 不映射 ACL/mode；写域是挂载粒度；宿主侧 junction/symlink 语义与 Linux 不同 |
+| 命令形态 | `argv` 数组直接 exec，无 shell；重定向/管道/命令替换/控制流/heredoc/换行/进程替换/变量展开在判定面结构性拒绝；`sh`/`bash`、命令包装器（`env`/`xargs`/`nice`/`timeout`/`stdbuf` 等）、sandbox/host 控制命令与网络抓取器拒绝 | 结构检查只看**直接 argv[0]**：不解析命令自身派生子进程的语义（`find -exec`、`awk system()`、构建工具、解释器内部的命令），execve 级拦截属后续；接受 `python -c` 这类 argv 级解释器（受沙箱约束，不经本结构层） |
+| 文件效应 | 任务 worktree 只读挂载 + 授权写域以同路径读写挂载；`cwd` 必须落在写域内（`..`、绝对路径、symlink 越界、缺失目录均拒）；容器根只读 + `/tmp` tmpfs | Windows drvfs 不映射 ACL/mode；写域是挂载粒度；写域由**宿主 grant** 决定、未与任务的 pattern 型 `WriteSet` 取交集（S4 统一）；宿主侧 junction/symlink 语义与 Linux 不同 |
 | 网络 | `--network none`（仅 lo、无路由、无 DNS） | 未实现 allowlist（显式拒绝，不静默降级）；不承诺 DNS 级拦截或数据外带防护 |
 | 进程/资源 | 每命令一个一次性容器；`--cpus/--memory/--pids-limit` 限额；watchdog 超时后 kill 整个容器 cgroup | Phase 2 单机恒 shared-host，不承诺内核隔离/防逃逸；限额不是安全边界 |
-| 输出 | stdout/stderr 各默认 64 KiB 上限；超限继续 drain 并标记 `output_truncated`；退出码/宿主 kill 事实/耗时如实回填 | Windows podman 客户端逐行吞吐约 50–60 KB/s，大产物应写工作区文件 |
-| 取消/清理 | ctx 取消或超时 → `podman kill` + drain + `podman rm -f`；启动时按 `vera.sl1b.managed` label sweep 残留；关闭任务会取消进行中的 shell 命令 | 宿主崩溃/强杀后只能尽力 sweep，partial 如实上报 |
+| 输出 | stdout/stderr 各默认 64 KiB 上限；超限继续 drain 并标记 `output_truncated`；退出码/宿主 kill 事实/耗时如实回填 | 不回填编造的 signal 数值（宿主 kill 的是容器 cgroup，实际字段是 `kill_reason`）；Windows podman 客户端逐行吞吐约 50–60 KB/s，大产物应写工作区文件 |
+| 取消/清理 | ctx 取消或超时 → `podman kill` + drain + `podman rm -f`；**host 启动时一次**按 `vera.sl1b.managed` label sweep 崩溃残留（并跳过本进程在跑 run 的容器）；关闭任务会取消进行中的 shell 命令 | 宿主崩溃/强杀后只能尽力 sweep，partial 如实上报；两 dev-host 进程共用同一 podman machine 不在支持面内（跨进程 sweep 无法区分） |
 | env/凭据 | 只转发 host 声明清单的**变量名**（`-e NAME`，值不进 argv、不继承宿主 env）；本票凭据面为空，凭据形态变量直接拒启 | 不承诺对同宿主用户保密（`podman inspect` 窗口）；完整凭据注入属后续 |
 
-失败分类互斥且机读：`ok` / `nonzero_exit` / `timeout` / `cancelled` / `output_truncated` 都是**已执行**结果的 `output.code`（`killed`/`signal` 说明是宿主杀的）；`invalid_command` / `forbidden_command` / `sandbox_unavailable` 是未执行的拒绝，带机读 `code` 与 `hint`（`hint` 目前折叠进有界 `message`，独立字段由 #468 提供）。runflow 侧映射：前两者 → `denied`，`sandbox_unavailable` → `unavailable`，均不消耗重试预算。
+失败分类互斥且机读：`ok` / `nonzero_exit` / `timeout` / `cancelled` / `output_truncated` 都是**已执行**结果的 `output.code`（`killed` + `kill_reason` 是宿主观测的终止事实）；`invalid_command` / `forbidden_command` / `sandbox_unavailable` 是未执行的拒绝，带机读 `code` 与 `hint`（`hint` 目前折叠进有界 `message`，独立字段由 #468 提供）。`sandbox_unavailable` 以 spike 口径按 podman 保留退出码 **125**（以及 probe 失败/启动失败）判定、不依赖本地化的 stderr 文本；容器内命令自身 exit 125 与后端失败不可区分，是该口径的已知代价。运行期出现一次 `sandbox_unavailable` **不永久关闭**工具：下一次调用会重新 probe，成功则继续执行。runflow 侧映射：前两者 → `denied`，`sandbox_unavailable` → `unavailable`；「拒绝不消耗重试预算」的机制不在本票（runflow 每轮仍计入 `MaxToolRounds`），属 #468。
 
 单测不依赖 podman（注入 fake CLI / fake backend）；真实容器腿显式 opt-in：
 
@@ -185,7 +185,7 @@ GOWORK=off VERA_TEST_PODMAN=1 go test ./internal/sandbox -run TestPodmanSandboxI
 
 未设 `VERA_TEST_PODMAN=1` 时该用例显式 `SKIP`（不是 PASS）；需要本机 podman machine 运行且 `docker.io/library/alpine:latest` 已存在。用例覆盖：只读命令成功、写域外写被只读挂载拒绝、写域内写成功、超时被杀且清理无残留。
 
-**已知缺口（#468 S4 / 后续）**：权限档位与统一拒因闭集（`FORBIDDEN_WRITE_DOMAIN` 等）、拒绝事件写 signal_log、precheck 阶段就返回结构化拒因（当前结构拒绝在执行边界）、`hint` 独立字段、execve 级第二层拦截、allowlist egress、dev host 命令行开关。此外 shell 命令能读取容器内可见的**已跟踪**工作区文件（因此读取敏感文件并把内容带回 stdout 不受 M2 只读工具 hard-exclude 策略约束），输出侧泄露检测属 #94；本票不承诺输出侧防护，也未接真实 provider。
+**已知缺口（#468 S4 / 后续）**：权限档位与统一拒因闭集（`FORBIDDEN_WRITE_DOMAIN` 等）、拒绝事件写 signal_log、precheck 阶段就返回结构化拒因（当前结构拒绝在执行边界）、`hint` 独立字段、execve 级第二层拦截、allowlist egress、dev host 命令行开关。**turn 级 Stop 不会中断已进入执行边界的 shell 命令**：runflow 的 `ToolExecutor.Execute` 没有 ctx 参数，shell 执行使用任务生命周期 ctx，只有关闭任务/宿主才会取消在跑命令（S4/S5 接线时评估）。此外 shell 命令能读取容器内可见的**已跟踪**工作区文件（因此读取敏感文件并把内容带回 stdout 不受 M2 只读工具 hard-exclude 策略约束），输出侧泄露检测属 #94；本票不承诺输出侧防护，也未接真实 provider。
 
 ## Agent group run (development only, PostgreSQL only)
 

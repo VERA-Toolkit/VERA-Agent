@@ -254,8 +254,9 @@ func TestClassifyAttempt(t *testing.T) {
 		{"cancelled", RunResult{ExitCode: -1, KillReason: KillCancelled}, nil, CodeCancelled},
 		{"output cap", RunResult{ExitCode: -1, KillReason: KillOutputCap}, nil, CodeOutputTruncated},
 		{"start failure", RunResult{ExitCode: -1}, errors.New("podman not found"), CodeSandboxUnavailable},
-		{"podman 125", RunResult{ExitCode: 125, Stderr: Stream{Text: []byte("Error: image not known\n")}}, nil, CodeSandboxUnavailable},
-		{"command 125", RunResult{ExitCode: 125, Stderr: Stream{Text: []byte("application error")}}, nil, CodeNonzeroExit},
+		{"podman 125", RunResult{ExitCode: 125}, nil, CodeSandboxUnavailable},
+		{"business 125", RunResult{ExitCode: 125, Stderr: Stream{Text: []byte("application error")}}, nil, CodeSandboxUnavailable},
+		{"backend error kill", RunResult{ExitCode: -1, KillReason: KillBackendError}, nil, CodeSandboxUnavailable},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -302,16 +303,105 @@ func TestSweepOnlyTouchesManagedContainers(t *testing.T) {
 		t.Fatalf("Sweep: %v", err)
 	}
 	if report.Removed != 2 || len(report.Notes) != 1 {
-		t.Fatalf("Sweep = %+v; want 2 removed and 1 malformed id note", report)
+		t.Fatalf("Sweep = %+v; want 2 removed and 1 malformed name note", report)
 	}
-	if !cli.called("ps", "-a", "--filter", "label=vera.sl1b.managed=true") {
-		t.Fatalf("Sweep calls = %v; want the managed label filter", cli.recorded())
+	if !cli.called("ps", "-a", "--filter", "label=vera.sl1b.managed=true", "--format", "{{.Names}}") {
+		t.Fatalf("Sweep calls = %v; want the managed label filter and name listing", cli.recorded())
 	}
 	if !cli.called("rm", "-f", "abc123") || !cli.called("rm", "-f", "def456") {
 		t.Fatalf("Sweep calls = %v; want both managed containers removed", cli.recorded())
 	}
 	if cli.called("rm", "-f", "bad;id") {
-		t.Fatal("Sweep removed a malformed id")
+		t.Fatal("Sweep removed a malformed name")
+	}
+}
+
+// TestSweepSkipsActiveRunContainer proves a startup/periodic sweep cannot kill a
+// container that belongs to a run the backend is still executing: the active
+// name is left alone, only the orphan is removed.
+func TestSweepSkipsActiveRunContainer(t *testing.T) {
+	cli := &fakeCLI{}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	cli.runFn = func(_ context.Context, _ []string, _, _ io.Writer) (int, error) {
+		close(started)
+		<-release
+		return 0, nil
+	}
+	cli.outputFn = func(_ context.Context, argv []string) ([]byte, int, error) {
+		if containsSequence(argv, []string{"ps"}) {
+			return []byte("vera-sl1b-run-1\nvera-sl1b-orphan\n"), 0, nil
+		}
+		return nil, 0, nil
+	}
+	backend := newTestBackend(t, cli)
+	done := make(chan RunResult, 1)
+	go func() {
+		result, err := backend.Run(context.Background(), testSpec(t))
+		if err != nil {
+			t.Errorf("Run: %v", err)
+		}
+		done <- result
+	}()
+	<-started
+	report, err := backend.Sweep(context.Background())
+	if err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if report.Removed != 1 || report.SkippedActive != 1 {
+		t.Fatalf("Sweep = %+v; want 1 removed and 1 active run skipped", report)
+	}
+	if cli.called("rm", "-f", "vera-sl1b-run-1") {
+		t.Fatal("Sweep removed the live run's container")
+	}
+	if !cli.called("rm", "-f", "vera-sl1b-orphan") {
+		t.Fatal("Sweep did not remove the orphan container")
+	}
+	close(release)
+	result := <-done
+	if result.Classification != CodeOK {
+		t.Fatalf("live run classification = %q; want ok", result.Classification)
+	}
+}
+
+// TestRunRemoveUnconfirmedIsPartial pins the honest cleanup fact when force
+// removal fails and the container is still present: the result says the cleanup
+// is unconfirmed and the enforcement cleanup axis drops to partial.
+func TestRunRemoveUnconfirmedIsPartial(t *testing.T) {
+	cli := &fakeCLI{}
+	runDone := make(chan struct{})
+	cli.runFn = func(_ context.Context, _ []string, _, _ io.Writer) (int, error) {
+		<-runDone
+		return 137, nil
+	}
+	cli.outputFn = func(_ context.Context, argv []string) ([]byte, int, error) {
+		switch {
+		case containsSequence(argv, []string{"kill"}):
+			close(runDone)
+			return nil, 0, nil
+		case containsSequence(argv, []string{"rm", "-f"}):
+			return nil, 1, nil
+		case containsSequence(argv, []string{"container", "exists"}):
+			return nil, 0, nil // the container is still present
+		default:
+			return nil, 0, nil
+		}
+	}
+	backend := newTestBackend(t, cli)
+	spec := testSpec(t)
+	spec.Timeout = 20 * time.Millisecond
+	result, err := backend.Run(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.Cleanup.ContainerRemoved {
+		t.Fatalf("cleanup = %+v; want an unconfirmed removal", result.Cleanup)
+	}
+	if len(result.Cleanup.Notes) != 1 || result.Cleanup.Notes[0] != "container_remove_unconfirmed" {
+		t.Fatalf("cleanup notes = %v", result.Cleanup.Notes)
+	}
+	if result.Enforcement.Cleanup != LevelPartial {
+		t.Fatalf("enforcement = %+v; want cleanup partial", result.Enforcement)
 	}
 }
 
@@ -468,6 +558,9 @@ func TestRunStartFailureIsSandboxUnavailable(t *testing.T) {
 	}
 	if result.Classification != CodeSandboxUnavailable {
 		t.Fatalf("classification = %q; want sandbox_unavailable", result.Classification)
+	}
+	if result.KillReason != KillBackendError {
+		t.Fatalf("kill reason = %q; a start failure is a backend error", result.KillReason)
 	}
 	if result.Cleanup.ContainerRemoved {
 		t.Fatalf("cleanup = %+v; a client that never started did not confirm a removal", result.Cleanup)
