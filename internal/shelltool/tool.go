@@ -476,6 +476,31 @@ func randomRunID() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
+// Write-domain failure classes of a host grant. They are exported so a host can
+// classify a startup or task-open configuration failure with errors.Is instead
+// of matching error text (go-subrepository-standards §9, #55 review). Every
+// normalize/resolve failure wraps exactly one class; a caller must not rely on
+// the message wording.
+var (
+	// ErrWriteDomainRequired means the grant carries no write domain at all.
+	ErrWriteDomainRequired = errors.New("shelltool: write domain is required")
+	// ErrWriteDomainNotRelative means an absolute, drive-letter or otherwise
+	// non-workspace-relative domain was supplied.
+	ErrWriteDomainNotRelative = errors.New("shelltool: write domain must be relative to the workspace root")
+	// ErrWriteDomainEscape means the lexical domain ("..") leaves the workspace.
+	ErrWriteDomainEscape = errors.New("shelltool: write domain must stay inside the workspace root")
+	// ErrWriteDomainInvalid means the domain contains a forbidden character (NUL
+	// or ':').
+	ErrWriteDomainInvalid = errors.New("shelltool: write domain contains a forbidden character")
+	// ErrWriteDomainMissing means the resolved domain path does not exist.
+	ErrWriteDomainMissing = errors.New("shelltool: write domain does not exist")
+	// ErrWriteDomainNotDir means the resolved domain path is not a directory.
+	ErrWriteDomainNotDir = errors.New("shelltool: write domain is not a directory")
+	// ErrWriteDomainOutside means real-path resolution moved the domain outside
+	// the workspace root (a symlink/junction escape).
+	ErrWriteDomainOutside = errors.New("shelltool: write domain resolves outside the workspace root")
+)
+
 func resolveWorkspaceRoot(directory string) (string, error) {
 	if strings.TrimSpace(directory) == "" {
 		return "", errors.New("shelltool: workspace root is required")
@@ -495,7 +520,8 @@ func resolveWorkspaceRoot(directory string) (string, error) {
 }
 
 // resolveWriteDomain validates the host grant's write domain and resolves it
-// under the workspace root. A symlink that resolves outside the root is refused
+// under the workspace root. Every failure wraps one of the exported
+// ErrWriteDomain* classes; a symlink that resolves outside the root is refused
 // (ADR-059 Q8 double check).
 func resolveWriteDomain(rootReal, value string) (string, string, error) {
 	rel, err := normalizeWriteDomain(value)
@@ -508,39 +534,40 @@ func resolveWriteDomain(rootReal, value string) (string, string, error) {
 	candidate := filepath.Join(rootReal, filepath.FromSlash(rel))
 	resolved, err := filepath.EvalSymlinks(candidate)
 	if err != nil {
-		return "", "", fmt.Errorf("shelltool: write domain does not exist: %w", err)
+		return "", "", fmt.Errorf("%w: %w", ErrWriteDomainMissing, err)
 	}
 	if !withinRoot(rootReal, resolved) {
-		return "", "", errors.New("shelltool: write domain resolves outside the workspace root")
+		return "", "", ErrWriteDomainOutside
 	}
 	info, err := os.Stat(resolved)
 	if err != nil || !info.IsDir() {
-		return "", "", errors.New("shelltool: write domain is not a directory")
+		return "", "", ErrWriteDomainNotDir
 	}
 	return rel, resolved, nil
 }
 
 // normalizeWriteDomain validates the lexical shape of a workspace-relative write
 // domain. "." is the whole workspace root; an absolute path, a drive path or a
-// ".." escape is refused.
+// ".." escape is refused. Every failure wraps one of the exported
+// ErrWriteDomain* classes.
 func normalizeWriteDomain(value string) (string, error) {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
-		return "", errors.New("shelltool: write domain is required")
+		return "", ErrWriteDomainRequired
 	}
 	if strings.ContainsRune(trimmed, 0) {
-		return "", errors.New("shelltool: write domain must not contain NUL")
+		return "", ErrWriteDomainInvalid
 	}
 	slashed := strings.ReplaceAll(trimmed, "\\", "/")
 	if path.IsAbs(slashed) || isWindowsDrivePath(slashed) {
-		return "", errors.New("shelltool: write domain must be relative to the workspace root")
+		return "", ErrWriteDomainNotRelative
 	}
 	cleaned := path.Clean(slashed)
 	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return "", errors.New("shelltool: write domain must stay inside the workspace root")
+		return "", ErrWriteDomainEscape
 	}
 	if strings.ContainsRune(cleaned, ':') {
-		return "", errors.New("shelltool: write domain must not contain ':'")
+		return "", ErrWriteDomainInvalid
 	}
 	return cleaned, nil
 }

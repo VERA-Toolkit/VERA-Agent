@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+- Expose the SL1-b bounded shell grant and the podman sandbox backend on the
+  development host (#473). `cmd/vera-agent-dev` gained two host-only flags:
+  `--m3-shell-write-domain <task-worktree-relative dir>` (empty is the default
+  and keeps the shell tool off exactly as before) and
+  `--m3-shell-backend none|podman` (default `none`; `podman` is the only
+  implemented backend). Only when both are supplied does startup construct
+  `sandbox.NewPodmanBackend`, validate a `shelltool.Grant` whose write domain
+  must exist as a directory inside `--m3-target-repo` (separators normalized;
+  absolute, `..` and symlink-escaping domains refused), probe the backend, and
+  inject the grant into `M3HostConfig.Shell`; the task-bound run then exposes the
+  `shell` tool with that write domain in the model tool table and the permit. A
+  shell flag that cannot be enabled — write domain missing/not a directory/out
+  of the target repository, unknown backend, backend probe failure, a shell
+  request without a usable `/m3` surface, or an unusable execution-tier
+  declaration (a value outside the closed set, `danger-full-access`,
+  `network full` or `process isolated`) — fails startup explicitly instead of
+  starting the host with a silently disabled shell tool (configuration class
+  exits 2, an unavailable sandbox backend exits 1). The write-domain failure
+  classes are exported by `internal/shelltool` as `ErrWriteDomain*` sentinels so
+  the host classifies them with `errors.Is` instead of matching error text. A
+  *valid* read-only file tier or network-allowlist declaration with the shell
+  flags is not a startup error: the host starts, the shell tool stays exposed and
+  every shell call is refused at the policy face (`FORBIDDEN_TOOL` /
+  `NETWORK_DENIED`) with the file axis still reported as `full`, matching the
+  documented tier semantics. The enabled `/m3` startup line always
+  declares the shell state, including the default-off form, and the enabled form
+  names the backend, the canonical write domain and the per-axis enforcement
+  statement (the file axis is `partial` exactly when the shell mount can
+  execute). With both flags empty the host is the previous default: no grant, no
+  backend probe, no shell in the model tool table or permit (pinned end to end
+  through `devhttp.NewHandler` -> `buildM3RunHost`). Real provider runs remain
+  S5; the real-podman leg stays behind `VERA_TEST_PODMAN=1` (explicit SKIP
+  without it), and no new dependency or wire change is introduced.
+
 - Add SL1-b execution permission tiers and the unified refusal interface to the
   M3 task-bound run (#468). The new `internal/execpolicy` package is the closed
   decision vocabulary: the three independent axes (`file`: `read-only` /

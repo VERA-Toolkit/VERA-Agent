@@ -131,6 +131,10 @@ func run(args []string) int {
 		"declared M3 execution file tier: read-only|workspace-write; empty derives workspace-write from the task contract (the generic default without a contract is read-only)")
 	m3NetworkTier := fs.String("m3-network-tier", "",
 		"declared M3 execution network tier: none|allowlist; empty means none (allowlist is declared but has no egress enforcement, so network effects are refused)")
+	m3ShellWriteDomain := fs.String("m3-shell-write-domain", "",
+		"task-worktree-relative directory granted to the bounded M3 shell tool (must exist in --m3-target-repo); empty leaves the shell tool unexposed")
+	m3ShellBackend := fs.String("m3-shell-backend", m3ShellBackendNone,
+		"sandbox backend of the bounded M3 shell tool: none|podman; podman is the only implemented backend and its availability is probed at startup")
 	groupWorkspaceRoot := fs.String("group-workspace-root", "",
 		"absolute directory of the group workers' fixed M2 read-only root; empty leaves the /group run surface not configured")
 	groupFileA := fs.String("group-file-a", "",
@@ -241,31 +245,25 @@ func run(args []string) int {
 	}
 
 	// M3 host surface: host-only configuration of the controlled-change
-	// worktree lifecycle. It is assembled only from these flags; a request can
-	// never name the target repository, a worktree path or a verification
-	// program. An incomplete or unusable configuration leaves the whole /m3
-	// namespace in the explicit not_configured state instead of a half-enabled
-	// one. The deterministic precheck reviewer is a development-only seam.
-	m3Config, m3Line := selectM3Host(*m3WorktreeBase, *m3TargetRepo, *m3VerifyManifest, *m3PrecheckReviewer)
-	if m3Config != nil {
-		// The task-bound run services reuse the one process model adapter and
-		// the shared zero-call counters. Without a model seam the run routes
-		// answer 503 not_configured; the already delivered M3 HTTP write surface
-		// stays enabled.
-		m3Config.RunModel = model
-		m3Config.RunCounters = runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls}
-		// Declare the execution permission tiers and the policy audit seam at
-		// startup. A declared tier this phase cannot enforce fails the whole /m3
-		// surface closed instead of silently narrowing it; without PostgreSQL the
-		// policy audit is the bounded in-memory fallback, declared honestly.
-		tiers, tiersLine, tiersErr := selectM3Tiers(*m3FileTier, *m3NetworkTier, m3Config.Shell != nil)
-		if tiersErr != nil {
-			m3Config, m3Line = nil, "M3 host surface: not configured ("+tiersErr.Error()+")"
-		} else {
-			m3Config.Tiers = tiers
-			m3Config.Audit = devhttp.NewSignalPolicyAudit(signalDB)
-			m3Line += "; " + tiersLine + "; " + devhttp.PolicyAuditLine(m3Config.Audit)
-		}
+	// worktree lifecycle, the task-bound run seams, the declared execution tiers,
+	// the policy audit sink and the optional bounded shell grant. A request can
+	// never name or widen any of it; an incomplete M3 flag set keeps the whole
+	// /m3 namespace not configured and a shell flag that cannot be enabled fails
+	// startup explicitly (selectM3Surface owns the validation and the startup
+	// line).
+	m3Config, m3Line, m3Err := selectM3SurfaceForHost(ctx, m3SurfaceFlags{
+		worktreeBase:     *m3WorktreeBase,
+		targetRepo:       *m3TargetRepo,
+		manifestPath:     *m3VerifyManifest,
+		reviewerVerdict:  *m3PrecheckReviewer,
+		fileTier:         *m3FileTier,
+		networkTier:      *m3NetworkTier,
+		shellWriteDomain: *m3ShellWriteDomain,
+		shellBackend:     *m3ShellBackend,
+	}, model, runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls}, signalDB)
+	if m3Err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", m3Err)
+		return m3ShellExitCode(m3Err)
 	}
 
 	// Stage-3 group run surface: the dev-only POST /group/runs entry. Everything
