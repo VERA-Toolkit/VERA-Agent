@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -79,18 +80,49 @@ func newM3PolicyRunTestEnv(t *testing.T, model runflow.Model, shell *shelltool.G
 	return &m3TestEnv{handler: handler, repo: repo, baseline: baseline, base: base, verifier: verifier, reviewer: reviewer}
 }
 
-// runPolicyCalls opens one task, starts one turn with the given proposals and
-// returns the synthetic tool results the model received.
-func runPolicyCalls(t *testing.T, env *m3TestEnv, model *e2eModel, taskID string, writeSet []string) []runflow.ToolCallResult {
+// runPolicyCallsWithRun opens one task, starts one turn with the given proposals
+// and returns the synthetic tool results the model received and the run id (so a
+// test can read the same facts back from the durable event stream).
+func runPolicyCallsWithRun(t *testing.T, env *m3TestEnv, model *e2eModel, taskID string, writeSet []string) ([]runflow.ToolCallResult, string) {
 	t.Helper()
 	m3HostOpen(t, env.handler, "", taskID, env.baseline, writeSet)
 	started := m3RunStart(t, env.handler, taskID, "turn-1", "run the one proposed call")
-	waitM3RunGate(t, env.handler, taskID, runIDOf(t, started))
+	runID := runIDOf(t, started)
+	waitM3RunGate(t, env.handler, taskID, runID)
 	batch := model.request(1).ToolBatches[0]
 	if len(batch.Results) == 0 {
 		t.Fatal("the model received no synthetic tool result")
 	}
-	return batch.Results
+	return batch.Results, runID
+}
+
+// runPolicyCalls is runPolicyCallsWithRun without the run id.
+func runPolicyCalls(t *testing.T, env *m3TestEnv, model *e2eModel, taskID string, writeSet []string) []runflow.ToolCallResult {
+	t.Helper()
+	results, _ := runPolicyCallsWithRun(t, env, model, taskID, writeSet)
+	return results
+}
+
+// durablePolicyErrors reads the run's durable tool_call.settled records and
+// returns callID -> synthetic error object. These are the records the model's
+// batch results were projected from, so an enforcement/refusal field asserted
+// here is a durable fact, not only an in-memory one.
+func durablePolicyErrors(t *testing.T, env *m3TestEnv, taskID, runID string) map[string]map[string]any {
+	t.Helper()
+	rec := do(t, env.handler, http.MethodGet, "/m3/tasks/"+taskID+"/runs/"+runID+"/events", "")
+	events := readRecordedSSE(t, rec)
+	records := toolSettledByCallID(t, events)
+	errors := make(map[string]map[string]any, len(records))
+	for callID, payload := range records {
+		result, ok := payload["result"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if errorObject, ok := result["error"].(map[string]any); ok {
+			errors[callID] = errorObject
+		}
+	}
+	return errors
 }
 
 // runOnePolicyCall is runPolicyCalls for a single proposal.
@@ -104,7 +136,9 @@ func runOnePolicyCall(t *testing.T, env *m3TestEnv, model *e2eModel, taskID stri
 }
 
 // requirePolicyRefusal asserts one synthetic result is the expected closed
-// policy denial and that it is audited.
+// policy denial and that it is audited. The enforcement statement is part of the
+// model-visible refusal (design §5): a partial promise must travel with the
+// denial, not only with an executed output.
 func requirePolicyRefusal(t *testing.T, result runflow.ToolCallResult, code string, disposition runflow.ToolDisposition, audit *recordingPolicyAudit) {
 	t.Helper()
 	if result.ToolDisposition != disposition || result.Reason != code {
@@ -114,6 +148,9 @@ func requirePolicyRefusal(t *testing.T, result runflow.ToolCallResult, code stri
 		result.Error.Scope == "" || result.Error.Hint == "" || result.Error.AuditEventID == "" {
 		t.Fatalf("synthetic error = %+v; want every closed refusal field", result.Error)
 	}
+	if !strings.Contains(result.Error.Enforcement, "process=partial") {
+		t.Fatalf("synthetic error enforcement = %q; want the per-axis statement (partial must stay visible)", result.Error.Enforcement)
+	}
 	events := audit.snapshot()
 	if len(events) == 0 {
 		t.Fatal("the policy denial was not audited")
@@ -121,6 +158,9 @@ func requirePolicyRefusal(t *testing.T, result runflow.ToolCallResult, code stri
 	event := events[len(events)-1]
 	if string(event.Code) != code || event.EventID != result.Error.AuditEventID {
 		t.Fatalf("audit event = %+v; want code %s and the result event id", event, code)
+	}
+	if event.Enforcement != result.Error.Enforcement {
+		t.Fatalf("audit enforcement = %q; synthetic result enforcement = %q; want the same fact", event.Enforcement, result.Error.Enforcement)
 	}
 }
 
@@ -139,6 +179,9 @@ func TestM3PolicyShellWriteDomainIntersectsTheWriteSet(t *testing.T) {
 	}
 	if result.Error.Target != "." {
 		t.Fatalf("refusal target = %q; want the refused write domain", result.Error.Target)
+	}
+	if !strings.Contains(result.Error.Enforcement, "file=partial") {
+		t.Fatalf("refusal enforcement = %q; want file=partial with a live shell mount", result.Error.Enforcement)
 	}
 }
 
@@ -232,7 +275,8 @@ func TestM3PolicyNetworkTierDeniesExecution(t *testing.T) {
 
 // TestM3PolicyWriteOutsideWriteSetIsDenied proves a compiled write tool is
 // decided by the same face: a path outside the task WriteSet is
-// FORBIDDEN_WRITE_DOMAIN and nothing is written.
+// FORBIDDEN_WRITE_DOMAIN and nothing is written. Without a shell mount the file
+// enforcement axis is full, so the model-visible refusal must say so.
 func TestM3PolicyWriteOutsideWriteSetIsDenied(t *testing.T) {
 	call := m3ToolCall(t, "call-write", m3workspace.ToolCreateFile, map[string]string{
 		"path": "docs/new.txt", "content": "hello", "expected_version": "absent",
@@ -244,6 +288,46 @@ func TestM3PolicyWriteOutsideWriteSetIsDenied(t *testing.T) {
 	requirePolicyRefusal(t, result, string(execpolicy.CodeForbiddenWriteDomain), runflow.ToolDenied, audit)
 	if result.Error.Target != "docs/new.txt" {
 		t.Fatalf("refusal target = %q; want the refused path", result.Error.Target)
+	}
+	if !strings.Contains(result.Error.Enforcement, "file=full") {
+		t.Fatalf("refusal enforcement = %q; want file=full without a shell mount", result.Error.Enforcement)
+	}
+}
+
+// TestPolicyRefusalEnforcementReachesTheDurableRecord proves the enforcement
+// statement travels end to end: the model-visible synthetic error of a denial
+// carries the file=partial/process=partial facts when a shell mount is live, and
+// the durable tool_call.settled record (read back from the run event stream)
+// carries the same object, not an empty omitempty field.
+func TestPolicyRefusalEnforcementReachesTheDurableRecord(t *testing.T) {
+	backend := &devhttpShellBackend{}
+	call := m3ToolCall(t, "call-write", m3workspace.ToolCreateFile, map[string]string{
+		"path": "docs/new.txt", "content": "hello", "expected_version": "absent",
+	})
+	model := m3RunToolModel(t, []runflow.ToolCall{call}, "done")
+	audit := &recordingPolicyAudit{}
+	env := newM3PolicyRunTestEnv(t, model, &shelltool.Grant{WriteDomain: ".", Backend: backend}, nil, audit)
+	results, runID := runPolicyCallsWithRun(t, env, model, "task-enforcement-durable", []string{"src/"})
+	if len(results) != 1 {
+		t.Fatalf("results = %d; want one", len(results))
+	}
+	result := results[0]
+	requirePolicyRefusal(t, result, string(execpolicy.CodeForbiddenWriteDomain), runflow.ToolDenied, audit)
+	for _, part := range []string{"file=partial", "process=partial"} {
+		if !strings.Contains(result.Error.Enforcement, part) {
+			t.Fatalf("model-visible enforcement = %q; want %s with a live shell mount", result.Error.Enforcement, part)
+		}
+	}
+	durable := durablePolicyErrors(t, env, "task-enforcement-durable", runID)
+	errorObject, ok := durable["call-write"]
+	if !ok {
+		t.Fatalf("durable tool_call.settled has no error for call-write: %v", durable)
+	}
+	if enforcement, _ := errorObject["enforcement"].(string); enforcement != result.Error.Enforcement {
+		t.Fatalf("durable enforcement = %q; model-visible = %q; want the same end-to-end fact", enforcement, result.Error.Enforcement)
+	}
+	if code, _ := errorObject["code"].(string); code != string(execpolicy.CodeForbiddenWriteDomain) {
+		t.Fatalf("durable error code = %q; want the closed refusal code", code)
 	}
 }
 

@@ -37,8 +37,12 @@
   bounded in-memory fallback that the startup log explicitly declares
   non-durable, never a signal_log write (its recorded/dropped summary is logged
   at task close). `partial` stays visible in the audit `enforcement` field, in
-  the refusal itself and in the shell output: an exposed directory-granularity
-  shell mount reports the file axis as partial, never full.
+  the refusal itself (model-visible synthetic error) and in the shell output: an
+  exposed directory-granularity shell mount reports the file axis as partial
+  only when it can actually execute (workspace-write + network none); a
+  read-only or allowlist grant refuses every shell call before it can write and
+  keeps the file axis full. The refusal enforcement statement is carried end to
+  end into the durable `tool_call.settled` error.
   A refused-only tool round (every call denied/unavailable before execution) no
   longer consumes the `MaxToolRounds` retry budget (ADR-059 Q3); a round with an
   expired replay, a cancellation or an unconfirmed execution is not a refusal and

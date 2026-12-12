@@ -108,11 +108,13 @@ func (m *MemoryAudit) Record(_ context.Context, event AuditEvent) error {
 	return nil
 }
 
-// Stats reports how many events were recorded and how many the bounded ring
-// discarded. The development host logs this summary when a task closes, so the
-// fallback retention has a real consumer and its bounded drop is visible instead
-// of silent.
-func (m *MemoryAudit) Stats() (recorded, dropped int) {
+// Stats reports the sink's process-wide retention state, not a per-task count:
+// retained is how many events are currently held in the bounded ring, and
+// dropped is the total number the ring has discarded since the process started.
+// The development host logs this summary when a task closes, so the fallback
+// retention has a real consumer and its bounded drop is visible instead of
+// silent; a consumer must not read retained as "events of this task".
+func (m *MemoryAudit) Stats() (retained, dropped int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.events), m.dropped

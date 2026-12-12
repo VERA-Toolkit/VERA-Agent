@@ -217,9 +217,12 @@ SL1-b 的执行期权限档位（#468，S4）把「能读什么/能写哪里/能
 - 单轴声明不重置其他轴：`--m3-file-tier`/`--m3-network-tier` 以任务合同基线为底、只覆盖非空轴；只声明
   `--m3-network-tier` 不会把 file 轴静默降成 `read-only`（`execpolicy.OverrideTiers` + 启动行断言测试）。
 - **声明的档位是判定面上限，不是工具可见性过滤器**：任务合同的工具面仍然可见，跨档调用在策略面得到闭集
-  拒因（read-only 档位下写 → `APPROVAL_REQUIRED`（suspend/`escalation=true`），shell → `FORBIDDEN_TOOL`）
-  并留审计事件；不会在 permit/注册表处被提前挡成一个 8 码之外的通用生命周期拒因。降档依旧是 fail-closed：
-  拒因、审计与模型可见结果都走同一闭集。
+  拒因（read-only 档位下写 → `APPROVAL_REQUIRED`（policy 轴、suspend、`escalation=true`），shell →
+  `FORBIDDEN_TOOL`）并留审计事件；拒因把逐轴 enforcement 事实透传到模型可见 synthetic error 与 durable
+  `tool_call.settled`，`partial` 在拒绝路径上也可见。降档依旧是 fail-closed。
+- **拒因边界**：8 码是**判定面（policy face）**的拒因闭集；runflow 生命周期级拒绝（未注册/未授权工具、
+  malformed 或超量 proposal、Stop/过期重放）保留自己的有界 reason 码，不伪装成 8 码之一。只有当调用进入
+  策略面（工具已注册、canonical、shape 合法）时，跨档/越界才会得到闭集 code。
 - 组合失败的显式性：不在闭集、`danger-full-access`、`network full`、`process isolated` 都在启动时
   失败并让整个 `/m3` 保持 `not_configured`，绝不静默映射成更弱的值。
 
@@ -299,7 +302,7 @@ junction 回退，宿主建不了 link 时显式 SKIP）证明「策略词法放
 
 | 轴 | 本阶段承诺 | 明确不承诺 | enforcement 事实 |
 |---|---|---|---|
-| 文件 | 读写在任务写域内；写域外一律拒；`danger-full-access` 不下发 | 不承诺跨用户/跨进程隔离，不承诺已删文件可恢复 | 无 shell 挂载时 = `full`（容器 bind mount + 逐文件写域判定）；暴露 shell 写域时挂载是目录粒度、**逐文件** exclude/hard-deny 过滤不可执行 → 报 `partial` |
+| 文件 | 读写在任务写域内；写域外一律拒；`danger-full-access` 不下发 | 不承诺跨用户/跨进程隔离，不承诺已删文件可恢复 | 无 shell 挂载时 = `full`（容器 bind mount + 逐文件写域判定）；shell 挂载在档位允许其真正执行时（workspace-write + network `none`）才是活的目录粒度边界、**逐文件** exclude/hard-deny 过滤不可执行 → 报 `partial`；read-only/allowlist 下 shell 调用在执行前被拒，文件轴仍 `full` |
 | 网络 | 默认 `none`；sandbox `--network none` | 不承诺 allowlist/DNS 级拦截、不承诺防数据外带 | `none` = `full`；allowlist/full 无 enforcement（显式拒绝） |
 | 进程/资源 | 超时/取消即 kill 容器并清理；输出有上限 | 不承诺内核级隔离/防逃逸（Phase 2 恒共享宿主） | 恒 `partial`，如实上报 |
 | 清理 | 任务结束/失败清理临时 worktree 与容器 | 不承诺崩溃后必然清理（启动时尽力 sweep） | 尽力而为 = `partial`，按实际结果上报 |

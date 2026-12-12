@@ -461,12 +461,14 @@ func selectM3Host(worktreeBase, targetRepo, manifestPath, reviewerVerdict string
 // task-bound runs on top of the task-contract derived baseline. Empty flags keep
 // the baseline axis (the task contract explicitly grants its write domain,
 // network none and shared-host), so declaring one axis never silently resets
-// another to the generic default; filePartial selects the enforcement statement
-// shape (an exposed shell mount makes the file axis partial). The generic
-// no-contract default (execpolicy.DefaultTiers) is read-only / none /
-// shared-host. A value outside the closed set, or one this phase cannot enforce,
-// fails the M3 surface closed at startup instead of being silently narrowed.
-func selectM3Tiers(fileValue, networkValue string, filePartial bool) (*execpolicy.Tiers, string, error) {
+// another to the generic default. shellExposed marks a configured shell grant;
+// the file axis is partial only when that mount can actually execute under the
+// resulting grant (workspace-write + enforceable network), never merely because
+// the grant exists. The generic no-contract default (execpolicy.DefaultTiers) is
+// read-only / none / shared-host. A value outside the closed set, or one this
+// phase cannot enforce, fails the M3 surface closed at startup instead of being
+// silently narrowed.
+func selectM3Tiers(fileValue, networkValue string, shellExposed bool) (*execpolicy.Tiers, string, error) {
 	tiers, err := execpolicy.OverrideTiers(execpolicy.TaskContractTiers(), fileValue, networkValue, "")
 	if err != nil {
 		return nil, "", fmt.Errorf("execution tier flags are not in the closed set: %v", err)
@@ -478,6 +480,7 @@ func selectM3Tiers(fileValue, networkValue string, filePartial bool) (*execpolic
 	if strings.TrimSpace(fileValue) != "" || strings.TrimSpace(networkValue) != "" {
 		derivation = "declared: empty axes keep the task-contract baseline"
 	}
+	filePartial := execpolicy.FileMountPartial(tiers, shellExposed)
 	return &tiers, "execution policy: tiers " + tiers.String() + " (" + derivation + "); enforcement " + execpolicy.EnforcementStatement(tiers, filePartial), nil
 }
 

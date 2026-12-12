@@ -13,6 +13,7 @@ package devhttp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -32,7 +33,10 @@ func TestSignalPolicyAuditPostgres(t *testing.T) {
 
 	tiers := execpolicy.TaskContractTiers()
 	statement := execpolicy.EnforcementStatement(tiers, true)
-	scope := "m3-task/pg-audit"
+	// A unique scope per run keeps the read-back independent of earlier runs on
+	// the same one-off database: the query filters by scope, the policy sink
+	// assigns one trace per scope, and no row from another run can match.
+	scope := fmt.Sprintf("m3-task/pg-audit-%d", time.Now().UnixNano())
 	eventIDs := make([]string, 0, 3)
 	events := []execpolicy.AuditEvent{
 		{

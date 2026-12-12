@@ -248,9 +248,35 @@ func assertGuarantees(t *testing.T, guarantees []Guarantee, wantFile, wantNetwor
 	}
 }
 
+// TestFileMountPartialIsOnlyLiveWhenTheShellCanExecute proves the file axis is
+// partial only when the exposed shell mount is a live write boundary: a
+// read-only grant or a non-none network tier refuses every shell call before it
+// can write, so the file axis must stay full.
+func TestFileMountPartialIsOnlyLiveWhenTheShellCanExecute(t *testing.T) {
+	cases := []struct {
+		name         string
+		tiers        Tiers
+		shellExposed bool
+		want         bool
+	}{
+		{name: "no shell grant", tiers: TaskContractTiers(), want: false},
+		{name: "workspace-write + shell", tiers: TaskContractTiers(), shellExposed: true, want: true},
+		{name: "read-only + shell cannot execute", tiers: DefaultTiers(), shellExposed: true, want: false},
+		{name: "network allowlist + shell denied", tiers: Tiers{File: FileWorkspaceWrite, Network: NetworkAllowlist, Process: ProcessSharedHost}, shellExposed: true, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FileMountPartial(tc.tiers, tc.shellExposed); got != tc.want {
+				t.Fatalf("FileMountPartial(%+v, %v) = %v; want %v", tc.tiers, tc.shellExposed, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestMemoryAuditIsBoundedAndValidated proves the in-memory fallback is bounded,
-// validated and publishes its drop count, so it can never be mistaken for a
-// durable chain and a dropped event is visible through Stats.
+// validated and publishes its process-wide retention/drop counters, so it can
+// never be mistaken for a durable chain and a dropped event is visible through
+// Stats.
 func TestMemoryAuditIsBoundedAndValidated(t *testing.T) {
 	sink := NewMemoryAudit(2)
 	event := AuditEvent{
@@ -271,9 +297,9 @@ func TestMemoryAuditIsBoundedAndValidated(t *testing.T) {
 			t.Fatalf("Record = %v", err)
 		}
 	}
-	recorded, dropped := sink.Stats()
-	if recorded != 2 {
-		t.Fatalf("bounded sink recorded %d events; want 2", recorded)
+	retained, dropped := sink.Stats()
+	if retained != 2 {
+		t.Fatalf("bounded sink retained %d events; want 2", retained)
 	}
 	if dropped != 4 {
 		t.Fatalf("dropped = %d; want 4", dropped)

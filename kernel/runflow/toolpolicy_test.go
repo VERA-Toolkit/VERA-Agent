@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/VERA-Toolkit/VERA-Agent/internal/execpolicy"
 )
 
 // scriptedPolicy decides every precheck through a test function.
@@ -284,6 +286,49 @@ func TestExpiredReplayRoundConsumesTheToolRoundBudget(t *testing.T) {
 	records := h.toolCallRecords(t, turn.RunID)
 	if len(records) != 2 || records[0].ToolDisposition != ToolExecuted || records[1].ToolDisposition != ToolExpired {
 		t.Fatalf("records = %+v; want executed then expired", records)
+	}
+}
+
+// TestClosedRefusalSetsDoNotDrift proves the kernel carrier's closed code/axis
+// sets mirror the execpolicy vocabulary. The kernel keeps its own tiny copy so
+// the package has no policy dependency; this test makes the two copies fail
+// together instead of drifting silently.
+func TestClosedRefusalSetsDoNotDrift(t *testing.T) {
+	policyCodes := []execpolicy.Code{
+		execpolicy.CodeForbiddenWriteDomain,
+		execpolicy.CodeForbiddenTool,
+		execpolicy.CodeNetworkDenied,
+		execpolicy.CodeSandboxUnavailable,
+		execpolicy.CodeApprovalRequired,
+		execpolicy.CodeInvalidRequest,
+		execpolicy.CodePolicyUnavailable,
+		execpolicy.CodeRefusedUnknown,
+	}
+	if len(closedPolicyRefusalCodes) != len(policyCodes) {
+		t.Fatalf("kernel closed refusal codes = %d; execpolicy codes = %d", len(closedPolicyRefusalCodes), len(policyCodes))
+	}
+	for _, code := range policyCodes {
+		if !code.Valid() {
+			t.Fatalf("execpolicy code %q is not in its own closed set", code)
+		}
+		if !closedPolicyRefusalCodes[string(code)] {
+			t.Fatalf("kernel closed refusal codes are missing %q", code)
+		}
+	}
+	policyAxes := []execpolicy.Axis{
+		execpolicy.AxisFile, execpolicy.AxisNetwork, execpolicy.AxisProcess,
+		execpolicy.AxisEnforcement, execpolicy.AxisPolicy, execpolicy.AxisInput, execpolicy.AxisCleanup,
+	}
+	if len(closedPolicyRefusalAxes) != len(policyAxes) {
+		t.Fatalf("kernel closed refusal axes = %d; execpolicy axes = %d", len(closedPolicyRefusalAxes), len(policyAxes))
+	}
+	for _, axis := range policyAxes {
+		if !axis.Valid() {
+			t.Fatalf("execpolicy axis %q is not in its own closed set", axis)
+		}
+		if !closedPolicyRefusalAxes[string(axis)] {
+			t.Fatalf("kernel closed refusal axes are missing %q", axis)
+		}
 	}
 }
 

@@ -85,10 +85,12 @@ func newM3ToolPolicy(tiers execpolicy.Tiers, contract m3WriteContract, scope str
 			Sandbox:  m3SandboxFact{tool: shell},
 			// An exposed shell tool writes through a directory-granularity bind
 			// mount: the per-file write-set filters cannot run inside it, so the
-			// file axis is partial in every refusal/audit of this run. Without a
-			// shell tool the file axis stays full (the compiled write tools check
-			// every path).
-			FilePartial: shell != nil,
+			// file axis is partial in every refusal/audit of this run. The partial
+			// is only live when the shell can actually execute under the grant; a
+			// read-only or network-allowlist tier refuses every shell call before
+			// it can write, so the file axis stays full. Without a shell tool the
+			// file axis is full (the compiled write tools check every path).
+			FilePartial: execpolicy.FileMountPartial(tiers, shell != nil),
 		},
 		shell:  shell,
 		reads:  make(map[string]bool, len(reads)),
@@ -192,7 +194,10 @@ func policyCodeForShellRefusal(refusal *shelltool.Refusal) (execpolicy.Code, str
 }
 
 // toRunflowRefusal converts one policy refusal into the runflow carrier. The
-// runflow layer only carries the fields; the host policy owns their meaning.
+// runflow layer only carries the fields; the host policy owns their meaning. The
+// enforcement statement must travel with the refusal, otherwise the model-visible
+// synthetic result and the durable tool_call.settled error silently lose the
+// partial fact (design §5, ADR-068 §二).
 func toRunflowRefusal(refusal execpolicy.Refusal) *runflow.ToolRefusal {
 	return &runflow.ToolRefusal{
 		Code:         string(refusal.Code),
@@ -204,5 +209,6 @@ func toRunflowRefusal(refusal execpolicy.Refusal) *runflow.ToolRefusal {
 		Hint:         refusal.Hint,
 		Escalation:   refusal.Escalation,
 		AuditEventID: refusal.AuditEventID,
+		Enforcement:  refusal.Enforcement,
 	}
 }

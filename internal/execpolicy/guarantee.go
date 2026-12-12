@@ -85,6 +85,16 @@ func networkEnforcement(t Tiers) Enforcement {
 	return EnforcementPartial
 }
 
+// FileMountPartial reports whether an exposed shell mount is a live
+// directory-granularity write boundary under the grant. It is only live when the
+// grant admits execution (workspace-write) and the network tier is enforceable
+// (`none`): a read-only grant or a non-none network tier refuses every shell call
+// before it can write, so the file axis stays full and no mount-based partial is
+// claimed.
+func FileMountPartial(t Tiers, shellExposed bool) bool {
+	return shellExposed && t.SupportsExecution() && t.Network == NetworkNone
+}
+
 // EnforcementStatement renders the per-axis enforcement facts as one bounded
 // token string for a startup log line, a refusal, an audit event and an output
 // that must expose partial.
