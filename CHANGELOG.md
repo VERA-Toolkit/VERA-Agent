@@ -2,6 +2,58 @@
 
 ## Unreleased
 
+- Add the SL1-b bounded shell tool to the M3 task-bound ReAct run (#467). The
+  `shell` tool is **off by default**: only an injected `M3HostConfig.Shell`
+  grant (a task-worktree-relative write domain plus a sandbox backend) puts its
+  name in the run permit and its declaration in the model tool table; without
+  the grant the tool is not registered, not permitted and never executed. The
+  new `internal/shelltool` decision face executes one argv-only command with no
+  shell and structurally refuses redirections, pipes, command substitution,
+  control flow, heredocs, newlines, process substitution and variable expansion
+  (ADR-059 Q3), plus shell interpreters, command-runner wrappers
+  (`env`/`xargs`/`nice`/`timeout`/...), sandbox/host-control binaries and
+  network fetchers; it also refuses a `cwd` that is absolute, escapes the
+  granted write domain (`..`/symlink/`..`-style) or is missing (ADR-059 Q8
+  double check), and it returns a machine-readable refusal code and hint before
+  any backend work. The structure check sees the direct argv only; a command
+  that spawns its own children (`find -exec`, `awk system()`, interpreters) is
+  bounded by the sandbox and left for a later execve-level layer. The new
+  `internal/sandbox` seam runs each command in one `podman run --rm` container
+  with a read-only root, `--tmpfs /tmp`, `--network none`, a read-only
+  workspace mount plus a read-write write-domain mount at the same path (no path
+  rewrite, ADR-059 Q6), `--cpus/--memory/--pids-limit` limits, a host watchdog
+  with a built-in `--timeout` backstop, per-stream byte caps that keep draining
+  over-cap output and report `output_truncated`, host-declared env names only
+  (`-e NAME`, no host env inheritance) with an empty credential surface
+  (credential-shaped declarations are refused, ADR-064), and honest
+  exit-code/kill-reason/duration reporting (a fabricated signal number is never
+  reported). Timeout, caller cancellation and output cap kill the container
+  (not just the client), drain the client and `rm -f` it; a managed label plus a
+  **host-startup-only** sweep handles crash residue — the sweep is never a
+  per-task step and skips containers of this backend's in-flight runs, so
+  opening another task cannot kill a live command — and closing a task cancels
+  an in-flight shell command. Failure codes `invalid_command`,
+  `forbidden_command`, `sandbox_unavailable`, `nonzero_exit`, `timeout`,
+  `cancelled` and `output_truncated` are mutually distinguishable and never
+  reported as success; the runflow lifecycle maps the first two to `denied` and
+  the third to `unavailable`. `sandbox_unavailable` follows the spike's podman
+  exit-code-125 convention instead of trusting localised stderr text (a
+  container command exiting 125 is indistinguishable), and a runtime
+  unavailability is **not sticky**: the next call re-probes. Enforcement is
+  reported per axis with `process` always `partial` and cleanup dropping to
+  `partial` when unconfirmed (ADR-068). Unit tests inject a fake podman CLI and a
+  fake sandbox backend (no podman needed); the real-container leg is opt-in with
+  `VERA_TEST_PODMAN=1` and explicitly SKIPs without it. Known partials (S4
+  #468): the closed policy-refusal set, signal_log refusal events, a precheck
+  refusal code (structural refusals happen at the execution boundary today), a
+  separate `hint` field, allowlist egress, execve interception, the
+  retry-budget exemption for denied calls, and dev-host CLI flags; the shell
+  write domain comes from the host grant and is not intersected with the task's
+  pattern-based WriteSet; shell stdout/stderr are bounded but not
+  content-scanned, so reading a tracked sensitive file and returning it to the
+  model is not prevented here (output-side leakage is #94); no allowlist was
+  added, no real provider was called.
+
 - Make the dev SQLite bootstrap deadline load-tolerant (#423). `Open` still
   bounds the bootstrap DDL so a stuck open fails explicitly, but the bound is no
   longer a hard-coded 10s constant: `sqlitestore.DefaultBootstrapTimeout` is

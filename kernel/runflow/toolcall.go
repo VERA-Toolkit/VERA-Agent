@@ -469,13 +469,18 @@ func dispositionMessage(disposition ToolDisposition) string {
 
 // classifyToolFailure maps the M2-A canonical error code to the honest
 // disposition. The mapping is a policy decision of this lifecycle layer, not a
-// tool-table change: the M2-A codes are stable.
+// tool-table change: the M2-A codes are stable. The shell-tool codes (#467) are
+// added here so a structurally refused or forbidden command stays a denied call
+// and an unavailable sandbox stays unavailable instead of being flattened into
+// one generic unavailability reason.
 func classifyToolFailure(code string) (ToolDisposition, string) {
 	switch code {
-	case "invalid_arguments", "secret_path", "ignored_path":
+	case "invalid_arguments", "secret_path", "ignored_path", "invalid_command", "forbidden_command":
 		return ToolDenied, code
 	case "path_outside_root", "symlink_escape":
 		return ToolUnavailable, ToolReasonRootOutside
+	case "sandbox_unavailable":
+		return ToolUnavailable, code
 	case "not_found", "not_a_file", "not_a_directory", "not_text", "read_failed":
 		return ToolUnavailable, ToolReasonTargetUnavailable
 	case "unknown_tool", "output_not_canonical":
