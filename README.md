@@ -67,31 +67,46 @@ curl -sS -X POST http://127.0.0.1:<port>/sessions/inputs \
 
 模型调用统一走 `internal/managedcall`：P1 准入、dispatch、Stop，只消费 VERA 自己的 SSE 投影，不直连 `/chat/completions`、不持有供方凭据。
 
-## PostgreSQL-gated tests (CI job `PostgreSQL-gated M1 runflow`)
+## PostgreSQL-gated tests (CI job `PostgreSQL-gated tests`)
 
-普通 `bash scripts/check.sh` 不连数据库：PG 测试在无 DSN 时**显式 SKIP**（每个用例打印 `SKIP (PostgreSQL integration): VERA_TEST_PG_DSN is not set ...`），SKIP 不是 PASS。
+普通 `bash scripts/check.sh` 不连数据库：PG 测试在无 DSN 时**显式 SKIP**（用例以 `SKIP (PostgreSQL integration): VERA_TEST_PG_DSN is not set ...` 跳过；非 `-v` 运行不逐条打印，`-v` 或定向运行可见）。`scripts/check.sh` 末行也会说明本次是否有 DSN；SKIP 不是 PASS。
 
-CI（`.github/workflows/go.yml`）有两个 job：`go` 保持无 DSN（因此上面的 SKIP 行为是常态），`pg`（显示名 **PostgreSQL-gated M1 runflow**）起一次性的 `postgres:16-alpine` service，迁移 schema、建受限 app role，然后真跑 M1 turn/run 持久化测试。
+CI（`.github/workflows/go.yml`）有两个 job：`go` 保持无 DSN（因此上面的 SKIP 是常态），`pg`（显示名 **PostgreSQL-gated tests**）起一次性的 `postgres:16-alpine` service，迁移 schema、建受限 app role，然后真跑 PG 腿。
 
 | 变量 | 用途 |
 |---|---|
-| `VERA_TEST_PG_DSN` | admin/owner DSN：迁移与建表；CI 中为 service 超级用户 |
-| `VERA_TEST_PG_APP_DSN` | 受限 app role DSN（非超级用户）：dev HTTP 面/运行期写面；CI 中 `CREATE ROLE` + `GRANT CONNECT/USAGE` + `SELECT/INSERT/UPDATE`（维护写仍只走 admin） |
+| `VERA_TEST_PG_DSN` | admin/owner DSN：迁移、建表与维护写（如 expire）；CI 中为 service 超级用户 |
+| `VERA_TEST_PG_APP_DSN` | 受限 app role DSN（非超级用户，HTTP 面 `TestDevHTTPAgainstPostgres` 使用）：准入事实只 `SELECT/INSERT`（expire 的 `UPDATE agent.inputs` 会 permission denied，仍是 admin 动作）；M1 运行期只对 `agent.turns`/`agent.messages` 有 `UPDATE`；signal 只追加；exec plan 可更新、step 只追加 |
 
-本地复现（先用维护命令把库迁到当前 schema，再建受限 app role 并导出两个 DSN）：
+本地复现（先以 admin 迁移，再建与 CI 同款的受限 app role；密码只用于本地一次性库）：
 
 ```bash
-VERA_AGENT_PG_DSN='postgres://admin@127.0.0.1:5432/vera_agent?sslmode=disable' \
-  go run ./cmd/vera-agent-maintain -migrate
+export VERA_TEST_PG_DSN='postgres://admin@127.0.0.1:5432/vera_agent?sslmode=disable'
+VERA_AGENT_PG_DSN="$VERA_TEST_PG_DSN" go run ./cmd/vera-agent-maintain -migrate
 
-VERA_TEST_PG_DSN='postgres://admin@127.0.0.1:5432/vera_agent?sslmode=disable' \
-VERA_TEST_PG_APP_DSN='postgres://app@127.0.0.1:5432/vera_agent?sslmode=disable' \
-  go test ./internal/pgstore/... -run 'TestRunFlowPostgres' -v -count=1 -timeout 10m
+psql "$VERA_TEST_PG_DSN" -v ON_ERROR_STOP=1 <<'SQL'
+CREATE ROLE vera_agent_app LOGIN PASSWORD '<local-only>';
+GRANT CONNECT ON DATABASE vera_agent TO vera_agent_app;
+GRANT USAGE ON SCHEMA agent, signal, exec TO vera_agent_app;
+GRANT SELECT, INSERT ON
+  agent.sessions, agent.inputs, agent.run_events,
+  agent.run_stops, agent.review_decisions TO vera_agent_app;
+GRANT SELECT, INSERT, UPDATE ON agent.turns, agent.messages TO vera_agent_app;
+GRANT SELECT ON agent.schema_migrations TO vera_agent_app;
+GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA signal TO vera_agent_app;
+GRANT SELECT, INSERT, UPDATE ON exec.task_plans TO vera_agent_app;
+GRANT SELECT, INSERT ON exec.task_steps TO vera_agent_app;
+SQL
+
+export VERA_TEST_PG_APP_DSN='postgres://app:<local-only>@127.0.0.1:5432/vera_agent?sslmode=disable'
+go test ./internal/pgstore/... -run 'TestRunFlowPostgres' -v -count=1 -timeout 10m
+go test ./internal/devhttp -run 'TestDevHTTPAgainstPostgres' -v -count=1 -timeout 10m
 ```
 
-- 覆盖：`TestRunFlowPostgresDurability`（服务重建后 turn/消息/replay 仍在）、`TestRunFlowPostgresStopAndRecovery`（Stop 事实持久化 + 崩溃后 unknown 恢复）、`TestRunFlowPostgresConflictRecovery`（#257 并发冲突恢复）。
-- CI 用两条显式断言防止假绿：输出里出现 `--- SKIP`、或缺少 `TestRunFlowPostgresDurability`/`TestRunFlowPostgresStopAndRecovery` 的 `--- PASS`，job 都判红。
-- 失败排查：先读 `-v` 输出里的**首个失败断言**；再核对 `agent.schema_migrations` 的最大版本等于二进制里的 `pgstore.SchemaVersion`（当前 8）。job 失败时会额外打印 `agent.schema_migrations`、`agent` 表清单与 PostgreSQL service 日志尾部。版本不符先重跑 `-migrate`，不要改测试。
+- 覆盖：pgstore 腿（admin DSN）`TestRunFlowPostgresDurability`、`TestRunFlowPostgresStopAndRecovery`、`TestRunFlowPostgresConflictRecovery`（#257）；dev HTTP 腿（admin + 受限 app DSN）`TestDevHTTPAgainstPostgres` 实际执行 app role 的 INSERT/SELECT 面。
+- CI 对两条腿都做显式断言防止假绿：出现 `--- SKIP`、或缺少上述四个用例中任一的 `--- PASS`（`-run` 模式选不中也会被该断言抓到），job 判红。
+- app role 的 `UPDATE agent.turns`/`agent.messages` 属 M1 运行期写面：其**语义**由 admin DSN 的 pgstore 腿验证，但 app-role 下的 UPDATE **授权**本 job 尚未执行；若后续把 M1 HTTP 面纳入 app-DSN 测试，需先验证该授权。
+- 失败排查：先读 `-v` 输出里的**首个失败断言**；再核对 `agent.schema_migrations` 的最大版本与二进制要求的 schema 版本（失败步会跑 `vera-agent-maintain -check` 给出精确差异）。job 失败时还会打印 `agent.schema_migrations`、`agent` 表清单与 PostgreSQL service 日志尾部。版本不符先重跑 `-migrate`，不要改测试。
 
 ## Run with PostgreSQL and a real Router (advanced)
 

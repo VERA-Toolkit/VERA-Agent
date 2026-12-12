@@ -23,16 +23,16 @@ jobs:
       - name: Format, vet, test and build
         run: bash scripts/check.sh
 
-  # PostgreSQL-gated M1 runflow tests (issue #248). The `go` job above runs with
-  # no DSN, so the PG-gated tests there must SKIP explicitly. This job supplies a
-  # throwaway local PostgreSQL service and proves the durability facts for real:
-  # TestRunFlowPostgresDurability and TestRunFlowPostgresStopAndRecovery, plus
-  # the #257 TestRunFlowPostgresConflictRecovery regression.
+  # PostgreSQL-gated tests (issue #248). The `go` job above runs with no DSN, so
+  # the PG-gated tests there must SKIP explicitly. This job supplies a throwaway
+  # local PostgreSQL service and runs the real PG legs: the M1 runflow facts
+  # (Durability, StopAndRecovery and the #257 ConflictRecovery regression) and
+  # the restricted app-role HTTP surface.
   pg:
-    name: PostgreSQL-gated M1 runflow
+    name: PostgreSQL-gated tests
     runs-on: ubuntu-latest
-    # A hung database or test must not hold the workflow; the run itself is
-    # seconds plus the Go build and the one-off `-migrate`.
+    # A hung database or test must not hold the workflow; the run is seconds of
+    # tests plus the Go build and the one-off `-migrate`.
     timeout-minutes: 15
     env:
       GOTOOLCHAIN: local
@@ -44,8 +44,8 @@ jobs:
       VERA_TEST_PG_APP_DSN: postgres://vera_agent_app:vera_ci_only@127.0.0.1:5432/vera_agent?sslmode=disable
     services:
       postgres:
-        # Same release line as the local/acceptance PostgreSQL containers
-        # (scripts/acceptance/README.md).
+        # postgres:16-alpine is the release line the VERA acceptance harness
+        # pins for its local PostgreSQL test container.
         image: postgres:16-alpine
         env:
           POSTGRES_USER: vera
@@ -70,18 +70,31 @@ jobs:
         # same idempotent migration on their own.
         run: VERA_AGENT_PG_DSN="$VERA_TEST_PG_DSN" go run ./cmd/vera-agent-maintain -migrate
       - name: Provision the restricted app role and verify both DSNs
-        # The admin DSN is a superuser; the app DSN is the non-superuser runtime
-        # role the dev HTTP tests require, with the M1 runflow write surface
-        # (SELECT/INSERT/UPDATE, no DELETE; maintenance stays admin-only).
+        # Admin/owner migrates and owns maintenance writes; the runtime app role
+        # is non-superuser and narrower (SQL below). The app DSN is consumed by
+        # TestDevHTTPAgainstPostgres in a later step, so its grants are exercised,
+        # not merely probed.
         run: |
           set -euo pipefail
           psql -h 127.0.0.1 -U vera -d vera_agent -v ON_ERROR_STOP=1 <<'SQL'
           CREATE ROLE vera_agent_app LOGIN PASSWORD 'vera_ci_only';
           GRANT CONNECT ON DATABASE vera_agent TO vera_agent_app;
           GRANT USAGE ON SCHEMA agent, signal, exec TO vera_agent_app;
-          GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA agent TO vera_agent_app;
+          -- Admission facts are append-only for the app role. ExpireInputs
+          -- (UPDATE agent.inputs) therefore fails with permission denied and
+          -- stays a maintenance/admin action.
+          GRANT SELECT, INSERT ON
+            agent.sessions, agent.inputs, agent.run_events,
+            agent.run_stops, agent.review_decisions TO vera_agent_app;
+          -- M1 runflow updates the turn row in place and upserts the message row.
+          GRANT SELECT, INSERT, UPDATE ON agent.turns, agent.messages TO vera_agent_app;
+          -- Check() reads the schema version only; migrations stay admin-only.
+          GRANT SELECT ON agent.schema_migrations TO vera_agent_app;
+          -- The signal chain is append-only (no UPDATE/DELETE grant).
           GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA signal TO vera_agent_app;
-          GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA exec TO vera_agent_app;
+          -- Exec plans are updated in place; steps are append-only.
+          GRANT SELECT, INSERT, UPDATE ON exec.task_plans TO vera_agent_app;
+          GRANT SELECT, INSERT ON exec.task_steps TO vera_agent_app;
           SQL
           psql "$VERA_TEST_PG_DSN" -v ON_ERROR_STOP=1 -tAc \
             "SELECT 'admin schema version ' || max(version) FROM agent.schema_migrations"
@@ -91,6 +104,7 @@ jobs:
         # -v keeps the full per-test output (including the first failing
         # assertion) in the job log; the explicit SKIP/PASS assertions below
         # make "no DSN reached the tests" a failure instead of a false green.
+        # The required names are the tests this repository claims to cover.
         run: |
           set -uo pipefail
           out="$(go test ./internal/pgstore/... -run 'TestRunFlowPostgres' -v -count=1 -timeout 10m 2>&1)"
@@ -106,7 +120,10 @@ jobs:
               exit 1
               ;;
           esac
-          for name in TestRunFlowPostgresDurability TestRunFlowPostgresStopAndRecovery; do
+          for name in \
+            TestRunFlowPostgresDurability \
+            TestRunFlowPostgresStopAndRecovery \
+            TestRunFlowPostgresConflictRecovery; do
             case "$out" in
               *"--- PASS: $name"*) ;;
               *)
@@ -115,13 +132,39 @@ jobs:
                 ;;
             esac
           done
+      - name: Run the PostgreSQL-gated dev HTTP test (restricted app role)
+        # The only consumer of VERA_TEST_PG_APP_DSN: it exercises the app-role
+        # session/input INSERT and lookup SELECT surface against real PostgreSQL.
+        run: |
+          set -uo pipefail
+          out="$(go test ./internal/devhttp -run 'TestDevHTTPAgainstPostgres' -v -count=1 -timeout 10m 2>&1)"
+          status=$?
+          printf '%s\n' "$out"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          case "$out" in
+            *'--- SKIP'*)
+              printf 'dev HTTP PG test was skipped even though both DSNs are set\n' >&2
+              exit 1
+              ;;
+          esac
+          case "$out" in
+            *'--- PASS: TestDevHTTPAgainstPostgres'*) ;;
+            *)
+              printf 'required PG-gated test did not report PASS: TestDevHTTPAgainstPostgres\n' >&2
+              exit 1
+              ;;
+          esac
       - name: PostgreSQL schema and server evidence on failure
         if: failure()
-        # Keep the migration version, the applied migration rows, the agent
-        # tables and the tail of the PostgreSQL server log so a red run names
-        # the migration/assertion instead of only "exit code 1".
+        # Keep the binary's own schema-version check, the applied migration
+        # rows, the agent tables and the tail of the PostgreSQL server log so a
+        # red run names the migration/assertion instead of only "exit code 1".
         run: |
           set +e
+          echo '--- binary schema-version check (admin) ---'
+          VERA_AGENT_PG_DSN="$VERA_TEST_PG_DSN" go run ./cmd/vera-agent-maintain -check || true
           echo '--- agent.schema_migrations ---'
           psql -h 127.0.0.1 -U vera -d vera_agent -c \
             'SELECT version, applied_at FROM agent.schema_migrations ORDER BY version'
