@@ -4,6 +4,7 @@ package runflow
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -38,8 +39,16 @@ import (
 // half-shaped proposal.
 const (
 	// DefaultMaxToolRounds bounds how many model tool rounds one run may take.
-	// The zero Config value means this default.
+	// The zero Config value means this default. Only a round that actually
+	// executed at least one call consumes this budget: a refusal does not
+	// consume a retry round (ADR-059 Q3).
 	DefaultMaxToolRounds = 4
+	// DefaultMaxRefusedToolRounds bounds how many consecutive tool rounds may be
+	// refused without executing anything. It is the absolute termination bound
+	// of a model that keeps proposing refused calls: an all-refused round does
+	// not consume DefaultMaxToolRounds, so without this cap a refused-call loop
+	// would never terminate. The zero Config value means this default.
+	DefaultMaxRefusedToolRounds = 4
 	// maxToolCallsPerProposal bounds one model turn's tool calls. A call beyond
 	// the bound is closed as denied, so every proposed call still gets a record.
 	maxToolCallsPerProposal = 8
@@ -185,11 +194,13 @@ type ToolProposal struct {
 // ToolPrecheck is the precheck outcome of one proposal. Admitted=true means the
 // call may proceed to the action admission point. Otherwise Disposition is
 // denied or unavailable and Reason is the machine-readable cause; the call is
-// never executed.
+// never executed. Refusal is set when the denial came from the host policy
+// decision face, so the durable record carries the closed refusal fields.
 type ToolPrecheck struct {
 	Admitted    bool
 	Disposition ToolDisposition
 	Reason      string
+	Refusal     *ToolRefusal
 }
 
 // ToolApprovalDecision is the decision bound to one proposal.
@@ -268,6 +279,67 @@ type ToolExecutor interface {
 	Execute(tool string, arguments json.RawMessage) ToolExecution
 }
 
+// ToolRefusal is the host-policy refusal carried by a precheck denial. Its
+// fields are the closed execution-policy refusal set (#468): code, axis,
+// action, target, scope, message, hint, escalation, audit event id and the
+// per-axis enforcement statement. The runflow lifecycle only carries it; the
+// host policy owns its meaning.
+type ToolRefusal struct {
+	Code         string
+	Axis         string
+	Action       string
+	Target       string
+	Scope        string
+	Message      string
+	Hint         string
+	Escalation   bool
+	AuditEventID string
+	Enforcement  string
+}
+
+// closedPolicyRefusalCodes mirrors the eight closed execution-policy refusal
+// codes (#468). It is the kernel-side carrier check only: the host policy owns
+// the code's meaning, but a code outside this set must never enter a durable
+// record as if it were one of the eight (README "未列出的情况不新造 code").
+var closedPolicyRefusalCodes = map[string]bool{
+	"FORBIDDEN_WRITE_DOMAIN": true,
+	"FORBIDDEN_TOOL":         true,
+	"NETWORK_DENIED":         true,
+	"SANDBOX_UNAVAILABLE":    true,
+	"APPROVAL_REQUIRED":      true,
+	"INVALID_REQUEST":        true,
+	"POLICY_UNAVAILABLE":     true,
+	"REFUSED_UNKNOWN":        true,
+}
+
+// closedPolicyRefusalAxes is the closed axis vocabulary shared with the audit
+// events (#93/#94). cleanup is the fourth guarantee axis and never a refusal
+// axis, but the carrier accepts it so the guarantee statement can travel.
+var closedPolicyRefusalAxes = map[string]bool{
+	"file": true, "network": true, "process": true, "enforcement": true,
+	"policy": true, "input": true, "cleanup": true,
+}
+
+// Valid reports whether the refusal carries the required closed fields and a
+// code/axis inside the closed sets. A host policy that returns an invalid
+// refusal is treated as REFUSED_UNKNOWN by the precheck: a malformed denial
+// never becomes an admission.
+func (r ToolRefusal) Valid() bool {
+	return closedPolicyRefusalCodes[r.Code] && closedPolicyRefusalAxes[r.Axis] &&
+		r.Action != "" && r.Scope != "" && r.Message != "" && r.Hint != "" && r.AuditEventID != ""
+}
+
+// ToolPolicy is the optional single pre-execution policy decision face. The host
+// injects it; the M3 task-bound host decides reads, writes and shell calls
+// through one implementation, so the runflow lifecycle never grows a second
+// permission rule. Decide must not execute anything and must not rewrite the
+// proposal (ADR-059 Q6): it receives a detached copy of the arguments. A nil
+// refusal admits the call; the policy itself writes the allow/deny/suspend
+// audit event.
+type ToolPolicy interface {
+	Decide(ctx context.Context, proposal ToolProposal) *ToolRefusal
+}
+
 // ToolCallResult is the structured synthetic tool result paired with one
 // proposal. Exactly one of Output (executed) and Error (not executed) is set; a
 // non-executed result never carries a success field.
@@ -282,10 +354,22 @@ type ToolCallResult struct {
 }
 
 // ToolCallError is the structured, bounded error half of a synthetic tool
-// result. It never carries provider or operating-system text.
+// result. It never carries provider or operating-system text. The optional
+// execution-policy fields (#468) make a precheck refusal readable end to end:
+// the closed code, its axis, the bounded target/scope, the deterministic
+// machine-readable hint, the escalation flag and the id of the audit event that
+// explains the denial. They are empty for a lifecycle-level refusal that is not
+// a policy decision.
 type ToolCallError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code         string `json:"code"`
+	Message      string `json:"message"`
+	Axis         string `json:"axis,omitempty"`
+	Target       string `json:"target,omitempty"`
+	Scope        string `json:"scope,omitempty"`
+	Hint         string `json:"hint,omitempty"`
+	Escalation   bool   `json:"escalation,omitempty"`
+	AuditEventID string `json:"audit_event_id,omitempty"`
+	Enforcement  string `json:"enforcement,omitempty"`
 }
 
 // ToolBatchSummary is the paired result of one model tool round. Partial is the
@@ -341,10 +425,13 @@ type toolBatchRecord struct {
 }
 
 // PrecheckToolCall validates one model tool call against the compiled tool
-// table and the host range permit without executing it. It always returns a
-// proposal carrying a stable fingerprint, including for a refused call, so the
-// durable record can name the exact proposal that was refused.
-func PrecheckToolCall(call ToolCall, executor ToolExecutor, permit *ToolPermit, scope sessioninput.Scope, inputEpoch int64, proposalVersion int) (ToolProposal, ToolPrecheck) {
+// table, the host range permit and the optional host policy without executing
+// it. It always returns a proposal carrying a stable fingerprint, including for
+// a refused call, so the durable record can name the exact proposal that was
+// refused. The policy runs only after the call is registered, canonical,
+// permitted and shape-valid, so a host decision never has to repeat those
+// lifecycle checks; it receives a detached arguments copy (ADR-059 Q6).
+func PrecheckToolCall(ctx context.Context, call ToolCall, executor ToolExecutor, permit *ToolPermit, scope sessioninput.Scope, inputEpoch int64, proposalVersion int, policy ToolPolicy) (ToolProposal, ToolPrecheck) {
 	proposal := ToolProposal{
 		ToolCallID: boundField(call.ToolCallID, maxToolCallIDBytes),
 		Tool:       boundField(call.Tool, maxToolToolNameBytes),
@@ -386,8 +473,54 @@ func PrecheckToolCall(call ToolCall, executor ToolExecutor, permit *ToolPermit, 
 	if !executor.Validate(proposal.Tool, proposal.Arguments) {
 		return refuse(ToolDenied, ToolReasonInvalidArguments)
 	}
+	if policy != nil {
+		// ADR-059 Q6: the policy sees a detached copy of the canonical
+		// arguments, so a decision can never mutate the executed proposal; the
+		// fingerprint below still covers the canonical bytes only.
+		checkProposal := proposal
+		checkProposal.Arguments = append(json.RawMessage(nil), proposal.Arguments...)
+		if refusal := policy.Decide(ctx, checkProposal); refusal != nil {
+			refusal = sanitizedRefusal(*refusal, proposal, scope)
+			proposal.Fingerprint = toolFingerprint(proposal, permit)
+			return proposal, ToolPrecheck{
+				Disposition: dispositionOfPolicyRefusal(refusal.Code),
+				Reason:      refusal.Code,
+				Refusal:     refusal,
+			}
+		}
+	}
 	proposal.Fingerprint = toolFingerprint(proposal, permit)
 	return proposal, ToolPrecheck{Admitted: true}
+}
+
+// sanitizedRefusal turns a malformed host refusal into the fail-closed
+// REFUSED_UNKNOWN refusal instead of admitting the call or losing the denial.
+func sanitizedRefusal(refusal ToolRefusal, proposal ToolProposal, scope sessioninput.Scope) *ToolRefusal {
+	if refusal.Valid() {
+		return &refusal
+	}
+	return &ToolRefusal{
+		Code:         "REFUSED_UNKNOWN",
+		Axis:         "policy",
+		Action:       proposal.Tool,
+		Scope:        string(scope),
+		Message:      "the host policy returned an invalid refusal; the call is refused fail-closed",
+		Hint:         "do_not_retry_without_review",
+		Escalation:   true,
+		AuditEventID: "policy-unavailable",
+	}
+}
+
+// dispositionOfPolicyRefusal maps the closed policy code onto the honest call
+// disposition: an unreadable policy or an unavailable sandbox is unavailable in
+// this scope; every other refusal is denied.
+func dispositionOfPolicyRefusal(code string) ToolDisposition {
+	switch code {
+	case "SANDBOX_UNAVAILABLE", "POLICY_UNAVAILABLE":
+		return ToolUnavailable
+	default:
+		return ToolDenied
+	}
 }
 
 // SettleExecuted closes an admitted proposal that actually ran. The canonical
@@ -414,6 +547,57 @@ func SettleRefused(proposal ToolProposal, disposition ToolDisposition, reason st
 		Reason:          reason,
 		Error:           &ToolCallError{Code: reason, Message: dispositionMessage(disposition)},
 	}
+}
+
+// SettlePolicyRefusal closes a proposal the host policy refused before its
+// action admission point. The synthetic result carries the closed refusal code
+// plus its axis, bounded target/scope, deterministic hint, escalation flag and
+// audit event id, so the model can act on the exact reason and an auditor can
+// find the event that explains the denial.
+func SettlePolicyRefusal(proposal ToolProposal, disposition ToolDisposition, refusal ToolRefusal) ToolCallResult {
+	return ToolCallResult{
+		ToolCallID:      proposal.ToolCallID,
+		Tool:            proposal.Tool,
+		ToolVersion:     proposal.ToolVersion,
+		ToolDisposition: disposition,
+		Reason:          refusal.Code,
+		Error: &ToolCallError{
+			Code:         refusal.Code,
+			Message:      refusal.Message,
+			Axis:         refusal.Axis,
+			Target:       refusal.Target,
+			Scope:        refusal.Scope,
+			Hint:         refusal.Hint,
+			Escalation:   refusal.Escalation,
+			AuditEventID: refusal.AuditEventID,
+			Enforcement:  refusal.Enforcement,
+		},
+	}
+}
+
+// toolRoundStats is the honest outcome of one model tool round, used by the
+// round-budget accounting. Refused counts only calls the policy/lifecycle
+// refused before execution (denied or unavailable); expired replays, cancelled
+// calls and unconfirmed executions are neither executed nor refused, so a round
+// that contains one consumes the normal tool-round budget instead of being
+// treated as "all refused".
+type toolRoundStats struct {
+	Calls    int
+	Executed int
+	Refused  int
+}
+
+// allRefused reports whether the round contained at least one call and every
+// call was refused before execution. Only such a round is a "refusal round" that
+// does not consume the tool-round retry budget (ADR-059 Q3).
+func (s toolRoundStats) allRefused() bool {
+	return s.Calls > 0 && s.Executed == 0 && s.Refused == s.Calls
+}
+
+// refused reports whether one disposition is a refusal before execution: the
+// call never ran and the model is expected to propose a corrected call.
+func refused(disposition ToolDisposition) bool {
+	return disposition == ToolDenied || disposition == ToolUnavailable
 }
 
 // SettleExecution classifies one executor invocation into a disposition and its
@@ -472,14 +656,18 @@ func dispositionMessage(disposition ToolDisposition) string {
 // tool-table change: the M2-A codes are stable. The shell-tool codes (#467) are
 // added here so a structurally refused or forbidden command stays a denied call
 // and an unavailable sandbox stays unavailable instead of being flattened into
-// one generic unavailability reason.
+// one generic unavailability reason. The closed execution-policy codes (#468)
+// are mapped too: they are normally carried by a precheck refusal, but a tool
+// adapter can also return one as its backstop error code.
 func classifyToolFailure(code string) (ToolDisposition, string) {
 	switch code {
-	case "invalid_arguments", "secret_path", "ignored_path", "invalid_command", "forbidden_command":
+	case "invalid_arguments", "secret_path", "ignored_path", "invalid_command", "forbidden_command",
+		"FORBIDDEN_WRITE_DOMAIN", "FORBIDDEN_TOOL", "NETWORK_DENIED", "APPROVAL_REQUIRED",
+		"INVALID_REQUEST", "REFUSED_UNKNOWN":
 		return ToolDenied, code
 	case "path_outside_root", "symlink_escape":
 		return ToolUnavailable, ToolReasonRootOutside
-	case "sandbox_unavailable":
+	case "sandbox_unavailable", "SANDBOX_UNAVAILABLE", "POLICY_UNAVAILABLE":
 		return ToolUnavailable, code
 	case "not_found", "not_a_file", "not_a_directory", "not_text", "read_failed":
 		return ToolUnavailable, ToolReasonTargetUnavailable

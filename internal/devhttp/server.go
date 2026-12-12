@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/execpolicy"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 )
@@ -185,6 +186,12 @@ func NewHandler(c Config) (http.Handler, error) {
 		maxListLimit = sessioninput.MaxSessionListLimit
 	}
 	h := &handler{cfg: c, maxListLimit: maxListLimit, m3: newM3TaskTable()}
+	if c.M3 != nil {
+		// An enabled M3 host without the durable sink keeps the most recent
+		// decisions in bounded memory and never claims they were written to
+		// signal_log; the startup line declares the gap.
+		h.m3Audit = m3PolicyAuditOrFallback(c.M3.Audit)
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", h.health)
@@ -257,6 +264,11 @@ type handler struct {
 	// m3 is the process-local M3 task registry. It exists even when the M3
 	// surface is disabled so the disabled routes are handled uniformly.
 	m3 *m3TaskTable
+	// m3Audit is the execution-policy audit sink of the task-bound runs: the
+	// configured durable sink, or a bounded in-memory fallback when the M3 host
+	// is enabled without one. The fallback is declared at startup as a
+	// non-durable (partial) audit, never as a signal_log write.
+	m3Audit execpolicy.AuditSink
 }
 
 type accessKey struct{}

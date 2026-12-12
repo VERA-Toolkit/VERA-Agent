@@ -171,6 +171,76 @@ func (w WriteSet) explicitlyAllowed(rel string) bool {
 	return false
 }
 
+// CoversSubtree reports whether every path under the worktree-relative
+// directory rel is inside an allow rule of the write set. A directory can be
+// used as a sandbox bind-mount write domain only when one allow rule grants the
+// whole subtree: the whole-tree "**" rule, a trailing-slash directory rule
+// ("src/") or its "src/**" spelling, at or above the domain. The check is
+// deliberately conservative: a rule that only happens to match the directory
+// path (an exact file rule, or an exotic pattern) does not grant a subtree, so
+// the shell write domain fails closed instead of receiving a wider domain than
+// the task contract allows.
+//
+// Per-file exclusions cannot be enforced inside a mounted directory; that is
+// recorded as an execution partial, not as a full promise.
+func (w WriteSet) CoversSubtree(rel string) (bool, string) {
+	domain, err := normalizeSubtreeDomain(rel)
+	if err != nil {
+		return false, err.Error()
+	}
+	for _, pattern := range w.Allow {
+		normalized, err := normalizePattern(pattern)
+		if err != nil {
+			continue
+		}
+		if patternCoversSubtree(normalized, domain) {
+			return true, ""
+		}
+	}
+	return false, "the granted write domain is not covered by a directory rule of the task write set"
+}
+
+// normalizeSubtreeDomain validates one worktree-relative directory path. "."
+// means the whole worktree and is allowed.
+func normalizeSubtreeDomain(value string) (string, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: the write domain is empty", ErrWriteSetInvalid)
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", fmt.Errorf("%w: the write domain must not contain NUL", ErrWriteSetInvalid)
+	}
+	slashed := strings.ReplaceAll(trimmed, "\\", "/")
+	if strings.HasPrefix(slashed, "/") || isWindowsDrivePath(slashed) {
+		return "", fmt.Errorf("%w: the write domain must be relative to the worktree root", ErrWriteSetInvalid)
+	}
+	cleaned := path.Clean(slashed)
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("%w: the write domain must stay inside the worktree root", ErrWriteSetInvalid)
+	}
+	if strings.ContainsRune(cleaned, ':') {
+		return "", fmt.Errorf("%w: the write domain must not contain ':'", ErrWriteSetInvalid)
+	}
+	return cleaned, nil
+}
+
+// patternCoversSubtree reports whether one normalized allow pattern grants every
+// path under domain.
+func patternCoversSubtree(pattern, domain string) bool {
+	if pattern == "**" {
+		return true
+	}
+	if strings.HasSuffix(pattern, "/**") {
+		base := strings.TrimSuffix(pattern, "/**")
+		return base != "" && (base == domain || strings.HasPrefix(domain, base+"/"))
+	}
+	if strings.HasSuffix(pattern, "/") {
+		base := strings.TrimSuffix(pattern, "/")
+		return base != "" && (base == domain || strings.HasPrefix(domain, base+"/"))
+	}
+	return false
+}
+
 // Digest returns a stable, versioned digest of the manifest and the compiled
 // default exclusions. A different digest means a different write-set contract,
 // so an approval or candidate bound to the old digest does not apply.

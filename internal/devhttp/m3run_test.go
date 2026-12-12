@@ -255,7 +255,7 @@ func TestM3RunExecutorBindsReadsAndWrites(t *testing.T) {
 		Tool:       m3workspace.ToolCreateFile,
 		Arguments:  json.RawMessage(`{"path":"artifact.txt","content":"artifact\n","expected_version":"absent"}`),
 	}
-	proposal, precheck := runflow.PrecheckToolCall(createCall, executor, permit, testScope, 0, 1)
+	proposal, precheck := runflow.PrecheckToolCall(context.Background(), createCall, executor, permit, testScope, 0, 1, nil)
 	if !precheck.Admitted {
 		t.Fatalf("create_file was not admitted: %+v", precheck)
 	}
@@ -288,7 +288,7 @@ func TestM3RunExecutorBindsReadsAndWrites(t *testing.T) {
 		Tool:       m3workspace.ToolCreateFile,
 		Arguments:  json.RawMessage(`{"path":"../escape.txt","content":"x","expected_version":"absent"}`),
 	}
-	escapeProposal, escapePrecheck := runflow.PrecheckToolCall(escapeCall, executor, permit, testScope, 0, 2)
+	escapeProposal, escapePrecheck := runflow.PrecheckToolCall(context.Background(), escapeCall, executor, permit, testScope, 0, 2, nil)
 	if !escapePrecheck.Admitted {
 		t.Fatalf("a decode-valid proposal must reach the action point: %+v", escapePrecheck)
 	}
@@ -306,7 +306,7 @@ func TestM3RunExecutorBindsReadsAndWrites(t *testing.T) {
 		Tool:       m3workspace.ToolCreateFile,
 		Arguments:  json.RawMessage(`{"path":"nested/missing.txt","content":"x","expected_version":"absent"}`),
 	}
-	unknownProposal, unknownPrecheck := runflow.PrecheckToolCall(unknownCall, executor, permit, testScope, 0, 3)
+	unknownProposal, unknownPrecheck := runflow.PrecheckToolCall(context.Background(), unknownCall, executor, permit, testScope, 0, 3, nil)
 	if !unknownPrecheck.Admitted {
 		t.Fatalf("the write_failed proposal was not admitted: %+v", unknownPrecheck)
 	}
@@ -320,7 +320,7 @@ func TestM3RunExecutorBindsReadsAndWrites(t *testing.T) {
 
 	// A proposal with an unknown tool name never gets a version.
 	malformed := runflow.ToolCall{ToolCallID: "call-malformed", Tool: "delete_everything", Arguments: json.RawMessage(`{}`)}
-	if _, refused := runflow.PrecheckToolCall(malformed, executor, permit, testScope, 0, 4); refused.Admitted || refused.Reason != runflow.ToolReasonToolUnregistered {
+	if _, refused := runflow.PrecheckToolCall(context.Background(), malformed, executor, permit, testScope, 0, 4, nil); refused.Admitted || refused.Reason != runflow.ToolReasonToolUnregistered {
 		t.Fatalf("unknown tool precheck = %+v; want unregistered", refused)
 	}
 

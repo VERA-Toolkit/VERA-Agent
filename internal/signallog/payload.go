@@ -32,6 +32,13 @@ var payloadAuditKeys = []string{
 	"prompt_tokens", "completion_tokens", "total_tokens",
 	// Tool/model execution metadata.
 	"tool", "tool_call_id", "model", "attempt", "duration_ms",
+	// Execution-policy decision metadata (#468, shared with the #93/#94 fences):
+	// the closed refusal code, its axis, the bounded refusal target and scope,
+	// the allow/deny/suspend decision, the escalation flag, the audit event id
+	// (also the signal id of the row) and the per-axis enforcement statement, so
+	// a partial promise is visible in the audit chain instead of being consumed
+	// as full. All are metadata; none is command output or a body field.
+	"code", "axis", "target", "scope", "decision", "audit_event_id", "escalation", "enforcement",
 	// Envelope mirrors, so an audit row can be read without joining the columns.
 	"signal_id", "trace_id", "channel_type", "source", "destination", "topic", "priority",
 }

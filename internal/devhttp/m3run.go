@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/execpolicy"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
@@ -183,10 +184,18 @@ func (r *m3RunHost) setGate(runID runflow.RunID, gate m3RunGate) {
 // table rooted at the task worktree plus the task's compiled write table and,
 // when the host granted it, the bounded shell tool (one more tool name behind
 // the same lifecycle), the task-level permit covering exactly the exposed
-// names, and the provider-ready declarations projected from the same compiled
-// tables. The read root is the write root: the detached worktree is the only
-// workspace this service can see.
-func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runflow.Model, counters runflow.Counters, shellGrant *shelltool.Grant) (*m3RunHost, error) {
+// names, the provider-ready declarations projected from the same compiled
+// tables, and the single execution-policy decision face. The read root is the
+// write root: the detached worktree is the only workspace this service can see.
+//
+// The declared tiers are an upper bound enforced (and explained) at the decision
+// face, not an exposure filter: the task contract's tool face stays visible so a
+// tier crossing produces one of the eight closed machine refusals with an audit
+// event (APPROVAL_REQUIRED for a write under a read-only tier, FORBIDDEN_TOOL for
+// the shell there), never a generic lifecycle denial that would fall outside the
+// documented refusal set. A read-only tier therefore keeps fail-closed behaviour
+// while the refusal is decided at the policy face.
+func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runflow.Model, counters runflow.Counters, tiers execpolicy.Tiers, audit execpolicy.AuditSink, shellGrant *shelltool.Grant) (*m3RunHost, error) {
 	if task == nil {
 		return nil, errors.New("devhttp: M3 task is required")
 	}
@@ -233,6 +242,8 @@ func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runf
 	if shellTool != nil {
 		shellName = shellTool.Name()
 	}
+	policy := newM3ToolPolicy(tiers, m3WriteContract{set: task.WriteSet()}, m3RunRootRef(task.ID()), audit, shellTool,
+		toolDefinitionNames(readDefinitions), toolDefinitionNames(writeDefinitions))
 
 	sessionRef, err := newM3RunSession()
 	if err != nil {
@@ -246,6 +257,7 @@ func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runf
 		Model:           model,
 		Counters:        counters,
 		ToolExecutor:    executor,
+		ToolPolicy:      policy,
 		ToolPermit:      m3RunPermit(task, scope, readDefinitions, writeDefinitions, shellName),
 		ToolDefinitions: definitions,
 	})
@@ -256,6 +268,15 @@ func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runf
 		return nil, fmt.Errorf("devhttp: build the M3 task-bound run service: %w", err)
 	}
 	return &m3RunHost{svc: svc, scope: scope, session: sessionRef, shellCancel: shellCancel}, nil
+}
+
+// toolDefinitionNames returns the declared tool names of one projected table.
+func toolDefinitionNames(definitions []runflow.ToolDefinition) []string {
+	names := make([]string, 0, len(definitions))
+	for _, definition := range definitions {
+		names = append(names, definition.Name)
+	}
+	return names
 }
 
 // buildM3ShellTool assembles the optional bounded shell tool of one task. A nil

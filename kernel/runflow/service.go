@@ -60,6 +60,12 @@ type Config struct {
 	// ToolPermit is the host-injected range permit. It is required for a tool
 	// call to be admitted; a model never supplies one.
 	ToolPermit *ToolPermit
+	// ToolPolicy is the optional host policy decision face. When set, every
+	// registered, permitted and shape-valid call is decided by it before its
+	// action admission point; the host writes the allow/deny/suspend audit event
+	// and the refusal is carried into the durable record. nil keeps the M2
+	// lifecycle exactly as it was.
+	ToolPolicy ToolPolicy
 	// ToolDefinitions are the provider-ready declarations of the permit-covered
 	// tools, built once by the host from the compiled tool table. They are
 	// carried to every model round so a continuing adapter can replay the Chat
@@ -67,8 +73,12 @@ type Config struct {
 	// request byte-for-byte unchanged.
 	ToolDefinitions []ToolDefinition
 	// MaxToolRounds bounds how many model tool rounds one run may take. Zero
-	// means DefaultMaxToolRounds.
+	// means DefaultMaxToolRounds. A round whose calls were all refused does not
+	// consume this budget (ADR-059 Q3); MaxRefusedToolRounds bounds that case.
 	MaxToolRounds int
+	// MaxRefusedToolRounds bounds how many tool rounds may be refused without
+	// executing anything. Zero means DefaultMaxRefusedToolRounds.
+	MaxRefusedToolRounds int
 	// Signals is the optional append-only audit seam of the turn trace. When
 	// nil no trace id is generated and no signal is written; that is the
 	// unconfigured behavior of the SQLite bootstrap path. When set, one trace
@@ -98,8 +108,11 @@ type Service struct {
 	clockMu       sync.Mutex
 	lastTurnStart time.Time
 
-	// maxToolRounds bounds one run's ReAct tool rounds.
-	maxToolRounds int
+	// maxToolRounds bounds one run's ReAct tool rounds that actually executed a
+	// call. maxRefusedToolRounds bounds the all-refused rounds: a refusal does
+	// not consume the retry budget, but it cannot loop without bound either.
+	maxToolRounds        int
+	maxRefusedToolRounds int
 	// permit is the host range permit, cloned at construction so a caller
 	// cannot mutate it after the service starts.
 	permit *ToolPermit
@@ -131,6 +144,13 @@ func NewService(cfg Config) (*Service, error) {
 	if maxToolRounds < 1 {
 		return nil, fmt.Errorf("%w: max tool rounds must be positive", ErrInvalid)
 	}
+	maxRefusedToolRounds := cfg.MaxRefusedToolRounds
+	if maxRefusedToolRounds == 0 {
+		maxRefusedToolRounds = DefaultMaxRefusedToolRounds
+	}
+	if maxRefusedToolRounds < 1 {
+		return nil, fmt.Errorf("%w: max refused tool rounds must be positive", ErrInvalid)
+	}
 	permit := cfg.ToolPermit.clone()
 	if permit != nil {
 		if permit.Scope == "" || permit.Version < 1 {
@@ -139,14 +159,15 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
-		cfg:           cfg,
-		now:           func() time.Time { return now().UTC() },
-		replayLimit:   replayLimit,
-		maxToolRounds: maxToolRounds,
-		permit:        permit,
-		ctx:           ctx,
-		cancel:        cancel,
-		live:          make(map[RunID]*liveRun),
+		cfg:                  cfg,
+		now:                  func() time.Time { return now().UTC() },
+		replayLimit:          replayLimit,
+		maxToolRounds:        maxToolRounds,
+		maxRefusedToolRounds: maxRefusedToolRounds,
+		permit:               permit,
+		ctx:                  ctx,
+		cancel:               cancel,
+		live:                 make(map[RunID]*liveRun),
 	}, nil
 }
 
@@ -341,20 +362,8 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 	}
 
 	startedAt := s.now()
-	msg := Message{
-		MessageID: turn.MessageID,
-		RunID:     turn.RunID,
-		Role:      MessageRoleAssistant,
-		State:     MessageStateStreaming,
-		CreatedAt: startedAt,
-	}
-	messageStarted := EventDraft{
-		Type:    EventMessageStarted,
-		At:      startedAt,
-		Payload: map[string]string{"message_id": string(msg.MessageID)},
-	}
-	if _, err := s.appendAndPublish(turn, live, messageStarted, &Transition{State: StateStreaming, Message: &msg}); err != nil {
-		log.Printf("runflow: cannot publish message.started (class=storage)")
+	msg, ok := s.startAssistantMessage(turn, live, startedAt)
+	if !ok {
 		return
 	}
 
@@ -363,6 +372,10 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		result      GenerateResult
 		genErr      error
 		toolBatches []ToolBatchSummary
+		// budget tracks the executed-round and refusal-round bounds; a refused
+		// round does not consume the retry budget (ADR-059 Q3), while an
+		// expired replay, cancellation or unconfirmed execution does.
+		budget = toolRoundBudget{maxExecuted: s.maxToolRounds, maxRefused: s.maxRefusedToolRounds}
 	)
 	for round := 0; ; round++ {
 		attempt := round + 1
@@ -410,7 +423,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		if genErr != nil || len(result.ToolCalls) == 0 {
 			break
 		}
-		batches, err := s.executeToolRound(turn, live, round, result.Text, result.ToolCalls)
+		batches, stats, err := s.executeToolRound(turn, live, round, result.Text, result.ToolCalls)
 		if err != nil {
 			// A tool call whose durable record cannot be written must not be
 			// reported to the model as executable. Fail closed; the call's
@@ -424,7 +437,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 			genErr = ErrStopRequested
 			break
 		}
-		if round+1 >= s.maxToolRounds {
+		if budget.record(stats) {
 			genErr = NewModelFailure(ToolReasonRoundLimit, nil)
 			break
 		}
@@ -435,35 +448,9 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 	// same assistant message spans several model calls, so its completed text
 	// is everything streamed into it; the intermediate round text is not
 	// dropped from the message the client already received as deltas.
-	finalText := result.Text
-	if text.Len() > 0 && (finalText == "" || len(toolBatches) > 0) {
-		finalText = text.String()
-	}
-	if finalText != "" {
-		completed := Message{
-			MessageID:   msg.MessageID,
-			RunID:       turn.RunID,
-			Role:        MessageRoleAssistant,
-			State:       MessageStateCompleted,
-			Text:        finalText,
-			Digest:      DigestText(finalText),
-			Length:      len(finalText),
-			CreatedAt:   msg.CreatedAt,
-			CompletedAt: s.now(),
-		}
-		ev := EventDraft{
-			Type: EventMessageCompleted,
-			At:   completed.CompletedAt,
-			Payload: map[string]any{
-				"message_id": string(completed.MessageID),
-				"digest":     completed.Digest,
-				"length":     completed.Length,
-			},
-		}
-		if _, err := s.appendAndPublish(turn, live, ev, &Transition{Message: &completed}); err != nil {
-			log.Printf("runflow: cannot publish message.completed (class=storage)")
-			return
-		}
+	finalText := finalAssistantText(result, text.String(), len(toolBatches))
+	if !s.publishCompletedMessage(turn, live, msg, finalText) {
+		return
 	}
 
 	// Completed wins a Stop race: a stream that actually finished is never
@@ -481,6 +468,74 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 	default:
 		s.terminate(turn, live, chain, EventTurnFailed, StateFailed, OutcomeFailed, ModelErrorReason(genErr), "")
 	}
+}
+
+// startAssistantMessage publishes the message.started event of one run and
+// reports false when its durable write failed (already logged). The message is
+// the run's single assistant message; its start state is streaming.
+func (s *Service) startAssistantMessage(turn Turn, live *liveRun, startedAt time.Time) (Message, bool) {
+	msg := Message{
+		MessageID: turn.MessageID,
+		RunID:     turn.RunID,
+		Role:      MessageRoleAssistant,
+		State:     MessageStateStreaming,
+		CreatedAt: startedAt,
+	}
+	event := EventDraft{
+		Type:    EventMessageStarted,
+		At:      startedAt,
+		Payload: map[string]string{"message_id": string(msg.MessageID)},
+	}
+	if _, err := s.appendAndPublish(turn, live, event, &Transition{State: StateStreaming, Message: &msg}); err != nil {
+		log.Printf("runflow: cannot publish message.started (class=storage)")
+		return Message{}, false
+	}
+	return msg, true
+}
+
+// finalAssistantText is the completed text of one run: the final model call's
+// text, or the streamed deltas when the call produced none or a tool round
+// happened (the deltas the client already received are never dropped).
+func finalAssistantText(result GenerateResult, streamed string, toolRounds int) string {
+	finalText := result.Text
+	if streamed != "" && (finalText == "" || toolRounds > 0) {
+		finalText = streamed
+	}
+	return finalText
+}
+
+// publishCompletedMessage appends the message.completed event for finalText and
+// reports false when the durable write failed (already logged). An empty text
+// completes no message.
+func (s *Service) publishCompletedMessage(turn Turn, live *liveRun, msg Message, finalText string) bool {
+	if finalText == "" {
+		return true
+	}
+	completed := Message{
+		MessageID:   msg.MessageID,
+		RunID:       turn.RunID,
+		Role:        MessageRoleAssistant,
+		State:       MessageStateCompleted,
+		Text:        finalText,
+		Digest:      DigestText(finalText),
+		Length:      len(finalText),
+		CreatedAt:   msg.CreatedAt,
+		CompletedAt: s.now(),
+	}
+	event := EventDraft{
+		Type: EventMessageCompleted,
+		At:   completed.CompletedAt,
+		Payload: map[string]any{
+			"message_id": string(completed.MessageID),
+			"digest":     completed.Digest,
+			"length":     completed.Length,
+		},
+	}
+	if _, err := s.appendAndPublish(turn, live, event, &Transition{Message: &completed}); err != nil {
+		log.Printf("runflow: cannot publish message.completed (class=storage)")
+		return false
+	}
+	return true
 }
 
 // terminate appends the single terminal event and applies the terminal state in
