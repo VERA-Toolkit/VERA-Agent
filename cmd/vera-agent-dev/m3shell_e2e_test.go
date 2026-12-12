@@ -165,8 +165,10 @@ type m3ShellE2EEnv struct {
 // newM3ShellE2EEnv assembles the development host through the real
 // selectM3Surface path and the real devhttp.NewHandler. The shell flags are the
 // variables: both empty is the default-off host, the valid combination wires the
-// injected fake backend.
-func newM3ShellE2EEnv(t *testing.T, writeDomain, backend string, factory m3ShellBackendFactory, model runflow.Model) *m3ShellE2EEnv {
+// injected fake backend. fileTier/networkTier select the declared execution tier
+// so the read-only refusal leg can be driven end to end.
+func newM3ShellE2EEnv(t *testing.T, writeDomain, backend, fileTier, networkTier string,
+	factory m3ShellBackendFactory, model runflow.Model) *m3ShellE2EEnv {
 	t.Helper()
 	repo, baseline := m3ShellE2ERepo(t)
 	config, line, err := selectM3Surface(m3SurfaceOptions{
@@ -175,13 +177,16 @@ func newM3ShellE2EEnv(t *testing.T, writeDomain, backend string, factory m3Shell
 		targetRepo:       repo,
 		manifestPath:     m3ShellE2EManifest(t),
 		reviewerVerdict:  "accept",
+		fileTier:         fileTier,
+		networkTier:      networkTier,
 		shellWriteDomain: writeDomain,
 		shellBackend:     backend,
 		model:            model,
 		newShellBackend:  factory,
 	})
 	if err != nil {
-		t.Fatalf("selectM3Surface(write domain %q, backend %q) = %v", writeDomain, backend, err)
+		t.Fatalf("selectM3Surface(write domain %q, backend %q, file tier %q, network tier %q) = %v",
+			writeDomain, backend, fileTier, networkTier, err)
 	}
 	cfg := devhttp.Config{
 		Enabled:       true,
@@ -314,7 +319,7 @@ func m3ShellE2EFirstResult(t *testing.T, request runflow.GenerateRequest) runflo
 func TestM3ShellDefaultOffDoesNotRegisterE2E(t *testing.T) {
 	model := &m3ShellE2EModel{}
 	fake := &fakeM3ShellBackend{}
-	env := newM3ShellE2EEnv(t, "", "", fake.factory, model)
+	env := newM3ShellE2EEnv(t, "", "", "", "", fake.factory, model)
 	if env.config.Shell != nil {
 		t.Fatalf("default host M3 shell grant = %+v; want nil", env.config.Shell)
 	}
@@ -323,6 +328,9 @@ func TestM3ShellDefaultOffDoesNotRegisterE2E(t *testing.T) {
 	}
 	if probes, _, runs := fake.counts(); probes != 0 || runs != 0 {
 		t.Fatalf("default host backend probes/runs = %d/%d; want none", probes, runs)
+	}
+	if calls := fake.factoryCalls(); calls != 0 {
+		t.Fatalf("default host backend factory calls = %d; want none", calls)
 	}
 	env.open(t)
 	defer env.close(t)
@@ -353,7 +361,7 @@ func TestM3ShellDefaultOffDoesNotRegisterE2E(t *testing.T) {
 func TestM3ShellGrantOnRegistersAndExecutesE2E(t *testing.T) {
 	model := &m3ShellE2EModel{}
 	fake := &fakeM3ShellBackend{}
-	env := newM3ShellE2EEnv(t, "workspace", "podman", fake.factory, model)
+	env := newM3ShellE2EEnv(t, "workspace", "podman", "", "", fake.factory, model)
 	if env.config.Shell == nil || env.config.Shell.WriteDomain != "workspace" {
 		t.Fatalf("M3 shell grant = %+v; want write domain workspace", env.config.Shell)
 	}
@@ -391,5 +399,44 @@ func TestM3ShellGrantOnRegistersAndExecutesE2E(t *testing.T) {
 	}
 	if _, _, runs := fake.counts(); runs != 1 {
 		t.Fatalf("backend runs = %d; want exactly one shell execution through the permit", runs)
+	}
+}
+
+// TestM3ShellReadOnlyTierRefusesCallE2E pins the actual semantics of a valid
+// declarative tier above the shell: a read-only file tier with the shell flags
+// starts the host (the shell tool stays visible and the startup line reports
+// file=full because the mount can never execute), and every shell call is refused
+// at the policy face as FORBIDDEN_TOOL with the file enforcement fact, reaching no
+// sandbox run (#55 review std-2/spec-2).
+func TestM3ShellReadOnlyTierRefusesCallE2E(t *testing.T) {
+	model := &m3ShellE2EModel{}
+	fake := &fakeM3ShellBackend{}
+	env := newM3ShellE2EEnv(t, "workspace", "podman", "read-only", "", fake.factory, model)
+	if env.config.Shell == nil {
+		t.Fatal("the read-only tier must keep the shell grant exposed (the refusal is decided at the policy face)")
+	}
+	if !strings.Contains(env.line, "M3 shell tool: enabled (backend=podman; write_domain=workspace; file=full") {
+		t.Fatalf("startup line = %q; want the enabled shell with file=full", env.line)
+	}
+	env.open(t)
+	defer env.close(t)
+	runID := env.runTurn(t)
+	env.waitGate(t, runID)
+
+	if model.callCount() < 2 {
+		t.Fatalf("model rounds = %d; want the refused tool round followed by a completion", model.callCount())
+	}
+	result := m3ShellE2EFirstResult(t, model.request(1))
+	if result.ToolDisposition != runflow.ToolDenied {
+		t.Fatalf("read-only shell disposition = %q; want denied", result.ToolDisposition)
+	}
+	if result.Error == nil || result.Error.Code != "FORBIDDEN_TOOL" {
+		t.Fatalf("read-only shell error = %+v; want the FORBIDDEN_TOOL policy refusal", result.Error)
+	}
+	if !strings.Contains(result.Error.Enforcement, "file=full") {
+		t.Fatalf("read-only refusal enforcement = %q; want the honest file=full fact", result.Error.Enforcement)
+	}
+	if _, _, runs := fake.counts(); runs != 0 {
+		t.Fatalf("read-only tier executed %d shell run(s); want none", runs)
 	}
 }

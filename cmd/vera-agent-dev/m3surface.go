@@ -7,7 +7,11 @@ package main
 // host-only flags --m3-shell-write-domain and --m3-shell-backend put it into the
 // task-bound run's model tool table and permit, and an unusable grant fails
 // startup instead of being silently disabled. The grant is host configuration: a
-// request or a model can never supply, replace or widen it.
+// request or a model can never supply, replace or widen it. A *valid* execution
+// tier that cannot execute the shell (read-only file tier or network allowlist)
+// is not a startup error: the tool stays exposed and every shell call is refused
+// at the policy face with the documented closed code, keeping the tier semantics
+// and the refusal-readings surface honest.
 //
 // Everything here is startup-time selection. The per-task shelltool.Tool is
 // assembled by devhttp from the selected grant, bound to that task's detached
@@ -95,8 +99,12 @@ type m3SurfaceOptions struct {
 func selectM3Surface(opts m3SurfaceOptions) (*devhttp.M3HostConfig, string, error) {
 	config, line := selectM3Host(opts.worktreeBase, opts.targetRepo, opts.manifestPath, opts.reviewerVerdict)
 	if config == nil && m3ShellRequested(opts.shellWriteDomain, opts.shellBackend) {
-		return nil, "", fmt.Errorf("%w: the shell flags require the M3 host surface "+
-			"(--m3-worktree-base, --m3-target-repo and --m3-verify-manifest)", errM3ShellConfig)
+		// Keep the specific selectM3Host reason (missing flag, unusable target
+		// repository, invalid manifest, ...) instead of replacing it with a
+		// generic "missing flags" sentence: the operator must see what actually
+		// made the /m3 surface not configured.
+		return nil, "", fmt.Errorf("%w: the shell flags require a usable M3 host surface (%s)",
+			errM3ShellConfig, line)
 	}
 	grant, backendName, err := selectM3Shell(opts.ctx, opts.shellWriteDomain, opts.shellBackend,
 		opts.targetRepo, opts.newShellBackend)
@@ -108,9 +116,13 @@ func selectM3Surface(opts m3SurfaceOptions) (*devhttp.M3HostConfig, string, erro
 	}
 	tiers, tiersLine, tiersErr := selectM3Tiers(opts.fileTier, opts.networkTier, grant != nil)
 	if tiersErr != nil {
-		// A tier declaration the shell grant cannot execute under must not turn
-		// into a silently disabled shell: the operator asked for the tool, so the
-		// inconsistent configuration fails startup explicitly.
+		// An unusable tier declaration fails the whole /m3 surface closed in the
+		// default (no shell) case. When a shell grant was requested, silently
+		// dropping that grant would hide the misconfiguration, so it fails startup
+		// explicitly. A *valid* read-only or network-allowlist declaration is not
+		// an error here: the host starts with the shell exposed and every shell
+		// call is refused at the policy face (FORBIDDEN_TOOL / NETWORK_DENIED),
+		// which is the documented tier semantics.
 		if grant != nil {
 			return nil, "", fmt.Errorf("%w: %v", errM3ShellConfig, tiersErr)
 		}
@@ -124,6 +136,44 @@ func selectM3Surface(opts m3SurfaceOptions) (*devhttp.M3HostConfig, string, erro
 	line += "; " + tiersLine + "; " + devhttp.PolicyAuditLine(config.Audit) + "; " +
 		m3ShellStatusLine(grant, backendName, *tiers)
 	return config, line, nil
+}
+
+// m3SurfaceFlags is the raw /m3 host flag set, grouped so run() keeps a single
+// small assembly call site instead of growing a second inline block (the
+// function-length standard; #55 review). The keys are the flag values; no value
+// is reachable from a request.
+type m3SurfaceFlags struct {
+	worktreeBase     string
+	targetRepo       string
+	manifestPath     string
+	reviewerVerdict  string
+	fileTier         string
+	networkTier      string
+	shellWriteDomain string
+	shellBackend     string
+}
+
+// selectM3SurfaceForHost is the command's /m3 assembly seam: it binds the parsed
+// flags to the process model, the shared counters, the PostgreSQL signal seam and
+// the real podman backend factory, then delegates to selectM3Surface. Keeping the
+// bind here means the command and the tests assemble through one function.
+func selectM3SurfaceForHost(ctx context.Context, flags m3SurfaceFlags, model runflow.Model,
+	counters runflow.Counters, signalDB signallog.DB) (*devhttp.M3HostConfig, string, error) {
+	return selectM3Surface(m3SurfaceOptions{
+		ctx:              ctx,
+		worktreeBase:     flags.worktreeBase,
+		targetRepo:       flags.targetRepo,
+		manifestPath:     flags.manifestPath,
+		reviewerVerdict:  flags.reviewerVerdict,
+		fileTier:         flags.fileTier,
+		networkTier:      flags.networkTier,
+		shellWriteDomain: flags.shellWriteDomain,
+		shellBackend:     flags.shellBackend,
+		model:            model,
+		counters:         counters,
+		signalDB:         signalDB,
+		newShellBackend:  newM3ShellBackend,
+	})
 }
 
 // m3ShellRequested reports whether the operator asked for the bounded shell tool
@@ -192,25 +242,27 @@ func selectM3Shell(ctx context.Context, writeDomain, backendValue, targetRepo st
 	return grant, backendName, nil
 }
 
-// m3ShellDomainFailure classifies a shelltool.NewTool failure into the fixed
-// startup message classes without echoing an absolute host path. The matched
-// phrases are the stable failure-class wording of shelltool's write-domain
-// resolution (#467), not free-form driver text.
+// m3ShellDomainFailure maps a shelltool write-domain failure onto the explicit
+// startup message class without echoing an absolute host path. The classification
+// uses the exported shelltool ErrWriteDomain* sentinels with errors.Is, never the
+// error text (go-subrepository-standards §9, #55 review); an error outside those
+// classes falls back to one generic message.
 func m3ShellDomainFailure(err error) error {
-	text := err.Error()
 	switch {
-	case strings.Contains(text, "does not exist"):
+	case errors.Is(err, shelltool.ErrWriteDomainMissing):
 		return fmt.Errorf("%w: the shell write domain does not exist in the M3 target repository", errM3ShellConfig)
-	case strings.Contains(text, "is not a directory"):
+	case errors.Is(err, shelltool.ErrWriteDomainNotDir):
 		return fmt.Errorf("%w: the shell write domain is not a directory", errM3ShellConfig)
-	case strings.Contains(text, "resolves outside"):
+	case errors.Is(err, shelltool.ErrWriteDomainOutside):
 		return fmt.Errorf("%w: the shell write domain resolves outside the M3 target repository", errM3ShellConfig)
-	case strings.Contains(text, "must stay inside"):
+	case errors.Is(err, shelltool.ErrWriteDomainEscape):
 		return fmt.Errorf("%w: the shell write domain must stay inside the M3 target repository", errM3ShellConfig)
-	case strings.Contains(text, "must be relative"):
+	case errors.Is(err, shelltool.ErrWriteDomainNotRelative):
 		return fmt.Errorf("%w: the shell write domain must be relative to the M3 target repository", errM3ShellConfig)
-	case strings.Contains(text, "must not contain"):
+	case errors.Is(err, shelltool.ErrWriteDomainInvalid):
 		return fmt.Errorf("%w: the shell write domain contains a forbidden character", errM3ShellConfig)
+	case errors.Is(err, shelltool.ErrWriteDomainRequired):
+		return fmt.Errorf("%w: the shell write domain is required", errM3ShellConfig)
 	default:
 		return fmt.Errorf("%w: the shell write domain is not usable", errM3ShellConfig)
 	}

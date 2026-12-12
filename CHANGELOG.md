@@ -15,10 +15,18 @@
   `shell` tool with that write domain in the model tool table and the permit. A
   shell flag that cannot be enabled — write domain missing/not a directory/out
   of the target repository, unknown backend, backend probe failure, a shell
-  request without a configured `/m3` surface, or a declared execution tier the
-  shell cannot execute under — fails startup explicitly instead of starting the
-  host with a silently disabled shell tool (configuration class exits 2, an
-  unavailable sandbox backend exits 1). The enabled `/m3` startup line always
+  request without a usable `/m3` surface, or an unusable execution-tier
+  declaration (a value outside the closed set, `danger-full-access`,
+  `network full` or `process isolated`) — fails startup explicitly instead of
+  starting the host with a silently disabled shell tool (configuration class
+  exits 2, an unavailable sandbox backend exits 1). The write-domain failure
+  classes are exported by `internal/shelltool` as `ErrWriteDomain*` sentinels so
+  the host classifies them with `errors.Is` instead of matching error text. A
+  *valid* read-only file tier or network-allowlist declaration with the shell
+  flags is not a startup error: the host starts, the shell tool stays exposed and
+  every shell call is refused at the policy face (`FORBIDDEN_TOOL` /
+  `NETWORK_DENIED`) with the file axis still reported as `full`, matching the
+  documented tier semantics. The enabled `/m3` startup line always
   declares the shell state, including the default-off form, and the enabled form
   names the backend, the canonical write domain and the per-axis enforcement
   statement (the file axis is `partial` exactly when the shell mount can

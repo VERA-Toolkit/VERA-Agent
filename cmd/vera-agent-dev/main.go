@@ -245,17 +245,13 @@ func run(args []string) int {
 	}
 
 	// M3 host surface: host-only configuration of the controlled-change
-	// worktree lifecycle. It is assembled only from these flags; a request can
-	// never name the target repository, a worktree path, a verification program
-	// or the bounded shell grant. An incomplete or unusable configuration leaves
-	// the whole /m3 namespace in the explicit not_configured state instead of a
-	// half-enabled one. The deterministic precheck reviewer is a development-only
-	// seam. The bounded shell tool (#473) is off unless both
-	// --m3-shell-write-domain and --m3-shell-backend podman are supplied; a shell
-	// flag that cannot be enabled fails startup explicitly instead of starting
-	// with the tool silently disabled.
-	m3Config, m3Line, m3Err := selectM3Surface(m3SurfaceOptions{
-		ctx:              ctx,
+	// worktree lifecycle, the task-bound run seams, the declared execution tiers,
+	// the policy audit sink and the optional bounded shell grant. A request can
+	// never name or widen any of it; an incomplete M3 flag set keeps the whole
+	// /m3 namespace not configured and a shell flag that cannot be enabled fails
+	// startup explicitly (selectM3Surface owns the validation and the startup
+	// line).
+	m3Config, m3Line, m3Err := selectM3SurfaceForHost(ctx, m3SurfaceFlags{
 		worktreeBase:     *m3WorktreeBase,
 		targetRepo:       *m3TargetRepo,
 		manifestPath:     *m3VerifyManifest,
@@ -264,11 +260,7 @@ func run(args []string) int {
 		networkTier:      *m3NetworkTier,
 		shellWriteDomain: *m3ShellWriteDomain,
 		shellBackend:     *m3ShellBackend,
-		model:            model,
-		counters:         runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
-		signalDB:         signalDB,
-		newShellBackend:  newM3ShellBackend,
-	})
+	}, model, runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls}, signalDB)
 	if m3Err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", m3Err)
 		return m3ShellExitCode(m3Err)

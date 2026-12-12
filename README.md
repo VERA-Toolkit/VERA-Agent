@@ -194,7 +194,7 @@ GOWORK=off VERA_TEST_PODMAN=1 go test ./internal/sandbox -run TestPodmanSandboxI
 |---|---|---|
 | `--m3-shell-write-domain` | `task-worktree-relative dir`；空 = 不启用 | 授予 shell 的 `workspace-write` 写域。启动时以 `--m3-target-repo` 为根校验：必须存在且是目录；`/` 与 `\` 统一规范化成同一个相对域；绝对路径、`..` 越界、symlink/junction 解析逃逸、文件、缺失一律启动即拒。任务打开时 devhttp 再针对该任务的 detached worktree 解析同一相对域（worktree 里不存在则任务 open 失败闭，不静默缩小） |
 | `--m3-shell-backend` | `none`（默认）/ `podman` | 沙箱后端。仅 `podman` 实现；其他值启动即拒。启动时对所选 backend 做一次 probe：失败即 fail-closed（`exit 1`），**不**启动成「已配置但永远拒」的死 shell |
-| 组合校验 | — | 只给写域不给 backend、只给 backend 不给写域、给了 shell flag 但 `/m3` 未配置、shell 与不可执行档位（如 `--m3-file-tier danger-full-access`）冲突 → **启动显式失败**（配置类 `exit 2`），不静默禁用 |
+| 组合校验 | — | 只给写域不给 backend、只给 backend 不给写域、给了 shell flag 但 `/m3` 不可用、shell 与**不可用的档位声明**（闭集外、`danger-full-access`、`network full`、`process isolated`）冲突 → **启动显式失败**（配置类 `exit 2`），不静默禁用。**合法**的 `read-only` / `network allowlist` 声明不是启动错误：宿主启动、shell 仍暴露，每次调用在策略面被 `FORBIDDEN_TOOL` / `NETWORK_DENIED` 拒（文件轴仍 `full`） |
 
 接线：仅当写域非空且 backend=`podman` 时，启动构造 `sandbox.NewPodmanBackend`、用 `shelltool.NewTool`（root=dev host 仓库 worktree 的 `--m3-target-repo`）校验写域并 probe，然后注入 `M3HostConfig.Shell`（grant = 规范化写域 + backend）。任务 run 的工具表/permits 由 devhttp 的 `buildM3ShellTool` 从该 grant 构造，**模型看不到 `--m3-shell-*` 的任何值**。
 
@@ -204,21 +204,24 @@ GOWORK=off VERA_TEST_PODMAN=1 go test ./internal/sandbox -run TestPodmanSandboxI
 M3 host surface: enabled (...); execution policy: tiers file=workspace-write network=none process=shared-host (derived: ...); enforcement file=partial network=full process=partial cleanup=partial; execution policy audit: in-memory only (...); M3 shell tool: enabled (backend=podman; write_domain=internal/admission; file=partial network=full process=partial cleanup=partial)
 ```
 
-默认关时同一位置是 `M3 shell tool: disabled (empty --m3-shell-write-domain; the model tool table and permit carry no shell)`。`file=partial` 只在 shell 挂载真能执行时出现（workspace-write + network `none`）；read-only 或 allowlist 下 shell 调用在执行前被拒，文件轴仍 `full`。
+默认关时同一位置是 `M3 shell tool: disabled (empty --m3-shell-write-domain; the model tool table and permit carry no shell)`。`file=partial` 只在 shell 挂载真能执行时出现（workspace-write + network `none`）；read-only 或 allowlist 下 shell 调用在执行前被拒，文件轴仍 `full`——此时宿主**照常启动**（`enabled ... file=full`），因此「`--m3-file-tier read-only` + shell flags」可用于取得 `FORBIDDEN_TOOL` 的真实拒绝读数，而不是启动错误。
 
-**S5 阶段 B 真实 run 命令模板（host 侧）**：真实 run 由主仓 acceptance 驱动；驱动把下列 host flag 透传进 Agent 进程（主仓 `real_m3.py` 的透传属主仓改动，不在本仓）。零调用 preflight 通过后再花预算：
+**S5 阶段 B 真实 run 命令模板（host 侧）**：真实 run 由主仓 acceptance 驱动；驱动把下列 host flag 透传进 Agent 进程（主仓 `real_m3.py` 的透传属主仓改动，不在本仓）。模板在 **VERA 主仓根**执行，`VERA_ROOT` 同时作为 `go run`（agent 仓）与 target repo 路径的基准，逐行 cwd 自洽；零调用 preflight 通过后再花预算：
 
 ```bash
-# 前置：podman machine 已启动，alpine digest-pinned 镜像已存在；access.json 由 owner 注入
+# 在 VERA 主仓根执行；agent 仓 = modules/vera-agent，target repo = modules/vera-router。
+# 前置：podman machine 已启动，alpine digest-pinned 镜像已存在；access.json / verify-manifest.json 由 owner 注入。
+VERA_ROOT="$PWD"
+cd "$VERA_ROOT/modules/vera-agent"
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
 VERA_AGENT_ROUTER_BASE_URL='http://127.0.0.1:8080' \
 VERA_AGENT_ROUTER_CREDENTIAL='<owner-injected>' \
 VERA_AGENT_ROUTER_MODEL='deepseek-flash' \
   go run ./cmd/vera-agent-dev --dev-unauthenticated --addr 127.0.0.1:0 \
-  --agent-instance dev-sl1b --access-file "$PWD/access.json" \
-  --m3-worktree-base "$PWD/.m3-worktrees" \
-  --m3-target-repo "$PWD/modules/vera-router" \
-  --m3-verify-manifest "$PWD/verify-manifest.json" \
+  --agent-instance dev-sl1b --access-file "$VERA_ROOT/.scratch/access.json" \
+  --m3-worktree-base "$VERA_ROOT/.scratch/m3-worktrees" \
+  --m3-target-repo "$VERA_ROOT/modules/vera-router" \
+  --m3-verify-manifest "$VERA_ROOT/.scratch/verify-manifest.json" \
   --m3-file-tier workspace-write --m3-network-tier none \
   --m3-shell-write-domain internal/admission --m3-shell-backend podman
 ```
