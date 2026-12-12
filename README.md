@@ -60,6 +60,7 @@ curl -sS -X POST http://127.0.0.1:<port>/sessions/inputs \
 | M1 turn/run | `/runs*` | 显式 turn、SSE 事件流与 Last-Event-ID 续读、Stop、历史读取 |
 | M2 只读工具 | 工具 seam | `list_files` / `search_text` / `read_file`，固定 root + 范围许可，零执行越界 |
 | M3 受控修改 | `/m3/*` | worktree/写域/候选 diff/前核/固定验证/五类证据/人审决定（仅显式启用） |
+| SL1-b 有界 shell | M3 任务 run 工具面 | `shell` 工具：argv 级、一次性 podman 容器、只读根 + 写域挂载；默认不启用，需宿主 grant + 沙箱可用（仅显式启用） |
 | 阶段 3 组运行 | `POST /group/runs` | 1 确定性主管 + 2 只读 worker 的同步组运行：组内消息全量入同一外部 trace 子树，plan/steps 写回 `exec` 两张表（仅显式启用 + PostgreSQL） |
 | 审计链路 | `internal/signallog` | `signal.signal_log` 只追加写入：全局链哈希、trace_seq、payload 元数据白名单、月度分区 |
 | turn 信号链 | `internal/runsignals` | PostgreSQL 路径按 turn 生成 `trace_id`，写线性因果链（输入接纳 → turn 开始 → 每轮 dispatch/reply → 终态） |
@@ -159,6 +160,32 @@ M2 主 service（`POST /sessions/{id}/turns`）在 PostgreSQL 路径上为每个
 **兼容性注记（#354，gate `reason` 词汇收紧）**：`gate.status`/`gate.verification` 未变，`gate.reason` 由「首个失败 checklist id / 语义 token」收紧为上述有界三值。规范侧核对结论：`docs/specs/m3-controlled-change-delta.md:154` 只把 gate 定义为含可选 `reason` 的对象，`:165` 明确 `reason` 是「可选的有界机器码」，**未冻结取值面**（冻结的是 `status`/`verification`）；因此本变更**无契约变更**，只有消费方需要 re-pin。主仓唯一已知消费方是 acceptance `m3-react-write-loop`：`scripts/acceptance/fixtures/expected/m3_react_write_loop.json:67` 的 `negative_gate_reason` 仍钉 `diff_present`，`scripts/acceptance/cases/m3-react-write-loop/entry.py:26`（docstring）与 `:491-496`（精确断言）、`scripts/acceptance/README.md:317`/`:528` 的说明文字需同步改为 `precheck_failed`。这些主仓文件不在本仓改动范围内，由主仓票 **#417** 执行 re-pin；依赖顺序为 **#354 合入 → 主仓 gitlink bump → #417 执行**。在 #417 落地前，主仓 `--case m3-react-write-loop` 预期红（属预期消费方 re-pin，不是本仓回归）。
 
 **兼容性注记（#418，M3 verify 候选读取消分类）**：新增的 `499 refused/cancelled/request_cancelled` 只出现在本地开发宿主的 `/m3` 错误面，且仅当客户端已断开（响应不可达，仅用于宿主日志与机械断言）；`Verifier.Verify` 的成功/失败/超时/取消语义与 termination 证据、`/m3` 路由形状、P00-01 均未变。取消落在「宿主读候选」窗口时，`POST /m3/tasks/{id}/verify` 会在应答前记一条 `not_run` attempt（`reason=cancelled_before_candidate`、零 candidate binding）；`GET /m3/tasks/{id}/evidence` 的 verification 类对该零绑定记录报 `unknown`（按旧的「key 与 live key 不同 → stale」约定会误报 stale），有界 `result_sha256` 照常可读。该任务只保留最新一条验证事实（last-writer-wins），取消记录会替换上一个 attempt，故其 termination 证据不再出现在 evidence 读面。主仓 `docs/specs/m3-controlled-change-delta.md` §10.3（错误面闭集）/§10.4（verification 状态规则）与 acceptance `scripts/acceptance/cases/m3-negative-matrix/entry.py` 的早取消 not_run 分支需随 gitlink bump re-pin，由主仓票 **#452** 承担；依赖顺序为 **#418 合入 → 主仓 gitlink bump → #452 执行**。在 #452 落地前，主仓 spec 的 §10.3/§10.4 与本仓实现对 499/零绑定 unknown 存在文档偏差（spec 自标实现约定、不冻结），acceptance 早取消分支因 #363 屏障当前不可达，`--case m3-negative-matrix` 预期不受影响。
+
+## Bounded shell tool (M3 task-bound, development only)
+
+SL1-b 的有界 shell 工具（#467）让模型在 M3 任务 run 中提议**一条 argv 级命令**，由开发宿主在一次性 podman 容器中执行。它**默认不启用**：`M3HostConfig.Shell` 为 nil 时 `shell` 工具既不在 permit 里也不在模型可见工具表中，模型连提议都做不到。传入 host-only grant（含任务 worktree 内的写域 + 注入的 sandbox backend）后才启用；无授权或沙箱不可用一律结构化拒绝，**不降级为宿主裸执行**。本票只到宿主配置层（`M3HostConfig.Shell`），尚未加命令行 flag / 请求面字段，dev host 的档位接线属 #468。
+
+| 项 | 承诺 | 不承诺 / 已知 partial |
+|---|---|---|
+| 命令形态 | `argv` 数组直接 exec，无 shell；重定向/管道/命令替换/控制流/heredoc/换行/进程替换/变量展开在判定面结构性拒绝；`sh`/`bash`/`env`/`xargs`/`podman`/`mount`/`kill`/`curl` 等重开组合或越出容器的命令拒绝 | 不解析命令参数内容的语义（如 `python -c` 的程序正文不审）；拒绝命令集是编译期闭集，新增需理由 + 单测 |
+| 文件效应 | 任务 worktree 只读挂载 + 授权写域以同路径读写挂载；`cwd` 必须落在写域内（`..`、绝对路径、symlink 越界、缺失目录均拒）；容器根只读 + `/tmp` tmpfs | Windows drvfs 不映射 ACL/mode；写域是挂载粒度；宿主侧 junction/symlink 语义与 Linux 不同 |
+| 网络 | `--network none`（仅 lo、无路由、无 DNS） | 未实现 allowlist（显式拒绝，不静默降级）；不承诺 DNS 级拦截或数据外带防护 |
+| 进程/资源 | 每命令一个一次性容器；`--cpus/--memory/--pids-limit` 限额；watchdog 超时后 kill 整个容器 cgroup | Phase 2 单机恒 shared-host，不承诺内核隔离/防逃逸；限额不是安全边界 |
+| 输出 | stdout/stderr 各默认 64 KiB 上限；超限继续 drain 并标记 `output_truncated`；退出码/宿主 kill 事实/耗时如实回填 | Windows podman 客户端逐行吞吐约 50–60 KB/s，大产物应写工作区文件 |
+| 取消/清理 | ctx 取消或超时 → `podman kill` + drain + `podman rm -f`；启动时按 `vera.sl1b.managed` label sweep 残留；关闭任务会取消进行中的 shell 命令 | 宿主崩溃/强杀后只能尽力 sweep，partial 如实上报 |
+| env/凭据 | 只转发 host 声明清单的**变量名**（`-e NAME`，值不进 argv、不继承宿主 env）；本票凭据面为空，凭据形态变量直接拒启 | 不承诺对同宿主用户保密（`podman inspect` 窗口）；完整凭据注入属后续 |
+
+失败分类互斥且机读：`ok` / `nonzero_exit` / `timeout` / `cancelled` / `output_truncated` 都是**已执行**结果的 `output.code`（`killed`/`signal` 说明是宿主杀的）；`invalid_command` / `forbidden_command` / `sandbox_unavailable` 是未执行的拒绝，带机读 `code` 与 `hint`（`hint` 目前折叠进有界 `message`，独立字段由 #468 提供）。runflow 侧映射：前两者 → `denied`，`sandbox_unavailable` → `unavailable`，均不消耗重试预算。
+
+单测不依赖 podman（注入 fake CLI / fake backend）；真实容器腿显式 opt-in：
+
+```bash
+GOWORK=off VERA_TEST_PODMAN=1 go test ./internal/sandbox -run TestPodmanSandboxIntegration -count=1 -v -timeout 10m
+```
+
+未设 `VERA_TEST_PODMAN=1` 时该用例显式 `SKIP`（不是 PASS）；需要本机 podman machine 运行且 `docker.io/library/alpine:latest` 已存在。用例覆盖：只读命令成功、写域外写被只读挂载拒绝、写域内写成功、超时被杀且清理无残留。
+
+**已知缺口（#468 S4 / 后续）**：权限档位与统一拒因闭集（`FORBIDDEN_WRITE_DOMAIN` 等）、拒绝事件写 signal_log、precheck 阶段就返回结构化拒因（当前结构拒绝在执行边界）、`hint` 独立字段、execve 级第二层拦截、allowlist egress、dev host 命令行开关。此外 shell 命令能读取容器内可见的**已跟踪**工作区文件（因此读取敏感文件并把内容带回 stdout 不受 M2 只读工具 hard-exclude 策略约束），输出侧泄露检测属 #94；本票不承诺输出侧防护，也未接真实 provider。
 
 ## Agent group run (development only, PostgreSQL only)
 
@@ -309,6 +336,8 @@ dispatch → 执行 → collect → 聚合，并把组内每条消息写进**调
   尚无路由；`task_progress` 由内存 fabric/主管记录（worker 无 audit handle），真实 provider 只在宿主
   注入 managedcall 适配时生效。`GroupComm` 的内存实现是阶段 3 的物理载体，阶段 4 换中台实现不改调用方。
 - assembly criteria 消费尚未实现：模块内没有真实调用点，因此不预建接口；未来按真实调用方再建。
+- 有界 shell 工具默认关闭且不是通用隔离边界：它只在 M3 任务 run 上按宿主 grant 暴露，容器限额与 namespace 不等于内核级隔离，sandbox `process` 轴恒报 `partial`；无沙箱时拒绝而不会在宿主裸跑。
+- shell 工具不提供 allowlist 网络、不审命令参数语义、不保证宿主崩溃后的清理；这些属 #468/S4 与后续票。
 
 ## Layout
 
@@ -328,6 +357,8 @@ internal/
   store/ pgstore/ sqlitestore/  # 持久化 seam 与两后端
   execstore/           # exec 层域 seam（task plan/只追加 step）；PG 实现，SQLite 显式 Unsupported
   m3workspace/ m3precheck/ m3verify/ m3review/  # M3 受控修改
+  shelltool/           # SL1-b 有界 shell 工具：argv 结构判定、写域 cwd、sandbox spec 装配
+  sandbox/             # SL1-b 沙箱 seam：一次性 podman 容器、输出上限、kill/清理/sweep、失败分类
   tools/               # 只读工具
 group/                 # 阶段 3 组运行时：GroupComm、确定性主管、runflow worker（顶层公开包）
 runtime/               # ADR-094 已批准占位（group → runtime → contracts，暂无接口；执行实现驻 kernel/runflow）

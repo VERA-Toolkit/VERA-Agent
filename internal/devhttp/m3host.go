@@ -39,6 +39,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/shelltool"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
@@ -70,6 +71,12 @@ type M3HostConfig struct {
 	// RunCounters exposes the task-bound run model/tool calls through GET
 	// /health. They are the same shared counters the M1 service reports.
 	RunCounters runflow.Counters
+	// Shell is the optional bounded shell-tool grant of the task-bound runs.
+	// nil means the shell tool is not exposed at all (the default): the model
+	// never sees it and the permit never lists it. A non-nil grant is explicit
+	// host authorization for workspace-write plus the sandbox execution; a task
+	// whose write domain cannot be resolved fails the open closed.
+	Shell *shelltool.Grant
 }
 
 // validate rejects an incomplete M3 configuration. A nil config is the disabled
@@ -93,6 +100,11 @@ func (c *M3HostConfig) validate() error {
 	}
 	if err := c.VerifyManifest.Validate(); err != nil {
 		return fmt.Errorf("devhttp: M3 verification manifest is invalid: %w", err)
+	}
+	if c.Shell != nil {
+		if err := shelltool.ValidateGrant(*c.Shell); err != nil {
+			return fmt.Errorf("devhttp: M3 shell grant is invalid: %w", err)
+		}
 	}
 	return nil
 }
@@ -531,7 +543,7 @@ func (h *handler) m3OpenTask(w http.ResponseWriter, r *http.Request) {
 	// surface. A seam that cannot be assembled fails the open closed instead of
 	// leaving a half-bound task behind.
 	if h.cfg.M3.RunModel != nil {
-		runHost, runErr := buildM3RunHost(task, h.access(r).GrantedScope, h.cfg.M3.RunModel, h.cfg.M3.RunCounters)
+		runHost, runErr := buildM3RunHost(task, h.access(r).GrantedScope, h.cfg.M3.RunModel, h.cfg.M3.RunCounters, h.cfg.M3.Shell)
 		if runErr != nil {
 			_ = m3CleanupUnboundTask(task, r.Context())
 			h.m3.abortOpen(req.TaskID)

@@ -5,7 +5,8 @@ package devhttp
 // M3 task-bound run surface. When the /m3 host is configured with a model seam,
 // every open task owns one runflow service instance whose tool table is the
 // task's three read-only tools rooted at the detached worktree plus the compiled
-// three write tools bound to that task (3 reads + 3 writes). Its run routes live
+// three write tools bound to that task (3 reads + 3 writes), plus the bounded
+// shell tool when the host granted it (M3HostConfig.Shell). Its run routes live
 // only under /m3/tasks/{task_id}/...; the M2 run service and the /sessions|/runs
 // routes are untouched, and the runflow state machine is reused, not modified.
 //
@@ -36,6 +37,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/shelltool"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
@@ -126,6 +128,11 @@ type m3RunHost struct {
 	// session is the synthetic session of the task's runs. It is generated at
 	// task open and never exposed as a real P00-01 session.
 	session sessioninput.SessionRef
+	// shellCancel cancels the task-lifetime context the shell tool executes
+	// under, so closing a task also cancels an in-flight shell command (the
+	// sandbox then kills and removes its container). nil when the shell tool was
+	// not granted.
+	shellCancel context.CancelFunc
 
 	mu            sync.Mutex
 	closed        bool
@@ -148,6 +155,9 @@ func (r *m3RunHost) close() {
 	}
 	r.closed = true
 	r.mu.Unlock()
+	if r.shellCancel != nil {
+		r.shellCancel()
+	}
 	r.svc.Close()
 }
 
@@ -168,11 +178,13 @@ func (r *m3RunHost) setGate(runID runflow.RunID, gate m3RunGate) {
 }
 
 // buildM3RunHost assembles the task-bound run service: the compiled read-only
-// table rooted at the task worktree plus the task's compiled write table, the
-// task-level permit covering exactly those six names, and the provider-ready
-// declarations projected from the same two compiled tables. The read root is the
-// write root: the detached worktree is the only workspace this service can see.
-func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runflow.Model, counters runflow.Counters) (*m3RunHost, error) {
+// table rooted at the task worktree plus the task's compiled write table and,
+// when the host granted it, the bounded shell tool (one more tool name behind
+// the same lifecycle), the task-level permit covering exactly the exposed
+// names, and the provider-ready declarations projected from the same compiled
+// tables. The read root is the write root: the detached worktree is the only
+// workspace this service can see.
+func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runflow.Model, counters runflow.Counters, shellGrant *shelltool.Grant) (*m3RunHost, error) {
 	if task == nil {
 		return nil, errors.New("devhttp: M3 task is required")
 	}
@@ -194,7 +206,6 @@ func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runf
 	if len(writeSpecs) == 0 {
 		return nil, errors.New("devhttp: the compiled M3 write table is empty")
 	}
-	executor := newM3RunExecutor(readTable, task.Tools(), writeSpecs)
 
 	readDefinitions, err := runflow.ToolDefinitions(readTable.Tools())
 	if err != nil {
@@ -204,12 +215,28 @@ func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runf
 	if err != nil {
 		return nil, fmt.Errorf("devhttp: project the M3 task write declarations: %w", err)
 	}
-	definitions := make([]runflow.ToolDefinition, 0, len(readDefinitions)+len(writeDefinitions))
+	definitions := make([]runflow.ToolDefinition, 0, len(readDefinitions)+len(writeDefinitions)+1)
 	definitions = append(definitions, readDefinitions...)
 	definitions = append(definitions, writeDefinitions...)
 
+	shellTool, shellCtx, shellCancel, shellDefinition, err := buildM3ShellTool(task, shellGrant)
+	if err != nil {
+		return nil, err
+	}
+	if shellDefinition != nil {
+		definitions = append(definitions, *shellDefinition)
+	}
+	executor := newM3RunExecutorWithShell(readTable, task.Tools(), writeSpecs, shellTool, shellCtx)
+	shellName := ""
+	if shellTool != nil {
+		shellName = shellTool.Name()
+	}
+
 	sessionRef, err := newM3RunSession()
 	if err != nil {
+		if shellCancel != nil {
+			shellCancel()
+		}
 		return nil, err
 	}
 	svc, err := runflow.NewService(runflow.Config{
@@ -217,26 +244,71 @@ func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runf
 		Model:           model,
 		Counters:        counters,
 		ToolExecutor:    executor,
-		ToolPermit:      m3RunPermit(task, scope, readDefinitions, writeDefinitions),
+		ToolPermit:      m3RunPermit(task, scope, readDefinitions, writeDefinitions, shellName),
 		ToolDefinitions: definitions,
 	})
 	if err != nil {
+		if shellCancel != nil {
+			shellCancel()
+		}
 		return nil, fmt.Errorf("devhttp: build the M3 task-bound run service: %w", err)
 	}
-	return &m3RunHost{svc: svc, scope: scope, session: sessionRef}, nil
+	return &m3RunHost{svc: svc, scope: scope, session: sessionRef, shellCancel: shellCancel}, nil
+}
+
+// buildM3ShellTool assembles the optional bounded shell tool of one task. A nil
+// grant is the default: no shell tool, no declaration and no permit entry, so
+// the model cannot even propose one. A non-nil grant is host authorization; the
+// write domain is resolved against this task's worktree, and the host binds a
+// non-secret task label for sweeps.
+func buildM3ShellTool(task *m3workspace.Task, shellGrant *shelltool.Grant) (*shelltool.Tool, context.Context, context.CancelFunc, *runflow.ToolDefinition, error) {
+	if shellGrant == nil {
+		return nil, nil, nil, nil, nil
+	}
+	grant := shellGrant.Clone()
+	grant.Labels = m3ShellLabels(grant.Labels, task.ID())
+	tool, err := shelltool.NewTool(context.Background(), task.Worktree(), grant)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("devhttp: build the M3 task shell tool: %w", err)
+	}
+	definitions, err := runflow.ToolDefinitionsFromSpecs([]runflow.ToolSpec{{
+		Name:        tool.Name(),
+		Description: tool.Description(),
+		Parameters:  tool.Parameters(),
+	}})
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("devhttp: project the M3 task shell declaration: %w", err)
+	}
+	shellCtx, cancel := context.WithCancel(context.Background())
+	return tool, shellCtx, cancel, &definitions[0], nil
+}
+
+// m3ShellLabels binds the non-secret task reference to the shell containers of
+// one task without mutating the host grant.
+func m3ShellLabels(labels map[string]string, taskID string) map[string]string {
+	merged := make(map[string]string, len(labels)+1)
+	for key, value := range labels {
+		merged[key] = value
+	}
+	merged["vera.task_id"] = taskID
+	return merged
 }
 
 // m3RunPermit is the task-level permission surface of one task-bound run: the
 // trusted scope, one fixed permit version, the non-secret task reference and
-// exactly the compiled tool names (3 reads + 3 writes) in declaration order. A
-// request or the model can never supply, replace or widen it.
-func m3RunPermit(task *m3workspace.Task, scope sessioninput.Scope, readDefinitions, writeDefinitions []runflow.ToolDefinition) *runflow.ToolPermit {
-	names := make([]string, 0, len(readDefinitions)+len(writeDefinitions))
+// exactly the compiled tool names (3 reads + 3 writes, plus the shell tool only
+// when the host granted it) in declaration order. A request or the model can
+// never supply, replace or widen it.
+func m3RunPermit(task *m3workspace.Task, scope sessioninput.Scope, readDefinitions, writeDefinitions []runflow.ToolDefinition, shellName string) *runflow.ToolPermit {
+	names := make([]string, 0, len(readDefinitions)+len(writeDefinitions)+1)
 	for _, definition := range readDefinitions {
 		names = append(names, definition.Name)
 	}
 	for _, definition := range writeDefinitions {
 		names = append(names, definition.Name)
+	}
+	if shellName != "" {
+		names = append(names, shellName)
 	}
 	return &runflow.ToolPermit{
 		Scope:   scope,
@@ -278,27 +350,42 @@ func newM3RunSession() (sessioninput.SessionRef, error) {
 
 // m3RunExecutor implements runflow.ToolExecutor for one task-bound M3 run: the
 // compiled read-only table rooted at the detached worktree plus the compiled
-// three-tool write table bound to the same task. Lookup and Validate cover both
-// halves; Execute dispatches to the owning table.
+// three-tool write table bound to the same task, plus the optional bounded shell
+// tool. Lookup and Validate cover every exposed half; Execute dispatches to the
+// owning table. The shell tool is only reachable through this executor, which is
+// the single decision surface of the run.
 type m3RunExecutor struct {
 	read          *tools.Table
 	write         *m3workspace.WriteTable
 	writeVersions map[string]int
+	shell         *shelltool.Tool
+	shellCtx      context.Context
 }
 
 // newM3RunExecutor binds one task's read table, write table and compiled write
-// specifications. The write version map only names tools the compiled table
-// already exposes; there is no registration path.
+// specifications without the shell tool (the default). The write version map
+// only names tools the compiled table already exposes; there is no registration
+// path.
 func newM3RunExecutor(read *tools.Table, write *m3workspace.WriteTable, writeSpecs []m3workspace.WriteToolSpec) *m3RunExecutor {
+	return newM3RunExecutorWithShell(read, write, writeSpecs, nil, nil)
+}
+
+// newM3RunExecutorWithShell adds the optional bounded shell tool. shellCtx is
+// the task-lifetime context of a shell execution; nil means a background
+// context (the per-command sandbox timeout still bounds the run).
+func newM3RunExecutorWithShell(read *tools.Table, write *m3workspace.WriteTable, writeSpecs []m3workspace.WriteToolSpec, shell *shelltool.Tool, shellCtx context.Context) *m3RunExecutor {
 	versions := make(map[string]int, len(writeSpecs))
 	for _, spec := range writeSpecs {
 		versions[spec.Name] = spec.Version
 	}
-	return &m3RunExecutor{read: read, write: write, writeVersions: versions}
+	return &m3RunExecutor{read: read, write: write, writeVersions: versions, shell: shell, shellCtx: shellCtx}
 }
 
-// Lookup reports the compiled version of a registered read or write tool.
+// Lookup reports the compiled version of a registered read, write or shell tool.
 func (e *m3RunExecutor) Lookup(tool string) (int, bool) {
+	if e.shell != nil && tool == e.shell.Name() {
+		return e.shell.Version(), true
+	}
 	if info, found := e.read.Tool(tool); found {
 		return info.Version, true
 	}
@@ -311,8 +398,13 @@ func (e *m3RunExecutor) Lookup(tool string) (int, bool) {
 // Validate checks the raw arguments against the tool's narrow schema without
 // executing anything. The read-only half uses the compiled schema validator; the
 // write half uses m3workspace's validate-only entrance, which decodes the closed
-// parameter object and touches no file.
+// parameter object and touches no file. The shell half only checks the closed
+// argument shape: the structural command decision keeps its structured refusal
+// code in Execute.
 func (e *m3RunExecutor) Validate(tool string, arguments json.RawMessage) bool {
+	if e.shell != nil && tool == e.shell.Name() {
+		return e.shell.Valid(arguments)
+	}
 	if info, found := e.read.Tool(tool); found {
 		return info.Params.ValidateRaw(arguments) == nil
 	}
@@ -324,10 +416,48 @@ func (e *m3RunExecutor) Validate(tool string, arguments json.RawMessage) bool {
 
 // Execute runs one already-validated call through the owning table.
 func (e *m3RunExecutor) Execute(tool string, arguments json.RawMessage) runflow.ToolExecution {
+	if e.shell != nil && tool == e.shell.Name() {
+		ctx := e.shellCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return m3ShellToolExecution(e.shell.Run(ctx, arguments))
+	}
 	if _, isWrite := e.writeVersions[tool]; isWrite {
 		return m3WriteToolExecution(e.write.Execute(tool, arguments))
 	}
 	return m3ReadToolExecution(e.read.Execute(tool, arguments))
+}
+
+// m3ShellToolExecution maps one shell-tool result onto the runflow execution
+// envelope. An executed command (zero or non-zero exit, timeout, cancellation,
+// truncation) is a known execution with its canonical output; a structural or
+// availability refusal is a known non-execution whose code and hint are carried
+// as the synthetic error. The formatter never turns the client's own text into a
+// code.
+func m3ShellToolExecution(result shelltool.Result) runflow.ToolExecution {
+	execution := runflow.ToolExecution{Tool: result.Tool, ToolVersion: result.ToolVersion, OK: result.OK}
+	if result.OK {
+		execution.Output = result.Output
+		return execution
+	}
+	if result.Error == nil {
+		execution.Unknown = true
+		return execution
+	}
+	execution.ErrorCode = result.Error.Code
+	execution.ErrorMessage = m3ShellErrorMessage(result.Error)
+	return execution
+}
+
+// m3ShellErrorMessage folds the machine-readable hint into the bounded human
+// message so a model can act on a refusal even before S4 carries the hint as its
+// own reason field.
+func m3ShellErrorMessage(toolErr *shelltool.ToolError) string {
+	if toolErr.Hint == "" {
+		return toolErr.Message
+	}
+	return toolErr.Message + " (hint: " + toolErr.Hint + ")"
 }
 
 // m3ReadToolExecution maps one read-only table result onto the runflow execution
