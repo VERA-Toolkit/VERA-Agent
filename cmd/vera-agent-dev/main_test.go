@@ -506,18 +506,19 @@ func TestSelectM3Tiers(t *testing.T) {
 		shellExposed bool
 		want         execpolicy.Tiers
 		wantDerived  bool
+		wantFile     string
 	}{
-		{name: "all empty keeps the contract baseline", want: baseline, wantDerived: true},
-		{name: "all empty + shell mount is live", shellExposed: true, want: baseline, wantDerived: true},
+		{name: "all empty keeps the contract baseline", want: baseline, wantDerived: true, wantFile: "file=full"},
+		{name: "all empty + shell mount is live", shellExposed: true, want: baseline, wantDerived: true, wantFile: "file=partial"},
 		{name: "only file downgrade", file: "read-only",
-			want: execpolicy.Tiers{File: execpolicy.FileReadOnly, Network: execpolicy.NetworkNone, Process: execpolicy.ProcessSharedHost}},
+			want: execpolicy.Tiers{File: execpolicy.FileReadOnly, Network: execpolicy.NetworkNone, Process: execpolicy.ProcessSharedHost}, wantFile: "file=full"},
 		{name: "only network keeps workspace-write", network: "allowlist",
-			want: execpolicy.Tiers{File: execpolicy.FileWorkspaceWrite, Network: execpolicy.NetworkAllowlist, Process: execpolicy.ProcessSharedHost}},
+			want: execpolicy.Tiers{File: execpolicy.FileWorkspaceWrite, Network: execpolicy.NetworkAllowlist, Process: execpolicy.ProcessSharedHost}, wantFile: "file=full"},
 		{name: "read-only + shell cannot execute", file: "read-only", shellExposed: true,
-			want: execpolicy.Tiers{File: execpolicy.FileReadOnly, Network: execpolicy.NetworkNone, Process: execpolicy.ProcessSharedHost}},
+			want: execpolicy.Tiers{File: execpolicy.FileReadOnly, Network: execpolicy.NetworkNone, Process: execpolicy.ProcessSharedHost}, wantFile: "file=full"},
 		{name: "network allowlist + shell denied", network: "allowlist", shellExposed: true,
-			want: execpolicy.Tiers{File: execpolicy.FileWorkspaceWrite, Network: execpolicy.NetworkAllowlist, Process: execpolicy.ProcessSharedHost}},
-		{name: "both declared", file: "workspace-write", network: "none", want: baseline},
+			want: execpolicy.Tiers{File: execpolicy.FileWorkspaceWrite, Network: execpolicy.NetworkAllowlist, Process: execpolicy.ProcessSharedHost}, wantFile: "file=full"},
+		{name: "both declared", file: "workspace-write", network: "none", want: baseline, wantFile: "file=full"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -534,12 +535,8 @@ func TestSelectM3Tiers(t *testing.T) {
 			if gotDerived := strings.Contains(line, "derived"); gotDerived != tc.wantDerived {
 				t.Fatalf("line = %q; derived = %v; want %v", line, gotDerived, tc.wantDerived)
 			}
-			wantFile := "file=full"
-			if execpolicy.FileMountPartial(tc.want, tc.shellExposed) {
-				wantFile = "file=partial"
-			}
-			if !strings.Contains(line, wantFile) || !strings.Contains(line, "process=partial") {
-				t.Fatalf("line = %q; want the enforcement statement with %s and process=partial", line, wantFile)
+			if !strings.Contains(line, tc.wantFile) || !strings.Contains(line, "process=partial") {
+				t.Fatalf("line = %q; want the enforcement statement with %s and process=partial", line, tc.wantFile)
 			}
 		})
 	}

@@ -196,8 +196,10 @@ func policyCodeForShellRefusal(refusal *shelltool.Refusal) (execpolicy.Code, str
 // toRunflowRefusal converts one policy refusal into the runflow carrier. The
 // runflow layer only carries the fields; the host policy owns their meaning. The
 // enforcement statement must travel with the refusal, otherwise the model-visible
-// synthetic result and the durable tool_call.settled error silently lose the
-// partial fact (design §5, ADR-068 §二).
+// synthetic result and the recorded tool_call.settled error silently lose the
+// partial fact (design §5, ADR-068 §二). For a task-bound M3 run that record is
+// recorded in the run's process-local store (restart loses it); the durable audit
+// fact is the PG signal_log row.
 func toRunflowRefusal(refusal execpolicy.Refusal) *runflow.ToolRefusal {
 	return &runflow.ToolRefusal{
 		Code:         string(refusal.Code),

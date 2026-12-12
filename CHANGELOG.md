@@ -35,14 +35,17 @@
   `escalation`/`enforcement` keys; the audit event id is the signal id) — the
   sink is wired only on the PostgreSQL path, and without it the host keeps a
   bounded in-memory fallback that the startup log explicitly declares
-  non-durable, never a signal_log write (its recorded/dropped summary is logged
+  non-durable, never a signal_log write (its retained/dropped summary is logged
   at task close). `partial` stays visible in the audit `enforcement` field, in
   the refusal itself (model-visible synthetic error) and in the shell output: an
   exposed directory-granularity shell mount reports the file axis as partial
   only when it can actually execute (workspace-write + network none); a
   read-only or allowlist grant refuses every shell call before it can write and
   keeps the file axis full. The refusal enforcement statement is carried end to
-  end into the durable `tool_call.settled` error.
+  end into the runflow `tool_call.settled` error; for a task-bound M3 run that
+  record lives in the process-local `runflow.MemoryStore` (restart loses it) —
+  the durable audit facts are the PostgreSQL `signal.signal_log` rows proven by
+  `TestSignalPolicyAuditPostgres`.
   A refused-only tool round (every call denied/unavailable before execution) no
   longer consumes the `MaxToolRounds` retry budget (ADR-059 Q3); a round with an
   expired replay, a cancellation or an unconfirmed execution is not a refusal and

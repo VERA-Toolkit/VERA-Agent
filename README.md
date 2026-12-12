@@ -218,8 +218,8 @@ SL1-b 的执行期权限档位（#468，S4）把「能读什么/能写哪里/能
   `--m3-network-tier` 不会把 file 轴静默降成 `read-only`（`execpolicy.OverrideTiers` + 启动行断言测试）。
 - **声明的档位是判定面上限，不是工具可见性过滤器**：任务合同的工具面仍然可见，跨档调用在策略面得到闭集
   拒因（read-only 档位下写 → `APPROVAL_REQUIRED`（policy 轴、suspend、`escalation=true`），shell →
-  `FORBIDDEN_TOOL`）并留审计事件；拒因把逐轴 enforcement 事实透传到模型可见 synthetic error 与 durable
-  `tool_call.settled`，`partial` 在拒绝路径上也可见。降档依旧是 fail-closed。
+  `FORBIDDEN_TOOL`）并留审计事件；拒因把逐轴 enforcement 事实透传到模型可见 synthetic error 与 runflow 的
+  **进程内** `tool_call.settled` 记录（M3 任务 run 的 store 是内存实现，重启即丢），`partial` 在拒绝路径上也可见；durable 事实是 PG `signal.signal_log` 审计行。降档依旧是 fail-closed。
 - **拒因边界**：8 码是**判定面（policy face）**的拒因闭集；runflow 生命周期级拒绝（未注册/未授权工具、
   malformed 或超量 proposal、Stop/过期重放）保留自己的有界 reason 码，不伪装成 8 码之一。只有当调用进入
   策略面（工具已注册、canonical、shape 合法）时，跨档/越界才会得到闭集 code。
@@ -272,8 +272,10 @@ junction 回退，宿主建不了 link 时显式 SKIP）证明「策略词法放
 
 - 未列出的情况不新造 code：归 `REFUSED_UNKNOWN` 并记审计；host 返回结构不完整**或 code 不在闭集**的拒因
   会被 runflow 转成 `REFUSED_UNKNOWN`（kernel 侧 `ToolRefusal.Valid` 校验闭集 code/axis），不会被当成放行。
-- 拒因进入 runflow 的 durable `tool_call.settled` 记录与成对 synthetic result（`error` 内新增
-  `axis`/`target`/`scope`/`hint`/`escalation`/`audit_event_id`/`enforcement` 字段），模型看到的就是机读拒因。
+- 拒因进入 runflow 的 `tool_call.settled` 记录与成对 synthetic result（`error` 内新增
+  `axis`/`target`/`scope`/`hint`/`escalation`/`audit_event_id`/`enforcement` 字段），模型看到的就是机读
+  拒因。口径：task-bound M3 run 用进程内 `runflow.MemoryStore`，这些 call 记录**重启即丢**、不是 durable
+  事实；durable 审计事实是 PG `signal.signal_log`（见下节与 `TestSignalPolicyAuditPostgres`）。
 - **拒绝不消耗工具轮次预算**：**全部调用都是在执行前被拒**的一轮不计入 `MaxToolRounds`（ADR-059 Q3
   「拒绝不耗重试预算」）；含 expired 重放、cancel 或未确认执行（`unknown`）的轮次不属于「全拒」，照常消耗
   正常轮次预算。另设 `MaxRefusedToolRounds`（默认 4）作为绝对终止上限，防止模型无限提交被拒调用；任一上限
@@ -290,7 +292,7 @@ junction 回退，宿主建不了 link 时显式 SKIP）证明「策略词法放
   「无审计的放行」；deny 决策的审计写失败保留拒绝并在宿主日志记显式 audit gap。
 - 未配置 PostgreSQL signal_log 时，M3 宿主使用**有界内存**审计（启动日志明写
   `execution policy audit: in-memory only ... NOT durable`），不伪装成 signal_log 写入；任务 close 时
-  用 `MemoryAudit.Stats()` 打印 `recorded/dropped`，被丢弃的事件不会静默。
+  用 `MemoryAudit.Stats()` 打印 `retained/dropped`（进程级、非任务级），被丢弃的事件不会静默。
 - **PG 端到端证据**：`TestSignalPolicyAuditPostgres`（PG-gated，无 `VERA_TEST_PG_DSN` 显式 SKIP）用真实
   `signallog.Writer` 写 suspend/deny/allow 三行并回读 `signal.signal_log`，断言 signal id = audit event id、
   同一 trace 的 seq 1..3、payload 字段齐全、enforcement 带 `file=partial`/`process=partial`；CI 的

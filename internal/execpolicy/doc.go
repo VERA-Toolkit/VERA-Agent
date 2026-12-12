@@ -11,7 +11,9 @@
 // never reaches a backend. The host adapter maps one compiled tool call onto a
 // Request (tool name, effect, target, write domain), the sandbox only enforces
 // and reports facts, and the runflow lifecycle carries the refusal into the
-// durable call record.
+// recorded call record (the host decides durability; the M3 task-bound run keeps
+// it in its process-local in-memory store, while the durable audit fact is the
+// PostgreSQL signal_log row).
 //
 // Tiers are a closed set of three independent axes (file effect, network,
 // process visibility), never one enum:

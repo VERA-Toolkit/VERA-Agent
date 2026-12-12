@@ -82,7 +82,7 @@ func newM3PolicyRunTestEnv(t *testing.T, model runflow.Model, shell *shelltool.G
 
 // runPolicyCallsWithRun opens one task, starts one turn with the given proposals
 // and returns the synthetic tool results the model received and the run id (so a
-// test can read the same facts back from the durable event stream).
+// test can read the same facts back from the run's recorded event stream).
 func runPolicyCallsWithRun(t *testing.T, env *m3TestEnv, model *e2eModel, taskID string, writeSet []string) ([]runflow.ToolCallResult, string) {
 	t.Helper()
 	m3HostOpen(t, env.handler, "", taskID, env.baseline, writeSet)
@@ -103,11 +103,14 @@ func runPolicyCalls(t *testing.T, env *m3TestEnv, model *e2eModel, taskID string
 	return results
 }
 
-// durablePolicyErrors reads the run's durable tool_call.settled records and
-// returns callID -> synthetic error object. These are the records the model's
-// batch results were projected from, so an enforcement/refusal field asserted
-// here is a durable fact, not only an in-memory one.
-func durablePolicyErrors(t *testing.T, env *m3TestEnv, taskID, runID string) map[string]map[string]any {
+// recordedPolicyErrors reads the task-bound run's recorded tool_call.settled
+// events and returns callID -> synthetic error object. These are the records the
+// model's
+// batch results were projected from. For a task-bound M3 run they are
+// process-local (the run store is in memory and a restart loses them); the
+// durable audit fact is the PostgreSQL signal_log row. The assertion here proves
+// the refusal fields reach the recorded call record, not only the audit event.
+func recordedPolicyErrors(t *testing.T, env *m3TestEnv, taskID, runID string) map[string]map[string]any {
 	t.Helper()
 	rec := do(t, env.handler, http.MethodGet, "/m3/tasks/"+taskID+"/runs/"+runID+"/events", "")
 	events := readRecordedSSE(t, rec)
@@ -294,12 +297,13 @@ func TestM3PolicyWriteOutsideWriteSetIsDenied(t *testing.T) {
 	}
 }
 
-// TestPolicyRefusalEnforcementReachesTheDurableRecord proves the enforcement
+// TestPolicyRefusalEnforcementReachesTheRecordedToolCall proves the enforcement
 // statement travels end to end: the model-visible synthetic error of a denial
 // carries the file=partial/process=partial facts when a shell mount is live, and
-// the durable tool_call.settled record (read back from the run event stream)
-// carries the same object, not an empty omitempty field.
-func TestPolicyRefusalEnforcementReachesTheDurableRecord(t *testing.T) {
+// the recorded tool_call.settled event (read back from the run's event stream;
+// process-local for a task-bound run, not a durable fact) carries the same
+// object, not an empty omitempty field.
+func TestPolicyRefusalEnforcementReachesTheRecordedToolCall(t *testing.T) {
 	backend := &devhttpShellBackend{}
 	call := m3ToolCall(t, "call-write", m3workspace.ToolCreateFile, map[string]string{
 		"path": "docs/new.txt", "content": "hello", "expected_version": "absent",
@@ -307,7 +311,7 @@ func TestPolicyRefusalEnforcementReachesTheDurableRecord(t *testing.T) {
 	model := m3RunToolModel(t, []runflow.ToolCall{call}, "done")
 	audit := &recordingPolicyAudit{}
 	env := newM3PolicyRunTestEnv(t, model, &shelltool.Grant{WriteDomain: ".", Backend: backend}, nil, audit)
-	results, runID := runPolicyCallsWithRun(t, env, model, "task-enforcement-durable", []string{"src/"})
+	results, runID := runPolicyCallsWithRun(t, env, model, "task-enforcement-recorded", []string{"src/"})
 	if len(results) != 1 {
 		t.Fatalf("results = %d; want one", len(results))
 	}
@@ -318,16 +322,16 @@ func TestPolicyRefusalEnforcementReachesTheDurableRecord(t *testing.T) {
 			t.Fatalf("model-visible enforcement = %q; want %s with a live shell mount", result.Error.Enforcement, part)
 		}
 	}
-	durable := durablePolicyErrors(t, env, "task-enforcement-durable", runID)
-	errorObject, ok := durable["call-write"]
+	recorded := recordedPolicyErrors(t, env, "task-enforcement-recorded", runID)
+	errorObject, ok := recorded["call-write"]
 	if !ok {
-		t.Fatalf("durable tool_call.settled has no error for call-write: %v", durable)
+		t.Fatalf("recorded tool_call.settled has no error for call-write: %v", recorded)
 	}
 	if enforcement, _ := errorObject["enforcement"].(string); enforcement != result.Error.Enforcement {
-		t.Fatalf("durable enforcement = %q; model-visible = %q; want the same end-to-end fact", enforcement, result.Error.Enforcement)
+		t.Fatalf("recorded enforcement = %q; model-visible = %q; want the same end-to-end fact", enforcement, result.Error.Enforcement)
 	}
 	if code, _ := errorObject["code"].(string); code != string(execpolicy.CodeForbiddenWriteDomain) {
-		t.Fatalf("durable error code = %q; want the closed refusal code", code)
+		t.Fatalf("recorded error code = %q; want the closed refusal code", code)
 	}
 }
 
