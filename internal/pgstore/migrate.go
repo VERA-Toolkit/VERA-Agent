@@ -287,6 +287,29 @@ var migrations = []migration{
 			`COMMENT ON COLUMN exec.task_steps.status IS 'Frozen doc19 §六/§七 vocabulary: pending/in_progress/done/failed/skipped. A step row is never updated in place by this library; AppendStep only appends new rows.'`,
 		},
 	},
+	{
+		version: 9,
+		statements: []string{
+			// Mutable session titles. The first-input path derives the initial
+			// title from the admitted body and a user rename replaces it, so the
+			// row carries which component set it, a monotonically increasing
+			// version for compare-and-swap writers and the last update time.
+			// Existing rows are backfilled as server/0 by the column defaults;
+			// their update time is their creation time.
+			`ALTER TABLE agent.sessions ADD COLUMN title_source text NOT NULL DEFAULT 'server'`,
+			`ALTER TABLE agent.sessions ADD COLUMN title_version integer NOT NULL DEFAULT 0`,
+			`ALTER TABLE agent.sessions ADD COLUMN title_updated_at timestamptz NOT NULL DEFAULT now()`,
+			`UPDATE agent.sessions SET title_updated_at = created_at`,
+			`ALTER TABLE agent.sessions ADD CONSTRAINT agent_sessions_title_source_chk CHECK (title_source IN ('server','auto','llm','user'))`,
+			`ALTER TABLE agent.sessions ADD CONSTRAINT agent_sessions_title_version_chk CHECK (title_version >= 0)`,
+			`ALTER TABLE agent.sessions DROP CONSTRAINT agent_sessions_title_chk`,
+			`ALTER TABLE agent.sessions ADD CONSTRAINT agent_sessions_title_chk CHECK (title <> '' AND char_length(title) <= 80)`,
+			`COMMENT ON COLUMN agent.sessions.title IS 'Current session title. Set by the first-input auto title (source=auto), an explicit user rename (source=user) or the server-generated fallback/backfill (source=server); source=llm is reserved for a later model titling step. 1-80 characters, no control characters.'`,
+			`COMMENT ON COLUMN agent.sessions.title_source IS 'Closed vocabulary: server, auto, llm, user. Identifies the component that last set title.'`,
+			`COMMENT ON COLUMN agent.sessions.title_version IS 'Starts at 0 and increments atomically by one on every title change. Optional compare-and-swap precondition for optimistic writers.'`,
+			`COMMENT ON COLUMN agent.sessions.title_updated_at IS 'Write time of the current title. For a session created together with its first input this equals created_at.'`,
+		},
+	},
 }
 
 // Migrate applies pending schema migrations under an advisory lock and records

@@ -47,6 +47,7 @@ const warningHeaderValue = "local-development, access-file-scoped, loopback-only
 type Gate interface {
 	ListSessions(ctx context.Context, access sessioninput.Access, q sessioninput.SessionListQuery) (sessioninput.SessionListResult, error)
 	GetSession(ctx context.Context, access sessioninput.Access, ref sessioninput.SessionRef) (sessioninput.SessionReadResult, error)
+	RenameSession(ctx context.Context, access sessioninput.Access, ref sessioninput.SessionRef, q sessioninput.RenameTitleQuery) (sessioninput.SessionReadResult, error)
 	ListInputs(ctx context.Context, access sessioninput.Access, q sessioninput.SessionInputListQuery) (sessioninput.SessionInputListResult, error)
 	Admit(ctx context.Context, access sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error)
 	Lookup(ctx context.Context, access sessioninput.Access, q sessioninput.Query) (sessioninput.LookupResult, error)
@@ -199,6 +200,7 @@ func NewHandler(c Config) (http.Handler, error) {
 	mux.HandleFunc("POST /sessions", h.createSessionWithdrawn)
 	mux.HandleFunc("GET /sessions", h.listSessions)
 	mux.HandleFunc("GET /sessions/{id}", h.getSession)
+	mux.HandleFunc("PATCH /sessions/{id}", h.renameSession)
 	mux.HandleFunc("GET /sessions/{id}/inputs", h.listInputs)
 	mux.HandleFunc("POST /sessions/{id}/inputs", h.admitInput)
 	mux.HandleFunc("POST /sessions/inputs", h.admitFirstInput)
@@ -451,6 +453,59 @@ func (h *handler) getSession(w http.ResponseWriter, r *http.Request) {
 		writeRefusedResult(w, v)
 	default:
 		log.Print("devhttp: unexpected session result type")
+		writeUnknown(w, http.StatusInternalServerError, "storage", "", formatTime(h.now()), nil)
+	}
+}
+
+// renameSession replaces one session's title. The path names the session and
+// the trusted access file fixes the scope, exactly like the session read: a
+// caller can never name a scope, an unknown session and a session owned by
+// another scope both yield the same unknown-record gap, and an invalid title is
+// the existing invalid branch. The optional expected_version is an optimistic
+// precondition; a stale value is the existing conflict branch with the
+// title_version_mismatch detail.
+func (h *handler) renameSession(w http.ResponseWriter, r *http.Request) {
+	ref := r.PathValue("id")
+	if !validUUID(ref) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_session_id")
+		return
+	}
+	if unknown := forbiddenQueryField(r.URL.Query()); unknown != "" {
+		writeRefused(w, http.StatusBadRequest, "invalid", "unknown_field")
+		return
+	}
+	var req renameSessionRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
+		return
+	}
+	expectedVersion, ok := parseExpectedVersion(req.ExpectedVersion)
+	if !ok {
+		writeRefusedResult(w, sessioninput.Refused{
+			Reason: sessioninput.RefusalInvalid,
+			Detail: sessioninput.RefusalDetailInvalidExpectedVersion,
+		})
+		return
+	}
+
+	result, err := h.cfg.Gate.RenameSession(r.Context(), h.access(r), sessioninput.SessionRef(ref), sessioninput.RenameTitleQuery{
+		Title:           req.Title,
+		ExpectedVersion: expectedVersion,
+	})
+	if err != nil {
+		h.writeTechnicalError(w, sessioninput.Identity{}, "", err)
+		return
+	}
+	switch v := result.(type) {
+	case sessioninput.SessionFound:
+		session := renamedSessionJSONFrom(v.Entry)
+		writeJSON(w, http.StatusOK, renameSessionResponse{Outcome: "renamed", Session: &session})
+	case sessioninput.Gap:
+		writeGap(w, "", v, "", "")
+	case sessioninput.Refused:
+		writeRefusedResult(w, v)
+	default:
+		log.Print("devhttp: unexpected session rename result type")
 		writeUnknown(w, http.StatusInternalServerError, "storage", "", formatTime(h.now()), nil)
 	}
 }
@@ -878,6 +933,25 @@ func decodeErrorReason(err error) string {
 	return "invalid_json"
 }
 
+// parseExpectedVersion parses the optional compare-and-swap precondition and
+// bounds it to the non-negative int32 range of the persisted title_version
+// column. ok=false means the value is not a canonical base-10 integer, is
+// negative, or exceeds sessioninput.MaxTitleVersion; the caller then answers
+// with the invalid_expected_version structural refusal before any backend is
+// reached, so PostgreSQL and SQLite cannot diverge. An absent field and an
+// explicit null both mean "unconditional".
+func parseExpectedVersion(raw json.RawMessage) (*int, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, true
+	}
+	n, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil || n < 0 || n > sessioninput.MaxTitleVersion {
+		return nil, false
+	}
+	version := int(n)
+	return &version, true
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -987,6 +1061,28 @@ type getSessionResponse struct {
 	Session *sessionJSON `json:"session"`
 }
 
+// renameSessionRequest is the body of PATCH /sessions/{id}. The title is the
+// only required field; expected_version is optional. There is deliberately no
+// scope field: the scope comes only from the trusted access file.
+//
+// expected_version is kept raw so the parse layer can bound it to the int32
+// range of the persisted title_version column. Decoding it into an int would
+// let an out-of-range JSON number reach PostgreSQL (a type error) or SQLite (a
+// mere mismatch) and make the two backends answer differently.
+type renameSessionRequest struct {
+	Title           string          `json:"title"`
+	ExpectedVersion json.RawMessage `json:"expected_version"`
+}
+
+// renameSessionResponse returns the updated session. Its session object carries
+// the title metadata (source, version, update time) so a caller can see the
+// rename result and drive the next compare-and-swap; the existing read surfaces
+// keep their established shape.
+type renameSessionResponse struct {
+	Outcome string              `json:"outcome"`
+	Session *renamedSessionJSON `json:"session"`
+}
+
 type listInputsResponse struct {
 	Outcome string      `json:"outcome"`
 	Inputs  []inputJSON `json:"inputs"`
@@ -1052,6 +1148,17 @@ type sessionJSON struct {
 	CreatedAt string `json:"created_at"`
 }
 
+// renamedSessionJSON is the session object of a rename response: the established
+// session fields plus the mutable-title metadata.
+type renamedSessionJSON struct {
+	SessionID      string `json:"session_id"`
+	Title          string `json:"title"`
+	TitleSource    string `json:"title_source"`
+	TitleVersion   int    `json:"title_version"`
+	TitleUpdatedAt string `json:"title_updated_at"`
+	CreatedAt      string `json:"created_at"`
+}
+
 type receiptJSON struct {
 	Operation  operationJSON  `json:"operation"`
 	Acceptance acceptanceJSON `json:"acceptance"`
@@ -1115,6 +1222,17 @@ func sessionJSONFrom(entry sessioninput.SessionEntry) sessionJSON {
 		SessionID: string(entry.Session),
 		Title:     entry.Title,
 		CreatedAt: formatTime(entry.CreatedAt),
+	}
+}
+
+func renamedSessionJSONFrom(entry sessioninput.SessionEntry) renamedSessionJSON {
+	return renamedSessionJSON{
+		SessionID:      string(entry.Session),
+		Title:          entry.Title,
+		TitleSource:    string(entry.TitleSource),
+		TitleVersion:   entry.TitleVersion,
+		TitleUpdatedAt: formatTime(entry.TitleUpdatedAt),
+		CreatedAt:      formatTime(entry.CreatedAt),
 	}
 }
 

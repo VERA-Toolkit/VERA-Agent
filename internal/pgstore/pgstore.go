@@ -29,8 +29,11 @@ import "errors"
 // signal.signal_log parent partitioned table and its shared schema (doc19 §六).
 // Version 8 adds the bootstrap exec layer (doc19 §六): the shared exec schema
 // with exec.task_plans and exec.task_steps (doc19 §七 shapes; cross-schema
-// references intentionally unenforced during bootstrap).
-const SchemaVersion = 8
+// references intentionally unenforced during bootstrap). Version 9 makes
+// session titles mutable: it adds title_source, title_version and
+// title_updated_at, backfills existing rows as server/0, and enforces the
+// source vocabulary and the 1-80 character title bound.
+const SchemaVersion = 9
 
 // WireSchemaVersion is the schema_version the P00-01 HTTP contract reserves for
 // the agent-postgres backend. It is frozen by docs/contracts/p00-01 (receipts and

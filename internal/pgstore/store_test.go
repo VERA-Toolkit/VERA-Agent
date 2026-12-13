@@ -168,10 +168,10 @@ func TestSessionTitleFormat(t *testing.T) {
 }
 
 func TestSchemaVersionAndMigrations(t *testing.T) {
-	if SchemaVersion != 8 {
-		t.Fatalf("SchemaVersion = %d; want 8", SchemaVersion)
+	if SchemaVersion != 9 {
+		t.Fatalf("SchemaVersion = %d; want 9", SchemaVersion)
 	}
-	var v2, v3, v4, v5, v6, v7 *migration
+	var v2, v3, v4, v5, v6, v7, v9 *migration
 	for i := range migrations {
 		switch migrations[i].version {
 		case 2:
@@ -186,6 +186,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 			v6 = &migrations[i]
 		case 7:
 			v7 = &migrations[i]
+		case 9:
+			v9 = &migrations[i]
 		}
 	}
 	if v2 == nil {
@@ -197,8 +199,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	if v4 == nil {
 		t.Fatal("v4 migration not found")
 	}
-	if migrations[len(migrations)-1].version != 8 {
-		t.Fatalf("last migration version = %d; want 8", migrations[len(migrations)-1].version)
+	if migrations[len(migrations)-1].version != 9 {
+		t.Fatalf("last migration version = %d; want 9", migrations[len(migrations)-1].version)
 	}
 
 	joinedV2 := strings.Join(v2.statements, "\n")
@@ -334,6 +336,33 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	for _, forbidden := range []string{"DELETE ", "DROP ", "ALTER TABLE AGENT.", "ALTER TABLE SIGNAL.", "TRUNCATE"} {
 		if strings.Contains(strings.ToUpper(joinedV7), forbidden) {
 			t.Fatalf("v7 migration contains %q:\n%s", forbidden, joinedV7)
+		}
+	}
+
+	if v9 == nil {
+		t.Fatal("v9 migration not found")
+	}
+	joinedV9 := strings.Join(v9.statements, "\n")
+	for _, want := range []string{
+		"ADD COLUMN title_source text NOT NULL DEFAULT 'server'",
+		"ADD COLUMN title_version integer NOT NULL DEFAULT 0",
+		"ADD COLUMN title_updated_at timestamptz NOT NULL DEFAULT now()",
+		"UPDATE agent.sessions SET title_updated_at = created_at",
+		"agent_sessions_title_source_chk",
+		"CHECK (title_source IN ('server','auto','llm','user'))",
+		"agent_sessions_title_version_chk",
+		"CHECK (title_version >= 0)",
+		"CHECK (title <> '' AND char_length(title) <= 80)",
+		"COMMENT ON COLUMN agent.sessions.title_source",
+	} {
+		if !strings.Contains(joinedV9, want) {
+			t.Fatalf("v9 migration missing %q:\n%s", want, joinedV9)
+		}
+	}
+	// v9 backfills in place but never deletes or drops data.
+	for _, forbidden := range []string{"DELETE ", "DROP TABLE", "DROP COLUMN", "TRUNCATE"} {
+		if strings.Contains(strings.ToUpper(joinedV9), forbidden) {
+			t.Fatalf("v9 migration contains %q:\n%s", forbidden, joinedV9)
 		}
 	}
 }

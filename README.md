@@ -61,6 +61,7 @@ curl -sS 'http://127.0.0.1:<port>/sessions/<session_id>/inputs?limit=50' \
 | 面 | 入口 | 说明 |
 |---|---|---|
 | P00-01 会话输入 | `/sessions*`、`/lookup` | 首次输入建会话、输入准入/回执/查原、分页会话目录 |
+| 会话标题 | `PATCH /sessions/{id}` | 首条输入确定性自动标题、用户显式重命名；标题来源/版本/更新时间随会话行持久化 |
 | M1 turn/run | `/runs*` | 显式 turn、SSE 事件流与 Last-Event-ID 续读、Stop、历史读取 |
 | M2 只读工具 | 工具 seam | `list_files` / `search_text` / `read_file`，固定 root + 范围许可，零执行越界 |
 | M3 受控修改 | `/m3/*` | worktree/写域/候选 diff/前核/固定验证/五类证据/人审决定（仅显式启用） |
@@ -109,6 +110,20 @@ curl -sS 'http://127.0.0.1:<port>/sessions/<session_id>/inputs?limit=50' \
 
 PostgreSQL 与 SQLite bootstrap 两条路径实现同一读取面（bootstrap 仍只是开发期单用户后备，不是验收锚）。单条正文上限是 Go 侧读取边界，不是新的冻结合同值；`state` 目前只出现 `accepted`，因为读取面只列 live 已接纳事实。读取面的内联正文分支用 `content.kind="body"`；输入回执仍按既有 P00-01 词汇返回 `content.kind="text"` + `digest`/`length`（回执给摘要、读取面给正文），两者不是同一个 wire 值，消费方不要混用。
 
+## 会话标题（自动标题与显式重命名）
+
+会话标题可变，且由**确定性规则**生成，全程零模型调用：
+
+| 项 | 承诺 |
+|---|---|
+| 首条输入自动标题 | `POST /sessions/inputs`（`target.mode="new"`）在同一事务里按输入正文生成标题：取第一个非空行，截到首句（拉丁 `.!?` 后接空白或行尾；CJK `。！？` 直接截断），折叠空白、去掉控制字符，按 **code point** 截断到 60；首个句点后接空白/行尾才算句界，`server.go`、`3.14` 不会被误切。空/纯空白/仅 reference 的输入回退 `Session <8hex>`。来源记为 `auto`，版本 0 |
+| 显式重命名 | `PATCH /sessions/{id}`，body `{"title":"...","expected_version":<int,可选>}`。成功返回 `200 outcome=renamed` 与更新后的 session（`session_id`/`title`/`title_source`/`title_version`/`title_updated_at`/`created_at`） |
+| 校验 | 标题去首尾空白后必须 1–80 个 **Unicode code point**、无控制字符（拒绝 `\n`/`\r`/`\t`/NUL 等）；空/超长/非法 → 既有 `400 invalid` 分支，不写库。多字节标题按字符计数，不按字节 |
+| 授权 | 复用每请求重读的 access file scope；先由 access verifier 授权，再按可信 scope 更新。未知会话与跨 scope 会话都返回同一个 `200 gap/unknown/record`，不泄漏存在性；成功写入 `title_source=user` 且 `title_version+1` |
+| 版本/CAS | `title_version` 从 0 起，每次标题变更在**同一条 UPDATE** 里原子加一；`expected_version` 是可选比较交换前置条件，必须是 **int32 非负整数**（库列就是 32 位）：负数、超出 int32 或非整数在解析层直接返回 `400 invalid/invalid_expected_version`，不会分别变成 PG 类型错误（503）与 SQLite 不匹配（409）。合法但不匹配返回 `409 conflict/title_version_mismatch` 且不写库；省略即无条件更新 |
+| 持久化 | PG 迁移 v9 / SQLite bootstrap v3 增加 `title_source`（`server`/`auto`/`llm`/`user`）、`title_version`、`title_updated_at`；既有行回填 `server`/0、更新时间取 `created_at`。SQLite 旧文件在下次打开时就地补列，不重建库 |
+| 未做/依赖 | 本批不调用模型、不写 `source=llm`（预留值）；既有 GET/list/receipt 形状不变，标题元数据只在 PATCH 响应返回。**标题值合同已变**：首条输入不再产生 `Session <8hex>`，P00-01 的 title 夹具（5 处）、`docs/specs/p00-01-http-contract.md` 的 title 句与 acceptance hash 基线需在主仓另票 re-pin 后再 bump 子仓 |
+
 ## PostgreSQL-gated tests (CI job `PostgreSQL-gated tests`)
 
 普通 `bash scripts/check.sh` 不连数据库：PG 测试在无 DSN 时**显式 SKIP**（用例以 `SKIP (PostgreSQL integration): VERA_TEST_PG_DSN is not set ...` 跳过；非 `-v` 运行不逐条打印，`-v` 或定向运行可见）。`scripts/check.sh` 末行也会说明本次是否有 DSN；SKIP 不是 PASS。
@@ -133,6 +148,8 @@ GRANT USAGE ON SCHEMA agent, signal, exec TO vera_agent_app;
 GRANT SELECT, INSERT ON
   agent.sessions, agent.inputs, agent.run_events,
   agent.run_stops, agent.review_decisions TO vera_agent_app;
+GRANT UPDATE (title, title_source, title_version, title_updated_at)
+  ON agent.sessions TO vera_agent_app;
 GRANT SELECT, INSERT, UPDATE ON agent.turns, agent.messages TO vera_agent_app;
 GRANT SELECT ON agent.schema_migrations TO vera_agent_app;
 GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA signal TO vera_agent_app;
@@ -145,7 +162,7 @@ go test ./internal/pgstore/... -run 'TestRunFlowPostgres' -v -count=1 -timeout 1
 go test ./internal/devhttp -run 'TestDevHTTPAgainstPostgres' -v -count=1 -timeout 10m
 ```
 
-- 覆盖：pgstore 腿（admin DSN）`TestRunFlowPostgresDurability`、`TestRunFlowPostgresStopAndRecovery`、`TestRunFlowPostgresConflictRecovery`（#257）与 `TestSessionInputReadPostgres`（会话输入读取：排序/上限/8 KiB 截断/reference/expired/scope）；dev HTTP 腿（admin + 受限 app DSN）`TestDevHTTPAgainstPostgres` 实际执行 app role 的 INSERT/SELECT 面（含 `GET /sessions/{id}/inputs` 回读）；执行期权限审计腿（admin DSN）`TestSignalPolicyAuditPostgres` 用真实 signal_log writer 写 suspend/deny/allow 三行并回读。
+- 覆盖：pgstore 腿（admin DSN）`TestRunFlowPostgresDurability`、`TestRunFlowPostgresStopAndRecovery`、`TestRunFlowPostgresConflictRecovery`（#257）、`TestStoreContractPostgres`（与 SQLite 同一份方言契约：自动标题、重命名/CAS、int32 越界前置条件的一致性）与 `TestSessionInputReadPostgres`（会话输入读取：排序/上限/8 KiB 截断/reference/expired/scope，以及自动标题回读、重命名版本递增与 CAS 冲突）；dev HTTP 腿（admin + 受限 app DSN）`TestDevHTTPAgainstPostgres` 实际执行 app role 的 INSERT/SELECT 面（含 `GET /sessions/{id}/inputs` 回读、`PATCH /sessions/{id}` 的列级 UPDATE 授权与越界 `expected_version` 的 400 一致性）；执行期权限审计腿（admin DSN）`TestSignalPolicyAuditPostgres` 用真实 signal_log writer 写 suspend/deny/allow 三行并回读。
 - CI 对三条腿都做显式断言防止假绿：出现 `--- SKIP`、或缺少上述用例中任一的 `--- PASS`（`-run` 模式选不中也会被该断言抓到），job 判红。
 - app role 的 `UPDATE agent.turns`/`agent.messages` 属 M1 运行期写面：其**语义**由 admin DSN 的 pgstore 腿验证，但 app-role 下的 UPDATE **授权**本 job 尚未执行；若后续把 M1 HTTP 面纳入 app-DSN 测试，需先验证该授权。
 - 失败排查：先读 `-v` 输出里的**首个失败断言**；再核对 `agent.schema_migrations` 的最大版本与二进制要求的 schema 版本（失败步会跑 `vera-agent-maintain -check` 给出精确差异）。job 失败时还会打印 `agent.schema_migrations`、`agent` 表清单与 PostgreSQL service 日志尾部。版本不符先重跑 `-migrate`，不要改测试。
@@ -157,7 +174,7 @@ VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
   go run ./cmd/vera-agent-maintain -migrate
 ```
 
-`-migrate` 追加 schema 到 v8：v7 创建 `signal` schema 与按月 RANGE 分区的 `signal.signal_log` 父表并幂等确保当月与下月分区；v8 追加 bootstrap 执行层 `exec` schema 与 `exec.task_plans`/`exec.task_steps` 两表（bootstrap 不建跨 schema FK，差量见 doc19 §六）。`-check` 等值校验库已到最新 schema 版本。SQLite bootstrap 没有 exec 层：其上的 exec 调用显式返回 `execstore.ErrUnsupported`，不会静默成功。只补 signal 分区时用 `-signal-partitions`（正常启动从不隐式建分区或迁移）：
+`-migrate` 追加 schema 到 v9：v7 创建 `signal` schema 与按月 RANGE 分区的 `signal.signal_log` 父表并幂等确保当月与下月分区；v8 追加 bootstrap 执行层 `exec` schema 与 `exec.task_plans`/`exec.task_steps` 两表（bootstrap 不建跨 schema FK，差量见 doc19 §六）；v9 增加可变会话标题元数据 `title_source`/`title_version`/`title_updated_at`，把既有行回填为 `server`/0 并收紧标题约束（非空、≤80 字符、来源闭集）。`-check` 等值校验库已到最新 schema 版本。SQLite bootstrap 没有 exec 层：其上的 exec 调用显式返回 `execstore.ErrUnsupported`，不会静默成功。只补 signal 分区时用 `-signal-partitions`（正常启动从不隐式建分区或迁移）：
 
 ```bash
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
