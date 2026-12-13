@@ -15,7 +15,7 @@
   default 50) and ordered by acceptance time ascending, with `has_more`
   reporting further inputs. Each entry carries `operation_id`, `state` (the
   live admission fact, `accepted`), `created_at`, and `content`: an inline body
-  as `kind=text` with its full byte `length` and a valid-UTF-8 prefix of at most
+  as `kind=body` with its full byte `length` and a valid-UTF-8 prefix of at most
   8 KiB (`truncated=true` when the body was longer, never silently dropped), or
   a `kind=reference` entry carrying only `ref` and never resolving it.
   Maintenance-expired tombstones are not listed, so their content is no longer

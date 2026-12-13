@@ -995,10 +995,12 @@ type listInputsResponse struct {
 
 // inputJSON is one admitted input of a session-history page. state is the
 // acceptance state of a live admission fact ("accepted", the same acceptance
-// fact the receipt carries); expired tombstones are not listed. content.kind
-// mirrors the receipt content vocabulary: "text" for an inline body (with its
-// full byte length and, beyond MaxInputContentBytes, truncated=true and a
-// valid-UTF-8 prefix) or "reference" (the ref only, never resolved).
+// fact the receipt carries); expired tombstones are not listed. content.kind is
+// "body" for an inline body (with its full byte length and, beyond
+// MaxInputContentBytes, truncated=true and a valid-UTF-8 prefix) or
+// "reference" (the ref only, never resolved). The receipt content vocabulary is
+// separate: a receipt reports an admitted inline body as kind "text" with a
+// digest, while this read surface reports the content itself as "body".
 type inputJSON struct {
 	OperationID string           `json:"operation_id"`
 	State       string           `json:"state"`
@@ -1121,7 +1123,7 @@ func sessionJSONFrom(entry sessioninput.SessionEntry) sessionJSON {
 // resolved or expanded.
 func inputJSONFrom(entry sessioninput.InputEntry) inputJSON {
 	content := inputContentJSON{
-		Kind:      "text",
+		Kind:      "body",
 		Text:      entry.Content.Text,
 		Length:    entry.BodyBytes,
 		Truncated: entry.Truncated,

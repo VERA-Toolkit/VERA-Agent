@@ -1419,7 +1419,7 @@ func TestListSessionInputsRoutes(t *testing.T) {
 			t.Fatalf("first entry = %v", firstJSON)
 		}
 		firstContent := object(t, firstJSON, "content")
-		if firstContent["kind"] != "text" || firstContent["text"] != "first input" || firstContent["length"] != float64(11) {
+		if firstContent["kind"] != "body" || firstContent["text"] != "first input" || firstContent["length"] != float64(11) {
 			t.Fatalf("first content = %v", firstContent)
 		}
 		if _, ok := firstContent["truncated"]; ok {

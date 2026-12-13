@@ -84,7 +84,7 @@ curl -sS 'http://127.0.0.1:<port>/sessions/<session_id>/inputs?limit=50' \
 | 授权 | 复用每个请求重新读取的 access file scope；先按可信 scope 校验会话存在，再读输入。未知会话与跨 scope 会话都返回同一个 `200 gap/unknown/record`，响应里没有 `inputs`，不泄漏存在性或正文 |
 | 页 | `limit` 可选、`[1,200]`、默认 50；按接纳时间升序（`accepted_at`，同时刻按存储身份稳定排序）；`has_more` 表示页外仍有更新输入 |
 | 项字段 | `operation_id`（调用方原始 id）、`state`（live 已接纳事实为 `accepted`）、`created_at`（接纳时间，RFC3339Nano）、`content` |
-| body | `content.kind="text"` + `text`；单条上限 8 KiB（`sessioninput.MaxInputContentBytes`）。超限时 `truncated=true`、`length` 为原文字节数，`text` 是合法 UTF-8 前缀（不静默丢、不在 rune 中间截断） |
+| body | `content.kind="body"` + `text`；单条上限 8 KiB（`sessioninput.MaxInputContentBytes`）。超限时 `truncated=true`、`length` 为原文字节数，`text` 是合法 UTF-8 前缀（不静默丢、不在 rune 中间截断） |
 | reference | `content.kind="reference"` + `ref`；只回引用，不解析、不检查可用性、不取正文 |
 | 不返回 | 其他 scope 的输入；未接纳的草稿（本仓没有草稿面）；maintenance 标记 expired 的墓碑正文 |
 | 失败 | 存储读取失败/不可用 → `503 unknown/storage`，**不**返回空列表冒充成功 |
@@ -101,13 +101,13 @@ curl -sS 'http://127.0.0.1:<port>/sessions/<session_id>/inputs?limit=50' \
       "operation_id": "dev-input-1",
       "state": "accepted",
       "created_at": "2026-12-13T10:00:00Z",
-      "content": {"kind": "text", "text": "hello", "length": 5}
+      "content": {"kind": "body", "text": "hello", "length": 5}
     }
   ]
 }
 ```
 
-PostgreSQL 与 SQLite bootstrap 两条路径实现同一读取面（bootstrap 仍只是开发期单用户后备，不是验收锚）。单条正文上限是 Go 侧读取边界，不是新的冻结合同值；`state` 目前只出现 `accepted`，因为读取面只列 live 已接纳事实。
+PostgreSQL 与 SQLite bootstrap 两条路径实现同一读取面（bootstrap 仍只是开发期单用户后备，不是验收锚）。单条正文上限是 Go 侧读取边界，不是新的冻结合同值；`state` 目前只出现 `accepted`，因为读取面只列 live 已接纳事实。读取面的内联正文分支用 `content.kind="body"`；输入回执仍按既有 P00-01 词汇返回 `content.kind="text"` + `digest`/`length`（回执给摘要、读取面给正文），两者不是同一个 wire 值，消费方不要混用。
 
 ## PostgreSQL-gated tests (CI job `PostgreSQL-gated tests`)
 

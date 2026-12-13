@@ -137,7 +137,7 @@ func TestSessionInputReadAgainstSQLiteStore(t *testing.T) {
 		t.Fatalf("first created_at = %v: %v", first["created_at"], err)
 	}
 	firstContent := mustObject(t, first, "content")
-	if firstContent["kind"] != "text" || firstContent["text"] != "the first user message" {
+	if firstContent["kind"] != "body" || firstContent["text"] != "the first user message" {
 		t.Fatalf("first content = %v; want the admitted body", firstContent)
 	}
 	second := inputs[1].(map[string]any)
@@ -146,7 +146,7 @@ func TestSessionInputReadAgainstSQLiteStore(t *testing.T) {
 	}
 	secondContent := mustObject(t, second, "content")
 	prefix, _ := secondContent["text"].(string)
-	if secondContent["kind"] != "text" || secondContent["truncated"] != true ||
+	if secondContent["kind"] != "body" || secondContent["truncated"] != true ||
 		secondContent["length"] != float64(len(longBody)) {
 		t.Fatalf("second content = %v; want a truncated body with its full length", secondContent)
 	}
