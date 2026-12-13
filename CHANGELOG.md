@@ -46,7 +46,10 @@
   write, the restricted app role gains column-level `UPDATE` on exactly the four
   title columns of `agent.sessions`; the rest of the row stays immutable for it,
   and the PostgreSQL HTTP test exercises the rename through that grant. The
-  README documents the title contract and the v9 migration.
+  PostgreSQL CI job now also runs and requires the shared store contract, so the
+  SQLite and PostgreSQL title behaviour (including the int32 precondition
+  parity) is checked against both backends. The README documents the title
+  contract and the v9 migration.
 
 - Expose the caller's own session-input content for display
   (`GET /sessions/{session_id}/inputs`, same path as the admission POST,
