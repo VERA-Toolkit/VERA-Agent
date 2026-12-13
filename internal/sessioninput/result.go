@@ -64,6 +64,10 @@ const (
 	// fact that maintenance marked expired. The old fact is preserved and no
 	// new fact is created.
 	RefusalDetailIdentityExpired
+	// RefusalDetailTitleVersionMismatch means a title rename carried an
+	// expected title_version that no longer matches the stored version. The
+	// current title is unchanged.
+	RefusalDetailTitleVersionMismatch
 )
 
 func (d RefusalDetail) String() string {
@@ -76,6 +80,8 @@ func (d RefusalDetail) String() string {
 		return "premise_mismatch"
 	case RefusalDetailIdentityExpired:
 		return "identity_expired"
+	case RefusalDetailTitleVersionMismatch:
+		return "title_version_mismatch"
 	default:
 		return ""
 	}

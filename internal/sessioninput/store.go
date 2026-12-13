@@ -60,6 +60,20 @@ type Store interface {
 	// session owned by another scope is reported exactly like a missing one.
 	GetSession(ctx context.Context, ref SessionRef, scope Scope) (found bool, entry SessionEntry, err error)
 
+	// SetSessionTitle replaces the title of one session owned by scope and
+	// records source as the new title_source. The title_version is incremented
+	// atomically by the backend; TitleUpdatedAt is set to the write time.
+	//
+	// expectedVersion is an optional compare-and-swap precondition. When it is
+	// non-nil and differs from the stored title_version, nothing is written and
+	// VersionMismatch is true. A session owned by another scope is reported
+	// exactly like a missing one (Found=false), so a caller can never learn
+	// whether it exists.
+	//
+	// The method stores the title it is given; structure/authorization checks
+	// belong to the Gate, not to the backend.
+	SetSessionTitle(ctx context.Context, ref SessionRef, scope Scope, title string, source TitleSource, expectedVersion *int) (TitleUpdateResult, error)
+
 	// ListSessionInputs reads up to limit live admitted inputs of session in
 	// scope, ordered by acceptance time ascending (tie-broken by the stored
 	// identity so a page is deterministic); hasMore reports whether at least

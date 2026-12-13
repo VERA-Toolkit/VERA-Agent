@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -52,8 +53,10 @@ func Run(t *testing.T, open OpenFunc) {
 		if created.Session == "" {
 			t.Fatal("CreateSession returned an empty session reference")
 		}
-		if want := "Session " + string(created.Session)[:8]; created.SessionTitle != want {
-			t.Fatalf("session title = %q; want %q", created.SessionTitle, want)
+		// A session created together with its first input is named from that
+		// input, deterministically and with no model call.
+		if created.SessionTitle != "hello world" {
+			t.Fatalf("session title = %q; want the first-input auto title %q", created.SessionTitle, "hello world")
 		}
 		if !created.AcceptedAt.Equal(wantAcceptedAt) {
 			t.Fatalf("created accepted_at = %v; want %v", created.AcceptedAt, wantAcceptedAt)
@@ -120,6 +123,14 @@ func Run(t *testing.T, open OpenFunc) {
 		if entries := listAll(t, b, ctx, scope); len(entries) != 1 {
 			t.Fatalf("sessions = %d; want exactly 1 (no orphan session from the refused write)", len(entries))
 		}
+		// The refused second create never re-titles the winner.
+		found, current, err := b.GetSession(ctx, first.Session, scope)
+		if err != nil || !found {
+			t.Fatalf("GetSession after duplicate = (%v,%v); want the original session", found, err)
+		}
+		if current.Title != "first" || current.TitleSource != sessioninput.TitleSourceAuto || current.TitleVersion != 0 {
+			t.Fatalf("title after duplicate = (%q,%q,%d); want the original auto title", current.Title, current.TitleSource, current.TitleVersion)
+		}
 	})
 
 	t.Run("create empty session is idempotent per identity", func(t *testing.T) {
@@ -138,8 +149,14 @@ func Run(t *testing.T, open OpenFunc) {
 		if entry.Session == "" || entry.Title != "Session "+string(entry.Session)[:8] {
 			t.Fatalf("entry = %+v; want a generated session and title", entry)
 		}
+		if entry.TitleSource != sessioninput.TitleSourceServer || entry.TitleVersion != 0 {
+			t.Fatalf("empty-session title metadata = (%q,%d); want (server,0)", entry.TitleSource, entry.TitleVersion)
+		}
 		if entry.CreatedAt.IsZero() {
 			t.Fatal("entry created_at is zero")
+		}
+		if !entry.TitleUpdatedAt.Equal(entry.CreatedAt) {
+			t.Fatalf("entry title_updated_at = %v; want the creation time %v", entry.TitleUpdatedAt, entry.CreatedAt)
 		}
 
 		again, replayed, err := b.CreateEmptySession(ctx, id)
@@ -201,6 +218,14 @@ func Run(t *testing.T, open OpenFunc) {
 		if found, _, err := b.Lookup(ctx, missingID); err != nil || found {
 			t.Fatalf("Lookup after failed bind = (%v,%v); want a miss", found, err)
 		}
+	})
+
+	t.Run("the first input deterministically names its session", func(t *testing.T) {
+		runAutoTitleContract(t, open)
+	})
+
+	t.Run("a user rename increments the title version and never crosses scopes", func(t *testing.T) {
+		runRenameContract(t, open)
 	})
 
 	t.Run("session directory orders, paginates and isolates scopes", func(t *testing.T) {
@@ -396,6 +421,146 @@ func Run(t *testing.T, open OpenFunc) {
 			t.Fatalf("sessions = %d; want exactly 1", len(entries))
 		}
 	})
+}
+
+// runAutoTitleContract pins the deterministic first-input title rule against one
+// backend: first non-blank line, first sentence, collapsed whitespace, a
+// multi-byte code-point truncation bound, and the server fallback when the body
+// carries no usable text.
+func runAutoTitleContract(t *testing.T, open OpenFunc) {
+	t.Helper()
+	b := openBackend(t, open)
+	ctx := context.Background()
+	scope := uniqueScope(t)
+	cases := []struct {
+		name     string
+		text     string
+		wantText string
+		fallback bool
+	}{
+		{name: "first non-blank line", text: "  \n\n  fix the parser bug\nsecond line", wantText: "fix the parser bug"},
+		{name: "first sentence", text: "Hello world. Second sentence", wantText: "Hello world."},
+		{name: "collapse whitespace", text: "a \t b   c", wantText: "a b c"},
+		{name: "multibyte first sentence", text: "你好世界。第二句", wantText: "你好世界。"},
+		{name: "long input truncates to 60 code points", text: strings.Repeat("x", 100), wantText: strings.Repeat("x", 60)},
+		{name: "blank input falls back", text: "  \n\t  ", fallback: true},
+		{name: "reference input falls back", text: "", fallback: true},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id := identity(scope, fmt.Sprintf("auto-%d", i))
+			var binding sessioninput.ContentBinding
+			if tc.text == "" {
+				// A reference carries no body text, so there is nothing to
+				// derive a title from and the server form is the fallback.
+				ref, err := sessioninput.ReferenceContent("ref-1")
+				if err != nil {
+					t.Fatalf("ReferenceContent: %v", err)
+				}
+				binding = sessioninput.ContentBinding{
+					Target:  sessioninput.NewSessionTarget(),
+					Premise: sessioninput.Premise{Shape: sessioninput.PremiseShapeFrozenBasis, Basis: "basis-1"},
+					Content: ref,
+				}
+			} else {
+				binding = newSessionBinding(tc.text)
+			}
+			var created sessioninput.Receipt
+			mustTx(t, b, ctx, func(tx sessioninput.Tx) error {
+				r, err := tx.CreateSession(ctx, id, binding, time.Now().UTC())
+				created = r
+				return err
+			})
+			want := tc.wantText
+			if tc.fallback {
+				want = "Session " + string(created.Session)[:8]
+			}
+			if created.SessionTitle != want {
+				t.Fatalf("auto title = %q; want %q", created.SessionTitle, want)
+			}
+			found, entry, err := b.GetSession(ctx, created.Session, scope)
+			if err != nil || !found {
+				t.Fatalf("GetSession = (%v,%v); want found", found, err)
+			}
+			if entry.Title != want || entry.TitleSource != sessioninput.TitleSourceAuto || entry.TitleVersion != 0 {
+				t.Fatalf("stored title = (%q,%q,%d); want (%q,auto,0)", entry.Title, entry.TitleSource, entry.TitleVersion, want)
+			}
+		})
+	}
+}
+
+// runRenameContract pins the user-rename contract against one backend: the
+// atomic version increment, the optional compare-and-swap precondition, and the
+// scope boundary that reports another scope's session exactly like a missing
+// one.
+func runRenameContract(t *testing.T, open OpenFunc) {
+	t.Helper()
+	b := openBackend(t, open)
+	ctx := context.Background()
+	scope := uniqueScope(t)
+	other := uniqueScope(t)
+	entry, _, err := b.CreateEmptySession(ctx, identity(scope, "rename-owner"))
+	if err != nil {
+		t.Fatalf("CreateEmptySession: %v", err)
+	}
+
+	update, err := b.SetSessionTitle(ctx, entry.Session, scope, "First rename", sessioninput.TitleSourceUser, nil)
+	if err != nil {
+		t.Fatalf("SetSessionTitle: %v", err)
+	}
+	if !update.Found || update.VersionMismatch {
+		t.Fatalf("rename = %+v; want a found update", update)
+	}
+	if update.Entry.Title != "First rename" || update.Entry.TitleSource != sessioninput.TitleSourceUser || update.Entry.TitleVersion != 1 {
+		t.Fatalf("renamed entry = (%q,%q,%d); want (First rename,user,1)",
+			update.Entry.Title, update.Entry.TitleSource, update.Entry.TitleVersion)
+	}
+	if update.Entry.TitleUpdatedAt.Before(update.Entry.CreatedAt) {
+		t.Fatalf("title_updated_at = %v; want >= created_at %v", update.Entry.TitleUpdatedAt, update.Entry.CreatedAt)
+	}
+
+	// An unconditional second rename increments again.
+	second, err := b.SetSessionTitle(ctx, entry.Session, scope, "Second rename", sessioninput.TitleSourceUser, nil)
+	if err != nil || second.Entry.TitleVersion != 2 {
+		t.Fatalf("second rename = (%+v,%v); want version 2", second, err)
+	}
+
+	// A matching expected version applies; a stale one writes nothing and
+	// reports the conflict instead of guessing.
+	version := second.Entry.TitleVersion
+	third, err := b.SetSessionTitle(ctx, entry.Session, scope, "Third rename", sessioninput.TitleSourceUser, &version)
+	if err != nil || third.Entry.TitleVersion != 3 {
+		t.Fatalf("CAS rename = (%+v,%v); want version 3", third, err)
+	}
+	stale := version
+	conflict, err := b.SetSessionTitle(ctx, entry.Session, scope, "Stale rename", sessioninput.TitleSourceUser, &stale)
+	if err != nil {
+		t.Fatalf("stale rename: %v", err)
+	}
+	if !conflict.Found || !conflict.VersionMismatch {
+		t.Fatalf("stale rename = %+v; want a version mismatch", conflict)
+	}
+	found, current, err := b.GetSession(ctx, entry.Session, scope)
+	if err != nil || !found || current.Title != "Third rename" || current.TitleVersion != 3 {
+		t.Fatalf("title after stale rename = (%v,%+v,%v); want the third rename at version 3", found, current, err)
+	}
+
+	// Another scope sees an unknown session; nothing is written there.
+	cross, err := b.SetSessionTitle(ctx, entry.Session, other, "Cross scope", sessioninput.TitleSourceUser, nil)
+	if err != nil {
+		t.Fatalf("cross-scope rename: %v", err)
+	}
+	if cross.Found || cross.VersionMismatch {
+		t.Fatalf("cross-scope rename = %+v; want not found", cross)
+	}
+	// An unknown session is reported exactly like a cross-scope one.
+	unknown, err := b.SetSessionTitle(ctx, sessioninput.SessionRef("00000000-0000-0000-0000-000000000001"), scope, "Unknown", sessioninput.TitleSourceUser, nil)
+	if err != nil {
+		t.Fatalf("unknown rename: %v", err)
+	}
+	if unknown.Found {
+		t.Fatalf("unknown rename = %+v; want not found", unknown)
+	}
 }
 
 func openBackend(t *testing.T, open OpenFunc) store.Backend {

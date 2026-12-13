@@ -77,11 +77,20 @@ type SessionRef string
 // execution or delivery projection.
 type SessionEntry struct {
 	Session SessionRef
-	// Title is the server-generated session title ("Session " plus the first
-	// eight lowercase hex digits of the session UUID). Renaming is outside this
-	// batch.
-	Title     string
-	CreatedAt time.Time
+	// Title is the current session title. It is not necessarily the
+	// server-generated "Session <hex>" form: the first-input path derives it
+	// from the input text and a user rename can replace it.
+	Title string
+	// TitleSource is the component that last set Title (server, auto, llm or
+	// user).
+	TitleSource TitleSource
+	// TitleVersion starts at 0 and increments by one on every title change.
+	// It is the compare-and-swap key of a later optimistic writer.
+	TitleVersion int
+	// TitleUpdatedAt is when Title was last set. For a freshly created session
+	// it equals CreatedAt.
+	TitleUpdatedAt time.Time
+	CreatedAt      time.Time
 }
 
 // SessionCursor is the unique sort key of a session directory page:
@@ -108,6 +117,26 @@ type SessionListQuery struct {
 type SessionInputListQuery struct {
 	Session SessionRef
 	Limit   int
+}
+
+// RenameTitleQuery asks to replace one session's title with a user-authored
+// value. ExpectedVersion is the optional compare-and-swap precondition: nil
+// means "unconditional"; a non-nil value must equal the stored title_version or
+// the update is refused as a version conflict and nothing is written.
+type RenameTitleQuery struct {
+	Title           string
+	ExpectedVersion *int
+}
+
+// TitleUpdateResult reports the outcome of Store.SetSessionTitle. Found=false
+// means no session owned by the requested scope has the reference (an unknown
+// session and another scope's session are deliberately indistinguishable).
+// VersionMismatch=true means the optional expected version did not match and
+// nothing was written.
+type TitleUpdateResult struct {
+	Found           bool
+	VersionMismatch bool
+	Entry           SessionEntry
 }
 
 // Target is the caller's target intent for a session input: exactly one of a

@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -227,8 +226,8 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		t.Fatalf("first-input receipt missing session_id: %v", body)
 	}
 	title, _ := session["title"].(string)
-	if !regexp.MustCompile(`^Session [0-9a-f]{8}$`).MatchString(title) {
-		t.Fatalf("session title = %q; want ^Session [0-9a-f]{8}$", title)
+	if title != "hello" {
+		t.Fatalf("session title = %q; want the first-input auto title %q", title, "hello")
 	}
 	if got := mustObject(t, receipt, "acceptance")["schema_version"]; got != float64(4) {
 		t.Fatalf("receipt acceptance.schema_version = %v; want the frozen P00-01 agent-postgres value 4", got)
@@ -253,6 +252,27 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	status, body = call(t, client, http.MethodGet, srv.URL+"/sessions/"+sessionID, nil, nil)
 	if status != http.StatusOK || body["outcome"] != "found" {
 		t.Fatalf("GET /sessions/{id} = %d %v; want 200 found", status, body)
+	}
+	if got := mustObject(t, body, "session")["title"]; got != "hello" {
+		t.Fatalf("stored session title = %v; want hello", got)
+	}
+
+	// An explicit user rename is the same trusted scope boundary as the read:
+	// the response carries the updated title and its metadata, and the read
+	// surface returns the new title.
+	status, body = call(t, client, http.MethodPatch, srv.URL+"/sessions/"+sessionID, map[string]any{
+		"title": "Renamed by the user",
+	}, nil)
+	if status != http.StatusOK || body["outcome"] != "renamed" {
+		t.Fatalf("PATCH /sessions/{id} = %d %v; want 200 renamed", status, body)
+	}
+	renamed := mustObject(t, body, "session")
+	if renamed["title"] != "Renamed by the user" || renamed["title_source"] != "user" || renamed["title_version"] != float64(1) {
+		t.Fatalf("renamed session = %v; want the user rename at version 1", renamed)
+	}
+	status, body = call(t, client, http.MethodGet, srv.URL+"/sessions/"+sessionID, nil, nil)
+	if status != http.StatusOK || mustObject(t, body, "session")["title"] != "Renamed by the user" {
+		t.Fatalf("GET after rename = %d %v; want the renamed title", status, body)
 	}
 
 	// A later input targets the existing session.

@@ -34,12 +34,14 @@ import (
 
 // SchemaVersion is the internal bootstrap schema version this backend creates.
 // It drives the bootstrap DDL and diagnostics only: it is never a wire value.
-// Version 2 adds review_decisions for the M3 human review decision.
+// Version 2 adds review_decisions for the M3 human review decision. Version 3
+// adds the mutable session title metadata (title_source, title_version,
+// title_updated_at) and the 1-80 character title bound.
 //
 // The P00-01 contract pins the schema_version reported by the SQLite bootstrap
 // backend to WireSchemaVersion (1), independent of this internal version. A
 // bootstrap migration must bump SchemaVersion without changing the wire value.
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 // WireSchemaVersion is the schema_version the P00-01 HTTP contract reserves for
 // the SQLite bootstrap backend (contract §5.1: agent-sqlite-bootstrap -> 1).
@@ -197,7 +199,11 @@ var bootstrapSchema = []string{
 		session_id TEXT PRIMARY KEY,
 		original_operation_id TEXT NOT NULL UNIQUE,
 		scope TEXT,
-		title TEXT NOT NULL,
+		title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 80),
+		title_source TEXT NOT NULL DEFAULT 'server'
+			CHECK (title_source IN ('server', 'auto', 'llm', 'user')),
+		title_version INTEGER NOT NULL DEFAULT 0 CHECK (title_version >= 0),
+		title_updated_at INTEGER NOT NULL DEFAULT 0,
 		created_at INTEGER NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS sessions_scope_created_idx
@@ -259,6 +265,67 @@ func bootstrap(ctx context.Context, db *sql.DB) error {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("sqlitestore: bootstrap schema: %w", err)
 		}
+	}
+	// CREATE TABLE IF NOT EXISTS leaves an older bootstrap file's sessions table
+	// untouched, so a version-1/2 file needs the title metadata added in place.
+	// The columns are added with defaults, then backfilled from created_at.
+	if err := ensureSessionTitleColumns(ctx, db); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ensureSessionTitleColumns adds the version-3 title metadata to a sessions
+// table created by an older bootstrap. It is idempotent: an already-migrated
+// table is left alone.
+func ensureSessionTitleColumns(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(sessions)`)
+	if err != nil {
+		return fmt.Errorf("sqlitestore: inspect sessions columns: %w", err)
+	}
+	columns := map[string]bool{}
+	for rows.Next() {
+		var (
+			cid          int
+			name         string
+			columnType   string
+			notNull      int
+			defaultValue sql.NullString
+			primaryKey   int
+		)
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("sqlitestore: inspect sessions columns: %w", err)
+		}
+		columns[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("sqlitestore: inspect sessions columns: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("sqlitestore: inspect sessions columns: %w", err)
+	}
+
+	additions := []struct {
+		column string
+		ddl    string
+	}{
+		{"title_source", `ALTER TABLE sessions ADD COLUMN title_source TEXT NOT NULL DEFAULT 'server'`},
+		{"title_version", `ALTER TABLE sessions ADD COLUMN title_version INTEGER NOT NULL DEFAULT 0`},
+		{"title_updated_at", `ALTER TABLE sessions ADD COLUMN title_updated_at INTEGER NOT NULL DEFAULT 0`},
+	}
+	for _, addition := range additions {
+		if columns[addition.column] {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, addition.ddl); err != nil {
+			return fmt.Errorf("sqlitestore: add sessions.%s: %w", addition.column, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx,
+		`UPDATE sessions SET title_updated_at = created_at WHERE title_updated_at = 0`); err != nil {
+		return fmt.Errorf("sqlitestore: backfill sessions.title_updated_at: %w", err)
 	}
 	return nil
 }
@@ -362,14 +429,20 @@ func (s *Store) CreateEmptySession(ctx context.Context, id sessioninput.Identity
 	createdAt := nowMicro()
 
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO sessions (session_id, original_operation_id, scope, title, created_at)
-		 VALUES (?, ?, ?, ?, ?) ON CONFLICT(original_operation_id) DO NOTHING`,
-		sessionID, store.EncodeIdentity(id), string(id.Scope), title, createdAt)
+		`INSERT INTO sessions (session_id, original_operation_id, scope, title, title_source, title_version, title_updated_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT(original_operation_id) DO NOTHING`,
+		sessionID, store.EncodeIdentity(id), string(id.Scope), title, string(sessioninput.TitleSourceServer), createdAt, createdAt)
 	if err != nil {
 		return sessioninput.SessionEntry{}, false, fmt.Errorf("sqlitestore: create session: %w", err)
 	}
 	if n, err := res.RowsAffected(); err == nil && n == 1 {
-		return sessioninput.SessionEntry{Session: sessioninput.SessionRef(sessionID), Title: title, CreatedAt: fromMicro(createdAt)}, false, nil
+		return sessioninput.SessionEntry{
+			Session:        sessioninput.SessionRef(sessionID),
+			Title:          title,
+			TitleSource:    sessioninput.TitleSourceServer,
+			TitleUpdatedAt: fromMicro(createdAt),
+			CreatedAt:      fromMicro(createdAt),
+		}, false, nil
 	}
 
 	found, entry, err := scanSession(s.db.QueryRowContext(ctx, findSessionByOperationSQL,
@@ -421,18 +494,17 @@ func (s *Store) ListSessions(ctx context.Context, scope sessioninput.Scope, afte
 	entries := make([]sessioninput.SessionEntry, 0, fetch)
 	for rows.Next() {
 		var (
-			sessionID string
-			createdAt int64
-			title     string
+			sessionID  string
+			createdAt  int64
+			title      string
+			titleSrc   string
+			titleVer   int
+			titleUpdAt int64
 		)
-		if err := rows.Scan(&sessionID, &createdAt, &title); err != nil {
+		if err := rows.Scan(&sessionID, &createdAt, &title, &titleSrc, &titleVer, &titleUpdAt); err != nil {
 			return nil, false, fmt.Errorf("sqlitestore: scan session: %w", err)
 		}
-		entries = append(entries, sessioninput.SessionEntry{
-			Session:   sessioninput.SessionRef(sessionID),
-			Title:     title,
-			CreatedAt: fromMicro(createdAt),
-		})
+		entries = append(entries, newSessionEntry(sessionID, createdAt, title, titleSrc, titleVer, titleUpdAt))
 	}
 	if err := rows.Err(); err != nil {
 		return nil, false, fmt.Errorf("sqlitestore: list sessions: %w", err)
@@ -455,6 +527,60 @@ func (s *Store) GetSession(ctx context.Context, ref sessioninput.SessionRef, sco
 		return false, sessioninput.SessionEntry{}, nil
 	}
 	return scanSession(s.db.QueryRowContext(ctx, getSessionSQL, string(ref), string(scope)))
+}
+
+// SetSessionTitle implements sessioninput.Store.SetSessionTitle. The UPDATE
+// increments title_version in the same statement. It runs inside a transaction
+// so the no-row read used to tell an unknown session from a stale expected
+// version observes a consistent state.
+func (s *Store) SetSessionTitle(ctx context.Context, ref sessioninput.SessionRef, scope sessioninput.Scope, title string, source sessioninput.TitleSource, expectedVersion *int) (sessioninput.TitleUpdateResult, error) {
+	if s == nil || s.db == nil {
+		return sessioninput.TitleUpdateResult{}, ErrNotConnected
+	}
+	if _, err := storeid.ParseSessionID(ref); err != nil {
+		return sessioninput.TitleUpdateResult{}, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return sessioninput.TitleUpdateResult{}, fmt.Errorf("sqlitestore: rename session: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var expected any
+	if expectedVersion != nil {
+		expected = *expectedVersion
+	}
+	res, err := tx.ExecContext(ctx, renameSessionSQL,
+		title, string(source), nowMicro(), string(ref), string(scope), expected, expected)
+	if err != nil {
+		return sessioninput.TitleUpdateResult{}, fmt.Errorf("sqlitestore: rename session: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return sessioninput.TitleUpdateResult{}, fmt.Errorf("sqlitestore: rename session: %w", err)
+	}
+	if affected == 0 {
+		found, _, err := scanSession(tx.QueryRowContext(ctx, getSessionSQL, string(ref), string(scope)))
+		if err != nil {
+			return sessioninput.TitleUpdateResult{}, err
+		}
+		if !found {
+			return sessioninput.TitleUpdateResult{}, nil
+		}
+		return sessioninput.TitleUpdateResult{Found: true, VersionMismatch: true}, nil
+	}
+
+	found, entry, err := scanSession(tx.QueryRowContext(ctx, getSessionSQL, string(ref), string(scope)))
+	if err != nil {
+		return sessioninput.TitleUpdateResult{}, err
+	}
+	if !found {
+		return sessioninput.TitleUpdateResult{}, errors.New("sqlitestore: renamed session row is not visible")
+	}
+	if err := tx.Commit(); err != nil {
+		return sessioninput.TitleUpdateResult{}, fmt.Errorf("%w: rename commit: %w", sessioninput.ErrIndeterminate, err)
+	}
+	return sessioninput.TitleUpdateResult{Found: true, Entry: entry}, nil
 }
 
 // ListSessionInputs implements sessioninput.Store.ListSessionInputs as a
@@ -577,14 +703,21 @@ func (tx *storeTx) CreateSession(ctx context.Context, id sessioninput.Identity, 
 		return sessioninput.Receipt{}, fmt.Errorf("sqlitestore: generate session id: %w", err)
 	}
 	sessionID := storeid.FormatUUID(raw)
-	title := storeid.SessionTitle(raw)
+	// The first input deterministically names its new session (see the
+	// PostgreSQL store): the title is derived from the admitted body with no
+	// model call, falling back to the server-generated form, and the source is
+	// auto because the automatic first-input path set it.
+	title := sessioninput.AutoTitleFromInput(binding.Content.Text)
+	if title == "" {
+		title = storeid.SessionTitle(raw)
+	}
 	acceptedAt = acceptedAt.UTC().Truncate(time.Microsecond)
 	createdAt := nowMicro()
 
 	res, err := tx.tx.ExecContext(ctx,
-		`INSERT INTO sessions (session_id, original_operation_id, scope, title, created_at)
-		 VALUES (?, ?, ?, ?, ?) ON CONFLICT(original_operation_id) DO NOTHING`,
-		sessionID, store.EncodeIdentity(id), string(id.Scope), title, createdAt)
+		`INSERT INTO sessions (session_id, original_operation_id, scope, title, title_source, title_version, title_updated_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, 0, ?, ?) ON CONFLICT(original_operation_id) DO NOTHING`,
+		sessionID, store.EncodeIdentity(id), string(id.Scope), title, string(sessioninput.TitleSourceAuto), createdAt, createdAt)
 	if err != nil {
 		return sessioninput.Receipt{}, fmt.Errorf("sqlitestore: create session: %w", err)
 	}
@@ -805,25 +938,35 @@ func insertInput(ctx context.Context, tx *sql.Tx, id sessioninput.Identity, inte
 	return nil
 }
 
-// scanSession scans one (session_id, created_at, title) row. A missing row is
-// (found=false, nil).
+// newSessionEntry renders one scanned session row.
+func newSessionEntry(sessionID string, createdAt int64, title, source string, version int, updatedAt int64) sessioninput.SessionEntry {
+	return sessioninput.SessionEntry{
+		Session:        sessioninput.SessionRef(sessionID),
+		Title:          title,
+		TitleSource:    sessioninput.TitleSource(source),
+		TitleVersion:   version,
+		TitleUpdatedAt: fromMicro(updatedAt),
+		CreatedAt:      fromMicro(createdAt),
+	}
+}
+
+// scanSession scans one sessionColumns row. A missing row is (found=false, nil).
 func scanSession(row *sql.Row) (bool, sessioninput.SessionEntry, error) {
 	var (
-		sessionID string
-		createdAt int64
-		title     string
+		sessionID  string
+		createdAt  int64
+		title      string
+		source     string
+		version    int
+		titleUpdAt int64
 	)
-	if err := row.Scan(&sessionID, &createdAt, &title); err != nil {
+	if err := row.Scan(&sessionID, &createdAt, &title, &source, &version, &titleUpdAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, sessioninput.SessionEntry{}, nil
 		}
 		return false, sessioninput.SessionEntry{}, fmt.Errorf("sqlitestore: scan session: %w", err)
 	}
-	return true, sessioninput.SessionEntry{
-		Session:   sessioninput.SessionRef(sessionID),
-		Title:     title,
-		CreatedAt: fromMicro(createdAt),
-	}, nil
+	return true, newSessionEntry(sessionID, createdAt, title, source, version, titleUpdAt), nil
 }
 
 func nowMicro() int64 { return time.Now().UTC().UnixMicro() }
@@ -842,16 +985,26 @@ const (
 
 	sessionExistsSQL = `SELECT original_operation_id FROM sessions WHERE session_id = ?`
 
-	findSessionByOperationSQL = `SELECT session_id, created_at, title FROM sessions WHERE original_operation_id = ? AND scope = ?`
+	sessionColumns = `session_id, created_at, title, title_source, title_version, title_updated_at`
 
-	getSessionSQL = `SELECT session_id, created_at, title FROM sessions WHERE session_id = ? AND scope = ?`
+	findSessionByOperationSQL = `SELECT ` + sessionColumns + ` FROM sessions WHERE original_operation_id = ? AND scope = ?`
 
-	listSessionsFirstSQL = `SELECT session_id, created_at, title FROM sessions
+	getSessionSQL = `SELECT ` + sessionColumns + ` FROM sessions WHERE session_id = ? AND scope = ?`
+
+	listSessionsFirstSQL = `SELECT ` + sessionColumns + ` FROM sessions
 		WHERE scope = ? ORDER BY created_at DESC, session_id DESC LIMIT ?`
 
-	listSessionsAfterSQL = `SELECT session_id, created_at, title FROM sessions
+	listSessionsAfterSQL = `SELECT ` + sessionColumns + ` FROM sessions
 		WHERE scope = ? AND (created_at < ? OR (created_at = ? AND session_id < ?))
 		ORDER BY created_at DESC, session_id DESC LIMIT ?`
+
+	// renameSessionSQL replaces one session's title in its scope and increments
+	// title_version in the same statement. The two optional-version placeholders
+	// receive the same value: NULL means unconditional, otherwise the stored
+	// version must match.
+	renameSessionSQL = `UPDATE sessions
+		SET title = ?, title_source = ?, title_version = title_version + 1, title_updated_at = ?
+		WHERE session_id = ? AND scope = ? AND (? IS NULL OR title_version = ?)`
 
 	listSessionInputsSQL = `SELECT i.original_operation_id, i.content_kind, i.content_text, i.content_ref, i.accepted_at
 		FROM inputs i JOIN sessions s ON s.session_id = i.session_id

@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+- Make session titles mutable and name a new session from its first input.
+  A session created by `POST /sessions/inputs` (`target.mode="new"`) now gets a
+  deterministic title derived from the admitted body in the same transaction:
+  the first non-blank line cut at its first sentence (Latin `.!?` followed by
+  whitespace or the end, or an unbroken CJK `。！？`), whitespace collapsed,
+  control characters removed, and truncated to 60 Unicode code points; an empty
+  or whitespace-only body (or a reference with no text) falls back to
+  `Session <8hex>`. No model call is involved, and replaying the same operation
+  id never re-titles the session. `PATCH /sessions/{id}` adds an explicit user
+  rename: the title must be 1-80 code points with no control character (empty,
+  over-long or multi-line titles are the existing `400 invalid` branch and write
+  nothing), the trusted access-file scope is re-verified on every request, and an
+  unknown session and another scope's session both yield the same
+  `200 gap/unknown/record` response with no session body. A successful rename
+  records `title_source=user` and increments `title_version` atomically; the
+  optional `expected_version` is a compare-and-swap precondition whose mismatch
+  returns `409 conflict/title_version_mismatch` without writing. The new title
+  metadata (`title_source` in the closed `server`/`auto`/`llm`/`user`
+  vocabulary, `title_version`, `title_updated_at`) is persisted by PostgreSQL
+  schema v9 and by the SQLite bootstrap schema v3: both backfill existing rows as
+  `server`/version 0 with the update time set from `created_at`, and the SQLite
+  bootstrap adds the columns to an existing file on the next open instead of
+  requiring a rebuild. The `llm` source stays reserved for a later titling step
+  and no provider is called here. The established GET/list/receipt shapes are
+  unchanged; the rename response is the only surface that returns the title
+  metadata. Tests cover the auto-title rule (normal, multi-line, sentence,
+  whitespace, multi-byte and truncation), the SQLite HTTP path end to end
+  (rename, version increment, stale CAS, invalid titles, malformed/unknown/
+  cross-scope ids, replay idempotency, fail-closed read after close), and the
+  PG-gated legs for both backends (the admin-DSN store test asserts the real
+  PostgreSQL title read-back/rename/CAS SQL). Because renaming is a runtime
+  write, the restricted app role gains column-level `UPDATE` on exactly the four
+  title columns of `agent.sessions`; the rest of the row stays immutable for it,
+  and the PostgreSQL HTTP test exercises the rename through that grant. The
+  README documents the title contract and the v9 migration.
+
 - Expose the caller's own session-input content for display
   (`GET /sessions/{session_id}/inputs`, same path as the admission POST,
   different method). A client that renders the conversation can now read back

@@ -39,6 +39,7 @@ var testTime = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 type fakeGate struct {
 	listFn           func(context.Context, sessioninput.Access, sessioninput.SessionListQuery) (sessioninput.SessionListResult, error)
 	getFn            func(context.Context, sessioninput.Access, sessioninput.SessionRef) (sessioninput.SessionReadResult, error)
+	renameFn         func(context.Context, sessioninput.Access, sessioninput.SessionRef, sessioninput.RenameTitleQuery) (sessioninput.SessionReadResult, error)
 	listInputsFn     func(context.Context, sessioninput.Access, sessioninput.SessionInputListQuery) (sessioninput.SessionInputListResult, error)
 	admitFn          func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error)
 	lookupFn         func(context.Context, sessioninput.Access, sessioninput.Query) (sessioninput.LookupResult, error)
@@ -61,6 +62,14 @@ func (f *fakeGate) GetSession(ctx context.Context, access sessioninput.Access, r
 		return nil, errors.New("unexpected GetSession")
 	}
 	return f.getFn(ctx, access, ref)
+}
+
+func (f *fakeGate) RenameSession(ctx context.Context, access sessioninput.Access, ref sessioninput.SessionRef, q sessioninput.RenameTitleQuery) (sessioninput.SessionReadResult, error) {
+	f.calls++
+	if f.renameFn == nil {
+		return nil, errors.New("unexpected RenameSession")
+	}
+	return f.renameFn(ctx, access, ref, q)
 }
 
 func (f *fakeGate) ListInputs(ctx context.Context, access sessioninput.Access, q sessioninput.SessionInputListQuery) (sessioninput.SessionInputListResult, error) {
@@ -1035,6 +1044,114 @@ func TestGetSessionRoutes(t *testing.T) {
 		rec := do(t, newTestHandler(t, gate), http.MethodGet, path, "")
 		assertRefused(t, rec, http.StatusForbidden, "denied", "denied")
 	})
+}
+
+func TestRenameSessionRoutes(t *testing.T) {
+	path := "/sessions/" + string(testSession)
+	validBody := `{"title":"New title","expected_version":2}`
+
+	t.Run("renamed", func(t *testing.T) {
+		gate := &fakeGate{renameFn: func(_ context.Context, access sessioninput.Access, ref sessioninput.SessionRef, q sessioninput.RenameTitleQuery) (sessioninput.SessionReadResult, error) {
+			if access.GrantedScope != testScope || ref != testSession {
+				t.Fatalf("access/ref = %+v / %q; want %q / %q", access, ref, testScope, testSession)
+			}
+			if q.Title != "New title" || q.ExpectedVersion == nil || *q.ExpectedVersion != 2 {
+				t.Fatalf("rename query = %+v; want the title and expected version", q)
+			}
+			entry := testEntry()
+			entry.Title = "New title"
+			entry.TitleSource = sessioninput.TitleSourceUser
+			entry.TitleVersion = 3
+			entry.TitleUpdatedAt = testTime
+			return sessioninput.SessionFound{Entry: entry}, nil
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodPatch, path, validBody)
+		assertStatus(t, rec, http.StatusOK)
+		body := decodeBody(t, rec)
+		if body["outcome"] != "renamed" {
+			t.Fatalf("outcome = %v; want renamed", body["outcome"])
+		}
+		session := object(t, body, "session")
+		if session["session_id"] != string(testSession) || session["title"] != "New title" ||
+			session["title_source"] != "user" || session["title_version"] != float64(3) ||
+			session["title_updated_at"] != "2026-12-01T10:00:00Z" {
+			t.Fatalf("session = %v; want the updated title metadata", session)
+		}
+		if _, ok := body["receipt"]; ok {
+			t.Fatalf("rename response carries a receipt: %v", body)
+		}
+	})
+
+	t.Run("invalid title", func(t *testing.T) {
+		gate := &fakeGate{renameFn: func(context.Context, sessioninput.Access, sessioninput.SessionRef, sessioninput.RenameTitleQuery) (sessioninput.SessionReadResult, error) {
+			return sessioninput.Refused{Reason: sessioninput.RefusalInvalid}, nil
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodPatch, path, `{"title":"two\nlines"}`)
+		assertRefused(t, rec, http.StatusBadRequest, "invalid", "invalid")
+	})
+
+	t.Run("stale version", func(t *testing.T) {
+		gate := &fakeGate{renameFn: func(context.Context, sessioninput.Access, sessioninput.SessionRef, sessioninput.RenameTitleQuery) (sessioninput.SessionReadResult, error) {
+			return sessioninput.Refused{
+				Reason: sessioninput.RefusalConflict,
+				Detail: sessioninput.RefusalDetailTitleVersionMismatch,
+			}, nil
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodPatch, path, `{"title":"Stale","expected_version":1}`)
+		assertRefused(t, rec, http.StatusConflict, "conflict", "title_version_mismatch")
+	})
+
+	t.Run("unknown or cross-scope session", func(t *testing.T) {
+		gate := &fakeGate{renameFn: func(context.Context, sessioninput.Access, sessioninput.SessionRef, sessioninput.RenameTitleQuery) (sessioninput.SessionReadResult, error) {
+			return sessioninput.Gap{Reason: sessioninput.GapReasonUnknown, Scope: sessioninput.GapScopeRecord}, nil
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodPatch, path, `{"title":"New title"}`)
+		assertStatus(t, rec, http.StatusOK)
+		body := decodeBody(t, rec)
+		if body["outcome"] != "gap" || object(t, body, "gap")["reason"] != "unknown" {
+			t.Fatalf("body = %v; want 200 gap/unknown", body)
+		}
+		if _, ok := body["session"]; ok {
+			t.Fatalf("unknown-session gap carries a session: %v", body)
+		}
+	})
+
+	t.Run("denied", func(t *testing.T) {
+		gate := &fakeGate{renameFn: func(context.Context, sessioninput.Access, sessioninput.SessionRef, sessioninput.RenameTitleQuery) (sessioninput.SessionReadResult, error) {
+			return sessioninput.Refused{Reason: sessioninput.RefusalDenied}, nil
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodPatch, path, `{"title":"New title"}`)
+		assertRefused(t, rec, http.StatusForbidden, "denied", "denied")
+	})
+
+	t.Run("invalid session id", func(t *testing.T) {
+		gate := &fakeGate{}
+		rec := do(t, newTestHandler(t, gate), http.MethodPatch, "/sessions/not-a-uuid", `{"title":"New title"}`)
+		assertRefused(t, rec, http.StatusBadRequest, "invalid", "invalid_session_id")
+		if gate.calls != 0 {
+			t.Fatalf("gate calls = %d; want 0 (structural refusal before the store)", gate.calls)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		path   string
+		body   string
+		reason string
+	}{
+		{name: "unknown body field", path: path, body: `{"title":"New title","scope":"other"}`, reason: "unknown_field"},
+		{name: "malformed body", path: path, body: `{"title":`, reason: "invalid_json"},
+		{name: "forbidden query field", path: path + "?scope=other", body: `{"title":"New title"}`, reason: "unknown_field"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := &fakeGate{}
+			rec := do(t, newTestHandler(t, gate), http.MethodPatch, tc.path, tc.body)
+			assertRefused(t, rec, http.StatusBadRequest, "invalid", tc.reason)
+			if gate.calls != 0 {
+				t.Fatalf("gate calls = %d; want 0 (structural refusal before the store)", gate.calls)
+			}
+		})
+	}
 }
 
 func TestAdmitInputRoutes(t *testing.T) {

@@ -307,6 +307,52 @@ func (g *Gate) GetSession(ctx context.Context, access Access, ref SessionRef) (S
 	return SessionFound{Entry: entry}, nil
 }
 
+// RenameSession replaces one session's title with an explicit user-authored
+// value in the access basis's scope. It re-verifies the current access basis on
+// every call and never lets the caller name a scope. The title is validated
+// before any store access (1-80 code points, no control character); an invalid
+// title is Refused{invalid}. A session owned by another scope is reported as an
+// unknown record, exactly like a missing one, so existence is never disclosed.
+//
+// The update is a user rename: the store records TitleSourceUser and increments
+// TitleVersion atomically. An optional expected version is a compare-and-swap
+// precondition; a mismatch is Refused{conflict, title_version_mismatch} and
+// nothing is written.
+func (g *Gate) RenameSession(ctx context.Context, access Access, ref SessionRef, q RenameTitleQuery) (SessionReadResult, error) {
+	if ref == "" {
+		return Refused{Reason: RefusalInvalid}, nil
+	}
+	title, ok := NormalizeTitle(q.Title)
+	if !ok {
+		return Refused{Reason: RefusalInvalid}, nil
+	}
+	if q.ExpectedVersion != nil && *q.ExpectedVersion < 0 {
+		return Refused{Reason: RefusalInvalid}, nil
+	}
+	if access.GrantedScope == "" {
+		return Refused{Reason: RefusalDenied}, nil
+	}
+	ok, err := g.verifyAccess(ctx, access, access.GrantedScope)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return Refused{Reason: RefusalDenied}, nil
+	}
+
+	update, err := g.store.SetSessionTitle(ctx, ref, access.GrantedScope, title, TitleSourceUser, q.ExpectedVersion)
+	if err != nil {
+		return nil, fmt.Errorf("sessioninput: rename session: %w", err)
+	}
+	if update.VersionMismatch {
+		return Refused{Reason: RefusalConflict, Detail: RefusalDetailTitleVersionMismatch}, nil
+	}
+	if !update.Found {
+		return Gap{Reason: GapReasonUnknown, Scope: GapScopeRecord}, nil
+	}
+	return SessionFound{Entry: update.Entry}, nil
+}
+
 // ListInputs reads one bounded page of the admitted input history of one
 // session in the access basis's scope. The scope comes only from the trusted
 // access basis; the query cannot name one. It establishes that the session

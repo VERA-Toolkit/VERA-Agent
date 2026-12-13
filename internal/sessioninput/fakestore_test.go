@@ -43,10 +43,25 @@ type FakeStore struct {
 // identity that created it (a session-create identity for empty sessions, or
 // the first session-input identity for the input-new-session branch).
 type fakeSession struct {
-	scope     Scope
-	title     string
-	createdAt time.Time
-	operation Identity
+	scope          Scope
+	title          string
+	titleSource    TitleSource
+	titleVersion   int
+	titleUpdatedAt time.Time
+	createdAt      time.Time
+	operation      Identity
+}
+
+// entry renders the session as the public read shape.
+func (fs fakeSession) entry(session SessionRef) SessionEntry {
+	return SessionEntry{
+		Session:        session,
+		Title:          fs.title,
+		TitleSource:    fs.titleSource,
+		TitleVersion:   fs.titleVersion,
+		TitleUpdatedAt: fs.titleUpdatedAt,
+		CreatedAt:      fs.createdAt,
+	}
 }
 
 // fakeTitle renders a stable fake title. The production generated form is
@@ -68,7 +83,14 @@ func NewFakeStore() *FakeStore {
 func (s *FakeStore) AddSession(session SessionRef, scope Scope) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.sessions[session] = fakeSession{scope: scope, title: fakeTitle(session), createdAt: s.now()}
+	now := s.now().UTC().Truncate(time.Microsecond)
+	s.sessions[session] = fakeSession{
+		scope:          scope,
+		title:          fakeTitle(session),
+		titleSource:    TitleSourceServer,
+		titleUpdatedAt: now,
+		createdAt:      now,
+	}
 }
 
 // Expire marks an existing admission fact expired without deleting it. It is
@@ -271,15 +293,23 @@ func (s *FakeStore) CreateEmptySession(ctx context.Context, id Identity) (Sessio
 	}
 	for session, entry := range s.sessions {
 		if entry.operation == id {
-			return SessionEntry{Session: session, Title: entry.title, CreatedAt: entry.createdAt}, true, nil
+			return entry.entry(session), true, nil
 		}
 	}
 	s.nextID++
 	session := SessionRef(fmt.Sprintf("session-%d", s.nextID))
 	createdAt := s.now().UTC().Truncate(time.Microsecond)
 	title := fakeTitle(session)
-	s.sessions[session] = fakeSession{scope: id.Scope, title: title, createdAt: createdAt, operation: id}
-	return SessionEntry{Session: session, Title: title, CreatedAt: createdAt}, false, nil
+	entry := fakeSession{
+		scope:          id.Scope,
+		title:          title,
+		titleSource:    TitleSourceServer,
+		titleUpdatedAt: createdAt,
+		createdAt:      createdAt,
+		operation:      id,
+	}
+	s.sessions[session] = entry
+	return entry.entry(session), false, nil
 }
 
 // FindSessionByOperation implements Store.FindSessionByOperation.
@@ -288,7 +318,7 @@ func (s *FakeStore) FindSessionByOperation(ctx context.Context, id Identity) (bo
 	defer s.mu.Unlock()
 	for session, entry := range s.sessions {
 		if entry.operation == id && entry.scope == id.Scope {
-			return true, SessionEntry{Session: session, Title: entry.title, CreatedAt: entry.createdAt}, nil
+			return true, entry.entry(session), nil
 		}
 	}
 	return false, SessionEntry{}, nil
@@ -306,7 +336,7 @@ func (s *FakeStore) ListSessions(ctx context.Context, scope Scope, after *Sessio
 		if entry.scope != scope {
 			continue
 		}
-		entries = append(entries, SessionEntry{Session: session, Title: entry.title, CreatedAt: entry.createdAt})
+		entries = append(entries, entry.entry(session))
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		if !entries[i].CreatedAt.Equal(entries[j].CreatedAt) {
@@ -339,7 +369,26 @@ func (s *FakeStore) GetSession(ctx context.Context, ref SessionRef, scope Scope)
 	if !ok || entry.scope != scope {
 		return false, SessionEntry{}, nil
 	}
-	return true, SessionEntry{Session: ref, Title: entry.title, CreatedAt: entry.createdAt}, nil
+	return true, entry.entry(ref), nil
+}
+
+// SetSessionTitle implements Store.SetSessionTitle.
+func (s *FakeStore) SetSessionTitle(ctx context.Context, ref SessionRef, scope Scope, title string, source TitleSource, expectedVersion *int) (TitleUpdateResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.sessions[ref]
+	if !ok || entry.scope != scope {
+		return TitleUpdateResult{}, nil
+	}
+	if expectedVersion != nil && *expectedVersion != entry.titleVersion {
+		return TitleUpdateResult{Found: true, VersionMismatch: true}, nil
+	}
+	entry.title = title
+	entry.titleSource = source
+	entry.titleVersion++
+	entry.titleUpdatedAt = s.now().UTC().Truncate(time.Microsecond)
+	s.sessions[ref] = entry
+	return TitleUpdateResult{Found: true, Entry: entry.entry(ref)}, nil
 }
 
 // ListSessionInputs implements Store.ListSessionInputs.
@@ -395,8 +444,18 @@ func (t *fakeTx) CreateSession(ctx context.Context, id Identity, binding Content
 	}
 	t.store.nextID++
 	session := SessionRef(fmt.Sprintf("session-%d", t.store.nextID))
-	title := fakeTitle(session)
-	t.store.sessions[session] = fakeSession{scope: id.Scope, title: title, createdAt: acceptedAt, operation: id}
+	title := AutoTitleFromInput(binding.Content.Text)
+	if title == "" {
+		title = fakeTitle(session)
+	}
+	t.store.sessions[session] = fakeSession{
+		scope:          id.Scope,
+		title:          title,
+		titleSource:    TitleSourceAuto,
+		titleUpdatedAt: acceptedAt,
+		createdAt:      acceptedAt,
+		operation:      id,
+	}
 	receipt := Receipt{
 		Identity:         id,
 		Binding:          binding,

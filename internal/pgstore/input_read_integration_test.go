@@ -72,6 +72,38 @@ func TestSessionInputReadPostgres(t *testing.T) {
 	}
 	session := first.Session
 
+	// The first input names the session deterministically, and the mutable-title
+	// metadata is a real PostgreSQL read-back/write: an explicit rename
+	// increments title_version atomically, a stale compare-and-swap writes
+	// nothing, and another scope sees an unknown session.
+	if first.SessionTitle != "first message" {
+		t.Fatalf("created session title = %q; want the first-input auto title", first.SessionTitle)
+	}
+	found, created, err := store.GetSession(ctx, session, scope)
+	if err != nil || !found {
+		t.Fatalf("GetSession = (%v,%v); want the created session", found, err)
+	}
+	if created.TitleSource != sessioninput.TitleSourceAuto || created.TitleVersion != 0 || !created.TitleUpdatedAt.Equal(created.CreatedAt) {
+		t.Fatalf("created title metadata = (%q,%d,%v); want (auto,0,created_at)",
+			created.TitleSource, created.TitleVersion, created.TitleUpdatedAt)
+	}
+	renamed, err := store.SetSessionTitle(ctx, session, scope, "Renamed session", sessioninput.TitleSourceUser, nil)
+	if err != nil || !renamed.Found || renamed.Entry.TitleVersion != 1 || renamed.Entry.Title != "Renamed session" {
+		t.Fatalf("SetSessionTitle = (%+v,%v); want the rename at version 1", renamed, err)
+	}
+	stale := 0
+	conflict, err := store.SetSessionTitle(ctx, session, scope, "Stale rename", sessioninput.TitleSourceUser, &stale)
+	if err != nil || !conflict.Found || !conflict.VersionMismatch {
+		t.Fatalf("stale SetSessionTitle = (%+v,%v); want a version mismatch", conflict, err)
+	}
+	if cross, err := store.SetSessionTitle(ctx, session, foreignScope, "Cross", sessioninput.TitleSourceUser, nil); err != nil || cross.Found {
+		t.Fatalf("cross-scope SetSessionTitle = (%+v,%v); want not found", cross, err)
+	}
+	found, current, err := store.GetSession(ctx, session, scope)
+	if err != nil || !found || current.Title != "Renamed session" || current.TitleVersion != 1 {
+		t.Fatalf("title after renames = (%v,%+v,%v); want the single rename at version 1", found, current, err)
+	}
+
 	longBody := strings.Repeat("a", sessioninput.MaxInputContentBytes+700)
 	secondID := identity(scope, "read-op-2-"+suffix)
 	thirdID := identity(scope, "read-op-3-"+suffix)

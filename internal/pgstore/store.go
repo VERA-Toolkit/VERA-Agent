@@ -27,7 +27,7 @@ const (
 		FROM agent.inputs i JOIN agent.sessions s ON s.session_id = i.session_id
 		WHERE i.original_operation_id = $1`
 
-	insertSessionSQL = `INSERT INTO agent.sessions (session_id, original_operation_id, scope, title) VALUES ($1, $2, $3, $4) ON CONFLICT (original_operation_id) DO NOTHING RETURNING session_id, created_at`
+	insertSessionSQL = `INSERT INTO agent.sessions (session_id, original_operation_id, scope, title, title_source, title_version, title_updated_at) VALUES ($1, $2, $3, $4, $5, 0, now()) ON CONFLICT (original_operation_id) DO NOTHING RETURNING session_id, created_at`
 
 	insertInputSQL = `INSERT INTO agent.inputs (original_operation_id, intent, session_id, premise_shape, premise_basis, content_kind, content_text, content_ref, accepted_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (original_operation_id) DO NOTHING`
 
@@ -38,15 +38,28 @@ const (
 	// insertEmptySessionSQL creates an independent empty session. A conflicting
 	// identity returns no row; the caller must read the winner with a separate
 	// statement (never a same-statement CTE snapshot) before reporting a replay.
-	insertEmptySessionSQL = `INSERT INTO agent.sessions (session_id, original_operation_id, scope, title) VALUES ($1, $2, $3, $4) ON CONFLICT (original_operation_id) DO NOTHING RETURNING session_id, created_at, title`
+	insertEmptySessionSQL = `INSERT INTO agent.sessions (session_id, original_operation_id, scope, title, title_source, title_version, title_updated_at) VALUES ($1, $2, $3, $4, $5, 0, now()) ON CONFLICT (original_operation_id) DO NOTHING RETURNING session_id, created_at, title, title_source, title_version, title_updated_at`
 
-	findSessionByOperationSQL = `SELECT session_id, created_at, title FROM agent.sessions WHERE original_operation_id = $1 AND scope = $2`
+	sessionColumns = `session_id, created_at, title, title_source, title_version, title_updated_at`
 
-	getSessionSQL = `SELECT session_id, created_at, title FROM agent.sessions WHERE session_id = $1 AND scope = $2`
+	findSessionByOperationSQL = `SELECT ` + sessionColumns + ` FROM agent.sessions WHERE original_operation_id = $1 AND scope = $2`
 
-	listSessionsFirstSQL = `SELECT session_id, created_at, title FROM agent.sessions WHERE scope = $1 ORDER BY created_at DESC, session_id DESC LIMIT $2`
+	getSessionSQL = `SELECT ` + sessionColumns + ` FROM agent.sessions WHERE session_id = $1 AND scope = $2`
 
-	listSessionsAfterSQL = `SELECT session_id, created_at, title FROM agent.sessions WHERE scope = $1 AND (created_at, session_id) < ($2, $3) ORDER BY created_at DESC, session_id DESC LIMIT $4`
+	listSessionsFirstSQL = `SELECT ` + sessionColumns + ` FROM agent.sessions WHERE scope = $1 ORDER BY created_at DESC, session_id DESC LIMIT $2`
+
+	listSessionsAfterSQL = `SELECT ` + sessionColumns + ` FROM agent.sessions WHERE scope = $1 AND (created_at, session_id) < ($2, $3) ORDER BY created_at DESC, session_id DESC LIMIT $4`
+
+	// renameSessionSQL replaces one session's title in its scope. title_version
+	// increments in the same statement, so two concurrent renames cannot lose an
+	// increment. $5 is an optional expected version: NULL means unconditional,
+	// otherwise the update only matches the stored version. A no-row result is
+	// resolved by the caller with a scope-bound read, so an unknown session and a
+	// stale version stay distinguishable without leaking another scope's row.
+	renameSessionSQL = `UPDATE agent.sessions
+		SET title = $3, title_source = $4, title_version = title_version + 1, title_updated_at = now()
+		WHERE session_id = $1 AND scope = $2 AND ($5::integer IS NULL OR title_version = $5)
+		RETURNING ` + sessionColumns
 
 	// listSessionInputsSQL reads one bounded page of a session's live admitted
 	// inputs. The session join both binds the input to its session and enforces
@@ -182,14 +195,18 @@ func (s *Store) CreateEmptySession(ctx context.Context, id sessioninput.Identity
 	var sessionID pgtype.UUID
 	var createdAt time.Time
 	var storedTitle string
+	var storedSource string
+	var storedVersion int
+	var updatedAt time.Time
 	err = s.pool.pool.QueryRow(ctx, insertEmptySessionSQL,
 		pgtype.UUID{Bytes: raw, Valid: true},
 		encodeIdentity(id),
 		string(id.Scope),
 		title,
-	).Scan(&sessionID, &createdAt, &storedTitle)
+		string(sessioninput.TitleSourceServer),
+	).Scan(&sessionID, &createdAt, &storedTitle, &storedSource, &storedVersion, &updatedAt)
 	if err == nil {
-		return sessioninput.SessionEntry{Session: sessionRefFromUUID(sessionID), Title: storedTitle, CreatedAt: createdAt}, false, nil
+		return newSessionEntry(sessionID, createdAt, storedTitle, storedSource, storedVersion, updatedAt), false, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return sessioninput.SessionEntry{}, false, classifyCreateError(err)
@@ -250,14 +267,13 @@ func (s *Store) ListSessions(ctx context.Context, scope sessioninput.Scope, afte
 		var sessionID pgtype.UUID
 		var createdAt time.Time
 		var title string
-		if err := rows.Scan(&sessionID, &createdAt, &title); err != nil {
+		var source string
+		var version int
+		var updatedAt time.Time
+		if err := rows.Scan(&sessionID, &createdAt, &title, &source, &version, &updatedAt); err != nil {
 			return nil, false, classifyStoreErr(err)
 		}
-		entries = append(entries, sessioninput.SessionEntry{
-			Session:   sessionRefFromUUID(sessionID),
-			Title:     title,
-			CreatedAt: createdAt,
-		})
+		entries = append(entries, newSessionEntry(sessionID, createdAt, title, source, version, updatedAt))
 	}
 	if err := rows.Err(); err != nil {
 		return nil, false, classifyStoreErr(err)
@@ -346,20 +362,87 @@ func (s *Store) ListSessionInputs(ctx context.Context, session sessioninput.Sess
 	return entries, hasMore, nil
 }
 
-// scanSession scans one (session_id, created_at, title) row. A missing row is
-// (found=false, nil), never an error.
+// SetSessionTitle implements sessioninput.Store.SetSessionTitle. The UPDATE
+// increments title_version in the same statement; a no-row result is resolved
+// with one scope-bound read so an unknown session and a stale expected version
+// stay distinguishable without disclosing another scope's row.
+func (s *Store) SetSessionTitle(ctx context.Context, ref sessioninput.SessionRef, scope sessioninput.Scope, title string, source sessioninput.TitleSource, expectedVersion *int) (sessioninput.TitleUpdateResult, error) {
+	if s == nil || s.pool == nil || s.pool.pool == nil {
+		return sessioninput.TitleUpdateResult{}, ErrNotConnected
+	}
+	raw, err := parseSessionID(ref)
+	if err != nil {
+		return sessioninput.TitleUpdateResult{}, nil
+	}
+	var expected any
+	if expectedVersion != nil {
+		expected = *expectedVersion
+	}
+
+	var sessionID pgtype.UUID
+	var createdAt time.Time
+	var storedTitle, storedSource string
+	var version int
+	var updatedAt time.Time
+	err = s.pool.pool.QueryRow(ctx, renameSessionSQL,
+		pgtype.UUID{Bytes: raw, Valid: true},
+		string(scope),
+		title,
+		string(source),
+		expected,
+	).Scan(&sessionID, &createdAt, &storedTitle, &storedSource, &version, &updatedAt)
+	if err == nil {
+		return sessioninput.TitleUpdateResult{
+			Found: true,
+			Entry: newSessionEntry(sessionID, createdAt, storedTitle, storedSource, version, updatedAt),
+		}, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return sessioninput.TitleUpdateResult{}, classifyStoreErr(err)
+	}
+
+	// No row matched: either the session does not exist in this scope, or the
+	// optional expected version was stale. One scope-bound read distinguishes
+	// them without revealing another scope's row.
+	_, found, err := scanSession(s.pool.pool.QueryRow(ctx, getSessionSQL, pgtype.UUID{Bytes: raw, Valid: true}, string(scope)))
+	if err != nil {
+		return sessioninput.TitleUpdateResult{}, err
+	}
+	if !found {
+		return sessioninput.TitleUpdateResult{}, nil
+	}
+	return sessioninput.TitleUpdateResult{Found: true, VersionMismatch: true}, nil
+}
+
+// newSessionEntry renders one scanned session row.
+func newSessionEntry(sessionID pgtype.UUID, createdAt time.Time, title, source string, version int, updatedAt time.Time) sessioninput.SessionEntry {
+	return sessioninput.SessionEntry{
+		Session:        sessionRefFromUUID(sessionID),
+		Title:          title,
+		TitleSource:    sessioninput.TitleSource(source),
+		TitleVersion:   version,
+		TitleUpdatedAt: updatedAt,
+		CreatedAt:      createdAt,
+	}
+}
+
+// scanSession scans one sessionColumns row. A missing row is (found=false, nil),
+// never an error.
 func scanSession(row pgx.Row) (sessioninput.SessionEntry, bool, error) {
 	var sessionID pgtype.UUID
 	var createdAt time.Time
 	var title string
-	err := row.Scan(&sessionID, &createdAt, &title)
+	var source string
+	var version int
+	var updatedAt time.Time
+	err := row.Scan(&sessionID, &createdAt, &title, &source, &version, &updatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return sessioninput.SessionEntry{}, false, nil
 	}
 	if err != nil {
 		return sessioninput.SessionEntry{}, false, classifyStoreErr(err)
 	}
-	return sessioninput.SessionEntry{Session: sessionRefFromUUID(sessionID), Title: title, CreatedAt: createdAt}, true, nil
+	return newSessionEntry(sessionID, createdAt, title, source, version, updatedAt), true, nil
 }
 
 // storeTx implements sessioninput.Tx inside Store.Tx.
@@ -392,7 +475,14 @@ func (tx *storeTx) CreateSession(ctx context.Context, id sessioninput.Identity, 
 	if err != nil {
 		return sessioninput.Receipt{}, fmt.Errorf("pgstore: generate session id: %w", err)
 	}
-	title := sessionTitle(raw)
+	// The first input deterministically names its new session: the title is
+	// derived from the admitted body with no model call, falling back to the
+	// server-generated form when the body carries no usable line. Either way the
+	// source is auto, because this path (not a user rename) set the title.
+	title := sessioninput.AutoTitleFromInput(binding.Content.Text)
+	if title == "" {
+		title = sessionTitle(raw)
+	}
 	// Normalize to UTC microsecond precision so the stored value and the
 	// returned receipt are byte-for-byte reproducible: timestamptz has
 	// microsecond precision, and a concurrent loser re-reads the stored value.
@@ -400,7 +490,13 @@ func (tx *storeTx) CreateSession(ctx context.Context, id sessioninput.Identity, 
 
 	var sessionID pgtype.UUID
 	var createdAt time.Time
-	err = tx.tx.QueryRow(ctx, insertSessionSQL, pgtype.UUID{Bytes: raw, Valid: true}, encodeIdentity(id), string(id.Scope), title).Scan(&sessionID, &createdAt)
+	err = tx.tx.QueryRow(ctx, insertSessionSQL,
+		pgtype.UUID{Bytes: raw, Valid: true},
+		encodeIdentity(id),
+		string(id.Scope),
+		title,
+		string(sessioninput.TitleSourceAuto),
+	).Scan(&sessionID, &createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return sessioninput.Receipt{}, fmt.Errorf("%w: %s", sessioninput.ErrIdentityExists, id)
 	}

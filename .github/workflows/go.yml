@@ -86,6 +86,10 @@ jobs:
           GRANT SELECT, INSERT ON
             agent.sessions, agent.inputs, agent.run_events,
             agent.run_stops, agent.review_decisions TO vera_agent_app;
+          -- A session title is the one in-place sessions write the app role may
+          -- perform (PATCH /sessions/{id}); the rest of the row stays immutable.
+          GRANT UPDATE (title, title_source, title_version, title_updated_at)
+            ON agent.sessions TO vera_agent_app;
           -- M1 runflow updates the turn row in place and upserts the message row.
           GRANT SELECT, INSERT, UPDATE ON agent.turns, agent.messages TO vera_agent_app;
           -- Check() reads the schema version only; migrations stay admin-only.

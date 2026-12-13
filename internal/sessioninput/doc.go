@@ -34,8 +34,11 @@
 //     Refused;
 //   - CreateSession (contract-test-only) returns SessionCreated or Refused;
 //     ListSessions returns a bounded page or Refused; GetSession and
-//     LookupSessionCreation return SessionFound, Gap or Refused;
-//   - every session entry carries the server-generated title;
+//     LookupSessionCreation return SessionFound, Gap or Refused; RenameSession
+//     returns SessionFound, Gap or Refused;
+//   - every session entry carries its current title plus the title source,
+//     version and update time. A title is either a caller-supplied rename, the
+//     deterministic first-input auto title, or the server-generated fallback;
 //   - an admission fact marked expired by maintenance is preserved: Lookup
 //     returns Gap{expired, record} and a repeated admission is
 //     Refused{conflict, identity_expired}, never a new fact.
