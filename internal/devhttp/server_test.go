@@ -1098,6 +1098,7 @@ func TestRenameSessionRoutes(t *testing.T) {
 		bodies := []string{
 			`{"title":"x","expected_version":-1}`,
 			`{"title":"x","expected_version":2147483648}`,
+			`{"title":"x","expected_version":4294967296}`,
 			`{"title":"x","expected_version":9223372036854775808}`,
 			`{"title":"x","expected_version":"2"}`,
 			`{"title":"x","expected_version":1.5}`,

@@ -370,17 +370,28 @@ func (s *Store) SetSessionTitle(ctx context.Context, ref sessioninput.SessionRef
 	if s == nil || s.pool == nil || s.pool.pool == nil {
 		return sessioninput.TitleUpdateResult{}, ErrNotConnected
 	}
+	if expectedVersion != nil && (*expectedVersion < 0 || *expectedVersion > sessioninput.MaxTitleVersion) {
+		// The persisted column is a 32-bit integer, so this value can never be a
+		// stored version. Reporting it as a stale precondition without running
+		// the UPDATE is also what keeps it honest: binding it as an int32 would
+		// wrap (1<<32 becomes 0) and could accidentally match a real version.
+		found, _, err := s.GetSession(ctx, ref, scope)
+		if err != nil {
+			return sessioninput.TitleUpdateResult{}, err
+		}
+		if !found {
+			return sessioninput.TitleUpdateResult{}, nil
+		}
+		return sessioninput.TitleUpdateResult{Found: true, VersionMismatch: true}, nil
+	}
 	raw, err := parseSessionID(ref)
 	if err != nil {
 		return sessioninput.TitleUpdateResult{}, nil
 	}
 	var expected any
 	if expectedVersion != nil {
-		// The column is a 32-bit integer. An out-of-range precondition is
-		// refused by the Gate/HTTP layers; if it ever reaches this adapter
-		// anyway, the int32 conversion makes it a value that simply cannot
-		// match, exactly as SQLite sees it, instead of a PostgreSQL type error
-		// that would surface as a technical failure.
+		// In range by the guard above, and int32 is the column's exact type, so
+		// the value cannot be a PostgreSQL range error.
 		expected = int32(*expectedVersion)
 	}
 

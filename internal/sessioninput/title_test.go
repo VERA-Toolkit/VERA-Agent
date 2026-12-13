@@ -120,7 +120,9 @@ func TestGateRenameSession(t *testing.T) {
 	tooLarge++
 	outOfRange := []int{-1, tooLarge}
 	if maxInt := int(^uint(0) >> 1); maxInt > MaxTitleVersion {
-		outOfRange = append(outOfRange, maxInt)
+		// 1<<32 would wrap to 0 under a naive int32 conversion; it must be
+		// refused rather than accidentally matching a version-0 session.
+		outOfRange = append(outOfRange, int(int64(1)<<32), maxInt)
 	}
 	for _, badVersion := range outOfRange {
 		version := badVersion

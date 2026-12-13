@@ -537,6 +537,20 @@ func (s *Store) SetSessionTitle(ctx context.Context, ref sessioninput.SessionRef
 	if s == nil || s.db == nil {
 		return sessioninput.TitleUpdateResult{}, ErrNotConnected
 	}
+	if expectedVersion != nil && (*expectedVersion < 0 || *expectedVersion > sessioninput.MaxTitleVersion) {
+		// Same explicit guard as the PostgreSQL adapter: this value cannot be a
+		// stored version of the 32-bit column, so report a scope-bound stale
+		// precondition and never run the UPDATE. SQLite's 64-bit comparison
+		// would not match either; the shared guard keeps both adapters identical.
+		found, _, err := s.GetSession(ctx, ref, scope)
+		if err != nil {
+			return sessioninput.TitleUpdateResult{}, err
+		}
+		if !found {
+			return sessioninput.TitleUpdateResult{}, nil
+		}
+		return sessioninput.TitleUpdateResult{Found: true, VersionMismatch: true}, nil
+	}
 	if _, err := storeid.ParseSessionID(ref); err != nil {
 		return sessioninput.TitleUpdateResult{}, nil
 	}

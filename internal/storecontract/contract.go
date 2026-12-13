@@ -503,8 +503,16 @@ func runRenameContract(t *testing.T, open OpenFunc) {
 	if err != nil {
 		t.Fatalf("CreateEmptySession: %v", err)
 	}
+	renameVersionsContract(t, b, ctx, scope, entry.Session)
+	renameOutOfRangeContract(t, b, ctx, scope, entry.Session)
+	renameScopeBoundaryContract(t, b, ctx, scope, other, entry.Session)
+}
 
-	update, err := b.SetSessionTitle(ctx, entry.Session, scope, "First rename", sessioninput.TitleSourceUser, nil)
+// renameVersionsContract pins the atomic version increment and the optional
+// compare-and-swap precondition against one backend.
+func renameVersionsContract(t *testing.T, b store.Backend, ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef) {
+	t.Helper()
+	update, err := b.SetSessionTitle(ctx, session, scope, "First rename", sessioninput.TitleSourceUser, nil)
 	if err != nil {
 		t.Fatalf("SetSessionTitle: %v", err)
 	}
@@ -520,7 +528,7 @@ func runRenameContract(t *testing.T, open OpenFunc) {
 	}
 
 	// An unconditional second rename increments again.
-	second, err := b.SetSessionTitle(ctx, entry.Session, scope, "Second rename", sessioninput.TitleSourceUser, nil)
+	second, err := b.SetSessionTitle(ctx, session, scope, "Second rename", sessioninput.TitleSourceUser, nil)
 	if err != nil || second.Entry.TitleVersion != 2 {
 		t.Fatalf("second rename = (%+v,%v); want version 2", second, err)
 	}
@@ -528,23 +536,29 @@ func runRenameContract(t *testing.T, open OpenFunc) {
 	// A matching expected version applies; a stale one writes nothing and
 	// reports the conflict instead of guessing.
 	version := second.Entry.TitleVersion
-	third, err := b.SetSessionTitle(ctx, entry.Session, scope, "Third rename", sessioninput.TitleSourceUser, &version)
+	third, err := b.SetSessionTitle(ctx, session, scope, "Third rename", sessioninput.TitleSourceUser, &version)
 	if err != nil || third.Entry.TitleVersion != 3 {
 		t.Fatalf("CAS rename = (%+v,%v); want version 3", third, err)
 	}
 	stale := version
-	conflict, err := b.SetSessionTitle(ctx, entry.Session, scope, "Stale rename", sessioninput.TitleSourceUser, &stale)
+	conflict, err := b.SetSessionTitle(ctx, session, scope, "Stale rename", sessioninput.TitleSourceUser, &stale)
 	if err != nil {
 		t.Fatalf("stale rename: %v", err)
 	}
 	if !conflict.Found || !conflict.VersionMismatch {
 		t.Fatalf("stale rename = %+v; want a version mismatch", conflict)
 	}
-	found, current, err := b.GetSession(ctx, entry.Session, scope)
+	found, current, err := b.GetSession(ctx, session, scope)
 	if err != nil || !found || current.Title != "Third rename" || current.TitleVersion != 3 {
 		t.Fatalf("title after stale rename = (%v,%+v,%v); want the third rename at version 3", found, current, err)
 	}
+}
 
+// renameOutOfRangeContract pins that a precondition outside the int32 range of
+// the persisted column is reported identically by both backends: a found version
+// mismatch, never a backend-specific type error, and never a write.
+func renameOutOfRangeContract(t *testing.T, b store.Backend, ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef) {
+	t.Helper()
 	// A precondition outside the int32 range of the persisted column can never
 	// match. Both backends must report the same stale-version outcome (never a
 	// backend-specific type error) and leave the title untouched.
@@ -557,7 +571,7 @@ func runRenameContract(t *testing.T, open OpenFunc) {
 	}
 	for _, candidate := range outOfRange {
 		version := candidate
-		result, err := b.SetSessionTitle(ctx, entry.Session, scope, "Out of range", sessioninput.TitleSourceUser, &version)
+		result, err := b.SetSessionTitle(ctx, session, scope, "Out of range", sessioninput.TitleSourceUser, &version)
 		if err != nil {
 			t.Fatalf("out-of-range expected version %d: %v", candidate, err)
 		}
@@ -565,13 +579,43 @@ func runRenameContract(t *testing.T, open OpenFunc) {
 			t.Fatalf("out-of-range expected version %d = %+v; want a found version mismatch", candidate, result)
 		}
 	}
-	found, current, err = b.GetSession(ctx, entry.Session, scope)
+	found, current, err := b.GetSession(ctx, session, scope)
 	if err != nil || !found || current.Title != "Third rename" || current.TitleVersion != 3 {
 		t.Fatalf("title after out-of-range preconditions = (%v,%+v,%v); want the third rename unchanged", found, current, err)
 	}
 
+	// A version-0 session is the dangerous case for a naive int32 conversion:
+	// 1<<32 (and -1<<32) wraps to 0 and would wrongly match and rename it. The
+	// explicit out-of-range guard must report a mismatch and leave it at
+	// version 0 on both backends.
+	if maxInt := int(^uint(0) >> 1); maxInt > sessioninput.MaxTitleVersion {
+		fresh, _, err := b.CreateEmptySession(ctx, identity(scope, "rename-wrap-owner"))
+		if err != nil {
+			t.Fatalf("CreateEmptySession for the wrap case: %v", err)
+		}
+		for _, wrap := range []int64{int64(1) << 32, -int64(1) << 32} {
+			candidate := int(wrap)
+			result, err := b.SetSessionTitle(ctx, fresh.Session, scope, "Wrapped", sessioninput.TitleSourceUser, &candidate)
+			if err != nil {
+				t.Fatalf("wrap-risk expected version %d: %v", candidate, err)
+			}
+			if !result.Found || !result.VersionMismatch {
+				t.Fatalf("wrap-risk expected version %d = %+v; want a found version mismatch", candidate, result)
+			}
+		}
+		wrapFound, wrapEntry, err := b.GetSession(ctx, fresh.Session, scope)
+		if err != nil || !wrapFound || wrapEntry.Title != fresh.Title || wrapEntry.TitleVersion != 0 {
+			t.Fatalf("title after wrap-risk preconditions = (%v,%+v,%v); want the version-0 title unchanged", wrapFound, wrapEntry, err)
+		}
+	}
+}
+
+// renameScopeBoundaryContract pins that another scope's session and an unknown
+// session are the same not-found outcome, with no write.
+func renameScopeBoundaryContract(t *testing.T, b store.Backend, ctx context.Context, scope, other sessioninput.Scope, session sessioninput.SessionRef) {
+	t.Helper()
 	// Another scope sees an unknown session; nothing is written there.
-	cross, err := b.SetSessionTitle(ctx, entry.Session, other, "Cross scope", sessioninput.TitleSourceUser, nil)
+	cross, err := b.SetSessionTitle(ctx, session, other, "Cross scope", sessioninput.TitleSourceUser, nil)
 	if err != nil {
 		t.Fatalf("cross-scope rename: %v", err)
 	}

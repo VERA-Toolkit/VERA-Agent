@@ -23,7 +23,10 @@
   negative, wider or non-integer value is the structural
   `400 invalid/invalid_expected_version` branch at the parse layer, before any
   backend is reached, so PostgreSQL and SQLite cannot answer differently (a
-  PostgreSQL type error vs a SQLite version mismatch). The new title metadata
+  PostgreSQL type error vs a SQLite version mismatch). Both adapters also keep
+  an out-of-range precondition as an explicit scope-bound version mismatch
+  without binding it, because a wrapping int32 conversion would turn `2^32`
+  into `0` and could wrongly match a version-0 session. The new title metadata
   (`title_source` in the closed `server`/`auto`/`llm`/`user`
   vocabulary, `title_version`, `title_updated_at`) is persisted by PostgreSQL
   schema v9 and by the SQLite bootstrap schema v3: both backfill existing rows as

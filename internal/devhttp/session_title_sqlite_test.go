@@ -177,7 +177,7 @@ func (ts *titleServer) assertVersionCAS(t *testing.T, sessionID string) {
 	// A precondition outside the non-negative int32 range is the parse-layer
 	// structural refusal, identically on SQLite and PostgreSQL: never a 409
 	// from one backend and a 503 from the other.
-	for _, raw := range []string{"-1", "2147483648", "9223372036854775808"} {
+	for _, raw := range []string{"-1", "2147483648", "4294967296", "9223372036854775808"} {
 		status, body = ts.patch(t, sessionID, map[string]any{
 			"title":            "Out of range",
 			"expected_version": json.RawMessage(raw),

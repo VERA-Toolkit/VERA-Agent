@@ -278,7 +278,7 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 	// The int32 bound on expected_version is enforced at the parse layer, so it
 	// answers identically on PostgreSQL and SQLite: 400 invalid_expected_version,
 	// never a PostgreSQL type error surfacing as 503 or a SQLite mismatch as 409.
-	for _, raw := range []string{"-1", "2147483648", "9223372036854775808"} {
+	for _, raw := range []string{"-1", "2147483648", "4294967296", "9223372036854775808"} {
 		status, body = call(t, client, http.MethodPatch, srv.URL+"/sessions/"+sessionID, map[string]any{
 			"title":            "Out of range",
 			"expected_version": json.RawMessage(raw),
