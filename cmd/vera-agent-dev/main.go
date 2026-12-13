@@ -102,12 +102,14 @@ const (
 // The development host runs one whole group run synchronously inside
 // POST /group/runs, so the HTTP response write deadline must outlive the group
 // worker window. The deadline is derived from groupWorkerTimeout (never an
-// independent number) plus a bounded margin that covers the group's own
-// post-join finalize writes and the response write. A deadline at or below the
-// worker timeout would cut the client connection while the run is still
+// independent number) plus a bounded margin that covers the group's worst-case
+// post-join writes: the bounded worker Stop (5s) plus the supervisor's step
+// append and the settle/validate/finalize phases (15s each), ~65s in total.
+// The 90s margin keeps headroom for the response write. A deadline at or below
+// the worker timeout would cut the client connection while the run is still
 // settling (#398).
 const (
-	groupWriteTimeoutMargin = 60 * time.Second
+	groupWriteTimeoutMargin = 90 * time.Second
 	devWriteTimeout         = groupWorkerTimeout + groupWriteTimeoutMargin
 )
 
@@ -285,7 +287,7 @@ func run(args []string) int {
 	// progress state needs the exec layer, which the SQLite bootstrap backend
 	// explicitly does not have. An incomplete configuration leaves the route in
 	// the explicit 503 not_configured state instead of a half-enabled surface.
-	groupConfig, groupLine := selectGroupHost(*groupWorkspaceRoot, *groupFileA, *groupFileB,
+	groupConfig, groupLine, groupWriteLine := selectGroupHost(*groupWorkspaceRoot, *groupFileA, *groupFileB,
 		backend, signalSink, model, startupGrant.Scope)
 
 	listener, err := net.Listen("tcp", *addr)
@@ -362,13 +364,22 @@ func run(args []string) int {
 	log.Printf("%s", signalLine)
 	log.Printf("%s", toolSeam.StatusLine())
 	log.Printf("%s", m3Line)
-	log.Printf("%s", groupLine)
+	logGroupStartup(groupLine, groupWriteLine)
 	log.Printf("listening on http://%s", listener.Addr().String())
 	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, "serve failed")
 		return 1
 	}
 	return 0
+}
+
+// logGroupStartup prints the bounded group startup lines. It is a helper so the
+// long allowlisted run() does not grow with the second line (R43).
+func logGroupStartup(line, writeLine string) {
+	log.Printf("%s", line)
+	if writeLine != "" {
+		log.Printf("%s", writeLine)
+	}
 }
 
 // newDevHTTPServer assembles the development HTTP server. Its write deadline is
@@ -519,7 +530,7 @@ type groupExecBackend interface {
 // names the reason), never a half-enabled one: the group must never run without
 // its audit root or without durable progress state.
 func selectGroupHost(workspaceRoot, fileA, fileB string, backend groupExecBackend,
-	signals runflow.SignalSink, model runflow.Model, scope sessioninput.Scope) (*devhttp.GroupHostConfig, string) {
+	signals runflow.SignalSink, model runflow.Model, scope sessioninput.Scope) (*devhttp.GroupHostConfig, string, string) {
 	var missing []string
 	if strings.TrimSpace(workspaceRoot) == "" {
 		missing = append(missing, "--group-workspace-root")
@@ -531,13 +542,13 @@ func selectGroupHost(workspaceRoot, fileA, fileB string, backend groupExecBacken
 		missing = append(missing, "--group-file-b")
 	}
 	if len(missing) > 0 {
-		return nil, "group run: not configured (missing " + strings.Join(missing, ", ") + ")"
+		return nil, "group run: not configured (missing " + strings.Join(missing, ", ") + ")", ""
 	}
 	if signals == nil {
-		return nil, "group run: not configured (no PostgreSQL signal_log writer; the group audit chain requires PostgreSQL)"
+		return nil, "group run: not configured (no PostgreSQL signal_log writer; the group audit chain requires PostgreSQL)", ""
 	}
 	if backend == nil || !backend.Capabilities().ExecLayer {
-		return nil, "group run: not configured (the exec layer requires PostgreSQL; the SQLite bootstrap backend has none)"
+		return nil, "group run: not configured (the exec layer requires PostgreSQL; the SQLite bootstrap backend has none)", ""
 	}
 	roster := []group.Member{
 		{ID: groupWorkerOne, File: fileA},
@@ -560,12 +571,21 @@ func selectGroupHost(workspaceRoot, fileA, fileB string, backend groupExecBacken
 		OwnerSubjectID: bootstrapPlanOwnerSubject,
 	})
 	if err != nil {
-		return nil, "group run: not configured (group configuration is unusable: " + err.Error() + ")"
+		return nil, "group run: not configured (group configuration is unusable: " + err.Error() + ")", ""
 	}
 	line := "group run: enabled (development-only, synchronous; workers=2, worker_timeout=" +
-		groupWorkerTimeout.String() + ", write_timeout=" + devWriteTimeout.String() +
-		" derived from worker_timeout; PostgreSQL exec layer and signal audit)"
-	return &devhttp.GroupHostConfig{Runner: runner, Signals: groupSignals}, line
+		groupWorkerTimeout.String() + "; PostgreSQL exec layer and signal audit)"
+	return &devhttp.GroupHostConfig{Runner: runner, Signals: groupSignals}, line, groupWriteTimeoutLine()
+}
+
+// groupWriteTimeoutLine reports the dev server write deadline and the group
+// worker window it is derived from. It is a separate bounded startup line on
+// purpose: the long-standing "group run: enabled" line is the S3 acceptance
+// substring in the main repository (scripts/acceptance/real_group.py
+// GROUP_STARTUP) and stays byte-identical.
+func groupWriteTimeoutLine() string {
+	return "group write timeout: " + devWriteTimeout.String() +
+		" (derived from worker_timeout=" + groupWorkerTimeout.String() + ")"
 }
 
 // groupWorkerFactory builds the runflow-backed worker of one roster member. The

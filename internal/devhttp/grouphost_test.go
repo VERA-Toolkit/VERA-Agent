@@ -25,10 +25,11 @@ import (
 
 // recordingGroupSink implements runflow.SignalSink and records the drafts.
 type recordingGroupSink struct {
-	mu     sync.Mutex
-	drafts []runflow.SignalDraft
-	next   int
-	fail   error
+	mu        sync.Mutex
+	drafts    []runflow.SignalDraft
+	next      int
+	fail      error
+	failAfter int // when > 0, every append after this many successful appends fails
 }
 
 func (s *recordingGroupSink) Emit(_ context.Context, draft runflow.SignalDraft) (runflow.SignalID, error) {
@@ -36,6 +37,9 @@ func (s *recordingGroupSink) Emit(_ context.Context, draft runflow.SignalDraft) 
 	defer s.mu.Unlock()
 	if s.fail != nil {
 		return "", s.fail
+	}
+	if s.failAfter > 0 && s.next >= s.failAfter {
+		return "", errors.New("injected sink failure after the request root")
 	}
 	s.next++
 	s.drafts = append(s.drafts, draft)
@@ -415,6 +419,65 @@ func TestGroupRunFailureAfterGroupMessageIsNotClosedAgain(t *testing.T) {
 		if draft.Payload["event"] == groupRunFailureEvent {
 			t.Fatalf("host closed a trace that already had a group message: %v", draft.Payload)
 		}
+	}
+}
+
+// TestGroupRunFailureTerminalWriteFailureKeepsTheRefusal proves the closure
+// write is best-effort audit, not a success path: when the append of the
+// terminal fails the host still returns the technical refusal and never claims
+// the run completed.
+func TestGroupRunFailureTerminalWriteFailureKeepsTheRefusal(t *testing.T) {
+	sink := &recordingGroupSink{failAfter: 1}
+	runner := &fakeGroupRunner{err: errors.New("injected early plan failure")}
+	handler := newGroupHostHandler(t, runner, sink)
+
+	rec := do(t, handler, http.MethodPost, "/group/runs",
+		`{"trace_id":"`+groupTestTrace+`","goal":"g"}`)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d (%s); want the 503 technical refusal", rec.Code, rec.Body)
+	}
+	body := decodeBody(t, rec)
+	refusal, _ := body["refusal"].(map[string]any)
+	if refusal["reason"] != "group_run_failed" {
+		t.Fatalf("refusal = %v; want group_run_failed", body)
+	}
+	if drafts := sink.recorded(); len(drafts) != 1 {
+		t.Fatalf("signal drafts = %d; want only the request root (the terminal append failed)", len(drafts))
+	}
+}
+
+// TestGroupRunReusedTraceResetsTheCount proves ResetTrace is what keeps a
+// reused caller trace safe: a stale count from an earlier run must not make the
+// new run look as if it already wrote a group message and skip the closure.
+func TestGroupRunReusedTraceResetsTheCount(t *testing.T) {
+	recording := &recordingGroupSink{}
+	groupSignals := NewGroupSignalSink(recording)
+	if _, err := groupSignals.Emit(context.Background(), runflow.SignalDraft{
+		TraceID: groupTestTrace,
+		Payload: map[string]any{"event": "stale"},
+	}); err != nil {
+		t.Fatalf("seed a stale trace count: %v", err)
+	}
+	handler := newGroupHostHandlerWithSignals(t, &fakeGroupRunner{err: errors.New("injected early plan failure")}, groupSignals)
+
+	rec := do(t, handler, http.MethodPost, "/group/runs",
+		`{"trace_id":"`+groupTestTrace+`","goal":"g"}`)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d; want the 503 technical refusal", rec.Code)
+	}
+	drafts := recording.recorded()
+	if len(drafts) != 3 {
+		t.Fatalf("signal drafts = %d; want stale + request + terminal", len(drafts))
+	}
+	terminal := drafts[2]
+	if terminal.Payload["event"] != groupRunFailureEvent {
+		t.Fatalf("terminal event = %v; want %q after the count reset", terminal.Payload["event"], groupRunFailureEvent)
+	}
+	if terminal.ParentSignalID != "signal-2" {
+		t.Fatalf("terminal parent = %q; want the new run's request root signal-2", terminal.ParentSignalID)
+	}
+	if got := groupSignals.SignalCount(runflow.TraceID(groupTestTrace)); got != 0 {
+		t.Fatalf("trace count after the run = %d; want the deferred reset to clear it", got)
 	}
 }
 

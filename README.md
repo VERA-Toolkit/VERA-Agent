@@ -403,12 +403,15 @@ dispatch → 执行 → collect → 聚合，并把组内每条消息写进**调
 - workspace root、两个文件、permit scope、模型都来自宿主配置；请求体**只**有
   `trace_id` 与 `goal`。两个 roster 文件在启动时校验为 root 内的可读普通文件。
 - 启动日志（S3/驱动用它做 setup 断言）：
-  - 启用：`group run: enabled (development-only, synchronous; workers=2, worker_timeout=1m30s, write_timeout=2m30s derived from worker_timeout; PostgreSQL exec layer and signal audit)`
+  - 启用：`group run: enabled (development-only, synchronous; workers=2, worker_timeout=1m30s; PostgreSQL exec layer and signal audit)`（逐字保持，主仓 `scripts/acceptance/real_group.py` 的 `GROUP_STARTUP` 用它做 setup 断言）
+  - 写超时关系（启用组面时另起一条 bounded 启动行）：`group write timeout: 3m0s (derived from worker_timeout=1m30s)`
   - 未启用：`group run: not configured (<missing flag / backend reason>)`
 - `/group/runs` 在**一个 HTTP 请求内同步**跑完整组 run，因此 dev server 的
-  `http.Server.WriteTimeout` 由组 worker 超时**推导**（`worker_timeout + 60s 余量`，单一常量，
-  `cmd/vera-agent-dev/main.go`），不是独立的 30s 常量：合法慢 run 不会在结果写出前被连接切断。
-  启动行的 `write_timeout=` 就是该值；其余路由也使用这个上限。
+  `http.Server.WriteTimeout` 由组 worker 超时**推导**（`worker_timeout + 90s 余量` = `3m0s`，
+  单一常量，`cmd/vera-agent-dev/main.go`），不是独立的 30s 常量：合法慢 run 不会在结果写出前被
+  连接切断。90s 余量覆盖组 join 后的最坏 finalize（worker Stop 5s + step 15s +
+  settle/validate/finalize 各 15s，约 65s）。写超时关系走独立的 `group write timeout:` 启动行，
+  不改上面那条 S3 验收行；其余路由也使用这个上限。
 
 ### HTTP 面
 
@@ -487,6 +490,10 @@ dispatch → 执行 → collect → 聚合，并把组内每条消息写进**调
 NULL 根（外部请求信号）且可重建闭合；宿主不会让组自开 trace，也不改组内协议。组已经写出
 任何组内消息时宿主不再补写（失败 trace 的既有形状不变）。`group_run_failed` 与
 `group_run_unavailable` 属 bootstrap 未冻结词表。
+
+上述「恰好一个 NULL 根」以**一次 run 独占一个调用方 trace** 为前提：宿主每次
+`POST /group/runs` 仍写一条外部请求根，同一 trace 的并发/重复使用目前**不被拒绝**，因此不在
+本票承诺范围内；需要时由调用方保证 trace 不复用。
 
 ### exec 写回（AC3 口径）
 
