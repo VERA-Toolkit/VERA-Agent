@@ -125,12 +125,17 @@ func TestGenerateReusesTheAdmittedInputAndOneEnvelope(t *testing.T) {
 		t.Fatalf("chat request = %v; want the fixed model with stream enabled", env.Chat)
 	}
 	messages, ok := env.Chat["messages"].([]any)
-	if !ok || len(messages) != 1 {
-		t.Fatalf("chat messages = %v; want exactly the admitted user message", env.Chat["messages"])
+	if !ok || len(messages) != 2 {
+		t.Fatalf("chat messages = %v; want the baseline system message and the admitted user message", env.Chat["messages"])
 	}
-	first, _ := messages[0].(map[string]any)
-	if first["role"] != "user" || first["content"] != "the admitted input" {
-		t.Fatalf("chat message = %v; want the admitted input text verbatim", first)
+	system, _ := messages[0].(map[string]any)
+	systemContent := assertBaselineSystemMessage(t, system)
+	if !strings.Contains(systemContent, "This turn provides no tools.") {
+		t.Fatalf("system content = %q; want the explicit no-tools note for this tool-free request", systemContent)
+	}
+	userMessage, _ := messages[1].(map[string]any)
+	if userMessage["role"] != "user" || userMessage["content"] != "the admitted input" {
+		t.Fatalf("chat message = %v; want the admitted input text verbatim after the system prompt", userMessage)
 	}
 	streamOptions, _ := env.Chat["stream_options"].(map[string]any)
 	if streamOptions["include_usage"] != true {

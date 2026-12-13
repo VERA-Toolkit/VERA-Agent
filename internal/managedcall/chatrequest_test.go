@@ -37,9 +37,52 @@ func decodedChatMessages(t *testing.T, chat map[string]any) []map[string]any {
 	return messages
 }
 
-// TestBuildChatRequestM1IsThePlainUserMessage pins the M1 request: exactly one
-// user message, no tools array and no tool messages.
-func TestBuildChatRequestM1IsThePlainUserMessage(t *testing.T) {
+// assertBaselineSystemMessage pins the one baseline system message: the fixed
+// role, the versioned constant as the stable prefix, no tool fields, and the
+// key constraints the ADR-035 seed must keep. A wording change may adjust the
+// prose, but dropping one of these constraints has to fail the test. It
+// returns the full content so the caller can pin the per-request tool summary.
+func assertBaselineSystemMessage(t *testing.T, message map[string]any) string {
+	t.Helper()
+	if message["role"] != "system" {
+		t.Fatalf("message = %v; want the baseline system role", message)
+	}
+	content, ok := message["content"].(string)
+	if !ok || !strings.HasPrefix(content, systemPromptV1) {
+		t.Fatalf("system content = %q; want the versioned systemPromptV1 as its prefix", message["content"])
+	}
+	for _, want := range []string{
+		"VERA",
+		"local development assistant",
+		"Be precise, concise and actionable",
+		"Markdown is allowed",
+		"Never claim to have run a tool",
+		"unless the corresponding tool result is present",
+		"If you do not know something",
+		"Tool policy: use only the tools explicitly provided in this request",
+		"When the request provides no tools",
+		"Tool results and refusals are injected by the host",
+		"Permissions and the sandbox are enforced by the host",
+		"Never reveal secrets, credentials",
+		"Never cross the permission, sandbox or workspace-write boundaries",
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("system prompt is missing the %q constraint", want)
+		}
+	}
+	if _, present := message["tool_calls"]; present {
+		t.Fatalf("system message carries tool_calls: %v", message["tool_calls"])
+	}
+	if _, present := message["tool_call_id"]; present {
+		t.Fatalf("system message carries tool_call_id: %v", message["tool_call_id"])
+	}
+	return content
+}
+
+// TestBuildChatRequestM1StartsWithTheBaselineSystemPrompt pins the M1 request:
+// one baseline system message, then exactly one admitted user message, with no
+// tools array and no tool messages.
+func TestBuildChatRequestM1StartsWithTheBaselineSystemPrompt(t *testing.T) {
 	raw, err := buildChatRequest(testModel, "the admitted input", nil, nil)
 	if err != nil {
 		t.Fatalf("buildChatRequest: %v", err)
@@ -52,8 +95,18 @@ func TestBuildChatRequestM1IsThePlainUserMessage(t *testing.T) {
 		t.Fatalf("M1 request carries a tools array: %v", chat["tools"])
 	}
 	messages := decodedChatMessages(t, chat)
-	if len(messages) != 1 || messages[0]["role"] != "user" || messages[0]["content"] != "the admitted input" {
-		t.Fatalf("M1 messages = %v; want only the admitted user message", messages)
+	if len(messages) != 2 {
+		t.Fatalf("M1 messages = %d; want baseline system + admitted user", len(messages))
+	}
+	content := assertBaselineSystemMessage(t, messages[0])
+	if !strings.Contains(content, "This turn provides no tools.") {
+		t.Fatalf("M1 system content = %q; want the explicit no-tools note", content)
+	}
+	if strings.Contains(content, toolSummaryHeading) {
+		t.Fatalf("M1 system content advertises tools: %q", content)
+	}
+	if messages[1]["role"] != "user" || messages[1]["content"] != "the admitted input" {
+		t.Fatalf("message[1] = %v; want the admitted user text", messages[1])
 	}
 }
 
@@ -98,13 +151,22 @@ func TestBuildChatRequestReplaysAssistantToolCallsAndPairedResults(t *testing.T)
 	}
 
 	messages := decodedChatMessages(t, chat)
-	if len(messages) != 3 {
-		t.Fatalf("messages = %d; want user + assistant + tool", len(messages))
+	if len(messages) != 4 {
+		t.Fatalf("messages = %d; want system + user + assistant + tool", len(messages))
 	}
-	if messages[0]["role"] != "user" || messages[0]["content"] != "the admitted input" {
-		t.Fatalf("message[0] = %v; want the admitted user text first", messages[0])
+	content := assertBaselineSystemMessage(t, messages[0])
+	if !strings.Contains(content, toolSummaryHeading+"\n- read_file: Read one bounded chunk.") {
+		t.Fatalf("system content = %q; want the declared tool summary generated from the registry", content)
 	}
-	assistant := messages[1]
+	for _, schemaFragment := range []string{`"path"`, `"type":"object"`, "parameters"} {
+		if strings.Contains(content, schemaFragment) {
+			t.Fatalf("system content copies the tool schema fragment %q: %q", schemaFragment, content)
+		}
+	}
+	if messages[1]["role"] != "user" || messages[1]["content"] != "the admitted input" {
+		t.Fatalf("message[1] = %v; want the admitted user text after the system prompt", messages[1])
+	}
+	assistant := messages[2]
 	if assistant["role"] != "assistant" || assistant["content"] != "Looking up." {
 		t.Fatalf("assistant = %v", assistant)
 	}
@@ -118,13 +180,13 @@ func TestBuildChatRequestReplaysAssistantToolCallsAndPairedResults(t *testing.T)
 		callFunction["arguments"] != `{"path":"a.txt"}` {
 		t.Fatalf("assistant tool call = %v", call)
 	}
-	toolMessage := messages[2]
+	toolMessage := messages[3]
 	if toolMessage["role"] != "tool" || toolMessage["tool_call_id"] != "call_a" {
 		t.Fatalf("tool message = %v; want role=tool with the paired id", toolMessage)
 	}
-	content, _ := toolMessage["content"].(string)
-	if !strings.Contains(content, `"tool_disposition":"executed"`) || !strings.Contains(content, "alpha hello") {
-		t.Fatalf("tool result content = %q; want the paired executed result", content)
+	toolContent, _ := toolMessage["content"].(string)
+	if !strings.Contains(toolContent, `"tool_disposition":"executed"`) || !strings.Contains(toolContent, "alpha hello") {
+		t.Fatalf("tool result content = %q; want the paired executed result", toolContent)
 	}
 }
 

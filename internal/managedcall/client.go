@@ -145,9 +145,10 @@ type chatRequestJSON struct {
 	Thinking      *thinkingJSON      `json:"thinking,omitempty"`
 }
 
-// chatMessageJSON is one Chat message. The M1 text path sends exactly one user
-// message; a continued tool round replays the assistant tool_calls and the
-// paired role=tool results in the order the model produced them.
+// chatMessageJSON is one Chat message. Every round starts with the fixed
+// baseline system prompt, then the admitted user text; a continued tool round
+// replays the assistant tool_calls and the paired role=tool results in the
+// order the model produced them.
 type chatMessageJSON struct {
 	Role       string             `json:"role"`
 	Content    string             `json:"content"`
@@ -192,11 +193,12 @@ type thinkingJSON struct {
 const toolTypeFunction = "function"
 
 // buildChatRequest builds the one provider request of a model round. The
-// admitted input text is always the first user message; the earlier tool rounds
-// are then replayed as the assistant tool_calls and their paired role=tool
-// results, so the continuation is a valid Chat history rather than the raw
-// admitted text again. The bytes are built once; the envelope carries them
-// base64-encoded and both admission and dispatch re-submit that same envelope.
+// baseline system prompt is always first and the admitted input text is the
+// first user message after it; the earlier tool rounds are then replayed as the
+// assistant tool_calls and their paired role=tool results, so the continuation
+// is a valid Chat history rather than the raw admitted text again. The bytes
+// are built once; the envelope carries them base64-encoded and both admission
+// and dispatch re-submit that same envelope.
 func buildChatRequest(model, text string, batches []runflow.ToolBatchSummary, definitions []runflow.ToolDefinition) ([]byte, error) {
 	if model == "" {
 		return nil, errors.New("managedcall: model is not configured")
@@ -208,7 +210,7 @@ func buildChatRequest(model, text string, batches []runflow.ToolBatchSummary, de
 	if err != nil {
 		return nil, err
 	}
-	messages, err := chatMessages(text, batches)
+	messages, err := chatMessages(text, batches, definitions)
 	if err != nil {
 		return nil, err
 	}
@@ -250,13 +252,18 @@ func chatTools(definitions []runflow.ToolDefinition) ([]chatToolJSON, error) {
 	return tools, nil
 }
 
-// chatMessages builds the Chat history of one model round: the admitted user
-// text followed by every earlier tool round, replayed as one assistant
-// tool_calls message and one role=tool result per proposal. Calls and Results
-// are paired by position; a mismatch or a proposal that cannot be replayed as a
-// valid Chat tool call fails the request closed rather than inventing a pairing.
-func chatMessages(text string, batches []runflow.ToolBatchSummary) ([]chatMessageJSON, error) {
-	messages := []chatMessageJSON{{Role: "user", Content: text}}
+// chatMessages builds the Chat history of one model round: the one fixed
+// baseline system message (plus a bounded summary of the tools this request
+// declares), the admitted user text, then every earlier tool round, replayed as
+// one assistant tool_calls message and one role=tool result per proposal. The
+// system message is inserted exactly once per round and is never repeated by a
+// tool round. Calls and Results are paired by position; a mismatch or a
+// proposal that cannot be replayed as a valid Chat tool call fails the request
+// closed rather than inventing a pairing.
+func chatMessages(text string, batches []runflow.ToolBatchSummary, definitions []runflow.ToolDefinition) ([]chatMessageJSON, error) {
+	messages := make([]chatMessageJSON, 0, 2+2*len(batches))
+	messages = append(messages, chatMessageJSON{Role: "system", Content: systemMessage(definitions)})
+	messages = append(messages, chatMessageJSON{Role: "user", Content: text})
 	for _, batch := range batches {
 		if len(batch.Calls) != len(batch.Results) {
 			return nil, fmt.Errorf("managedcall: tool batch %q has %d calls and %d results", batch.BatchID, len(batch.Calls), len(batch.Results))
