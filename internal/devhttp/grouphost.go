@@ -9,6 +9,8 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/group"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
@@ -18,7 +20,9 @@ import (
 // This file is the development-only group-run entry surface of stage 3
 // (ADR-053): POST /group/runs runs one deterministic group run synchronously
 // (one supervisor + the fixed two-worker roster), writes the external request
-// signal the group subtree hangs under, and returns the bounded run facts.
+// signal the group subtree hangs under, returns the bounded run facts, and, when
+// the run fails before writing any group message, appends one bounded terminal
+// so the trace is never left with an orphan request root.
 //
 // The surface follows the M3 host precedent: it is assembled only from
 // host-injected configuration, a request can never name the workspace, the roster
@@ -29,6 +33,20 @@ import (
 // only the caller trace id and the goal; the workspace, roster, permit scope and
 // model are host configuration.
 const maxGroupRequestBodyBytes = 16 << 10
+
+// The host-side terminal of a failed group run. These are bootstrap Go-side
+// literals, not a frozen vocabulary (README §Agent group run records them): the
+// signal is written only when Runner.Run failed before the group wrote any
+// message, so an early failure (plan creation/update) cannot leave the trace
+// ending at its NULL-parent request root.
+const (
+	groupRunFailureEvent  = "group_run_failed"
+	groupRunFailureReason = "group_run_unavailable"
+	// groupFailureSignalTimeout bounds the closure write. It is detached from
+	// the request cancellation so a run refused because the caller went away
+	// still leaves a reconstructable terminal.
+	groupFailureSignalTimeout = 15 * time.Second
+)
 
 // GroupRunner is the group-entry seam the development host consumes.
 // *group.Runner (the production assembly) implements it; a hand-built test host
@@ -46,9 +64,12 @@ type GroupHostConfig struct {
 	// Runner is the group entry (supervisor + transport + workers + exec store).
 	Runner GroupRunner
 	// Signals is the append-only audit seam used to write the external request
-	// signal. Required: the group never opens a trace or writes the external
-	// request signal on its own (ADR-053 §五).
-	Signals runflow.SignalSink
+	// signal and, when a failed run wrote no group message, its bounded terminal.
+	// Required: the group never opens a trace or writes the external request
+	// signal on its own (ADR-053 §五). It must be the same *GroupSignalSink the
+	// group runner was built with: the group writes through its own sink
+	// reference, and a separate sink would make the count lie.
+	Signals *GroupSignalSink
 }
 
 // validate rejects an incomplete group host configuration. A nil config is the
@@ -60,10 +81,65 @@ func (c *GroupHostConfig) validate() error {
 	if c.Runner == nil {
 		return errors.New("devhttp: group runner is required")
 	}
-	if c.Signals == nil {
+	if c.Signals == nil || c.Signals.inner == nil {
 		return errors.New("devhttp: group signal sink is required")
 	}
 	return nil
+}
+
+// GroupSignalSink is the audit seam of the development-only group surface. It
+// forwards every append to the wrapped append-only sink unchanged and counts the
+// signals appended under each trace. After Runner.Run returns, the host uses the
+// count to distinguish a trace that holds only its external request root (one
+// append) from one where the group already wrote a message (two or more). The
+// dev host passes this same wrapper to the group runner and to GroupHostConfig.
+type GroupSignalSink struct {
+	inner runflow.SignalSink
+	mu    sync.Mutex
+	count map[runflow.TraceID]int
+}
+
+// NewGroupSignalSink wraps one append-only sink. A nil inner sink leaves the
+// group surface not configured (GroupHostConfig.validate refuses it).
+func NewGroupSignalSink(inner runflow.SignalSink) *GroupSignalSink {
+	return &GroupSignalSink{inner: inner, count: make(map[runflow.TraceID]int)}
+}
+
+// Emit appends the draft through the wrapped sink and counts the successful
+// append under its trace. A failed append is never counted.
+func (s *GroupSignalSink) Emit(ctx context.Context, draft runflow.SignalDraft) (runflow.SignalID, error) {
+	if s == nil || s.inner == nil {
+		return "", errors.New("devhttp: group signal sink is required")
+	}
+	id, err := s.inner.Emit(ctx, draft)
+	if err != nil {
+		return id, err
+	}
+	s.mu.Lock()
+	s.count[draft.TraceID]++
+	s.mu.Unlock()
+	return id, nil
+}
+
+// SignalCount reports how many signals the wrapper appended under one trace.
+func (s *GroupSignalSink) SignalCount(traceID runflow.TraceID) int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.count[traceID]
+}
+
+// ResetTrace clears the count of one trace so a new run on a reused caller trace
+// starts from its own request root.
+func (s *GroupSignalSink) ResetTrace(traceID runflow.TraceID) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.count, traceID)
+	s.mu.Unlock()
 }
 
 // registerGroupRoutes installs the group-run surface. The canonical path carries
@@ -140,6 +216,11 @@ func (h *handler) startGroupRun(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_goal")
 		return
 	}
+	// The caller owns the trace, and the host writes its request root here. A
+	// fresh count keeps a reused trace from inheriting an earlier run's subtree.
+	trace := runflow.TraceID(traceID)
+	h.cfg.Group.Signals.ResetTrace(trace)
+	defer h.cfg.Group.Signals.ResetTrace(trace)
 	requestSignalID, err := h.emitGroupRequestSignal(r.Context(), traceID, req.Goal)
 	if err != nil {
 		log.Print("devhttp: group external request signal write failed (class=audit)")
@@ -151,7 +232,46 @@ func (h *handler) startGroupRun(w http.ResponseWriter, r *http.Request) {
 		ParentSignalID: requestSignalID,
 		Goal:           req.Goal,
 	})
+	if runErr != nil && h.groupRunWroteNoMessage(trace) {
+		h.emitGroupRunFailureSignal(r.Context(), trace, requestSignalID)
+	}
 	h.writeGroupRunResult(w, result, runErr)
+}
+
+// groupRunWroteNoMessage reports whether the failed run appended nothing beyond
+// its external request signal. The counting sink is the authority: the one
+// append is the request root the host itself wrote; two or more mean the group
+// already wrote a message and the trace is not an orphan root.
+func (h *handler) groupRunWroteNoMessage(traceID runflow.TraceID) bool {
+	return h.cfg.Group.Signals.SignalCount(traceID) == 1
+}
+
+// emitGroupRunFailureSignal appends the bounded terminal of a failed run that
+// wrote no group message. It is a host-side closure, not a group-internal
+// message: same trace, parent = the external request signal, the group envelope
+// and a payload limited to event/status/reason. A write failure is logged
+// (class=audit); it never turns the refusal into a fake success.
+func (h *handler) emitGroupRunFailureSignal(ctx context.Context, traceID runflow.TraceID, requestSignalID string) {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), groupFailureSignalTimeout)
+	defer cancel()
+	_, err := h.cfg.Group.Signals.Emit(writeCtx, runflow.SignalDraft{
+		TraceID:        traceID,
+		ParentSignalID: runflow.SignalID(requestSignalID),
+		ChannelType:    runflow.SignalChannelAgent,
+		Source:         runflow.SignalSourceAgent,
+		Destination:    runflow.SignalDestinationAgent,
+		Topic:          group.SignalTopicGroup,
+		Priority:       runflow.SignalPriorityP1,
+		At:             h.now(),
+		Payload: map[string]any{
+			"event":  groupRunFailureEvent,
+			"status": runflow.SignalStatusFailed,
+			"reason": groupRunFailureReason,
+		},
+	})
+	if err != nil {
+		log.Print("devhttp: group failure terminal signal write failed (class=audit)")
+	}
 }
 
 // emitGroupRequestSignal writes the external request signal of one group run: the

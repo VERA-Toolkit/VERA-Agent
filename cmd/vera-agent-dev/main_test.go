@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -585,9 +586,12 @@ func TestSelectGroupHostStaysNotConfigured(t *testing.T) {
 	scope := sessioninput.Scope("dev:local")
 	model := stubGroupModel{}
 
-	config, line := selectGroupHost("", "", "", fakeGroupExecBackend{execLayer: true}, stubGroupSignalSink{}, model, scope)
+	config, line, writeLine := selectGroupHost("", "", "", fakeGroupExecBackend{execLayer: true}, stubGroupSignalSink{}, model, scope)
 	if config != nil {
 		t.Fatalf("selectGroupHost with no flags = %T; want nil", config)
+	}
+	if writeLine != "" {
+		t.Fatalf("not-configured surface reported a write-timeout line: %q", writeLine)
 	}
 	for _, want := range []string{"not configured", "--group-workspace-root", "--group-file-a", "--group-file-b"} {
 		if !strings.Contains(line, want) {
@@ -596,9 +600,12 @@ func TestSelectGroupHostStaysNotConfigured(t *testing.T) {
 	}
 
 	dir := groupWorkspaceFixture(t)
-	config, line = selectGroupHost(dir, "alpha.txt", "beta.txt", fakeGroupExecBackend{execLayer: true}, nil, model, scope)
+	config, line, writeLine = selectGroupHost(dir, "alpha.txt", "beta.txt", fakeGroupExecBackend{execLayer: true}, nil, model, scope)
 	if config != nil || !strings.Contains(line, "signal_log") {
 		t.Fatalf("nil sink config = %T, line = %q; want not configured naming the signal writer", config, line)
+	}
+	if writeLine != "" {
+		t.Fatalf("not-configured surface reported a write-timeout line: %q", writeLine)
 	}
 
 	backend, err := sqlitestore.Open(filepath.Join(t.TempDir(), "agent.db"))
@@ -606,9 +613,12 @@ func TestSelectGroupHostStaysNotConfigured(t *testing.T) {
 		t.Fatalf("sqlitestore.Open: %v", err)
 	}
 	defer func() { _ = backend.Close() }()
-	config, line = selectGroupHost(dir, "alpha.txt", "beta.txt", backend, stubGroupSignalSink{}, model, scope)
+	config, line, writeLine = selectGroupHost(dir, "alpha.txt", "beta.txt", backend, stubGroupSignalSink{}, model, scope)
 	if config != nil || !strings.Contains(line, "exec layer requires PostgreSQL") {
 		t.Fatalf("SQLite config = %T, line = %q; want not configured naming the exec layer", config, line)
+	}
+	if writeLine != "" {
+		t.Fatalf("not-configured surface reported a write-timeout line: %q", writeLine)
 	}
 }
 
@@ -617,7 +627,7 @@ func TestSelectGroupHostStaysNotConfigured(t *testing.T) {
 // asserts on.
 func TestSelectGroupHostBuildsSurface(t *testing.T) {
 	dir := groupWorkspaceFixture(t)
-	config, line := selectGroupHost(dir, "alpha.txt", "beta.txt",
+	config, line, writeLine := selectGroupHost(dir, "alpha.txt", "beta.txt",
 		fakeGroupExecBackend{execLayer: true}, stubGroupSignalSink{}, stubGroupModel{},
 		sessioninput.Scope("dev:local"))
 	if config == nil {
@@ -631,7 +641,61 @@ func TestSelectGroupHostBuildsSurface(t *testing.T) {
 			t.Fatalf("startup line = %q; want it to contain %q", line, want)
 		}
 	}
+	if strings.Contains(line, "write_timeout") {
+		t.Fatalf("the S3 acceptance startup line changed: %q", line)
+	}
+	if !strings.Contains(writeLine, "group write timeout: "+devWriteTimeout.String()) ||
+		!strings.Contains(writeLine, "worker_timeout="+groupWorkerTimeout.String()) {
+		t.Fatalf("write-timeout line = %q; want the derived deadline and its worker-timeout source", writeLine)
+	}
 	if strings.Contains(line, dir) {
 		t.Fatalf("startup line echoes the absolute workspace path: %q", line)
 	}
+}
+
+// TestDevServerWriteTimeoutOutlivesGroupWorker pins #398's timeout relation on
+// the assembled server, not just on a comment: /group/runs runs one whole group
+// run synchronously, so the HTTP write deadline must be derived from the group
+// worker window and cover its worst-case post-join finalize writes.
+func TestDevServerWriteTimeoutOutlivesGroupWorker(t *testing.T) {
+	srv := newDevHTTPServer(http.NotFoundHandler())
+	if srv.WriteTimeout <= groupWorkerTimeout {
+		t.Fatalf("server WriteTimeout = %s; want more than the group worker timeout %s",
+			srv.WriteTimeout, groupWorkerTimeout)
+	}
+	// Worker Stop (5s) + step append (15s) + settle/validate/finalize (15s each)
+	// is ~65s; the margin must cover it, so the deadline cannot merely be "a
+	// little" above the worker window.
+	if groupWriteTimeoutMargin < 65*time.Second {
+		t.Fatalf("write-timeout margin = %s; want at least the ~65s post-join finalize budget",
+			groupWriteTimeoutMargin)
+	}
+	if want := groupWorkerTimeout + groupWriteTimeoutMargin; srv.WriteTimeout != want {
+		t.Fatalf("server WriteTimeout = %s; want the derived %s", srv.WriteTimeout, want)
+	}
+
+	dir := groupWorkspaceFixture(t)
+	cfg, line, writeLine := selectGroupHost(dir, "alpha.txt", "beta.txt",
+		fakeGroupExecBackend{execLayer: true}, stubGroupSignalSink{}, stubGroupModel{},
+		sessioninput.Scope("dev:local"))
+	if cfg == nil {
+		t.Fatalf("selectGroupHost returned nil; line = %q", line)
+	}
+	// The long-standing S3 acceptance line stays byte-identical; the derived
+	// deadline travels on its own bounded startup line.
+	wantLine := "group run: enabled (development-only, synchronous; workers=2, worker_timeout=" +
+		groupWorkerTimeout.String() + "; PostgreSQL exec layer and signal audit)"
+	if line != wantLine {
+		t.Fatalf("group startup line = %q; want the unchanged S3 acceptance line %q", line, wantLine)
+	}
+	for _, want := range []string{
+		"group write timeout: " + devWriteTimeout.String(),
+		"derived from worker_timeout=" + groupWorkerTimeout.String(),
+	} {
+		if !strings.Contains(writeLine, want) {
+			t.Fatalf("write-timeout line = %q; want it to contain %q", writeLine, want)
+		}
+	}
+	t.Logf("startup line: %s", line)
+	t.Logf("write-timeout line: %s", writeLine)
 }
