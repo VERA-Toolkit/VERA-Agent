@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- Expose the caller's own session-input content for display
+  (`GET /sessions/{session_id}/inputs`, same path as the admission POST,
+  different method). A client that renders the conversation can now read back
+  the admitted user messages of a session through the same trusted-access
+  boundary as admission, instead of only the receipt digest and length.
+  Authorization reuses the per-request access verifier: the scope comes from
+  the trusted access file, the session must exist in that scope, and an unknown
+  session or a session owned by another scope yields the same
+  `200 gap/unknown/record` response with no input list, so existence and
+  content are never disclosed. The page is bounded by `limit` (`[1,200]`,
+  default 50) and ordered by acceptance time ascending, with `has_more`
+  reporting further inputs. Each entry carries `operation_id`, `state` (the
+  live admission fact, `accepted`), `created_at`, and `content`: an inline body
+  as `kind=text` with its full byte `length` and a valid-UTF-8 prefix of at most
+  8 KiB (`truncated=true` when the body was longer, never silently dropped), or
+  a `kind=reference` entry carrying only `ref` and never resolving it.
+  Maintenance-expired tombstones are not listed, so their content is no longer
+  disclosed. A storage read failure fails closed with `503 unknown/storage`
+  instead of an empty list, and the read is strictly read-only: zero model
+  calls, zero tool calls, no signal write, and no body in logs or traces. Both
+  the PostgreSQL store and the SQLite bootstrap store implement the read
+  (the bootstrap remains a development-only, non-authoritative backend). Tests
+  cover the SQLite HTTP path end to end, the PostgreSQL store path behind an
+  explicit `VERA_TEST_PG_DSN` skip, ordering/limit/8 KiB truncation, reference
+  non-resolution, cross-scope and unknown-session non-disclosure, and unchanged
+  model/tool counters; the README documents the read/write contract.
+
 - Add a governed baseline system prompt to managed model requests. Every
   managed Chat request now starts with one fixed `system` message before the
   admitted user text and the replayed tool history, on M1 and on every M2 tool

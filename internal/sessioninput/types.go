@@ -30,6 +30,16 @@ const (
 	MaxSessionListLimit     = 200
 )
 
+// DefaultSessionInputListLimit and MaxSessionInputListLimit bound one page of
+// a session's admitted input history. They are Go-side limits, not frozen wire
+// values, mirroring the session-directory limits: a zero requested limit means
+// DefaultSessionInputListLimit, and a limit above MaxSessionInputListLimit is
+// refused.
+const (
+	DefaultSessionInputListLimit = 50
+	MaxSessionInputListLimit     = 200
+)
+
 // ContractVersion is the contract format version component of a logical
 // identity.
 type ContractVersion string
@@ -88,6 +98,16 @@ type SessionCursor struct {
 type SessionListQuery struct {
 	Limit int
 	After *SessionCursor
+}
+
+// SessionInputListQuery asks for one bounded page of the admitted inputs of one
+// session in the access basis's scope. It carries no scope field: the scope is
+// always the trusted access basis's scope. A zero limit means
+// DefaultSessionInputListLimit; other values must be in
+// [1, MaxSessionInputListLimit].
+type SessionInputListQuery struct {
+	Session SessionRef
+	Limit   int
 }
 
 // Target is the caller's target intent for a session input: exactly one of a

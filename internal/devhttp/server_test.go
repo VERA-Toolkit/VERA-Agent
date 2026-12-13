@@ -39,6 +39,7 @@ var testTime = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 type fakeGate struct {
 	listFn           func(context.Context, sessioninput.Access, sessioninput.SessionListQuery) (sessioninput.SessionListResult, error)
 	getFn            func(context.Context, sessioninput.Access, sessioninput.SessionRef) (sessioninput.SessionReadResult, error)
+	listInputsFn     func(context.Context, sessioninput.Access, sessioninput.SessionInputListQuery) (sessioninput.SessionInputListResult, error)
 	admitFn          func(context.Context, sessioninput.Access, sessioninput.Request) (sessioninput.AdmitResult, error)
 	lookupFn         func(context.Context, sessioninput.Access, sessioninput.Query) (sessioninput.LookupResult, error)
 	lookupCreationFn func(context.Context, sessioninput.Access, sessioninput.Query) (sessioninput.SessionReadResult, error)
@@ -60,6 +61,14 @@ func (f *fakeGate) GetSession(ctx context.Context, access sessioninput.Access, r
 		return nil, errors.New("unexpected GetSession")
 	}
 	return f.getFn(ctx, access, ref)
+}
+
+func (f *fakeGate) ListInputs(ctx context.Context, access sessioninput.Access, q sessioninput.SessionInputListQuery) (sessioninput.SessionInputListResult, error) {
+	f.calls++
+	if f.listInputsFn == nil {
+		return nil, errors.New("unexpected ListInputs")
+	}
+	return f.listInputsFn(ctx, access, q)
 }
 
 func (f *fakeGate) Admit(ctx context.Context, access sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error) {
@@ -1363,4 +1372,179 @@ func TestCursorRoundTrip(t *testing.T) {
 	if cursor, err := decodeCursor(""); err != nil || cursor != nil {
 		t.Fatalf("decodeCursor(empty) = (%+v,%v); want (nil,nil)", cursor, err)
 	}
+}
+
+// inputEntry is the handler fixture for one bounded input-history entry.
+func inputEntry(id sessioninput.OperationID, acceptedAt time.Time, content sessioninput.Content, bodyBytes int, truncated bool) sessioninput.InputEntry {
+	return sessioninput.InputEntry{
+		OperationID: id,
+		AcceptedAt:  acceptedAt,
+		Content:     content,
+		BodyBytes:   bodyBytes,
+		Truncated:   truncated,
+	}
+}
+
+func TestListSessionInputsRoutes(t *testing.T) {
+	path := "/sessions/" + string(testSession) + "/inputs"
+
+	first := inputEntry("op-1", testTime, sessioninput.Content{Kind: sessioninput.ContentKindBody, Text: "first input"}, 11, false)
+	second := inputEntry("op-2", testTime.Add(time.Second), sessioninput.Content{Kind: sessioninput.ContentKindReference, Ref: "content-ref-9"}, 0, false)
+
+	t.Run("page", func(t *testing.T) {
+		gate := &fakeGate{listInputsFn: func(_ context.Context, access sessioninput.Access, q sessioninput.SessionInputListQuery) (sessioninput.SessionInputListResult, error) {
+			if access.GrantedScope != testScope {
+				t.Fatalf("access = %+v; want the trusted test scope", access)
+			}
+			if q.Session != testSession {
+				t.Fatalf("session = %q; want %q", q.Session, testSession)
+			}
+			if q.Limit != 0 {
+				t.Fatalf("limit = %d; want 0 (the gate applies the default)", q.Limit)
+			}
+			return sessioninput.SessionInputList{Inputs: []sessioninput.InputEntry{first, second}, HasMore: true}, nil
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodGet, path, "")
+		assertStatus(t, rec, http.StatusOK)
+		body := decodeBody(t, rec)
+		if body["outcome"] != "listed" || body["has_more"] != true {
+			t.Fatalf("body = %v", body)
+		}
+		inputs, ok := body["inputs"].([]any)
+		if !ok || len(inputs) != 2 {
+			t.Fatalf("inputs = %v; want 2 entries", body["inputs"])
+		}
+		firstJSON := inputs[0].(map[string]any)
+		if firstJSON["operation_id"] != "op-1" || firstJSON["state"] != "accepted" || firstJSON["created_at"] != formatTime(testTime) {
+			t.Fatalf("first entry = %v", firstJSON)
+		}
+		firstContent := object(t, firstJSON, "content")
+		if firstContent["kind"] != "text" || firstContent["text"] != "first input" || firstContent["length"] != float64(11) {
+			t.Fatalf("first content = %v", firstContent)
+		}
+		if _, ok := firstContent["truncated"]; ok {
+			t.Fatalf("an untruncated body carries truncated: %v", firstContent)
+		}
+		secondContent := object(t, inputs[1].(map[string]any), "content")
+		if secondContent["kind"] != "reference" || secondContent["ref"] != "content-ref-9" {
+			t.Fatalf("reference content = %v", secondContent)
+		}
+		if _, ok := secondContent["text"]; ok {
+			t.Fatalf("a reference carries text: %v", secondContent)
+		}
+	})
+
+	t.Run("truncated body", func(t *testing.T) {
+		entry := inputEntry("op-3", testTime, sessioninput.Content{Kind: sessioninput.ContentKindBody, Text: "prefix"}, 9000, true)
+		gate := &fakeGate{listInputsFn: func(context.Context, sessioninput.Access, sessioninput.SessionInputListQuery) (sessioninput.SessionInputListResult, error) {
+			return sessioninput.SessionInputList{Inputs: []sessioninput.InputEntry{entry}}, nil
+		}}
+		body := decodeBody(t, do(t, newTestHandler(t, gate), http.MethodGet, path, ""))
+		content := object(t, body["inputs"].([]any)[0].(map[string]any), "content")
+		if content["truncated"] != true || content["length"] != float64(9000) || content["text"] != "prefix" {
+			t.Fatalf("truncated content = %v; want truncated=true length=9000 text=prefix", content)
+		}
+	})
+
+	t.Run("explicit limit", func(t *testing.T) {
+		gate := &fakeGate{listInputsFn: func(_ context.Context, _ sessioninput.Access, q sessioninput.SessionInputListQuery) (sessioninput.SessionInputListResult, error) {
+			if q.Limit != sessioninput.MaxSessionInputListLimit {
+				t.Fatalf("limit = %d; want the max %d", q.Limit, sessioninput.MaxSessionInputListLimit)
+			}
+			return sessioninput.SessionInputList{}, nil
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodGet, fmt.Sprintf("%s?limit=%d", path, sessioninput.MaxSessionInputListLimit), "")
+		assertStatus(t, rec, http.StatusOK)
+		body := decodeBody(t, rec)
+		if inputs, ok := body["inputs"].([]any); !ok || len(inputs) != 0 {
+			t.Fatalf("empty page inputs = %v; want []", body["inputs"])
+		}
+		if body["has_more"] != false {
+			t.Fatalf("has_more = %v; want false", body["has_more"])
+		}
+	})
+
+	t.Run("invalid session id", func(t *testing.T) {
+		gate := &fakeGate{}
+		rec := do(t, newTestHandler(t, gate), http.MethodGet, "/sessions/not-a-uuid/inputs", "")
+		assertRefused(t, rec, http.StatusBadRequest, "invalid", "invalid_session_id")
+		if gate.calls != 0 {
+			t.Fatalf("gate calls = %d; an invalid id must never reach the store", gate.calls)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		target string
+		reason string
+	}{
+		{name: "invalid limit", target: path + "?limit=abc", reason: "invalid_limit"},
+		{name: "zero limit", target: path + "?limit=0", reason: "invalid_limit"},
+		{name: "limit over max", target: fmt.Sprintf("%s?limit=%d", path, sessioninput.MaxSessionInputListLimit+1), reason: "invalid_limit"},
+		{name: "self reported scope", target: path + "?scope=other", reason: "unknown_field"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := &fakeGate{}
+			rec := do(t, newTestHandler(t, gate), http.MethodGet, tc.target, "")
+			assertRefused(t, rec, http.StatusBadRequest, "invalid", tc.reason)
+			if gate.calls != 0 {
+				t.Fatalf("gate calls = %d; a structurally invalid request must never reach the store", gate.calls)
+			}
+		})
+	}
+
+	t.Run("unknown session does not leak", func(t *testing.T) {
+		gate := &fakeGate{listInputsFn: func(context.Context, sessioninput.Access, sessioninput.SessionInputListQuery) (sessioninput.SessionInputListResult, error) {
+			return sessioninput.Gap{Reason: sessioninput.GapReasonUnknown, Scope: sessioninput.GapScopeRecord}, nil
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodGet, path, "")
+		assertStatus(t, rec, http.StatusOK)
+		body := decodeBody(t, rec)
+		gap := object(t, body, "gap")
+		if body["outcome"] != "gap" || gap["reason"] != "unknown" || gap["scope"] != "record" {
+			t.Fatalf("gap body = %v; want the existing unknown-record gap", body)
+		}
+		if _, ok := body["inputs"]; ok {
+			t.Fatalf("a gap response carries inputs: %v", body)
+		}
+	})
+
+	t.Run("denied", func(t *testing.T) {
+		gate := &fakeGate{listInputsFn: func(context.Context, sessioninput.Access, sessioninput.SessionInputListQuery) (sessioninput.SessionInputListResult, error) {
+			return sessioninput.Refused{Reason: sessioninput.RefusalDenied}, nil
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodGet, path, "")
+		assertRefused(t, rec, http.StatusForbidden, "denied", "denied")
+	})
+
+	t.Run("storage unavailable fails closed", func(t *testing.T) {
+		gate := &fakeGate{listInputsFn: func(context.Context, sessioninput.Access, sessioninput.SessionInputListQuery) (sessioninput.SessionInputListResult, error) {
+			return nil, errors.New("db down")
+		}}
+		rec := do(t, newTestHandler(t, gate), http.MethodGet, path, "")
+		assertUnknown(t, rec, http.StatusServiceUnavailable, "storage")
+		if _, ok := decodeBody(t, rec)["inputs"]; ok {
+			t.Fatalf("a storage failure carries an input list: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("no model or tool call", func(t *testing.T) {
+		gate := &fakeGate{listInputsFn: func(context.Context, sessioninput.Access, sessioninput.SessionInputListQuery) (sessioninput.SessionInputListResult, error) {
+			return sessioninput.SessionInputList{Inputs: []sessioninput.InputEntry{first}}, nil
+		}}
+		var modelCalls, toolCalls atomic.Int64
+		modelCalls.Store(2)
+		toolCalls.Store(3)
+		cfg := validConfig(t, gate, writeAccessFile(t, testScope, time.Now().Add(time.Hour)))
+		cfg.Counters = Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls}
+		h, err := NewHandler(cfg)
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+		rec := do(t, h, http.MethodGet, path, "")
+		assertStatus(t, rec, http.StatusOK)
+		if modelCalls.Load() != 2 || toolCalls.Load() != 3 {
+			t.Fatalf("counters changed after a read: model=%d tool=%d; want 2/3", modelCalls.Load(), toolCalls.Load())
+		}
+	})
 }

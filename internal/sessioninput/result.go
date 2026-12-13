@@ -152,6 +152,23 @@ type SessionList struct {
 func (SessionList) isSessionListResult() {}
 func (Refused) isSessionListResult()     {}
 
+// SessionInputListResult is the result of ListInputs. Exactly one branch is
+// valid: SessionInputList, Gap or Refused. An empty SessionInputList is a valid
+// bounded page of an existing session, not proof that the session is unknown.
+type SessionInputListResult interface{ isSessionInputListResult() }
+
+// SessionInputList is one bounded page of a session's live admitted inputs,
+// ordered by acceptance time ascending. Inputs is never nil. HasMore reports
+// that at least one further input exists beyond the returned page.
+type SessionInputList struct {
+	Inputs  []InputEntry
+	HasMore bool
+}
+
+func (SessionInputList) isSessionInputListResult() {}
+func (Refused) isSessionInputListResult()          {}
+func (Gap) isSessionInputListResult()              {}
+
 // LookupResult is the result of Lookup. Exactly one branch is valid: Found,
 // Gap or Refused.
 type LookupResult interface{ isLookupResult() }

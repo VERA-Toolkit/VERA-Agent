@@ -46,6 +46,10 @@ func (s *raceStore) GetSession(ctx context.Context, ref SessionRef, scope Scope)
 	return false, SessionEntry{}, nil
 }
 
+func (s *raceStore) ListSessionInputs(ctx context.Context, session SessionRef, scope Scope, limit int) ([]InputEntry, bool, error) {
+	return nil, false, nil
+}
+
 type raceTx struct{}
 
 func (t *raceTx) FindBinding(ctx context.Context, id Identity) (bool, Receipt, error) {

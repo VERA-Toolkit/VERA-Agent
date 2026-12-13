@@ -30,6 +30,8 @@ type FakeStore struct {
 	txCalls          int
 	lookupCalls      int
 	emptyCreateCalls int
+	inputListCalls   int
+	lastInputLimit   int
 
 	// Failure injection.
 	createErr       error
@@ -161,6 +163,28 @@ func (s *FakeStore) Receipt(id Identity) (Receipt, bool) {
 	defer s.mu.Unlock()
 	r, ok := s.receipts[id]
 	return r, ok
+}
+
+// PutReceipt stores an admission fact directly. It exists for read-path tests
+// that need a deterministic acceptance order; production writes go through Tx.
+func (s *FakeStore) PutReceipt(r Receipt) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.receipts[r.Identity] = r
+}
+
+// InputListCalls reports how many input-history reads were made.
+func (s *FakeStore) InputListCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inputListCalls
+}
+
+// LastInputListLimit reports the limit the last input-history read received.
+func (s *FakeStore) LastInputListLimit() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastInputLimit
 }
 
 // fakeStoreSnapshot captures the mutable state a Tx callback may change.
@@ -316,6 +340,39 @@ func (s *FakeStore) GetSession(ctx context.Context, ref SessionRef, scope Scope)
 		return false, SessionEntry{}, nil
 	}
 	return true, SessionEntry{Session: ref, Title: entry.title, CreatedAt: entry.createdAt}, nil
+}
+
+// ListSessionInputs implements Store.ListSessionInputs.
+func (s *FakeStore) ListSessionInputs(ctx context.Context, session SessionRef, scope Scope, limit int) ([]InputEntry, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.inputListCalls++
+	s.lastInputLimit = limit
+	if limit < 1 || limit > MaxSessionInputListLimit {
+		return nil, false, fmt.Errorf("fake: invalid input list limit %d", limit)
+	}
+	owner, ok := s.sessions[session]
+	if !ok || owner.scope != scope {
+		return []InputEntry{}, false, nil
+	}
+	entries := make([]InputEntry, 0, len(s.receipts))
+	for _, receipt := range s.receipts {
+		if receipt.Session != session || receipt.Expired() {
+			continue
+		}
+		entries = append(entries, NewInputEntry(receipt.Identity, receipt.Binding.Content, receipt.AcceptedAt))
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if !entries[i].AcceptedAt.Equal(entries[j].AcceptedAt) {
+			return entries[i].AcceptedAt.Before(entries[j].AcceptedAt)
+		}
+		return entries[i].OperationID < entries[j].OperationID
+	})
+	hasMore := len(entries) > limit
+	if hasMore {
+		entries = entries[:limit]
+	}
+	return entries, hasMore, nil
 }
 
 // fakeTx implements Tx against its owning FakeStore. It is valid only inside

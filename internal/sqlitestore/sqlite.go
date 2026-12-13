@@ -457,6 +457,66 @@ func (s *Store) GetSession(ctx context.Context, ref sessioninput.SessionRef, sco
 	return scanSession(s.db.QueryRowContext(ctx, getSessionSQL, string(ref), string(scope)))
 }
 
+// ListSessionInputs implements sessioninput.Store.ListSessionInputs as a
+// strictly read-only page of one session's live admitted inputs. The session
+// join both binds the input and enforces the scope on the session row; expired
+// tombstones are not listed because their content is no longer disclosed.
+func (s *Store) ListSessionInputs(ctx context.Context, session sessioninput.SessionRef, scope sessioninput.Scope, limit int) ([]sessioninput.InputEntry, bool, error) {
+	if s == nil || s.db == nil {
+		return nil, false, ErrNotConnected
+	}
+	if limit < 1 || limit > sessioninput.MaxSessionInputListLimit {
+		return nil, false, fmt.Errorf("sqlitestore: invalid input list limit %d", limit)
+	}
+	if _, err := storeid.ParseSessionID(session); err != nil {
+		return nil, false, fmt.Errorf("sqlitestore: invalid session reference: %w", err)
+	}
+
+	rows, err := s.db.QueryContext(ctx, listSessionInputsSQL, string(session), string(scope), limit+1)
+	if err != nil {
+		return nil, false, fmt.Errorf("sqlitestore: list inputs: %w", err)
+	}
+	defer rows.Close()
+
+	entries := make([]sessioninput.InputEntry, 0, limit+1)
+	for rows.Next() {
+		var (
+			encoded     string
+			contentKind int16
+			contentText sql.NullString
+			contentRef  sql.NullString
+			acceptedAt  int64
+		)
+		if err := rows.Scan(&encoded, &contentKind, &contentText, &contentRef, &acceptedAt); err != nil {
+			return nil, false, fmt.Errorf("sqlitestore: scan input: %w", err)
+		}
+		id, err := store.DecodeIdentity(encoded)
+		if err != nil {
+			return nil, false, fmt.Errorf("sqlitestore: list inputs: %w", err)
+		}
+		// Defense in depth: the join already constrained the session's scope,
+		// but an inconsistent stored identity must fail the read closed rather
+		// than disclose a row attributed to another scope.
+		if id.Scope != scope {
+			return nil, false, errors.New("sqlitestore: list inputs: stored input scope does not match its session scope")
+		}
+		content, ok := contentFromRow(contentKind, contentText, contentRef)
+		if !ok {
+			return nil, false, errors.New("sqlitestore: invalid content in stored input row")
+		}
+		entries = append(entries, sessioninput.NewInputEntry(id, content, fromMicro(acceptedAt)))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("sqlitestore: list inputs: %w", err)
+	}
+
+	hasMore := len(entries) > limit
+	if hasMore {
+		entries = entries[:limit]
+	}
+	return entries, hasMore, nil
+}
+
 // ExpireInputs implements store.Backend. It tombstones old facts; it never
 // deletes one. An empty scope is the store-wide sweep; a non-empty scope only
 // touches inputs whose session belongs to that scope.
@@ -792,4 +852,10 @@ const (
 	listSessionsAfterSQL = `SELECT session_id, created_at, title FROM sessions
 		WHERE scope = ? AND (created_at < ? OR (created_at = ? AND session_id < ?))
 		ORDER BY created_at DESC, session_id DESC LIMIT ?`
+
+	listSessionInputsSQL = `SELECT i.original_operation_id, i.content_kind, i.content_text, i.content_ref, i.accepted_at
+		FROM inputs i JOIN sessions s ON s.session_id = i.session_id
+		WHERE i.session_id = ? AND s.scope = ? AND i.expired_at IS NULL
+		ORDER BY i.accepted_at ASC, i.original_operation_id ASC
+		LIMIT ?`
 )

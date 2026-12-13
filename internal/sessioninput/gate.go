@@ -307,6 +307,54 @@ func (g *Gate) GetSession(ctx context.Context, access Access, ref SessionRef) (S
 	return SessionFound{Entry: entry}, nil
 }
 
+// ListInputs reads one bounded page of the admitted input history of one
+// session in the access basis's scope. The scope comes only from the trusted
+// access basis; the query cannot name one. It establishes that the session
+// exists in that scope first, so an unknown session and a session owned by
+// another scope are both reported as the same unknown-record Gap and their
+// inputs are never read.
+//
+// ListInputs is strictly read-only: it never resolves a content reference,
+// creates a session, admits an input or starts any execution.
+func (g *Gate) ListInputs(ctx context.Context, access Access, q SessionInputListQuery) (SessionInputListResult, error) {
+	if q.Session == "" {
+		return Refused{Reason: RefusalInvalid}, nil
+	}
+	limit := q.Limit
+	if limit == 0 {
+		limit = DefaultSessionInputListLimit
+	}
+	if limit < 1 || limit > MaxSessionInputListLimit {
+		return Refused{Reason: RefusalInvalid}, nil
+	}
+	if access.GrantedScope == "" {
+		return Refused{Reason: RefusalDenied}, nil
+	}
+	ok, err := g.verifyAccess(ctx, access, access.GrantedScope)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return Refused{Reason: RefusalDenied}, nil
+	}
+
+	found, _, err := g.store.GetSession(ctx, q.Session, access.GrantedScope)
+	if err != nil {
+		return nil, fmt.Errorf("sessioninput: list inputs: %w", err)
+	}
+	if !found {
+		return Gap{Reason: GapReasonUnknown, Scope: GapScopeRecord}, nil
+	}
+	entries, hasMore, err := g.store.ListSessionInputs(ctx, q.Session, access.GrantedScope, limit)
+	if err != nil {
+		return nil, fmt.Errorf("sessioninput: list inputs: %w", err)
+	}
+	if entries == nil {
+		entries = []InputEntry{}
+	}
+	return SessionInputList{Inputs: entries, HasMore: hasMore}, nil
+}
+
 // LookupSessionCreation reads a session by its original creation identity. It
 // is strictly read-only: it never creates a session or resends input. A
 // missing fact is a Gap and never authorizes a new create with another

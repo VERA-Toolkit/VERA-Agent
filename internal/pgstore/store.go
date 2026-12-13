@@ -48,6 +48,18 @@ const (
 
 	listSessionsAfterSQL = `SELECT session_id, created_at, title FROM agent.sessions WHERE scope = $1 AND (created_at, session_id) < ($2, $3) ORDER BY created_at DESC, session_id DESC LIMIT $4`
 
+	// listSessionInputsSQL reads one bounded page of a session's live admitted
+	// inputs. The session join both binds the input to its session and enforces
+	// the scope on the session row, so a caller-supplied session id can never
+	// reach another scope's inputs. Expired facts are tombstones whose content
+	// a read surface no longer discloses. accepted_at is the primary order;
+	// original_operation_id makes equal-timestamp rows deterministic.
+	listSessionInputsSQL = `SELECT i.original_operation_id, i.content_kind, i.content_text, i.content_ref, i.accepted_at
+		FROM agent.inputs i JOIN agent.sessions s ON s.session_id = i.session_id
+		WHERE i.session_id = $1 AND s.scope = $2 AND i.expired_at IS NULL
+		ORDER BY i.accepted_at ASC, i.original_operation_id ASC
+		LIMIT $3`
+
 	// expireInputsSQL marks old admission facts expired; it never deletes a
 	// fact. $1 is a number of seconds fed to make_interval so Go duration text
 	// (for example "3m0s") is never parsed by PostgreSQL.
@@ -271,6 +283,67 @@ func (s *Store) GetSession(ctx context.Context, ref sessioninput.SessionRef, sco
 	}
 	entry, found, err := scanSession(s.pool.pool.QueryRow(ctx, getSessionSQL, pgtype.UUID{Bytes: raw, Valid: true}, string(scope)))
 	return found, entry, err
+}
+
+// ListSessionInputs implements sessioninput.Store.ListSessionInputs as a
+// strictly read-only page of one session's live admitted inputs. It never
+// resolves a content reference and never writes a row.
+func (s *Store) ListSessionInputs(ctx context.Context, session sessioninput.SessionRef, scope sessioninput.Scope, limit int) ([]sessioninput.InputEntry, bool, error) {
+	if s == nil || s.pool == nil || s.pool.pool == nil {
+		return nil, false, ErrNotConnected
+	}
+	if limit < 1 || limit > sessioninput.MaxSessionInputListLimit {
+		return nil, false, fmt.Errorf("pgstore: invalid input list limit %d", limit)
+	}
+	raw, err := parseSessionID(session)
+	if err != nil {
+		return nil, false, fmt.Errorf("pgstore: invalid session reference: %w", err)
+	}
+
+	rows, err := s.pool.pool.Query(ctx, listSessionInputsSQL,
+		pgtype.UUID{Bytes: raw, Valid: true}, string(scope), limit+1)
+	if err != nil {
+		return nil, false, classifyStoreErr(err)
+	}
+	defer rows.Close()
+
+	entries := make([]sessioninput.InputEntry, 0, limit+1)
+	for rows.Next() {
+		var (
+			encoded     string
+			contentKind int16
+			contentText pgtype.Text
+			contentRef  pgtype.Text
+			acceptedAt  time.Time
+		)
+		if err := rows.Scan(&encoded, &contentKind, &contentText, &contentRef, &acceptedAt); err != nil {
+			return nil, false, classifyStoreErr(err)
+		}
+		id, err := decodeIdentity(encoded)
+		if err != nil {
+			return nil, false, fmt.Errorf("pgstore: list inputs: %w", err)
+		}
+		// Defense in depth: the join already constrained the session's scope,
+		// but an inconsistent stored identity must fail the read closed rather
+		// than disclose a row attributed to another scope.
+		if id.Scope != scope {
+			return nil, false, errors.New("pgstore: list inputs: stored input scope does not match its session scope")
+		}
+		content, ok := contentFromRow(contentKind, contentText, contentRef)
+		if !ok {
+			return nil, false, errors.New("pgstore: invalid content in stored input row")
+		}
+		entries = append(entries, sessioninput.NewInputEntry(id, content, acceptedAt))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, classifyStoreErr(err)
+	}
+
+	hasMore := len(entries) > limit
+	if hasMore {
+		entries = entries[:limit]
+	}
+	return entries, hasMore, nil
 }
 
 // scanSession scans one (session_id, created_at, title) row. A missing row is
