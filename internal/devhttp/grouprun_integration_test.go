@@ -5,6 +5,7 @@ package devhttp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -44,7 +45,7 @@ const groupIntegrationOwnerSubjectID = "group-integration-supervisor"
 // newGroupRunner assembles the production group entry over the real PostgreSQL
 // exec store and the real signal writer, with deterministic fake-model workers
 // over the real read-only tool table.
-func newGroupRunner(t *testing.T, workspaceRoot string, sink *runsignals.Sink, store *pgstore.Store) *group.Runner {
+func newGroupRunner(t *testing.T, workspaceRoot string, sink *GroupSignalSink, store *pgstore.Store) *group.Runner {
 	t.Helper()
 	roster := []group.Member{
 		{ID: "worker-1", File: "a.txt"},
@@ -72,7 +73,7 @@ func newGroupRunner(t *testing.T, workspaceRoot string, sink *runsignals.Sink, s
 
 // groupIntegrationHandler assembles the development host with only the group
 // surface enabled over the production group entry.
-func groupIntegrationHandler(t *testing.T, runner *group.Runner, sink *runsignals.Sink) http.Handler {
+func groupIntegrationHandler(t *testing.T, runner GroupRunner, sink *GroupSignalSink) http.Handler {
 	t.Helper()
 	handler, err := NewHandler(Config{
 		Enabled:       true,
@@ -95,7 +96,7 @@ func groupIntegrationHandler(t *testing.T, runner *group.Runner, sink *runsignal
 func TestGroupRunPostgresEndToEnd(t *testing.T) {
 	writerPool, reader := newSignalChainDatabase(t)
 	root := e2eToolRoot(t)
-	sink := runsignals.New(signallog.NewWriter(writerPool))
+	sink := NewGroupSignalSink(runsignals.New(signallog.NewWriter(writerPool)))
 	runner := newGroupRunner(t, root, sink, writerPool.NewStore())
 	handler := groupIntegrationHandler(t, runner, sink)
 
@@ -135,6 +136,60 @@ func TestGroupRunPostgresEndToEnd(t *testing.T) {
 	assertGroupTraceSubtree(t, signals)
 	assertSignalPayloads(t, signals, []string{groupIntegrationGoal, "alpha hello", "beta hello", "answer-from-the-model"})
 	assertPGExecRows(t, reader, planID, stepIDs)
+}
+
+// TestGroupRunFailurePostgresClosesTheOrphanTrace is the failure-path half of
+// #398 over the real append-only writer: a scripted runner fails before writing
+// any group message, so the trace must hold the external request root plus one
+// bounded terminal parented on it, and exactly one NULL root. Without the host
+// closure the trace would end at the request signal and a second run on the same
+// trace would add another NULL root.
+func TestGroupRunFailurePostgresClosesTheOrphanTrace(t *testing.T) {
+	writerPool, reader := newSignalChainDatabase(t)
+	sink := NewGroupSignalSink(runsignals.New(signallog.NewWriter(writerPool)))
+	handler := groupIntegrationHandler(t, &fakeGroupRunner{err: errors.New("injected early plan failure")}, sink)
+
+	traceID := newPGTestUUID(t)
+	rec := do(t, handler, http.MethodPost, "/group/runs",
+		fmt.Sprintf(`{"trace_id":%q,"goal":%q}`, traceID, groupIntegrationGoal))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /group/runs = %d (%s); want 503 for a technical group failure", rec.Code, rec.Body)
+	}
+
+	trace := mustSignallogUUID(t, traceID)
+	signals := readTraceSignals(t, reader, trace)
+	if len(signals) != 2 {
+		t.Fatalf("trace has %d signals; want the request root and one terminal closure", len(signals))
+	}
+	external, terminal := signals[0], signals[1]
+	externalPayload := tracePayload(t, external)
+	if external.traceSeq != 1 || external.parent != nil {
+		t.Fatalf("external request seq/parent = %d/%v; want 1/NULL", external.traceSeq, external.parent)
+	}
+	if externalPayload["event"] != runflow.SignalEventClientInputAccepted || external.source != "client" {
+		t.Fatalf("external request = %+v payload %v; want client_input_accepted/client", external, externalPayload)
+	}
+	if terminal.traceSeq != 2 || terminal.parent == nil || *terminal.parent != external.signalID {
+		t.Fatalf("terminal seq/parent = %d/%v; want 2 and the external request %s",
+			terminal.traceSeq, terminal.parent, external.signalID)
+	}
+	terminalPayload := tracePayload(t, terminal)
+	if terminalPayload["event"] != groupRunFailureEvent ||
+		terminalPayload["status"] != runflow.SignalStatusFailed ||
+		terminalPayload["reason"] != groupRunFailureReason {
+		t.Fatalf("terminal payload = %v; want %s/%s/%s",
+			terminalPayload, groupRunFailureEvent, runflow.SignalStatusFailed, groupRunFailureReason)
+	}
+	nullRoots := 0
+	for _, signal := range signals {
+		if signal.parent == nil {
+			nullRoots++
+		}
+	}
+	if nullRoots != 1 {
+		t.Fatalf("NULL-parent roots = %d; want exactly 1 (the external request)", nullRoots)
+	}
+	assertSignalPayloads(t, signals, []string{groupIntegrationGoal})
 }
 
 // assertGroupTraceSubtree proves AC2: one trace subtree under the external

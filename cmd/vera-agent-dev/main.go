@@ -99,6 +99,18 @@ const (
 	groupWorkerTimeout        = 90 * time.Second
 )
 
+// The development host runs one whole group run synchronously inside
+// POST /group/runs, so the HTTP response write deadline must outlive the group
+// worker window. The deadline is derived from groupWorkerTimeout (never an
+// independent number) plus a bounded margin that covers the group's own
+// post-join finalize writes and the response write. A deadline at or below the
+// worker timeout would cut the client connection while the run is still
+// settling (#398).
+const (
+	groupWriteTimeoutMargin = 60 * time.Second
+	devWriteTimeout         = groupWorkerTimeout + groupWriteTimeoutMargin
+)
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -313,13 +325,7 @@ func run(args []string) int {
 		return 1
 	}
 
-	srv := &http.Server{
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
+	srv := newDevHTTPServer(handler)
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -363,6 +369,21 @@ func run(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// newDevHTTPServer assembles the development HTTP server. Its write deadline is
+// derived from the group worker timeout (devWriteTimeout): a synchronous
+// /group/runs request must still be able to deliver its result after the group
+// run settles. The read deadlines bound request intake only and are unrelated
+// to the group window.
+func newDevHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      devWriteTimeout,
+		IdleTimeout:       60 * time.Second,
+	}
 }
 
 // selectModel returns the one model path of the development host. With a
@@ -522,10 +543,15 @@ func selectGroupHost(workspaceRoot, fileA, fileB string, backend groupExecBacken
 		{ID: groupWorkerOne, File: fileA},
 		{ID: groupWorkerTwo, File: fileB},
 	}
+	// The group and the host share one counting wrapper: the host writes the
+	// external request root through it and the group writes its subtree through
+	// the same instance, so after a failed run the host can tell whether the
+	// trace holds anything beyond that root (#398).
+	groupSignals := devhttp.NewGroupSignalSink(signals)
 	runner, err := group.NewRunner(group.Config{
 		Roster:         roster,
 		NewWorker:      groupWorkerFactory(model, scope, workspaceRoot, backend),
-		Signals:        signals,
+		Signals:        groupSignals,
 		Exec:           backend,
 		Scope:          scope,
 		WorkspaceRoot:  workspaceRoot,
@@ -537,8 +563,9 @@ func selectGroupHost(workspaceRoot, fileA, fileB string, backend groupExecBacken
 		return nil, "group run: not configured (group configuration is unusable: " + err.Error() + ")"
 	}
 	line := "group run: enabled (development-only, synchronous; workers=2, worker_timeout=" +
-		groupWorkerTimeout.String() + "; PostgreSQL exec layer and signal audit)"
-	return &devhttp.GroupHostConfig{Runner: runner, Signals: signals}, line
+		groupWorkerTimeout.String() + ", write_timeout=" + devWriteTimeout.String() +
+		" derived from worker_timeout; PostgreSQL exec layer and signal audit)"
+	return &devhttp.GroupHostConfig{Runner: runner, Signals: groupSignals}, line
 }
 
 // groupWorkerFactory builds the runflow-backed worker of one roster member. The

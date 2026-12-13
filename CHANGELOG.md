@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Derive the development host's HTTP write deadline from the group worker
+  window and close a failed group run's orphan trace root (#398).
+  `http.Server.WriteTimeout` was an unrelated 30s while the synchronous
+  `POST /group/runs` group worker window is 90s, so a legitimate slow group run
+  could have its connection cut before its result was written. The deadline is
+  now `groupWorkerTimeout + 60s` (one derivation, commented next to the worker
+  timeout), and the enabled group startup line reports both `worker_timeout` and
+  `write_timeout`. On the failure side, when `Runner.Run` returns an error and
+  the run appended no group message (e.g. plan creation/status update failed
+  before dispatch), the host appends one bounded terminal signal
+  (`event=group_run_failed`, `status=failed`, `reason=group_run_unavailable`,
+  parent = the external request signal) through a counting wrapper shared by the
+  host and the group runner. The failed trace therefore has exactly one NULL
+  root and is reconstructable; when the group already wrote a message the host
+  adds nothing. The group protocol, the success-path seven-signal shape and the
+  wire responses are unchanged. Tests: dev-server assembly assertion plus a
+  scaled slow-runner HTTP leg, scripted failing-runner host tests (closed vs
+  already-written traces), and a PostgreSQL-gated trace read-back asserting
+  exactly one NULL root; the existing seven-signal PostgreSQL end-to-end leg is
+  re-run.
+
 - Cancel an in-flight shell command on turn Stop (#477). The runflow tool seam
   gained an optional `ContextToolExecutor`/`ExecuteContext(ctx, tool, args)`
   extension, so an executor that can be long-running receives the run-level

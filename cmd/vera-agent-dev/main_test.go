@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -634,4 +635,36 @@ func TestSelectGroupHostBuildsSurface(t *testing.T) {
 	if strings.Contains(line, dir) {
 		t.Fatalf("startup line echoes the absolute workspace path: %q", line)
 	}
+}
+
+// TestDevServerWriteTimeoutOutlivesGroupWorker pins #398's timeout relation on
+// the assembled server, not just on a comment: /group/runs runs one whole group
+// run synchronously, so the HTTP write deadline must be derived from the group
+// worker window and strictly greater than it.
+func TestDevServerWriteTimeoutOutlivesGroupWorker(t *testing.T) {
+	srv := newDevHTTPServer(http.NotFoundHandler())
+	if srv.WriteTimeout <= groupWorkerTimeout {
+		t.Fatalf("server WriteTimeout = %s; want more than the group worker timeout %s",
+			srv.WriteTimeout, groupWorkerTimeout)
+	}
+	if want := groupWorkerTimeout + groupWriteTimeoutMargin; srv.WriteTimeout != want {
+		t.Fatalf("server WriteTimeout = %s; want the derived %s", srv.WriteTimeout, want)
+	}
+
+	dir := groupWorkspaceFixture(t)
+	cfg, line := selectGroupHost(dir, "alpha.txt", "beta.txt",
+		fakeGroupExecBackend{execLayer: true}, stubGroupSignalSink{}, stubGroupModel{},
+		sessioninput.Scope("dev:local"))
+	if cfg == nil {
+		t.Fatalf("selectGroupHost returned nil; line = %q", line)
+	}
+	for _, want := range []string{
+		"worker_timeout=" + groupWorkerTimeout.String(),
+		"write_timeout=" + devWriteTimeout.String(),
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("startup line = %q; want it to contain %q", line, want)
+		}
+	}
+	t.Logf("startup line: %s", line)
 }

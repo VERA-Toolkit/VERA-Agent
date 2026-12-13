@@ -403,8 +403,12 @@ dispatch → 执行 → collect → 聚合，并把组内每条消息写进**调
 - workspace root、两个文件、permit scope、模型都来自宿主配置；请求体**只**有
   `trace_id` 与 `goal`。两个 roster 文件在启动时校验为 root 内的可读普通文件。
 - 启动日志（S3/驱动用它做 setup 断言）：
-  - 启用：`group run: enabled (development-only, synchronous; workers=2, worker_timeout=1m30s; PostgreSQL exec layer and signal audit)`
+  - 启用：`group run: enabled (development-only, synchronous; workers=2, worker_timeout=1m30s, write_timeout=2m30s derived from worker_timeout; PostgreSQL exec layer and signal audit)`
   - 未启用：`group run: not configured (<missing flag / backend reason>)`
+- `/group/runs` 在**一个 HTTP 请求内同步**跑完整组 run，因此 dev server 的
+  `http.Server.WriteTimeout` 由组 worker 超时**推导**（`worker_timeout + 60s 余量`，单一常量，
+  `cmd/vera-agent-dev/main.go`），不是独立的 30s 常量：合法慢 run 不会在结果写出前被连接切断。
+  启动行的 `write_timeout=` 就是该值；其余路由也使用这个上限。
 
 ### HTTP 面
 
@@ -443,7 +447,9 @@ dispatch → 执行 → collect → 聚合，并把组内每条消息写进**调
 
 - `outcome=failed` 时 `reason` ∈ `worker_failed` / `worker_timed_out`；`plan_id`/`step_ids`
   仍是已落盘的失败事实（plan 终态 `failed`，缺失/失败的 step 记 `failed`）。invalid 请求 →
-  400；存储/审计失败 → `503 refused/unavailable group_run_failed`。
+  400；存储/审计失败 → `503 refused/unavailable group_run_failed`。若 `Runner.Run` 在写出
+  任何组内消息前就失败（如 plan 创建/状态更新失败），宿主会先补写下节的终态失败信号再返回
+  该拒绝，trace 不会停在孤立请求根。
 - `step_ids` 是 `exec.task_steps` 的**追加顺序**（第一个 collect 先落，可能与 roster 顺序不同）；
   `outcomes` 按 roster 顺序。`aggregate` 有界（32 KiB，超出截断），是唯一的正文面。
 
@@ -472,6 +478,15 @@ dispatch → 执行 → collect → 聚合，并把组内每条消息写进**调
 - bootstrap 期组内事件/状态词（`task_dispatched`/`task_progress`/`task_collected`；
   `dispatched`/`in_progress`/`completed`/`failed`/`timed_out`）**尚未冻结**：它们只是本模块的
   Go 字面量，阶段 4 中台接管评审可重定，不要当作闭集或跨阶段冻结词汇。
+
+**失败路径的终态（宿主补写，不是组内消息）**：当 `Runner.Run` 返回错误且本次 run **一条组内
+消息都没写**（例如 plan 创建/状态更新在 dispatch 前失败），宿主补写一条 bounded 终态信号：
+`event=group_run_failed`、`status=failed`、`reason=group_run_unavailable`、`parent=外部请求
+信号`。信封与组消息同形（`channel_type=agent`、`source=destination=vera-agent`、`topic=group`、
+`priority=P1`），payload 只有 `event`/`status`/`reason` 三个白名单键。该 trace 因此恰好一个
+NULL 根（外部请求信号）且可重建闭合；宿主不会让组自开 trace，也不改组内协议。组已经写出
+任何组内消息时宿主不再补写（失败 trace 的既有形状不变）。`group_run_failed` 与
+`group_run_unavailable` 属 bootstrap 未冻结词表。
 
 ### exec 写回（AC3 口径）
 
