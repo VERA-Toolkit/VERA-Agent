@@ -22,6 +22,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/titlegen"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
@@ -57,6 +58,62 @@ func TestSelectModelUsesManagedAdapterWithoutLeakingValues(t *testing.T) {
 	}
 	if strings.Contains(line, "do-not-log-this-credential") || strings.Contains(line, "http://127.0.0.1:1") {
 		t.Fatalf("model log line leaked a configured value: %q", line)
+	}
+}
+
+// TestSelectTitleGeneratorIsOffByDefault pins the explicit opt-in: the default
+// host wires no title generator, so the first-input title stays deterministic
+// and the existing M1/acceptance model_calls=0 evidence is unchanged.
+func TestSelectTitleGeneratorIsOffByDefault(t *testing.T) {
+	for _, key := range []string{managedcall.EnvBaseURL, managedcall.EnvCredential, managedcall.EnvModel} {
+		t.Setenv(key, "")
+	}
+	gen, line, err := selectTitleGenerator(false)
+	if err != nil || gen != nil {
+		t.Fatalf("selectTitleGenerator(false) = (%v,%v); want (nil,nil)", gen, err)
+	}
+	if !strings.Contains(line, "disabled") {
+		t.Fatalf("title log line = %q; want the disabled state", line)
+	}
+}
+
+// TestSelectTitleGeneratorRequiresRouterConfiguration pins the fail-closed
+// opt-in: asking for LLM titles without the Router configuration is a startup
+// error that names the missing variables and echoes no value.
+func TestSelectTitleGeneratorRequiresRouterConfiguration(t *testing.T) {
+	for _, key := range []string{managedcall.EnvBaseURL, managedcall.EnvCredential, managedcall.EnvModel} {
+		t.Setenv(key, "")
+	}
+	gen, line, err := selectTitleGenerator(true)
+	if err == nil || gen != nil || line != "" {
+		t.Fatalf("selectTitleGenerator(true) = (%v,%q,%v); want a startup error", gen, line, err)
+	}
+	for _, name := range []string{managedcall.EnvBaseURL, managedcall.EnvCredential, managedcall.EnvModel} {
+		if !strings.Contains(err.Error(), name) {
+			t.Fatalf("title error = %q; want it to name %s", err, name)
+		}
+	}
+}
+
+// TestSelectTitleGeneratorUsesTheRouterWithoutLeakingValues pins that a complete
+// configuration builds the Router-backed generator and that neither the URL nor
+// the credential reaches the log line.
+func TestSelectTitleGeneratorUsesTheRouterWithoutLeakingValues(t *testing.T) {
+	t.Setenv(managedcall.EnvBaseURL, "http://127.0.0.1:1")
+	t.Setenv(managedcall.EnvCredential, "do-not-log-this-credential")
+	t.Setenv(managedcall.EnvModel, "deepseek-flash")
+	gen, line, err := selectTitleGenerator(true)
+	if err != nil {
+		t.Fatalf("selectTitleGenerator(true): %v", err)
+	}
+	if _, ok := gen.(*titlegen.RouterGenerator); !ok {
+		t.Fatalf("generator = %T; want the Router-backed generator", gen)
+	}
+	if strings.Contains(line, "do-not-log-this-credential") || strings.Contains(line, "http://127.0.0.1:1") {
+		t.Fatalf("title log line leaked a configured value: %q", line)
+	}
+	if !strings.Contains(line, "enabled") {
+		t.Fatalf("title log line = %q; want the enabled state", line)
 	}
 }
 

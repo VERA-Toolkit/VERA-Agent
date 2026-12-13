@@ -269,6 +269,10 @@ func newSSEScanner(r io.Reader) *bufio.Scanner {
 type dispatchProjection struct {
 	Text      string
 	ToolCalls []runflow.ToolCall
+	// Usage is the provider usage the terminal call.completed event projected.
+	// It is zero when the stream ended without a completed event; a title call
+	// records it in its audit line and never turns it into a bill.
+	Usage eventUsageJSON
 }
 
 // readDispatchStream consumes one dispatch SSE stream and returns the assistant
@@ -344,7 +348,11 @@ func readDispatchStream(r io.Reader, want callIdentity, emit func(string) error)
 				// fabricated complete call.
 				return fail(err)
 			}
-			return dispatchProjection{Text: text.String(), ToolCalls: proposals}, nil
+			projection := dispatchProjection{Text: text.String(), ToolCalls: proposals}
+			if ev.Usage != nil {
+				projection.Usage = *ev.Usage
+			}
+			return projection, nil
 		case eventCallFailed:
 			if !started {
 				return fail(errors.New("protocol error: call.failed before call.started"))

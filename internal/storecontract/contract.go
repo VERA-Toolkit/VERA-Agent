@@ -228,6 +228,32 @@ func Run(t *testing.T, open OpenFunc) {
 		runRenameContract(t, open)
 	})
 
+	t.Run("an LLM title write persists source=llm on both backends", func(t *testing.T) {
+		b := openBackend(t, open)
+		ctx := context.Background()
+		scope := uniqueScope(t)
+		entry, _, err := b.CreateEmptySession(ctx, identity(scope, "llm-title-owner"))
+		if err != nil {
+			t.Fatalf("CreateEmptySession: %v", err)
+		}
+		version := entry.TitleVersion
+		update, err := b.SetSessionTitle(ctx, entry.Session, scope, "Fix the parser bug", sessioninput.TitleSourceLLM, &version)
+		if err != nil || !update.Found || update.VersionMismatch {
+			t.Fatalf("SetSessionTitle(llm) = (%+v,%v); want a found update", update, err)
+		}
+		if update.Entry.Title != "Fix the parser bug" || update.Entry.TitleSource != sessioninput.TitleSourceLLM || update.Entry.TitleVersion != version+1 {
+			t.Fatalf("updated entry = (%q,%q,%d); want (Fix the parser bug,llm,%d)",
+				update.Entry.Title, update.Entry.TitleSource, update.Entry.TitleVersion, version+1)
+		}
+		found, read, err := b.GetSession(ctx, entry.Session, scope)
+		if err != nil || !found {
+			t.Fatalf("GetSession = (%v,%v); want the updated session", found, err)
+		}
+		if read.TitleSource != sessioninput.TitleSourceLLM || read.Title != "Fix the parser bug" {
+			t.Fatalf("read-back = (%q,%q); want the llm source persisted", read.Title, read.TitleSource)
+		}
+	})
+
 	t.Run("session directory orders, paginates and isolates scopes", func(t *testing.T) {
 		b := openBackend(t, open)
 		ctx := context.Background()
