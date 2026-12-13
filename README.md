@@ -50,6 +50,10 @@ curl -sS http://127.0.0.1:<port>/health
 curl -sS -X POST http://127.0.0.1:<port>/sessions/inputs \
   -H 'Content-Type: application/json' -H 'X-VERA-Agent-Instance: dev-1' \
   -d '{"contract_version":"agent-session-input-v1","operation_id":"dev-input-1","target":{"mode":"new"},"premise_basis":"dev-basis","content_text":"hello"}'
+
+# 读回本 scope 内该会话已接纳的输入正文（用于渲染用户消息）
+curl -sS 'http://127.0.0.1:<port>/sessions/<session_id>/inputs?limit=50' \
+  -H 'X-VERA-Agent-Instance: dev-1'
 ```
 
 ## What it does
@@ -70,6 +74,40 @@ curl -sS -X POST http://127.0.0.1:<port>/sessions/inputs \
 模型调用统一走 `internal/managedcall`：P1 准入、dispatch、Stop，只消费 VERA 自己的 SSE 投影，不直连 `/chat/completions`、不持有供方凭据。
 
 每个 managed 模型回合的 Chat `messages` 都以一条固定的基线 system prompt 开头（`systemPromptV1`；M1 与 M2 工具多轮都是首条且每条请求仅一条，tool 轮不重复插入），其后才是已准入的 user 文本与历史 tool 回合。该基线文本是版本化常量，不由准入输入、环境变量或用户文本拼接，也不随会话变化；按 ADR-035 它属于结构性种子，变更走「人类批准 + 评审过的 git 提交」慢通道，不是运行时可配置项。基线约束：VERA 本地开发助手身份、精确简洁可执行、允许 Markdown、没有对应 tool result 不得声称执行过工具或改过文件、不知道或不可用就直说、不泄露凭据/私有路径、不越过权限与沙箱边界。工具政策：只使用本次请求显式声明的工具；请求没有 tools 时 prompt 明写本 turn 无工具，不允许声称能调用或已经调用了任何工具；工具结果/拒因由宿主注入，权限与沙箱由宿主强制，不靠模型声明。请求声明了工具时，system prompt 末尾附一段由同一 `ToolDefinition` 注册表生成的 name + 单行 description 摘要（不复制 schema，仍以 `tools` 数组为权威）。
+
+## 会话输入读写（caller's own input）
+
+输入准入（`POST /sessions/inputs`、`POST /sessions/{id}/inputs`）把 inline 正文持久化到 `agent.inputs`，但回执与 `/lookup` 只给摘要（`sha256`）与长度，不反射正文。需要显示用户原话的消费方（client 会话渲染）用**只读**的 `GET /sessions/{session_id}/inputs` 读回**本 scope 内、属于该会话**的已接纳输入：
+
+| 项 | 承诺 |
+|---|---|
+| 授权 | 复用每个请求重新读取的 access file scope；先按可信 scope 校验会话存在，再读输入。未知会话与跨 scope 会话都返回同一个 `200 gap/unknown/record`，响应里没有 `inputs`，不泄漏存在性或正文 |
+| 页 | `limit` 可选、`[1,200]`、默认 50；按接纳时间升序（`accepted_at`，同时刻按存储身份稳定排序）；`has_more` 表示页外仍有更新输入 |
+| 项字段 | `operation_id`（调用方原始 id）、`state`（live 已接纳事实为 `accepted`）、`created_at`（接纳时间，RFC3339Nano）、`content` |
+| body | `content.kind="body"` + `text`；单条上限 8 KiB（`sessioninput.MaxInputContentBytes`）。超限时 `truncated=true`、`length` 为原文字节数，`text` 是合法 UTF-8 前缀（不静默丢、不在 rune 中间截断） |
+| reference | `content.kind="reference"` + `ref`；只回引用，不解析、不检查可用性、不取正文 |
+| 不返回 | 其他 scope 的输入；未接纳的草稿（本仓没有草稿面）；maintenance 标记 expired 的墓碑正文 |
+| 失败 | 存储读取失败/不可用 → `503 unknown/storage`，**不**返回空列表冒充成功 |
+| 副作用 | 严格只读：零模型调用、零工具调用、不写 `signal.signal_log`，正文不进日志/trace |
+
+响应形状（`outcome=listed`）：
+
+```json
+{
+  "outcome": "listed",
+  "has_more": false,
+  "inputs": [
+    {
+      "operation_id": "dev-input-1",
+      "state": "accepted",
+      "created_at": "2026-12-13T10:00:00Z",
+      "content": {"kind": "body", "text": "hello", "length": 5}
+    }
+  ]
+}
+```
+
+PostgreSQL 与 SQLite bootstrap 两条路径实现同一读取面（bootstrap 仍只是开发期单用户后备，不是验收锚）。单条正文上限是 Go 侧读取边界，不是新的冻结合同值；`state` 目前只出现 `accepted`，因为读取面只列 live 已接纳事实。读取面的内联正文分支用 `content.kind="body"`；输入回执仍按既有 P00-01 词汇返回 `content.kind="text"` + `digest`/`length`（回执给摘要、读取面给正文），两者不是同一个 wire 值，消费方不要混用。
 
 ## PostgreSQL-gated tests (CI job `PostgreSQL-gated tests`)
 
@@ -107,8 +145,8 @@ go test ./internal/pgstore/... -run 'TestRunFlowPostgres' -v -count=1 -timeout 1
 go test ./internal/devhttp -run 'TestDevHTTPAgainstPostgres' -v -count=1 -timeout 10m
 ```
 
-- 覆盖：pgstore 腿（admin DSN）`TestRunFlowPostgresDurability`、`TestRunFlowPostgresStopAndRecovery`、`TestRunFlowPostgresConflictRecovery`（#257）；dev HTTP 腿（admin + 受限 app DSN）`TestDevHTTPAgainstPostgres` 实际执行 app role 的 INSERT/SELECT 面；执行期权限审计腿（admin DSN）`TestSignalPolicyAuditPostgres` 用真实 signal_log writer 写 suspend/deny/allow 三行并回读。
-- CI 对三条腿都做显式断言防止假绿：出现 `--- SKIP`、或缺少上述五个用例中任一的 `--- PASS`（`-run` 模式选不中也会被该断言抓到），job 判红。
+- 覆盖：pgstore 腿（admin DSN）`TestRunFlowPostgresDurability`、`TestRunFlowPostgresStopAndRecovery`、`TestRunFlowPostgresConflictRecovery`（#257）与 `TestSessionInputReadPostgres`（会话输入读取：排序/上限/8 KiB 截断/reference/expired/scope）；dev HTTP 腿（admin + 受限 app DSN）`TestDevHTTPAgainstPostgres` 实际执行 app role 的 INSERT/SELECT 面（含 `GET /sessions/{id}/inputs` 回读）；执行期权限审计腿（admin DSN）`TestSignalPolicyAuditPostgres` 用真实 signal_log writer 写 suspend/deny/allow 三行并回读。
+- CI 对三条腿都做显式断言防止假绿：出现 `--- SKIP`、或缺少上述用例中任一的 `--- PASS`（`-run` 模式选不中也会被该断言抓到），job 判红。
 - app role 的 `UPDATE agent.turns`/`agent.messages` 属 M1 运行期写面：其**语义**由 admin DSN 的 pgstore 腿验证，但 app-role 下的 UPDATE **授权**本 job 尚未执行；若后续把 M1 HTTP 面纳入 app-DSN 测试，需先验证该授权。
 - 失败排查：先读 `-v` 输出里的**首个失败断言**；再核对 `agent.schema_migrations` 的最大版本与二进制要求的 schema 版本（失败步会跑 `vera-agent-maintain -check` 给出精确差异）。job 失败时还会打印 `agent.schema_migrations`、`agent` 表清单与 PostgreSQL service 日志尾部。版本不符先重跑 `-migrate`，不要改测试。
 

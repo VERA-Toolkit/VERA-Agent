@@ -284,6 +284,46 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		t.Fatalf("replayed accepted_at changed: %v", body)
 	}
 
+	// The same session's admitted inputs are readable through the HTTP surface:
+	// ascending acceptance order, the caller's operation ids, and the body.
+	// The read must not change the model/tool counters.
+	status, body = call(t, client, http.MethodGet, srv.URL+"/sessions/"+sessionID+"/inputs", nil, nil)
+	if status != http.StatusOK || body["outcome"] != "listed" {
+		t.Fatalf("GET session inputs = %d %v; want 200 listed", status, body)
+	}
+	listed, ok := body["inputs"].([]any)
+	if !ok || len(listed) != 2 {
+		t.Fatalf("GET session inputs = %v; want the two admitted inputs", body["inputs"])
+	}
+	firstListed := listed[0].(map[string]any)
+	secondListed := listed[1].(map[string]any)
+	if firstListed["operation_id"] != firstID || secondListed["operation_id"] != inputID {
+		t.Fatalf("listed operation ids = %v/%v; want %s/%s (ascending acceptance order)",
+			firstListed["operation_id"], secondListed["operation_id"], firstID, inputID)
+	}
+	if firstListed["state"] != "accepted" {
+		t.Fatalf("listed state = %v; want accepted", firstListed["state"])
+	}
+	if mustObject(t, firstListed, "content")["text"] != "hello" ||
+		mustObject(t, secondListed, "content")["text"] != "second input" {
+		t.Fatalf("listed contents = %v; want the admitted bodies", listed)
+	}
+	_, health := call(t, client, http.MethodGet, srv.URL+"/health", nil, nil)
+	if health["model_calls"] != float64(0) || health["tool_calls"] != float64(0) {
+		t.Fatalf("health after input reads = %v; want zero model/tool calls", health)
+	}
+	status, body = call(t, client, http.MethodGet, srv.URL+"/sessions/"+sessionID+"/inputs?limit=1", nil, nil)
+	if status != http.StatusOK || body["has_more"] != true {
+		t.Fatalf("GET session inputs?limit=1 = %d %v; want 200 with has_more", status, body)
+	}
+	status, body = call(t, client, http.MethodGet, srv.URL+"/sessions/00000000-0000-0000-0000-000000000000/inputs", nil, nil)
+	if status != http.StatusOK || body["outcome"] != "gap" || mustObject(t, body, "gap")["reason"] != "unknown" {
+		t.Fatalf("GET unknown session inputs = %d %v; want 200 gap/unknown", status, body)
+	}
+	if _, ok := body["inputs"]; ok {
+		t.Fatalf("unknown-session gap carries inputs: %v", body)
+	}
+
 	// AC3: concurrent first inputs with the same operation id commit exactly one
 	// session; the loser replays the winner's receipt. The unique constraint on
 	// agent.sessions(original_operation_id) is the arbiter, not an application

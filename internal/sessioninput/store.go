@@ -59,6 +59,22 @@ type Store interface {
 	// GetSession reads one session by id, but only when it belongs to scope. A
 	// session owned by another scope is reported exactly like a missing one.
 	GetSession(ctx context.Context, ref SessionRef, scope Scope) (found bool, entry SessionEntry, err error)
+
+	// ListSessionInputs reads up to limit live admitted inputs of session in
+	// scope, ordered by acceptance time ascending (tie-broken by the stored
+	// identity so a page is deterministic); hasMore reports whether at least
+	// one further input exists beyond the returned page. limit must be in
+	// [1, MaxSessionInputListLimit].
+	//
+	// Expired admission facts are not listed: their content is no longer
+	// available to a read surface. A session that does not exist, a session
+	// owned by another scope and a malformed reference all yield an empty page;
+	// the caller establishes existence in the requested scope first, via
+	// GetSession, so this method can never disclose another scope's input count.
+	//
+	// It is strictly read-only: it never resolves a content reference, creates
+	// a session, writes a row or starts work.
+	ListSessionInputs(ctx context.Context, session SessionRef, scope Scope, limit int) (entries []InputEntry, hasMore bool, err error)
 }
 
 // Tx is a transaction handle valid only inside Store.Tx.

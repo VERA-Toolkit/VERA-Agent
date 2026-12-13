@@ -47,6 +47,7 @@ const warningHeaderValue = "local-development, access-file-scoped, loopback-only
 type Gate interface {
 	ListSessions(ctx context.Context, access sessioninput.Access, q sessioninput.SessionListQuery) (sessioninput.SessionListResult, error)
 	GetSession(ctx context.Context, access sessioninput.Access, ref sessioninput.SessionRef) (sessioninput.SessionReadResult, error)
+	ListInputs(ctx context.Context, access sessioninput.Access, q sessioninput.SessionInputListQuery) (sessioninput.SessionInputListResult, error)
 	Admit(ctx context.Context, access sessioninput.Access, req sessioninput.Request) (sessioninput.AdmitResult, error)
 	Lookup(ctx context.Context, access sessioninput.Access, q sessioninput.Query) (sessioninput.LookupResult, error)
 	LookupSessionCreation(ctx context.Context, access sessioninput.Access, q sessioninput.Query) (sessioninput.SessionReadResult, error)
@@ -198,6 +199,7 @@ func NewHandler(c Config) (http.Handler, error) {
 	mux.HandleFunc("POST /sessions", h.createSessionWithdrawn)
 	mux.HandleFunc("GET /sessions", h.listSessions)
 	mux.HandleFunc("GET /sessions/{id}", h.getSession)
+	mux.HandleFunc("GET /sessions/{id}/inputs", h.listInputs)
 	mux.HandleFunc("POST /sessions/{id}/inputs", h.admitInput)
 	mux.HandleFunc("POST /sessions/inputs", h.admitFirstInput)
 	mux.HandleFunc("GET /lookup", h.lookup)
@@ -453,6 +455,57 @@ func (h *handler) getSession(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// listInputs reads one bounded page of the session's live admitted input
+// history. The session is validated before any store access and the access
+// basis fixes the scope, so a caller can never name a scope or read another
+// scope's session. A missing session and a session owned by another scope are
+// both reported as the same unknown-record gap; the input page is never read in
+// that case, so the response cannot disclose the other scope's content.
+func (h *handler) listInputs(w http.ResponseWriter, r *http.Request) {
+	ref := r.PathValue("id")
+	if !validUUID(ref) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_session_id")
+		return
+	}
+	if unknown := forbiddenQueryField(r.URL.Query()); unknown != "" {
+		writeRefused(w, http.StatusBadRequest, "invalid", "unknown_field")
+		return
+	}
+	limit, err := parseBoundedLimit(r.URL.Query().Get("limit"), sessioninput.MaxSessionInputListLimit)
+	if err != nil {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_limit")
+		return
+	}
+
+	result, err := h.cfg.Gate.ListInputs(r.Context(), h.access(r), sessioninput.SessionInputListQuery{
+		Session: sessioninput.SessionRef(ref),
+		Limit:   limit,
+	})
+	if err != nil {
+		h.writeTechnicalError(w, sessioninput.Identity{}, "", err)
+		return
+	}
+	switch v := result.(type) {
+	case sessioninput.SessionInputList:
+		resp := listInputsResponse{
+			Outcome: "listed",
+			Inputs:  make([]inputJSON, 0, len(v.Inputs)),
+			HasMore: v.HasMore,
+		}
+		for _, entry := range v.Inputs {
+			resp.Inputs = append(resp.Inputs, inputJSONFrom(entry))
+		}
+		writeJSON(w, http.StatusOK, resp)
+	case sessioninput.Gap:
+		writeGap(w, "", v, "", "")
+	case sessioninput.Refused:
+		writeRefusedResult(w, v)
+	default:
+		log.Print("devhttp: unexpected input list result type")
+		writeUnknown(w, http.StatusInternalServerError, "storage", "", formatTime(h.now()), nil)
+	}
+}
+
 // admitInput admits an input for the existing session named in the request
 // path. The target mode is always "existing"; a request body that names a
 // target is a structural error on this route, exactly as before.
@@ -678,6 +731,13 @@ func (h *handler) lookup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) parseLimit(raw string) (int, error) {
+	return parseBoundedLimit(raw, h.maxListLimit)
+}
+
+// parseBoundedLimit parses an optional limit in [1, max]. An empty value asks
+// the callee for its default (zero). It never infers scope or another trusted
+// value.
+func parseBoundedLimit(raw string, max int) (int, error) {
 	if raw == "" {
 		return 0, nil
 	}
@@ -685,8 +745,8 @@ func (h *handler) parseLimit(raw string) (int, error) {
 	if err != nil {
 		return 0, errors.New("limit must be an integer")
 	}
-	if n < 1 || n > h.maxListLimit {
-		return 0, fmt.Errorf("limit must be between 1 and %d", h.maxListLimit)
+	if n < 1 || n > max {
+		return 0, fmt.Errorf("limit must be between 1 and %d", max)
 	}
 	return n, nil
 }
@@ -927,6 +987,35 @@ type getSessionResponse struct {
 	Session *sessionJSON `json:"session"`
 }
 
+type listInputsResponse struct {
+	Outcome string      `json:"outcome"`
+	Inputs  []inputJSON `json:"inputs"`
+	HasMore bool        `json:"has_more"`
+}
+
+// inputJSON is one admitted input of a session-history page. state is the
+// acceptance state of a live admission fact ("accepted", the same acceptance
+// fact the receipt carries); expired tombstones are not listed. content.kind is
+// "body" for an inline body (with its full byte length and, beyond
+// MaxInputContentBytes, truncated=true and a valid-UTF-8 prefix) or
+// "reference" (the ref only, never resolved). The receipt content vocabulary is
+// separate: a receipt reports an admitted inline body as kind "text" with a
+// digest, while this read surface reports the content itself as "body".
+type inputJSON struct {
+	OperationID string           `json:"operation_id"`
+	State       string           `json:"state"`
+	CreatedAt   string           `json:"created_at"`
+	Content     inputContentJSON `json:"content"`
+}
+
+type inputContentJSON struct {
+	Kind      string `json:"kind"`
+	Text      string `json:"text,omitempty"`
+	Ref       string `json:"ref,omitempty"`
+	Length    int    `json:"length,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
 type admitInputResponse struct {
 	Outcome string      `json:"outcome"`
 	Receipt receiptJSON `json:"receipt"`
@@ -1026,6 +1115,27 @@ func sessionJSONFrom(entry sessioninput.SessionEntry) sessionJSON {
 		SessionID: string(entry.Session),
 		Title:     entry.Title,
 		CreatedAt: formatTime(entry.CreatedAt),
+	}
+}
+
+// inputJSONFrom renders one bounded input-history entry. Only a body is
+// rendered with text; a reference is rendered as its opaque ref and is never
+// resolved or expanded.
+func inputJSONFrom(entry sessioninput.InputEntry) inputJSON {
+	content := inputContentJSON{
+		Kind:      "body",
+		Text:      entry.Content.Text,
+		Length:    entry.BodyBytes,
+		Truncated: entry.Truncated,
+	}
+	if entry.Content.Kind == sessioninput.ContentKindReference {
+		content = inputContentJSON{Kind: "reference", Ref: string(entry.Content.Ref)}
+	}
+	return inputJSON{
+		OperationID: string(entry.OperationID),
+		State:       "accepted",
+		CreatedAt:   formatTime(entry.AcceptedAt),
+		Content:     content,
 	}
 }
 
