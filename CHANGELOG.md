@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- Cancel an in-flight shell command on turn Stop (#477). The runflow tool seam
+  gained an optional `ContextToolExecutor`/`ExecuteContext(ctx, tool, args)`
+  extension, so an executor that can be long-running receives the run-level
+  context without changing the signature of every existing `ToolExecutor`
+  implementation; an executor that does not implement it keeps the previous
+  `Execute` path byte for byte. A turn Stop now cancels that run context in the
+  same `signalStop` step that closes the model stop channel, and the task-bound
+  M3 executor intersects it with the task-lifetime context before calling the
+  bounded shell tool. The shell command therefore takes the existing
+  `podman kill` -> drain -> bounded `podman rm -f` path instead of running to
+  its own timeout; task close and host cancellation keep working. The decision
+  surface is unchanged (cancel only, no re-targeting or re-parameterisation,
+  ADR-059 Q6). Because the command did cross the execution boundary, its tool
+  call record stays `disposition=executed` and reports the honest
+  `output.code=cancelled`, `killed=true`, `kill_reason=cancelled` (never a
+  fabricated signal); an unconfirmed `rm -f` stays `cleanup.container_removed=false`
+  with `enforcement.cleanup=partial`. The kill/client-drain and the force-remove
+  are each bounded by `PodmanConfig.OperationTimeout` (10s default per
+  operation, so the worst case is a small multiple of it; the normal path is
+  1-3s); measured on this host, dev-host Stop -> terminal run was ~2.3s and
+  Stop -> container gone ~2.2s. The fake e2e (`internal/devhttp`), the runflow unit leg and the real
+  podman legs (`internal/sandbox` cancellation subtest plus the dev-host
+  `TestM3ShellStopKillsContainerPodmanIntegration` under `VERA_TEST_PODMAN=1`,
+  explicit SKIP without it) cover the wiring, the container/client disappearance,
+  the `vera.sl1b.managed` label sweep and the absence of a residual host podman
+  client. The README shell boundary is updated accordingly.
+
 - Expose the SL1-b bounded shell grant and the podman sandbox backend on the
   development host (#473). `cmd/vera-agent-dev` gained two host-only flags:
   `--m3-shell-write-domain <task-worktree-relative dir>` (empty is the default

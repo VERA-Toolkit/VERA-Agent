@@ -578,6 +578,140 @@ func TestStopDuringToolExecutionSettlesExecutedHonestly(t *testing.T) {
 	}
 }
 
+// contextBlockingExecutor is the cancellation-aware counterpart of
+// blockingExecutor: it records that the run context reached the execution
+// boundary, blocks until the context is cancelled and then reports an executed
+// cancelled outcome (the shell-tool shape).
+type contextBlockingExecutor struct {
+	inner ToolExecutor
+
+	started chan struct{}
+	stopped chan struct{}
+	start   sync.Once
+	stop    sync.Once
+
+	mu    sync.Mutex
+	calls int
+}
+
+func newContextBlockingExecutor(inner ToolExecutor) *contextBlockingExecutor {
+	return &contextBlockingExecutor{inner: inner, started: make(chan struct{}), stopped: make(chan struct{})}
+}
+
+func (b *contextBlockingExecutor) Lookup(tool string) (int, bool) { return b.inner.Lookup(tool) }
+
+func (b *contextBlockingExecutor) Validate(tool string, arguments json.RawMessage) bool {
+	return b.inner.Validate(tool, arguments)
+}
+
+func (b *contextBlockingExecutor) Execute(tool string, arguments json.RawMessage) ToolExecution {
+	return b.inner.Execute(tool, arguments)
+}
+
+func (b *contextBlockingExecutor) ExecuteContext(ctx context.Context, tool string, _ json.RawMessage) ToolExecution {
+	b.mu.Lock()
+	b.calls++
+	b.mu.Unlock()
+	b.start.Do(func() { close(b.started) })
+	<-ctx.Done()
+	b.stop.Do(func() { close(b.stopped) })
+	return ToolExecution{
+		Tool:        tool,
+		ToolVersion: 1,
+		OK:          true,
+		Output:      json.RawMessage(`{"code":"cancelled","kill_reason":"cancelled"}`),
+	}
+}
+
+func (b *contextBlockingExecutor) callCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.calls
+}
+
+// TestStopCancelsInFlightContextToolExecution proves the turn Stop reaches the
+// execution boundary (#477): the run context is cancelled while the call is in
+// flight, the cancellation-aware executor returns an honest executed cancelled
+// outcome, the call is recorded as executed (it did enter the execution
+// boundary), no second model round runs, and the turn ends stopped.
+func TestStopCancelsInFlightContextToolExecution(t *testing.T) {
+	inner, _ := readOnlyExecutor(t)
+	executor := newContextBlockingExecutor(inner)
+	model := newScriptedModel(toolStep(readFileCall("call-1", "a.txt")), textStep("answer"))
+	h := newToolHarness(t, model, executor, readOnlyPermit(), 0)
+	turn := h.start(t, testSession, "request-1", "input-1")
+	select {
+	case <-executor.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancellation-aware executor did not start")
+	}
+	stopAt := time.Now()
+	if _, err := h.svc.Stop(context.Background(), testScope, turn.RunID, "stop-1"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	view := h.waitTerminal(t, turn.RunID)
+	if elapsed := time.Since(stopAt); elapsed > 5*time.Second {
+		t.Fatalf("Stop -> terminal = %v; the cancelled call did not abort promptly", elapsed)
+	}
+	if view.Turn.State != StateStopped {
+		t.Fatalf("state = %s; want stopped", view.Turn.State)
+	}
+	select {
+	case <-executor.stopped:
+	default:
+		t.Fatal("the run context did not reach the execution boundary")
+	}
+	if got := executor.callCount(); got != 1 {
+		t.Fatalf("executor calls = %d; want 1 (the in-flight call aborted, a new one never started)", got)
+	}
+	records := h.toolCallRecords(t, turn.RunID)
+	if len(records) != 1 {
+		t.Fatalf("records = %d; want 1", len(records))
+	}
+	record := records[0]
+	if record.ToolDisposition != ToolExecuted || record.Reason != "" {
+		t.Fatalf("in-flight call = %s/%s; want executed with no lifecycle reason", record.ToolDisposition, record.Reason)
+	}
+	if !strings.Contains(string(record.Result.Output), `"code":"cancelled"`) {
+		t.Fatalf("output = %s; want the executor's honest cancelled output", record.Result.Output)
+	}
+	if got := h.modelCalls.Load(); got != 1 {
+		t.Fatalf("model calls = %d; want 1 (Stop ends the loop, the shell is not re-run)", got)
+	}
+}
+
+// TestCloseCancelsInFlightContextToolExecution proves host/service cancellation
+// still reaches the execution boundary: Service.Close cancels the run context of
+// an in-flight call and waits for the run goroutine, so an aborted long tool can
+// never hold the shutdown.
+func TestCloseCancelsInFlightContextToolExecution(t *testing.T) {
+	inner, _ := readOnlyExecutor(t)
+	executor := newContextBlockingExecutor(inner)
+	model := newScriptedModel(toolStep(readFileCall("call-1", "a.txt")))
+	h := newToolHarness(t, model, executor, readOnlyPermit(), 0)
+	h.start(t, testSession, "request-1", "input-1")
+	select {
+	case <-executor.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancellation-aware executor did not start")
+	}
+	closed := make(chan struct{})
+	go func() {
+		h.svc.Close()
+		close(closed)
+	}()
+	select {
+	case <-executor.stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("service close did not cancel the in-flight execution")
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("service close did not return after aborting the in-flight call")
+	}
+}
+
 type unknownExecutor struct {
 	inner ToolExecutor
 }

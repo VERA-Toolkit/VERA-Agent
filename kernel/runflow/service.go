@@ -267,6 +267,11 @@ func (s *Service) launchTurn(ctx context.Context, turn Turn, started EventDraft,
 	// Register the live run before persisting so a Stop accepted immediately
 	// after creation always finds the signal channel.
 	live := newLiveRun(s.replayLimit)
+	// The run-lifetime context is the parent of every tool execution the run
+	// admits. Stop cancels it, so a cancellation-aware executor can abort an
+	// in-flight call; finishLive cancels it too so a finished run leaves no
+	// derived context behind.
+	live.ctx, live.cancelRun = context.WithCancel(s.ctx)
 	live.scope = turn.Scope
 	live.session = turn.SessionID
 	live.inputOperationID = turn.InputOperationID
@@ -280,11 +285,13 @@ func (s *Service) launchTurn(ctx context.Context, turn Turn, started EventDraft,
 	created, firstEvent, replayed, err := s.cfg.Store.CreateTurn(ctx, turn, started)
 	if err != nil {
 		live.publishMu.Unlock()
+		live.cancelRun()
 		s.removeLive(turn.RunID)
 		return StartResult{}, err
 	}
 	if replayed {
 		live.publishMu.Unlock()
+		live.cancelRun()
 		s.removeLive(turn.RunID)
 		return StartResult{Turn: created, Replayed: true}, nil
 	}
@@ -423,7 +430,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		if genErr != nil || len(result.ToolCalls) == 0 {
 			break
 		}
-		batches, stats, err := s.executeToolRound(turn, live, round, result.Text, result.ToolCalls)
+		batches, stats, err := s.executeToolRound(live.ctx, turn, live, round, result.Text, result.ToolCalls)
 		if err != nil {
 			// A tool call whose durable record cannot be written must not be
 			// reported to the model as executable. Fail closed; the call's
@@ -783,6 +790,9 @@ func (s *Service) finishLive(runID RunID) {
 	delete(s.live, runID)
 	s.mu.Unlock()
 	if live != nil {
+		if live.cancelRun != nil {
+			live.cancelRun()
+		}
 		live.closeAll()
 	}
 }
@@ -838,6 +848,13 @@ type liveRun struct {
 	scope            sessioninput.Scope
 	session          sessioninput.SessionRef
 	inputOperationID string
+
+	// ctx is the run-lifetime context of tool execution and cancelRun is its
+	// cancellation. Both are set once, before the run goroutine starts. Stop
+	// cancels ctx so a cancellation-aware executor can abort an in-flight call;
+	// finishLive cancels it as a cleanup.
+	ctx       context.Context
+	cancelRun context.CancelFunc
 
 	// inputEpoch is bumped when a new input is admitted for the same session
 	// while this run is live. A proposal prechecked against an older epoch is
@@ -973,7 +990,14 @@ func (l *liveRun) closeAll() {
 	}
 }
 
-func (l *liveRun) signalStop() { l.stopOnce.Do(func() { close(l.stop) }) }
+func (l *liveRun) signalStop() {
+	l.stopOnce.Do(func() {
+		close(l.stop)
+		if l.cancelRun != nil {
+			l.cancelRun()
+		}
+	})
+}
 
 // inputEpochValue returns the current supplementary-input epoch of the run.
 func (l *liveRun) inputEpochValue() int64 { return l.inputEpoch.Load() }

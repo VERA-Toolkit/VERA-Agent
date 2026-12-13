@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -501,6 +502,91 @@ func TestM3ShellWiringGrantOnThroughIssue(t *testing.T) {
 	}
 	if _, _, runs := backend.counts(); runs != 1 {
 		t.Fatalf("backend runs = %d; want exactly one shell execution", runs)
+	}
+}
+
+// TestM3ShellTurnStopCancelsInFlightShell proves a task-bound turn Stop reaches
+// an in-flight shell command (#477) over the real task-bound routes: the fake
+// sandbox sees its run context cancelled, the command is recorded as executed
+// with the closed cancelled output (`kill_reason=cancelled`, cleanup confirmed),
+// the run ends stopped and the model is not called again. This is the fake
+// counterpart of the opt-in real-podman Stop leg in cmd/vera-agent-dev.
+func TestM3ShellTurnStopCancelsInFlightShell(t *testing.T) {
+	backend := &devhttpShellBackend{}
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	backend.setRunFn(func(ctx context.Context, _ sandbox.RunSpec) (sandbox.RunResult, error) {
+		close(started)
+		<-ctx.Done()
+		close(cancelled)
+		return sandbox.RunResult{
+			KillReason:     sandbox.KillCancelled,
+			Classification: sandbox.CodeCancelled,
+			Cleanup:        sandbox.CleanupReport{ContainerRemoved: true},
+			Enforcement: sandbox.EnforcementFacts{
+				File: sandbox.LevelPartial, Network: sandbox.LevelFull,
+				Process: sandbox.LevelPartial, Cleanup: sandbox.LevelFull,
+			},
+		}, nil
+	})
+	model := newE2EModel(e2eToolStep(m3ShellCall(t, []string{"sleep", "60"})), e2eTextStep("done"))
+	env := newM3ShellRunTestEnv(t, model, &shelltool.Grant{WriteDomain: ".", Backend: backend})
+	m3HostOpen(t, env.handler, "", "task-stop-shell", env.baseline, []string{"**"})
+	runID := runIDOf(t, m3RunStart(t, env.handler, "task-stop-shell", "turn-1", "run a long command"))
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the shell execution did not reach the sandbox backend")
+	}
+
+	stopAt := time.Now()
+	stopRec := do(t, env.handler, http.MethodPost, "/m3/tasks/task-stop-shell/runs/"+runID+"/stop", `{"operation_id":"stop-1"}`)
+	assertStatus(t, stopRec, http.StatusAccepted)
+	if outcome := m3StringField(t, decodeBody(t, stopRec), "outcome"); outcome != string(runflow.StopRequested) {
+		t.Fatalf("stop outcome = %q; want %q", outcome, runflow.StopRequested)
+	}
+
+	final := waitM3RunGate(t, env.handler, "task-stop-shell", runID)
+	if state := m3StringField(t, final, "state"); state != "stopped" {
+		t.Fatalf("run state = %q; want stopped", state)
+	}
+	if status := m3StringField(t, m3GateOf(t, final), "status"); status != m3GateRunStopped {
+		t.Fatalf("run gate = %q; want %q", status, m3GateRunStopped)
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the shell command context was not cancelled by the turn Stop")
+	}
+	t.Logf("Stop -> terminal run: %v", time.Since(stopAt))
+	if elapsed := time.Since(stopAt); elapsed > 5*time.Second {
+		t.Fatalf("Stop -> terminal run = %v; want the in-flight shell aborted within 5s", elapsed)
+	}
+	if _, _, runs := backend.counts(); runs != 1 {
+		t.Fatalf("backend runs = %d; want exactly the one in-flight execution", runs)
+	}
+	if calls := model.callCount(); calls != 1 {
+		t.Fatalf("model calls = %d; want 1 (the cancelled shell is not re-run and no new round starts)", calls)
+	}
+
+	events := readRecordedSSE(t, do(t, env.handler, http.MethodGet, "/m3/tasks/task-stop-shell/runs/"+runID+"/events", ""))
+	record := toolSettledByCallID(t, events)["call-shell"]
+	if record == nil {
+		t.Fatal("the cancelled shell call left no recorded tool_call.settled record")
+	}
+	if disposition := m3StringField(t, record, "tool_disposition"); disposition != string(runflow.ToolExecuted) {
+		t.Fatalf("shell disposition = %q; want executed (the call crossed the execution boundary)", disposition)
+	}
+	result := object(t, record, "result")
+	output := object(t, result, "output")
+	if code := m3StringField(t, output, "code"); code != sandbox.CodeCancelled {
+		t.Fatalf("shell output code = %q; want %q", code, sandbox.CodeCancelled)
+	}
+	if reason := m3StringField(t, output, "kill_reason"); reason != string(sandbox.KillCancelled) {
+		t.Fatalf("shell kill_reason = %q; want %q", reason, sandbox.KillCancelled)
+	}
+	if cleanup := object(t, output, "cleanup"); cleanup["container_removed"] != true {
+		t.Fatalf("shell cleanup = %v; want a confirmed container removal", cleanup)
 	}
 }
 

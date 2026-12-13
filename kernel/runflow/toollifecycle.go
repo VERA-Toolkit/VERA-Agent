@@ -3,6 +3,8 @@
 package runflow
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 )
 
@@ -28,7 +30,7 @@ type pendingToolCall struct {
 // budget"), while a round that executed anything — or that contains an expired
 // replay, a cancellation or an unconfirmed execution — does. The absolute
 // refusal-round bound in the run loop still terminates a refused-call loop.
-func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, text string, calls []ToolCall) ([]ToolBatchSummary, toolRoundStats, error) {
+func (s *Service) executeToolRound(ctx context.Context, turn Turn, live *liveRun, round int, text string, calls []ToolCall) ([]ToolBatchSummary, toolRoundStats, error) {
 	batchID := fmt.Sprintf("%s:tool:%d", turn.RunID, round+1)
 	inputEpoch := live.inputEpochValue()
 
@@ -51,7 +53,7 @@ func (s *Service) executeToolRound(turn Turn, live *liveRun, round int, text str
 	records := make([]toolCallRecord, 0, len(pending))
 	stats := toolRoundStats{Calls: len(pending)}
 	for _, call := range pending {
-		record := s.settleToolCall(turn, live, batchID, inputEpoch, call)
+		record := s.settleToolCall(ctx, turn, live, batchID, inputEpoch, call)
 		switch {
 		case record.ToolDisposition == ToolExecuted:
 			stats.Executed++
@@ -125,9 +127,10 @@ func (b *toolRoundBudget) record(stats toolRoundStats) bool {
 // settleToolCall closes one prechecked proposal. The order of the checks is the
 // action admission ordering point: precheck outcome, Stop, supplementary input,
 // replay, then execution. A call that reaches execution is allowed to settle
-// honestly; a Stop arriving while it is in flight never rewrites it as
-// cancelled.
-func (s *Service) settleToolCall(turn Turn, live *liveRun, batchID string, inputEpoch int64, call pendingToolCall) toolCallRecord {
+// honestly; a Stop arriving while it is in flight cancels the run context so a
+// cancellation-aware executor can abort it, but the call is never rewritten as
+// a pre-action cancellation.
+func (s *Service) settleToolCall(ctx context.Context, turn Turn, live *liveRun, batchID string, inputEpoch int64, call pendingToolCall) toolCallRecord {
 	proposal := call.proposal
 	var (
 		disposition ToolDisposition
@@ -157,12 +160,14 @@ func (s *Service) settleToolCall(turn Turn, live *liveRun, batchID string, input
 		disposition, reason = ToolExpired, ToolReasonProposalSettled
 		result = SettleRefused(proposal, disposition, reason)
 	default:
-		// The action admission point was crossed: the call runs to
-		// completion. A Stop accepted from here on lets this call settle
-		// honestly and is reported by the turn terminal, never by rewriting
-		// this call.
+		// The action admission point was crossed: the call runs, but under the
+		// run's cancellation context. A Stop accepted from here on cancels that
+		// context so a cancellation-aware executor can abort the in-flight
+		// call; the call still settles honestly (the shell tool reports its
+		// host-observed kill reason), and an executor that does not implement
+		// ContextToolExecutor keeps the previous run-to-completion behaviour.
 		s.cfg.Counters.addTool()
-		execution := s.cfg.ToolExecutor.Execute(proposal.Tool, proposal.Arguments)
+		execution := s.executeTool(ctx, proposal.Tool, proposal.Arguments)
 		disposition, reason, result = SettleExecution(proposal, execution)
 	}
 	record := toolCallRecord{
@@ -182,4 +187,15 @@ func (s *Service) settleToolCall(turn Turn, live *liveRun, batchID string, input
 		record.OutputBytes = len(result.Output)
 	}
 	return record
+}
+
+// executeTool invokes one admitted call through the cancellation-aware seam when
+// the injected executor provides it; every existing executor keeps the plain
+// Execute path. The decision (tool, arguments) is passed through unchanged, so
+// this seam can only abort a decided call, never rewrite it (ADR-059 Q6).
+func (s *Service) executeTool(ctx context.Context, tool string, arguments json.RawMessage) ToolExecution {
+	if executor, ok := s.cfg.ToolExecutor.(ContextToolExecutor); ok {
+		return executor.ExecuteContext(ctx, tool, arguments)
+	}
+	return s.cfg.ToolExecutor.Execute(tool, arguments)
 }

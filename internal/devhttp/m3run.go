@@ -419,6 +419,10 @@ type m3RunExecutor struct {
 	shellCtx      context.Context
 }
 
+// The task-bound executor is the cancellation-aware seam: a turn Stop must reach
+// an in-flight shell command (#477).
+var _ runflow.ContextToolExecutor = (*m3RunExecutor)(nil)
+
 // newM3RunExecutor binds one task's read table, write table and compiled write
 // specifications without the shell tool (the default). The write version map
 // only names tools the compiled table already exposes; there is no registration
@@ -471,19 +475,47 @@ func (e *m3RunExecutor) Validate(tool string, arguments json.RawMessage) bool {
 	return false
 }
 
-// Execute runs one already-validated call through the owning table.
+// Execute runs one already-validated call through the owning table. It is the
+// cancellation-agnostic entry: a shell call keeps using only the task-lifetime
+// context, exactly as before, and every read/write call is unchanged.
 func (e *m3RunExecutor) Execute(tool string, arguments json.RawMessage) runflow.ToolExecution {
+	return e.ExecuteContext(context.Background(), tool, arguments)
+}
+
+// ExecuteContext is the cancellation-aware execution seam the runflow turn Stop
+// uses (#477). A shell call runs under the intersection of the run context (the
+// turn's cancellation) and the task-lifetime context (closing the task), so
+// either one aborts the container while the other keeps working; the tool still
+// performs the single structural/policy decision it already made. Read and write
+// tools have no long-running side effect and keep their previous path.
+func (e *m3RunExecutor) ExecuteContext(ctx context.Context, tool string, arguments json.RawMessage) runflow.ToolExecution {
 	if e.shell != nil && tool == e.shell.Name() {
-		ctx := e.shellCtx
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		return m3ShellToolExecution(e.shell.Run(ctx, arguments))
+		shellCtx, cancel := e.shellRunContext(ctx)
+		defer cancel()
+		return m3ShellToolExecution(e.shell.Run(shellCtx, arguments))
 	}
 	if _, isWrite := e.writeVersions[tool]; isWrite {
 		return m3WriteToolExecution(e.write.Execute(tool, arguments))
 	}
 	return m3ReadToolExecution(e.read.Execute(tool, arguments))
+}
+
+// shellRunContext intersects the run context with the task-lifetime context. A
+// nil run context keeps the previous background default, and a missing task
+// context means the run context is the only cancellation source.
+func (e *m3RunExecutor) shellRunContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e.shellCtx == nil {
+		return ctx, func() {}
+	}
+	merged, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(e.shellCtx, cancel)
+	return merged, func() {
+		stop()
+		cancel()
+	}
 }
 
 // m3ShellToolExecution maps one shell-tool result onto the runflow execution

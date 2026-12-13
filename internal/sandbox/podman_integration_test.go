@@ -105,6 +105,49 @@ func TestPodmanSandboxIntegration(t *testing.T) {
 		}
 	})
 
+	// #477: a cancelled run (the turn Stop path at this seam) must kill the
+	// container, drain the client and force-remove the container within a bound,
+	// instead of leaving a long command running.
+	t.Run("cancellation kills the container", func(t *testing.T) {
+		runCtx, cancelRun := context.WithCancel(ctx)
+		defer cancelRun()
+		spec := integrationSpec(image, "it-cancel", []string{"sleep", "60"}, mounts, 5*time.Minute)
+		resultCh := make(chan RunResult, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			result, runErr := backend.Run(runCtx, spec)
+			if runErr != nil {
+				errCh <- runErr
+				return
+			}
+			resultCh <- result
+		}()
+		waitPodmanRunning(t, spec.ContainerName(), 30*time.Second)
+		cancelledAt := time.Now()
+		cancelRun()
+		var result RunResult
+		select {
+		case result = <-resultCh:
+		case runErr := <-errCh:
+			t.Fatalf("cancelled run: %v", runErr)
+		case <-time.After(20 * time.Second):
+			t.Fatal("the cancelled run did not return within the cleanup bound")
+		}
+		elapsed := time.Since(cancelledAt)
+		t.Logf("cancel -> run returned: %v (classification=%s kill=%s cleanup=%+v)",
+			elapsed, result.Classification, result.KillReason, result.Cleanup)
+		if result.Classification != CodeCancelled || result.KillReason != KillCancelled {
+			t.Fatalf("result = %+v; want cancelled", result)
+		}
+		if !result.Cleanup.ContainerRemoved {
+			t.Fatalf("cleanup = %+v; want a confirmed container removal", result.Cleanup)
+		}
+		if elapsed > 20*time.Second {
+			t.Fatalf("cancel -> return = %v; the kill/remove path was not bounded", elapsed)
+		}
+		waitPodmanGone(t, spec.ContainerName(), 10*time.Second)
+	})
+
 	// The whole leg must leave no managed container behind.
 	report, err := backend.Sweep(ctx)
 	if err != nil {
@@ -160,4 +203,38 @@ func localAlpineImage(t *testing.T) string {
 		t.Skipf("SKIP (podman integration): alpine image digest is unusable: %q", digest)
 	}
 	return "docker.io/library/alpine:latest@" + digest
+}
+
+// waitPodmanRunning waits until the named container is running.
+func waitPodmanRunning(t *testing.T, name string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		out, err := exec.Command("podman", "ps", "--filter", "name="+name, "--format", "{{.Names}}").Output()
+		if err != nil {
+			t.Fatalf("podman ps: %v", err)
+		}
+		if strings.TrimSpace(string(out)) == name {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("container %s did not become running within %v", name, timeout)
+}
+
+// waitPodmanGone waits until the named container no longer exists.
+func waitPodmanGone(t *testing.T, name string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		out, err := exec.Command("podman", "ps", "-a", "--filter", "name="+name, "--format", "{{.Names}}").Output()
+		if err != nil {
+			t.Fatalf("podman ps -a: %v", err)
+		}
+		if strings.TrimSpace(string(out)) == "" {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("container %s still exists after %v", name, timeout)
 }
