@@ -32,7 +32,9 @@ import (
 //     paired synthetic result; partial is a batch-level fact only;
 //   - supplementary input invalidates proposals prechecked but not yet
 //     executed; Stop before the action admission point cancels, Stop after it
-//     lets the in-flight call settle honestly.
+//     cancels the run context so a cancellation-aware executor (#477) can abort
+//     the in-flight call, which still settles honestly and is never rewritten
+//     as a pre-action cancellation.
 
 // Bounds for model-supplied tool call fields. They are Go-side limits, not
 // frozen wire values: a call beyond a bound is refused, never truncated into a
@@ -277,6 +279,27 @@ type ToolExecutor interface {
 	// side effect, so a failed call is a known non-execution unless Unknown is
 	// set; a write executor must set Unknown when it cannot prove the outcome.
 	Execute(tool string, arguments json.RawMessage) ToolExecution
+}
+
+// ContextToolExecutor is the optional cancellation-aware extension of
+// ToolExecutor. A host whose tool call can be in flight for a long time (the
+// bounded shell tool) implements it so the run-level context reaches the
+// execution boundary: a turn Stop cancels that context and the tool can abort
+// the external side effect instead of running to its own timeout. The context is
+// the run's cancellation context, never a proposal rewriting channel: an
+// executor may abort the decided call, but it may not re-target or re-parameter
+// it (ADR-059 Q6).
+//
+// The interface is optional on purpose. Every existing executor stays valid and
+// is still called through Execute; a host opts in only when it can honour
+// cancellation.
+type ContextToolExecutor interface {
+	ToolExecutor
+	// ExecuteContext runs one already-validated call under the run's context.
+	// A cancelled context must abort the call and still report an honest
+	// ToolExecution (for the shell tool, an executed output whose code is
+	// cancelled and whose kill reason is the host-observed one).
+	ExecuteContext(ctx context.Context, tool string, arguments json.RawMessage) ToolExecution
 }
 
 // ToolRefusal is the host-policy refusal carried by a precheck denial. Its

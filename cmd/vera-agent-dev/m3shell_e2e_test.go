@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -41,9 +42,11 @@ const (
 // m3ShellE2EModel is the deterministic fake model of one editing turn: the first
 // round proposes one shell call, every later round completes with text. It
 // records every Generate request so the test can read the provider-ready tool
-// table and the settled tool results.
+// table and the settled tool results. calls overrides the default `ls /work`
+// proposal (the real-podman Stop leg proposes a long-running command).
 type m3ShellE2EModel struct {
 	mu       sync.Mutex
+	calls    []runflow.ToolCall
 	requests []runflow.GenerateRequest
 }
 
@@ -53,6 +56,9 @@ func (m *m3ShellE2EModel) Generate(_ context.Context, req runflow.GenerateReques
 	m.requests = append(m.requests, req)
 	m.mu.Unlock()
 	if req.Round == 0 {
+		if len(m.calls) > 0 {
+			return runflow.GenerateResult{ToolCalls: m.calls}, nil
+		}
 		arguments, err := json.Marshal(map[string]any{"argv": []string{"ls", "/work"}})
 		if err != nil {
 			return runflow.GenerateResult{}, err
@@ -303,6 +309,16 @@ func (e *m3ShellE2EEnv) close(t *testing.T) {
 	}
 }
 
+// runDoc reads one task-bound run document.
+func (e *m3ShellE2EEnv) runDoc(t *testing.T, runID string) map[string]any {
+	t.Helper()
+	rec := e.do(t, http.MethodGet, "/m3/tasks/"+m3ShellE2ETaskID+"/runs/"+runID, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("read run = %d; body=%s", rec.Code, rec.Body.String())
+	}
+	return m3ShellE2EObject(t, e.decode(t, rec), "run")
+}
+
 // shellFirstBatchResult returns the settled result of the first shell proposal.
 func m3ShellE2EFirstResult(t *testing.T, request runflow.GenerateRequest) runflow.ToolCallResult {
 	t.Helper()
@@ -438,5 +454,139 @@ func TestM3ShellReadOnlyTierRefusesCallE2E(t *testing.T) {
 	}
 	if _, _, runs := fake.counts(); runs != 0 {
 		t.Fatalf("read-only tier executed %d shell run(s); want none", runs)
+	}
+}
+
+// TestM3ShellStopKillsContainerPodmanIntegration is the real-container leg of
+// #477: the real dev host, real podman backend and a real long-running container,
+// stopped through the real task-bound Stop route. It proves the in-flight
+// command is killed and removed within a bound, the managed-label sweep finds no
+// residue, and (on Windows) no podman client for that container survives. The
+// leg is opt-in: without VERA_TEST_PODMAN=1 it is an explicit SKIP, never a fake
+// PASS.
+func TestM3ShellStopKillsContainerPodmanIntegration(t *testing.T) {
+	if os.Getenv("VERA_TEST_PODMAN") != "1" {
+		t.Skip("SKIP (podman integration): VERA_TEST_PODMAN is not set; set it to 1 with a running podman to run the real stop leg")
+	}
+	if _, err := exec.LookPath("podman"); err != nil {
+		t.Skipf("SKIP (podman integration): podman executable not found: %v", err)
+	}
+	model := &m3ShellE2EModel{calls: []runflow.ToolCall{m3ShellE2ELongCall(t)}}
+	factory := func() (sandbox.Backend, error) {
+		return sandbox.NewPodmanBackend(sandbox.PodmanConfig{})
+	}
+	env := newM3ShellE2EEnv(t, "workspace", "podman", "", "", factory, model)
+	env.open(t)
+	defer env.close(t)
+	runID := env.runTurn(t)
+
+	container := waitM3ShellContainer(t, m3ShellE2ETaskID, 60*time.Second)
+	t.Logf("in-flight container: %s", container)
+	defer func() {
+		// Safety net: a failed leg must not leave a managed container behind.
+		_ = exec.Command("podman", "rm", "-f", container).Run()
+	}()
+
+	stopAt := time.Now()
+	stopRec := env.do(t, http.MethodPost, "/m3/tasks/"+m3ShellE2ETaskID+"/runs/"+runID+"/stop", `{"operation_id":"stop-1"}`)
+	if stopRec.Code != http.StatusAccepted {
+		t.Fatalf("stop = %d; body=%s; want 202 accepted", stopRec.Code, stopRec.Body.String())
+	}
+	env.waitGate(t, runID)
+	elapsed := time.Since(stopAt)
+	t.Logf("Stop -> terminal run: %v", elapsed)
+
+	final := env.runDoc(t, runID)
+	if state, _ := final["state"].(string); state != "stopped" {
+		t.Fatalf("run state = %q; want stopped", state)
+	}
+	gate, _ := final["gate"].(map[string]any)
+	if status, _ := gate["status"].(string); status != "run_stopped" {
+		t.Fatalf("run gate = %q; want run_stopped", status)
+	}
+	waitM3ShellContainerGone(t, container, 15*time.Second)
+	if leftover := m3ShellLabeledContainers(t, "label=vera.sl1b.managed=true"); leftover != "" {
+		t.Fatalf("managed label sweep residue = %q; want none", leftover)
+	}
+	waitNoM3ShellClientProcess(t, container, 10*time.Second)
+	// The kill/remove path is bounded by the backend's podman operation timeout
+	// (10s by default) for the kill/client drain and once more for `rm -f`; this
+	// leg requires the whole Stop -> terminal sequence to stay well inside that.
+	if elapsed > 20*time.Second {
+		t.Fatalf("Stop -> terminal run = %v; want the in-flight shell killed and removed within the bound", elapsed)
+	}
+}
+
+// m3ShellE2ELongCall is the model proposal of the real-podman Stop leg: one
+// argv-level command that would outlive the test without cancellation.
+func m3ShellE2ELongCall(t *testing.T) runflow.ToolCall {
+	t.Helper()
+	arguments, err := json.Marshal(map[string]any{"argv": []string{"sleep", "60"}})
+	if err != nil {
+		t.Fatalf("marshal long shell call: %v", err)
+	}
+	return runflow.ToolCall{ToolCallID: "call-shell-long", Tool: shelltool.ToolName, Arguments: arguments}
+}
+
+// waitM3ShellContainer waits until a managed container of the task is running
+// and returns its name.
+func waitM3ShellContainer(t *testing.T, taskID string, timeout time.Duration) string {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		names := m3ShellLabeledContainers(t, "label=vera.task_id="+taskID)
+		if names != "" {
+			return strings.Fields(names)[0]
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("no managed container of task %s became running within %v", taskID, timeout)
+	return ""
+}
+
+// waitM3ShellContainerGone waits until the named container disappears.
+func waitM3ShellContainerGone(t *testing.T, name string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if m3ShellLabeledContainers(t, "name="+name) == "" {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("container %s still exists after %v", name, timeout)
+}
+
+// m3ShellLabeledContainers lists containers matching one podman filter (one
+// name per line, empty when none).
+func m3ShellLabeledContainers(t *testing.T, filter string) string {
+	t.Helper()
+	out, err := exec.Command("podman", "ps", "-a", "--filter", filter, "--format", "{{.Names}}").Output()
+	if err != nil {
+		t.Fatalf("podman ps -a --filter %s: %v", filter, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// waitNoM3ShellClientProcess proves the host holds no podman client process for
+// the stopped container. It is Windows-specific (the process command line is
+// inspected through CIM); other hosts rely on the container-absent fact.
+func waitNoM3ShellClientProcess(t *testing.T, containerName string, timeout time.Duration) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return
+	}
+	query := "@(Get-CimInstance Win32_Process -Filter \"Name='podman.exe'\" | " +
+		"Where-Object { $_.CommandLine -like '*" + containerName + "*' }).Count"
+	deadline := time.Now().Add(timeout)
+	for {
+		out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", query).Output()
+		if err == nil && strings.TrimSpace(string(out)) == "0" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("podman client process for container %s survived Stop (query err=%v, output=%q)", containerName, err, out)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }

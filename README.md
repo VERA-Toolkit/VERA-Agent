@@ -173,10 +173,12 @@ SL1-b 的有界 shell 工具（#467）让模型在 M3 任务 run 中提议**一�
 | 网络 | `--network none`（仅 lo、无路由、无 DNS） | 未实现 allowlist（显式拒绝，不静默降级）；不承诺 DNS 级拦截或数据外带防护 |
 | 进程/资源 | 每命令一个一次性容器；`--cpus/--memory/--pids-limit` 限额；watchdog 超时后 kill 整个容器 cgroup | Phase 2 单机恒 shared-host，不承诺内核隔离/防逃逸；限额不是安全边界 |
 | 输出 | stdout/stderr 各默认 64 KiB 上限；超限继续 drain 并标记 `output_truncated`；退出码/宿主 kill 事实/耗时如实回填 | 不回填编造的 signal 数值（宿主 kill 的是容器 cgroup，实际字段是 `kill_reason`）；Windows podman 客户端逐行吞吐约 50–60 KB/s，大产物应写工作区文件 |
-| 取消/清理 | ctx 取消或超时 → `podman kill` + drain + `podman rm -f`；**host 启动时一次**按 `vera.sl1b.managed` label sweep 崩溃残留（并跳过本进程在跑 run 的容器）；关闭任务会取消进行中的 shell 命令 | 宿主崩溃/强杀后只能尽力 sweep，partial 如实上报；两 dev-host 进程共用同一 podman machine 不在支持面内（跨进程 sweep 无法区分） |
+| 取消/清理 | ctx 取消、watchdog 超时或 **turn 级 Stop**（取消 run 级 ctx）→ `podman kill` + drain + 有界 `podman rm -f`；**host 启动时一次**按 `vera.sl1b.managed` label sweep 崩溃残留（并跳过本进程在跑 run 的容器）；关闭任务/宿主取消仍生效 | 宿主崩溃/强杀后只能尽力 sweep，partial 如实上报；`rm -f` 未确认时 `cleanup=partial`（不静默成功）；两 dev-host 进程共用同一 podman machine 不在支持面内（跨进程 sweep 无法区分） |
 | env/凭据 | 只转发 host 声明清单的**变量名**（`-e NAME`，值不进 argv、不继承宿主 env）；本票凭据面为空，凭据形态变量直接拒启 | 不承诺对同宿主用户保密（`podman inspect` 窗口）；完整凭据注入属后续 |
 
 失败分类互斥且机读：`ok` / `nonzero_exit` / `timeout` / `cancelled` / `output_truncated` 都是**已执行**结果的 `output.code`（`killed` + `kill_reason` 是宿主观测的终止事实）；`invalid_command` / `forbidden_command` / `sandbox_unavailable` 是未执行的拒绝，带机读 `code` 与 `hint`。S4（#468）起 M3 宿主在 precheck 判定面把这三类映射到统一拒因闭集（`INVALID_REQUEST` / `FORBIDDEN_TOOL` / `SANDBOX_UNAVAILABLE`），独立 `hint`/`axis`/`target`/`scope`/`audit_event_id` 字段随 synthetic result 回填；执行边界仍保留原 code 作为第二道 backstop 并按 `denied`/`unavailable` 分类。`sandbox_unavailable` 以 spike 口径按 podman 保留退出码 **125**（以及 probe 失败/启动失败）判定、不依赖本地化的 stderr 文本；容器内命令自身 exit 125 与后端失败不可区分，是该口径的已知代价。运行期出现一次 `sandbox_unavailable` **不永久关闭**工具：下一次调用会重新 probe，成功则继续执行。S4 起「拒绝不消耗工具轮次预算」已实现（全拒的轮次不计入 `MaxToolRounds`，另设 `MaxRefusedToolRounds` 绝对上限），见下节。
+
+**turn Stop 取消在跑 shell（#477）**：runflow 的 `ToolExecutor` 增加**可选** `ContextToolExecutor`/`ExecuteContext(ctx, tool, args)` seam；既有 executor 不实现时仍走原 `Execute`，行为不变。turn 的 Stop 在关闭 stop 信号的同时取消 **run 级 ctx**，M3 执行器把该 ctx 与任务寿命 ctx 取交集后交给 `shelltool.Tool.Run`，因此 shell 走既有 `podman kill` → drain → `podman rm -f` 路径，不需要第二套清理机制。判定面之后只允许「取消」，不得改参/改目标（ADR-059 Q6）；命令已经进入执行边界，所以工具记录仍是 `disposition=executed`，结果如实回填 `output.code=cancelled`、`killed=true`、`kill_reason=cancelled`（宿主观测值，不伪造 signal）；`rm -f`/容器消失未确认时 `cleanup.container_removed=false` 且 `enforcement.cleanup=partial`，不静默算成功。时序上限：Stop 后 kill 立即开始；`podman kill`、kill 后等待客户端退出（最多两次等待）与 `podman rm -f` 各自受 `PodmanConfig.OperationTimeout`（默认 10s，上限 60s）约束，因此最坏情况是数个操作超时的上界，正常路径通常 1–3s；本机实测 dev-host Stop → turn 终态 ≈2.3s、Stop → 容器消失 ≈2.2s（sandbox 层 ctx cancel → `Run` 返回 ≈1.3s），leg 断言整段 ≤20s。可复跑证据：`kernel/runflow` 的 `TestStopCancelsInFlightContextToolExecution`、`internal/devhttp` 的 `TestM3ShellTurnStopCancelsInFlightShell`、`internal/sandbox` 真实容器取消子用例，以及 `cmd/vera-agent-dev` 的 `TestM3ShellStopKillsContainerPodmanIntegration`（真实 Stop 路由 + podman：容器/client 限时消失、`vera.sl1b.managed` sweep 无残留、Windows 无残留 `podman` client 进程）。
 
 单测不依赖 podman（注入 fake CLI / fake backend）；真实容器腿显式 opt-in：
 
@@ -184,7 +186,7 @@ SL1-b 的有界 shell 工具（#467）让模型在 M3 任务 run 中提议**一�
 GOWORK=off VERA_TEST_PODMAN=1 go test ./internal/sandbox -run TestPodmanSandboxIntegration -count=1 -v -timeout 10m
 ```
 
-未设 `VERA_TEST_PODMAN=1` 时该用例显式 `SKIP`（不是 PASS）；需要本机 podman machine 运行且 `docker.io/library/alpine:latest` 已存在。用例覆盖：只读命令成功、写域外写被只读挂载拒绝、写域内写成功、超时被杀且清理无残留。dev host 接线层的同门控腿是 `cmd/vera-agent-dev` 的 `TestSelectM3ShellPodmanIntegration`（同样无 env 显式 SKIP）。
+未设 `VERA_TEST_PODMAN=1` 时该用例显式 `SKIP`（不是 PASS）；需要本机 podman machine 运行且 `docker.io/library/alpine:latest` 已存在。用例覆盖：只读命令成功、写域外写被只读挂载拒绝、写域内写成功、超时被杀且清理无残留、**ctx 取消（turn Stop 的同一条 kill/remove 路径）在限时内杀掉并移除容器**。dev host 接线层的同门控腿是 `cmd/vera-agent-dev` 的 `TestSelectM3ShellPodmanIntegration`（同样无 env 显式 SKIP）与 `TestM3ShellStopKillsContainerPodmanIntegration`（真实 Stop 路由，无 env 显式 SKIP）。
 
 ### dev host 启用面（#473）
 
@@ -231,9 +233,8 @@ VERA_AGENT_ROUTER_MODEL='deepseek-flash' \
 **已知缺口（#468 S4 已关闭部分见下节）**：S4（#468）已把权限档位闭集、统一 8 类拒因（含 precheck 阶段的
 结构化拒因与独立 `hint`）、deny/suspend/allow 写 signal_log、拒绝不消耗工具轮次预算、shell 写域与任务
 WriteSet 取交、dev host 档位 flag 合入本仓。仍属后续：execve 级第二层拦截、allowlist egress 实现、shell
-写域内逐文件 exclude 过滤（挂载粒度）、#93/#94 的输入/输出侧扫描。**turn 级 Stop 不会中断已进入执行边界的
-shell 命令**：runflow 的 `ToolExecutor.Execute` 没有 ctx 参数，shell 执行使用任务生命周期 ctx，只有关闭任务/
-宿主才会取消在跑命令（S5 接线时评估）。此外 shell 命令能读取容器内可见的**已跟踪**工作区文件（因此读取敏感
+写域内逐文件 exclude 过滤（挂载粒度）、#93/#94 的输入/输出侧扫描。**turn 级 Stop 已在 #477 接通**：Stop 取消
+run 级 ctx，正在执行的 shell 走 kill + drain + `rm -f`（见上节）。此外 shell 命令能读取容器内可见的**已跟踪**工作区文件（因此读取敏感
 文件并把内容带回 stdout 不受 M2 只读工具 hard-exclude 策略约束），输出侧泄露检测属 #94；本票不承诺输出侧
 防护，也未接真实 provider。
 
@@ -369,8 +370,8 @@ junction 回退，宿主建不了 link 时显式 SKIP）证明「策略词法放
 
 已知 partial / 未做：allowlist egress 实现；execve 级第二层拦截；shell 写域内逐文件 exclude 过滤（挂载粒度，
 已按 partial 上报）；M2 主 service 只有只读工具（read-only 结构性成立，未接同一策略对象）；turn 级 Stop
-不中断已进入执行边界的 shell（`ToolExecutor.Execute` 无 ctx）；#93/#94 的输入/输出侧扫描；真实 provider run
-与 acceptance 由 S5 承担。
+已能取消在跑 shell（#477，可选 `ContextToolExecutor` seam，既有 executor 行为不变）；#93/#94 的输入/输出侧扫描；
+真实 provider run 与 acceptance 由 S5 承担。
 **设计 §3.5「升档/降档留痕」明确未做**：档位是 host 级声明（启动日志 + 逐判定审计 `Tiers`），任务合同侧没有
 档位字段、也没有 durable 的升/降档记录；本票只落「判定事件 + 审计事件」两处，任务合同/绑定记录侧留痕属后续
 （S5/决策票）。
