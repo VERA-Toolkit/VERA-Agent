@@ -56,9 +56,22 @@ type Gate interface {
 
 var _ Gate = (*sessioninput.Gate)(nil)
 
+// TitleScheduler is the optional LLM session-title seam. The host calls it
+// after a first input has created a session, so the title can be generated
+// asynchronously. ScheduleTitle must return promptly and must never perform the
+// model call inline: acceptance and the HTTP response never wait for a title.
+//
+// A nil TitleScheduler disables the seam; the host then makes no title model
+// call and model_calls stays exactly as before. The production implementation is
+// titlegen.Service, wired only from the host's explicit --title-llm opt-in.
+type TitleScheduler interface {
+	ScheduleTitle(scope sessioninput.Scope, session sessioninput.SessionRef, text string)
+}
+
 // Counters is the injectable zero-call counter set exposed by GET /health. A nil
-// counter reads as zero. This batch has no model or tool adapter, so the real
-// command injects counters that stay at zero.
+// counter reads as zero. The development command injects shared counters; the
+// optional title seam adds one to ModelCalls when --title-llm is on, so the
+// default (seam off) keeps the zero-call evidence unchanged.
 type Counters struct {
 	ModelCalls *atomic.Int64
 	ToolCalls  *atomic.Int64
@@ -85,6 +98,11 @@ type Config struct {
 	// Enabled must be set by an explicit development opt-in.
 	Enabled bool
 	Gate    Gate
+	// Titles is the optional asynchronous LLM session-title seam. nil disables
+	// it, which is the default: a first input keeps the deterministic title and
+	// no model call is made. It is wired only from the host's explicit
+	// --title-llm opt-in and never blocks acceptance or the response.
+	Titles TitleScheduler
 	// Runs is the optional M1 turn/run seam. When nil the turn/run routes answer
 	// with a storage unknown instead of pretending to run. The development
 	// command always injects it; session-input-only tests leave it nil.
@@ -681,6 +699,7 @@ func (h *handler) admit(w http.ResponseWriter, r *http.Request, target sessionin
 			// proposals can no longer reach their action admission point. A
 			// replay is not a second input and never invalidates a proposal.
 			h.noteAdmittedInput(r, v.Receipt.Session, req.OperationID)
+			h.scheduleTitle(r, target, v.Receipt)
 		}
 		writeJSON(w, http.StatusOK, admitInputResponse{
 			Outcome: outcome,
@@ -704,6 +723,26 @@ func (h *handler) noteAdmittedInput(r *http.Request, session sessioninput.Sessio
 		return
 	}
 	h.cfg.Runs.NoteAdmittedInput(h.access(r).GrantedScope, session, operationID)
+}
+
+// scheduleTitle asks the optional title seam to generate a title after a first
+// input created a session. It is called only for a freshly accepted input whose
+// target was the new-session branch: a replay is not a second creation and an
+// existing-session input is not the first input. The scope comes from the
+// trusted access basis and the text from the committed receipt, never from a
+// caller-declared field. The scheduling call runs on its own goroutine so
+// acceptance and the HTTP response never wait for a title, even if a scheduler
+// implementation were slow.
+func (h *handler) scheduleTitle(r *http.Request, target sessioninput.Target, receipt sessioninput.Receipt) {
+	if h.cfg.Titles == nil || !target.New || receipt.Session == "" {
+		return
+	}
+	if receipt.Binding.Content.Kind != sessioninput.ContentKindBody {
+		return
+	}
+	scope := h.access(r).GrantedScope
+	text := receipt.Binding.Content.Text
+	go h.cfg.Titles.ScheduleTitle(scope, receipt.Session, text)
 }
 
 func (h *handler) lookup(w http.ResponseWriter, r *http.Request) {

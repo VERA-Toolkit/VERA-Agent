@@ -122,7 +122,30 @@ PostgreSQL 与 SQLite bootstrap 两条路径实现同一读取面（bootstrap �
 | 授权 | 复用每请求重读的 access file scope；先由 access verifier 授权，再按可信 scope 更新。未知会话与跨 scope 会话都返回同一个 `200 gap/unknown/record`，不泄漏存在性；成功写入 `title_source=user` 且 `title_version+1` |
 | 版本/CAS | `title_version` 从 0 起，每次标题变更在**同一条 UPDATE** 里原子加一；`expected_version` 是可选比较交换前置条件，必须是 **int32 非负整数**（库列就是 32 位）：负数、超出 int32 或非整数在解析层直接返回 `400 invalid/invalid_expected_version`，不会分别变成 PG 类型错误（503）与 SQLite 不匹配（409）。合法但不匹配返回 `409 conflict/title_version_mismatch` 且不写库；省略即无条件更新 |
 | 持久化 | PG 迁移 v9 / SQLite bootstrap v3 增加 `title_source`（`server`/`auto`/`llm`/`user`）、`title_version`、`title_updated_at`；既有行回填 `server`/0、更新时间取 `created_at`。SQLite 旧文件在下次打开时就地补列，不重建库 |
-| 未做/依赖 | 本批不调用模型、不写 `source=llm`（预留值）；既有 GET/list/receipt 形状不变，标题元数据只在 PATCH 响应返回。**标题值合同已变**：首条输入不再产生 `Session <8hex>`，P00-01 的 title 夹具（5 处）、`docs/specs/p00-01-http-contract.md` 的 title 句与 acceptance hash 基线需在主仓另票 re-pin 后再 bump 子仓 |
+| 未做/依赖 | 确定性自动标题路径不调用模型；LLM 标题需显式 `--title-llm` 开启（见下节）。既有 GET/list/receipt 形状不变，标题元数据只在 PATCH 响应返回。**标题值合同已变**：首条输入不再产生 `Session <8hex>`；P00-01 的 title 夹具（5 处）、`docs/specs/p00-01-http-contract.md` 的 title 句与 acceptance hash 基线已随主仓合同变更完成 re-pin，agent gitlink 已 bump；本仓合并后只需主仓 bump agent gitlink |
+
+### LLM 标题（可选，默认关闭）
+
+首条输入受理后可以**异步**用模型生成一个 3–8 词标题。默认关闭的原因：既有 M1/acceptance 证据断言 `model_calls=0`，而真实标题调用是一次模型调用，且需要 owner 注入 Router 配置；保持默认关闭让旧证据继续有效，模型调用始终是显式选择。开启示例：
+
+```bash
+VERA_AGENT_ROUTER_BASE_URL='http://127.0.0.1:8080' \
+VERA_AGENT_ROUTER_CREDENTIAL='dev-credential-id' \
+VERA_AGENT_ROUTER_MODEL='deepseek-flash' \
+  go run ./cmd/vera-agent-dev --dev-unauthenticated --addr 127.0.0.1:0 \
+  --agent-instance dev-1 --access-file "$PWD/access.json" --title-llm
+```
+
+| 项 | 承诺 |
+|---|---|
+| 触发 | 仅 `POST /sessions/inputs`（`target.mode="new"`）的**新受理**首条输入；replay 与既有会话输入不触发。调度在受理之后异步进行，受理与 HTTP 响应从不等待模型 |
+| 前置 | 生成前重读会话：`title_source=user` 直接跳过。用户并发改名优先：写回用读取时的 `title_version` 做 CAS，版本不匹配即放弃，不覆盖用户标题 |
+| 输出清洗 | 取首个清理后非空行；去控制字符、折叠空白、去首尾引号（含中文引号）与 `Title:`/`标题：` 前缀；1–60 code point（超出截断）；空输出保留原标题 |
+| 失败 | 超时、预算/模型错误、空标题、存储错误都只保留原标题，不重试、不轰炸 |
+| 单飞/防抖 | 同一会话同一时刻最多一个生成尝试；compaction 刷新另有最小间隔（默认 30s，可配置）防抖 |
+| 记录 | 成功写 `title_source=llm` 并 `title_version+1`；审计行含 session、model、prompt/completion/total tokens，**不含用户正文**。开启时该次调用计入 `/health` 的 `model_calls`（默认关闭时保持 0） |
+| 调用面 | 复用 `VERA_AGENT_ROUTER_BASE_URL/CREDENTIAL/MODEL` 与 managed-call 适配器，不新增 provider 凭据；`--title-llm` 缺 Router 配置时启动失败（fail-closed），不静默降级 |
+| compaction seam | `titlegen.SessionCompacted` + `titlegen.CompactionObserver` 已定义并由单测覆盖；**当前没有 compaction 实现**，运行时不会发布该事件。未来 compaction 落地后调用 observer，刷新输入只用 summary，不读会话全文 |
 
 ## PostgreSQL-gated tests (CI job `PostgreSQL-gated tests`)
 
@@ -190,7 +213,7 @@ VERA_AGENT_ROUTER_MODEL='deepseek-flash' \
   --agent-instance dev-1 --access-file "$PWD/access.json"
 ```
 
-缺少 Router 配置时宿主仍可启动，但每个 turn 在发出任何请求前 fail-closed；不会回退到 fake 模型。
+缺少 Router 配置时宿主仍可启动，但每个 turn 在发出任何请求前 fail-closed；不会回退到 fake 模型。首条输入的 LLM 标题默认关闭；仅显式 `--title-llm` 才会复用同一 Router 生成标题（缺配置则启动失败，见「会话标题」节）。
 
 ## Turn signal trace (bootstrap, PostgreSQL only)
 

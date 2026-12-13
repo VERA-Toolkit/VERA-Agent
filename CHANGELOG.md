@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+- Add an opt-in LLM session title and a compaction refresh seam. With the new
+  `--title-llm` host flag (default off), a session created together with its
+  first input gets a model-generated title asynchronously after admission, so
+  acceptance and the HTTP response never wait for the model. The generator
+  reuses the existing Router configuration (`VERA_AGENT_ROUTER_BASE_URL` /
+  `_CREDENTIAL` / `_MODEL`) through the managed-call adapter and adds no second
+  provider credential; the flag fails startup closed without a complete Router
+  configuration instead of silently disabling the requested behaviour. A title
+  is generated only when the stored title is not a user rename, and the write is
+  a compare-and-swap on the version read before the model call, so a concurrent
+  user rename always wins. Raw output is cleaned to one line (control characters
+  removed, whitespace collapsed, surrounding ASCII/CJK quotation marks and a
+  `Title:`/`标题：` label stripped, 1-60 code points); a timeout, model failure,
+  empty title or store failure keeps the existing title with no retry. One
+  session has at most one in-flight attempt, and each attempt is a single
+  managed call with its own identity. The successful write records
+  `title_source=llm` and increments `title_version`; the audit line records the
+  session, model and prompt/completion/total token counts and never the user's
+  text. The explicit switch keeps the existing default evidence valid: with the
+  flag off no title model call is made and `model_calls` stays 0, while with it
+  on the title call is counted in `model_calls`. `titlegen.SessionCompacted` and
+  `titlegen.CompactionObserver` define the refresh seam a future compaction
+  implementation calls after its summary is durable; the refresh reads only that
+  summary, is single-flight and is debounced by a configurable minimum interval
+  (default 30s). The Agent has no compaction implementation yet, so no event is
+  published and no fake event is emitted. Tests inject a fake generator
+  (success, failure, panic, empty title, concurrent user rename, version CAS,
+  single-flight, non-blocking scheduling, compaction debounce and cleanup) and
+  use the existing fake Router for the managed title call, so no test contacts a
+  real provider; the shared SQLite/PostgreSQL store contract now also pins a
+  `source=llm` write, and the M1/acceptance zero-model-call path is unchanged
+  with the flag off.
+
 - Make session titles mutable and name a new session from its first input.
   A session created by `POST /sessions/inputs` (`target.mode="new"`) now gets a
   deterministic title derived from the admitted body in the same transaction:

@@ -76,6 +76,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/signallog"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/titlegen"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
@@ -155,6 +156,8 @@ func run(args []string) int {
 		"group workspace relative file read by roster worker 1; empty leaves the /group run surface not configured")
 	groupFileB := fs.String("group-file-b", "",
 		"group workspace relative file read by roster worker 2; empty leaves the /group run surface not configured")
+	titleLLM := fs.Bool("title-llm", false,
+		"generate an LLM session title after the first input (uses the configured Router; default off keeps model_calls at 0)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -237,6 +240,25 @@ func run(args []string) int {
 	// no signal at all.
 	signalSink, signalLine := selectSignalSink(signalDB)
 	var modelCalls, toolCalls atomic.Int64
+	titleGen, titleLine, err := selectTitleGenerator(*titleLLM)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "title LLM: %v\n", err)
+		return 2
+	}
+	var titleScheduler devhttp.TitleScheduler
+	if titleGen != nil {
+		titleService, err := titlegen.NewService(backend, titleGen, titlegen.Config{
+			OnModelCall: func() { modelCalls.Add(1) },
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "title LLM: %v\n", err)
+			return 1
+		}
+		// Close before the backend closes: the deferred order is LIFO, and the
+		// backend was deferred earlier in this function.
+		defer titleService.Close()
+		titleScheduler = titleService
+	}
 	runService, err := runflow.NewService(runflow.Config{
 		Store:           runStore,
 		Model:           model,
@@ -311,6 +333,7 @@ func run(args []string) int {
 	handlerConfig := hostWireConfig(devhttp.Config{
 		Enabled:       true,
 		Gate:          gate,
+		Titles:        titleScheduler,
 		Runs:          runService,
 		Reviews:       backend,
 		M3:            m3Config,
@@ -361,6 +384,7 @@ func run(args []string) int {
 		log.Printf("exec layer: unavailable (%s); the agent group requires PostgreSQL", source)
 	}
 	log.Printf("%s", modelLine)
+	log.Printf("%s", titleLine)
 	log.Printf("%s", signalLine)
 	log.Printf("%s", toolSeam.StatusLine())
 	log.Printf("%s", m3Line)
@@ -417,6 +441,32 @@ func selectModel() (runflow.Model, string) {
 			"M1-A2 model: fail-closed, Router configuration unusable (%v)", err)
 	}
 	return adapter, "M1-A2 model: managed call adapter over the configured Router (Router URL and credential values are not logged)"
+}
+
+// selectTitleGenerator builds the optional LLM title generator. It is off by
+// default: the first-input title stays deterministic and the M1/acceptance
+// evidence that asserts model_calls=0 remains valid. The explicit --title-llm
+// opt-in requires a complete Router configuration and fails startup closed
+// without one instead of silently disabling the requested behaviour. The
+// generator reuses the same Router configuration as a turn and introduces no
+// second provider credential; the log line names no configured value.
+func selectTitleGenerator(enabled bool) (titlegen.Generator, string, error) {
+	if !enabled {
+		return nil, "title LLM: disabled (default; the first-input title stays deterministic and model_calls stays 0)", nil
+	}
+	cfg, err := managedcall.LoadConfig(os.Getenv)
+	if err != nil {
+		return nil, "", fmt.Errorf("Router configuration unavailable: %w", err)
+	}
+	adapter, err := managedcall.NewAdapter(cfg)
+	if err != nil {
+		return nil, "", fmt.Errorf("Router configuration unusable: %w", err)
+	}
+	gen, err := titlegen.NewRouterGenerator(adapter)
+	if err != nil {
+		return nil, "", err
+	}
+	return gen, "title LLM: enabled (first-input title only; failures keep the deterministic title)", nil
 }
 
 // selectM3Host assembles the optional M3 controlled-change host surface. Every
