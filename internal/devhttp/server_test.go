@@ -1090,6 +1090,28 @@ func TestRenameSessionRoutes(t *testing.T) {
 		assertRefused(t, rec, http.StatusBadRequest, "invalid", "invalid")
 	})
 
+	// expected_version is bounded to the non-negative int32 range of the
+	// persisted column at the parse layer, before the gate: a value that does
+	// not fit must never reach PostgreSQL (type error) or SQLite (mismatch) and
+	// let the two backends answer differently.
+	t.Run("expected version outside int32", func(t *testing.T) {
+		bodies := []string{
+			`{"title":"x","expected_version":-1}`,
+			`{"title":"x","expected_version":2147483648}`,
+			`{"title":"x","expected_version":9223372036854775808}`,
+			`{"title":"x","expected_version":"2"}`,
+			`{"title":"x","expected_version":1.5}`,
+		}
+		for _, body := range bodies {
+			gate := &fakeGate{}
+			rec := do(t, newTestHandler(t, gate), http.MethodPatch, path, body)
+			assertRefused(t, rec, http.StatusBadRequest, "invalid", "invalid_expected_version")
+			if gate.calls != 0 {
+				t.Fatalf("body %s reached the gate (calls=%d); want a parse-layer refusal", body, gate.calls)
+			}
+		}
+	})
+
 	t.Run("stale version", func(t *testing.T) {
 		gate := &fakeGate{renameFn: func(context.Context, sessioninput.Access, sessioninput.SessionRef, sessioninput.RenameTitleQuery) (sessioninput.SessionReadResult, error) {
 			return sessioninput.Refused{

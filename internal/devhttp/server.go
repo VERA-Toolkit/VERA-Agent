@@ -479,10 +479,18 @@ func (h *handler) renameSession(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
 		return
 	}
+	expectedVersion, ok := parseExpectedVersion(req.ExpectedVersion)
+	if !ok {
+		writeRefusedResult(w, sessioninput.Refused{
+			Reason: sessioninput.RefusalInvalid,
+			Detail: sessioninput.RefusalDetailInvalidExpectedVersion,
+		})
+		return
+	}
 
 	result, err := h.cfg.Gate.RenameSession(r.Context(), h.access(r), sessioninput.SessionRef(ref), sessioninput.RenameTitleQuery{
 		Title:           req.Title,
-		ExpectedVersion: req.ExpectedVersion,
+		ExpectedVersion: expectedVersion,
 	})
 	if err != nil {
 		h.writeTechnicalError(w, sessioninput.Identity{}, "", err)
@@ -925,6 +933,25 @@ func decodeErrorReason(err error) string {
 	return "invalid_json"
 }
 
+// parseExpectedVersion parses the optional compare-and-swap precondition and
+// bounds it to the non-negative int32 range of the persisted title_version
+// column. ok=false means the value is not a canonical base-10 integer, is
+// negative, or exceeds sessioninput.MaxTitleVersion; the caller then answers
+// with the invalid_expected_version structural refusal before any backend is
+// reached, so PostgreSQL and SQLite cannot diverge. An absent field and an
+// explicit null both mean "unconditional".
+func parseExpectedVersion(raw json.RawMessage) (*int, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, true
+	}
+	n, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil || n < 0 || n > sessioninput.MaxTitleVersion {
+		return nil, false
+	}
+	version := int(n)
+	return &version, true
+}
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -1037,9 +1064,14 @@ type getSessionResponse struct {
 // renameSessionRequest is the body of PATCH /sessions/{id}. The title is the
 // only required field; expected_version is optional. There is deliberately no
 // scope field: the scope comes only from the trusted access file.
+//
+// expected_version is kept raw so the parse layer can bound it to the int32
+// range of the persisted title_version column. Decoding it into an int would
+// let an out-of-range JSON number reach PostgreSQL (a type error) or SQLite (a
+// mere mismatch) and make the two backends answer differently.
 type renameSessionRequest struct {
-	Title           string `json:"title"`
-	ExpectedVersion *int   `json:"expected_version"`
+	Title           string          `json:"title"`
+	ExpectedVersion json.RawMessage `json:"expected_version"`
 }
 
 // renameSessionResponse returns the updated session. Its session object carries

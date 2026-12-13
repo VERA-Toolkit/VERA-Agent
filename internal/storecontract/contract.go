@@ -545,6 +545,31 @@ func runRenameContract(t *testing.T, open OpenFunc) {
 		t.Fatalf("title after stale rename = (%v,%+v,%v); want the third rename at version 3", found, current, err)
 	}
 
+	// A precondition outside the int32 range of the persisted column can never
+	// match. Both backends must report the same stale-version outcome (never a
+	// backend-specific type error) and leave the title untouched.
+	outOfRange := []int{-1}
+	tooLarge := sessioninput.MaxTitleVersion
+	tooLarge++
+	outOfRange = append(outOfRange, tooLarge)
+	if maxInt := int(^uint(0) >> 1); maxInt > sessioninput.MaxTitleVersion {
+		outOfRange = append(outOfRange, maxInt)
+	}
+	for _, candidate := range outOfRange {
+		version := candidate
+		result, err := b.SetSessionTitle(ctx, entry.Session, scope, "Out of range", sessioninput.TitleSourceUser, &version)
+		if err != nil {
+			t.Fatalf("out-of-range expected version %d: %v", candidate, err)
+		}
+		if !result.Found || !result.VersionMismatch {
+			t.Fatalf("out-of-range expected version %d = %+v; want a found version mismatch", candidate, result)
+		}
+	}
+	found, current, err = b.GetSession(ctx, entry.Session, scope)
+	if err != nil || !found || current.Title != "Third rename" || current.TitleVersion != 3 {
+		t.Fatalf("title after out-of-range preconditions = (%v,%+v,%v); want the third rename unchanged", found, current, err)
+	}
+
 	// Another scope sees an unknown session; nothing is written there.
 	cross, err := b.SetSessionTitle(ctx, entry.Session, other, "Cross scope", sessioninput.TitleSourceUser, nil)
 	if err != nil {

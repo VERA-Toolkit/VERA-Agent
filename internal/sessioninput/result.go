@@ -68,6 +68,11 @@ const (
 	// expected title_version that no longer matches the stored version. The
 	// current title is unchanged.
 	RefusalDetailTitleVersionMismatch
+	// RefusalDetailInvalidExpectedVersion means a title rename carried an
+	// expected title_version outside [0, MaxTitleVersion], the range of the
+	// persisted 32-bit title_version column. The rename is structurally invalid
+	// and nothing is written.
+	RefusalDetailInvalidExpectedVersion
 )
 
 func (d RefusalDetail) String() string {
@@ -82,6 +87,8 @@ func (d RefusalDetail) String() string {
 		return "identity_expired"
 	case RefusalDetailTitleVersionMismatch:
 		return "title_version_mismatch"
+	case RefusalDetailInvalidExpectedVersion:
+		return "invalid_expected_version"
 	default:
 		return ""
 	}

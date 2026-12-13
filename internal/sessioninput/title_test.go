@@ -113,6 +113,30 @@ func TestGateRenameSession(t *testing.T) {
 		}
 	}
 
+	// The compare-and-swap precondition is bounded to the non-negative int32
+	// range of the persisted column; an out-of-range value is structurally
+	// invalid (never a backend-specific error) and nothing is written.
+	tooLarge := MaxTitleVersion
+	tooLarge++
+	outOfRange := []int{-1, tooLarge}
+	if maxInt := int(^uint(0) >> 1); maxInt > MaxTitleVersion {
+		outOfRange = append(outOfRange, maxInt)
+	}
+	for _, badVersion := range outOfRange {
+		version := badVersion
+		result, err := g.RenameSession(ctx, testAccess(), "session-1", RenameTitleQuery{Title: "bounded", ExpectedVersion: &version})
+		if err != nil {
+			t.Fatalf("out-of-range expected version %d: %v", badVersion, err)
+		}
+		refusal, ok := result.(Refused)
+		if !ok || refusal.Reason != RefusalInvalid || refusal.Detail != RefusalDetailInvalidExpectedVersion {
+			t.Fatalf("expected version %d = %+v; want refused invalid invalid_expected_version", badVersion, result)
+		}
+	}
+	if got := store.mustSession(t, "session-1").title; got != "Newer title" {
+		t.Fatalf("title after out-of-range preconditions = %q; want the newer title", got)
+	}
+
 	if result, err := g.RenameSession(ctx, testAccess(), "", RenameTitleQuery{Title: "x"}); err != nil ||
 		result.(Refused).Reason != RefusalInvalid {
 		t.Fatalf("empty ref = %+v,%v; want refused invalid", result, err)

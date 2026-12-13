@@ -376,7 +376,12 @@ func (s *Store) SetSessionTitle(ctx context.Context, ref sessioninput.SessionRef
 	}
 	var expected any
 	if expectedVersion != nil {
-		expected = *expectedVersion
+		// The column is a 32-bit integer. An out-of-range precondition is
+		// refused by the Gate/HTTP layers; if it ever reaches this adapter
+		// anyway, the int32 conversion makes it a value that simply cannot
+		// match, exactly as SQLite sees it, instead of a PostgreSQL type error
+		// that would surface as a technical failure.
+		expected = int32(*expectedVersion)
 	}
 
 	var sessionID pgtype.UUID

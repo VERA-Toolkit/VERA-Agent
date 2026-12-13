@@ -275,6 +275,24 @@ func TestDevHTTPAgainstPostgres(t *testing.T) {
 		t.Fatalf("GET after rename = %d %v; want the renamed title", status, body)
 	}
 
+	// The int32 bound on expected_version is enforced at the parse layer, so it
+	// answers identically on PostgreSQL and SQLite: 400 invalid_expected_version,
+	// never a PostgreSQL type error surfacing as 503 or a SQLite mismatch as 409.
+	for _, raw := range []string{"-1", "2147483648", "9223372036854775808"} {
+		status, body = call(t, client, http.MethodPatch, srv.URL+"/sessions/"+sessionID, map[string]any{
+			"title":            "Out of range",
+			"expected_version": json.RawMessage(raw),
+		}, nil)
+		if status != http.StatusBadRequest || body["outcome"] != "refused" ||
+			mustObject(t, body, "refusal")["reason"] != "invalid_expected_version" {
+			t.Fatalf("PostgreSQL expected_version %s = %d %v; want 400 invalid_expected_version", raw, status, body)
+		}
+	}
+	status, body = call(t, client, http.MethodGet, srv.URL+"/sessions/"+sessionID, nil, nil)
+	if status != http.StatusOK || mustObject(t, body, "session")["title"] != "Renamed by the user" {
+		t.Fatalf("GET after out-of-range preconditions = %d %v; want the unchanged title", status, body)
+	}
+
 	// A later input targets the existing session.
 	inputID := "input-" + suffix
 	inputBody := map[string]any{

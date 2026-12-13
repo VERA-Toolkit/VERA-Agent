@@ -120,9 +120,9 @@ PostgreSQL 与 SQLite bootstrap 两条路径实现同一读取面（bootstrap �
 | 显式重命名 | `PATCH /sessions/{id}`，body `{"title":"...","expected_version":<int,可选>}`。成功返回 `200 outcome=renamed` 与更新后的 session（`session_id`/`title`/`title_source`/`title_version`/`title_updated_at`/`created_at`） |
 | 校验 | 标题去首尾空白后必须 1–80 个 **Unicode code point**、无控制字符（拒绝 `\n`/`\r`/`\t`/NUL 等）；空/超长/非法 → 既有 `400 invalid` 分支，不写库。多字节标题按字符计数，不按字节 |
 | 授权 | 复用每请求重读的 access file scope；先由 access verifier 授权，再按可信 scope 更新。未知会话与跨 scope 会话都返回同一个 `200 gap/unknown/record`，不泄漏存在性；成功写入 `title_source=user` 且 `title_version+1` |
-| 版本/CAS | `title_version` 从 0 起，每次标题变更在**同一条 UPDATE** 里原子加一；`expected_version` 是可选比较交换前置条件，不匹配返回 `409 conflict/title_version_mismatch` 且不写库。省略即无条件更新 |
+| 版本/CAS | `title_version` 从 0 起，每次标题变更在**同一条 UPDATE** 里原子加一；`expected_version` 是可选比较交换前置条件，必须是 **int32 非负整数**（库列就是 32 位）：负数、超出 int32 或非整数在解析层直接返回 `400 invalid/invalid_expected_version`，不会分别变成 PG 类型错误（503）与 SQLite 不匹配（409）。合法但不匹配返回 `409 conflict/title_version_mismatch` 且不写库；省略即无条件更新 |
 | 持久化 | PG 迁移 v9 / SQLite bootstrap v3 增加 `title_source`（`server`/`auto`/`llm`/`user`）、`title_version`、`title_updated_at`；既有行回填 `server`/0、更新时间取 `created_at`。SQLite 旧文件在下次打开时就地补列，不重建库 |
-| 未做 | 本批不调用模型、不写 `source=llm`（预留值）；既有 GET/list/receipt 形状不变，标题元数据只在 PATCH 响应返回 |
+| 未做/依赖 | 本批不调用模型、不写 `source=llm`（预留值）；既有 GET/list/receipt 形状不变，标题元数据只在 PATCH 响应返回。**标题值合同已变**：首条输入不再产生 `Session <8hex>`，P00-01 的 title 夹具（5 处）、`docs/specs/p00-01-http-contract.md` 的 title 句与 acceptance hash 基线需在主仓另票 re-pin 后再 bump 子仓 |
 
 ## PostgreSQL-gated tests (CI job `PostgreSQL-gated tests`)
 

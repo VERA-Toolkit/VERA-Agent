@@ -22,6 +22,16 @@ const (
 	AutoTitleLength = 60
 )
 
+// MaxTitleVersion is the largest title_version a caller may supply as a
+// compare-and-swap precondition. The persisted PostgreSQL column is a 32-bit
+// integer, so a wider precondition is not storable: PostgreSQL would raise a
+// type error (a technical failure) while SQLite would merely see a value that
+// does not match (a version conflict). Both layers therefore refuse anything
+// outside [0, MaxTitleVersion] as structurally invalid before a backend sees
+// it, and the adapters additionally keep an out-of-range value non-matching
+// instead of letting it become a backend-specific error.
+const MaxTitleVersion = 1<<31 - 1
+
 // TitleSource identifies the component that last set a session title. It is a
 // closed vocabulary persisted with the session row so a later LLM titling step
 // can tell an automatic title apart from a user rename without guessing from

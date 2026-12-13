@@ -18,16 +18,26 @@
   `200 gap/unknown/record` response with no session body. A successful rename
   records `title_source=user` and increments `title_version` atomically; the
   optional `expected_version` is a compare-and-swap precondition whose mismatch
-  returns `409 conflict/title_version_mismatch` without writing. The new title
-  metadata (`title_source` in the closed `server`/`auto`/`llm`/`user`
+  returns `409 conflict/title_version_mismatch` without writing. `expected_version`
+  must be a non-negative 32-bit integer (the persisted column is 32-bit); a
+  negative, wider or non-integer value is the structural
+  `400 invalid/invalid_expected_version` branch at the parse layer, before any
+  backend is reached, so PostgreSQL and SQLite cannot answer differently (a
+  PostgreSQL type error vs a SQLite version mismatch). The new title metadata
+  (`title_source` in the closed `server`/`auto`/`llm`/`user`
   vocabulary, `title_version`, `title_updated_at`) is persisted by PostgreSQL
   schema v9 and by the SQLite bootstrap schema v3: both backfill existing rows as
   `server`/version 0 with the update time set from `created_at`, and the SQLite
   bootstrap adds the columns to an existing file on the next open instead of
   requiring a rebuild. The `llm` source stays reserved for a later titling step
   and no provider is called here. The established GET/list/receipt shapes are
-  unchanged; the rename response is the only surface that returns the title
-  metadata. Tests cover the auto-title rule (normal, multi-line, sentence,
+  unchanged, but the title value for a first-input-created session is a
+  deliberate contract change: the P00-01 fixtures that pin `^Session <hex>` and
+  the acceptance fixture hash baseline must be re-pinned in the contract
+  repository before the submodule bump, and this repository's change does not
+  claim the old title contract is still valid. The rename response is the only
+  surface that returns the title metadata. Tests cover the auto-title rule
+  (normal, multi-line, sentence,
   whitespace, multi-byte and truncation), the SQLite HTTP path end to end
   (rename, version increment, stale CAS, invalid titles, malformed/unknown/
   cross-scope ids, replay idempotency, fail-closed read after close), and the

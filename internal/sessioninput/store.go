@@ -68,7 +68,10 @@ type Store interface {
 	// non-nil and differs from the stored title_version, nothing is written and
 	// VersionMismatch is true. A session owned by another scope is reported
 	// exactly like a missing one (Found=false), so a caller can never learn
-	// whether it exists.
+	// whether it exists. Callers must pass a value in [0, MaxTitleVersion];
+	// the Gate enforces that bound before calling, and an out-of-range value
+	// must never become a backend-specific error (both adapters keep it
+	// non-matching).
 	//
 	// The method stores the title it is given; structure/authorization checks
 	// belong to the Gate, not to the backend.

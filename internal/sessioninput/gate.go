@@ -317,7 +317,9 @@ func (g *Gate) GetSession(ctx context.Context, access Access, ref SessionRef) (S
 // The update is a user rename: the store records TitleSourceUser and increments
 // TitleVersion atomically. An optional expected version is a compare-and-swap
 // precondition; a mismatch is Refused{conflict, title_version_mismatch} and
-// nothing is written.
+// nothing is written. A value outside [0, MaxTitleVersion] is Refused{invalid,
+// invalid_expected_version} before any store access, because the persisted
+// column is 32-bit and a wider value must not become a backend-specific error.
 func (g *Gate) RenameSession(ctx context.Context, access Access, ref SessionRef, q RenameTitleQuery) (SessionReadResult, error) {
 	if ref == "" {
 		return Refused{Reason: RefusalInvalid}, nil
@@ -326,8 +328,8 @@ func (g *Gate) RenameSession(ctx context.Context, access Access, ref SessionRef,
 	if !ok {
 		return Refused{Reason: RefusalInvalid}, nil
 	}
-	if q.ExpectedVersion != nil && *q.ExpectedVersion < 0 {
-		return Refused{Reason: RefusalInvalid}, nil
+	if q.ExpectedVersion != nil && (*q.ExpectedVersion < 0 || *q.ExpectedVersion > MaxTitleVersion) {
+		return Refused{Reason: RefusalInvalid, Detail: RefusalDetailInvalidExpectedVersion}, nil
 	}
 	if access.GrantedScope == "" {
 		return Refused{Reason: RefusalDenied}, nil
