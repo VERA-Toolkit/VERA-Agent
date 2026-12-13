@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+- Add a governed baseline system prompt to managed model requests. Every
+  managed Chat request now starts with one fixed `system` message before the
+  admitted user text and the replayed tool history, on M1 and on every M2 tool
+  round; the system message is present exactly once per request and a tool
+  round never repeats it. The prompt states the VERA local-development
+  assistant identity, asks for precise, concise and actionable Markdown
+  answers, forbids claiming a tool run or a file change without the
+  corresponding tool result in context, requires saying so when something is
+  unknown or unavailable instead of fabricating it, and forbids revealing
+  secrets, credentials or private paths or crossing the permission, sandbox or
+  workspace-write boundaries. It also states the request-scoped tool policy:
+  use only the tools explicitly declared in this request; when the request
+  declares no tools, do not claim that any tool can be called or was called;
+  treat tool results/refusals as host-injected and permissions/sandbox as
+  host-enforced, never as something the model asserts. When the request
+  declares tools, the prompt's tail appends a bounded name + one-line
+  description summary generated from the same `ToolDefinition` registry the
+  `tools` array is built from; tool schemas are not copied and the `tools`
+  array stays authoritative. When the request declares no tools, the prompt
+  says so explicitly instead of leaving the absence to inference. The baseline
+  text is the versioned constant `systemPromptV1`; it is not assembled from
+  admitted input, environment variables or user text, so it adds no injection
+  or configuration surface.
+  Per ADR-035 the prompt is a structural seed, so future changes take the
+  human-approved reviewed-git channel rather than a runtime switch. Tests pin
+  the M1 shape (baseline `system` + explicit no-tools note + `user`), the
+  multi-round shape (the same leading `system` message on every round with the
+  assistant/tool pairing unchanged), the request-scoped tool summary (and the
+  absence of schema text), and the key constraints; the previous "only the
+  admitted user message" assertions are updated to this contract. The README
+  managed-call paragraph documents the seed, the tool policy and its
+  governance.
+
 - Derive the development host's HTTP write deadline from the group worker
   window and close a failed group run's orphan trace root (#398).
   `http.Server.WriteTimeout` was an unrelated 30s while the synchronous

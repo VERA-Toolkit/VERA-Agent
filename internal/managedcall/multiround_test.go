@@ -163,14 +163,33 @@ func TestManagedTurnContinuesToolRoundWithPairedResults(t *testing.T) {
 		t.Fatalf("round 2 call id = %q; want a canonical UUID v4", secondID)
 	}
 
+	firstMessages := chatMessagesOf(t, firstEnvelope.Chat)
+	if len(firstMessages) != 2 {
+		t.Fatalf("first round messages = %d; want system + user", len(firstMessages))
+	}
+	firstSystem := assertBaselineSystemMessage(t, firstMessages[0])
+	if !strings.Contains(firstSystem, "- read_file: Read one bounded UTF-8 text chunk.") {
+		t.Fatalf("first round system content = %q; want the declared tool summary", firstSystem)
+	}
+	if firstMessages[1]["role"] != "user" || firstMessages[1]["content"] != "the admitted input" {
+		t.Fatalf("message[1] = %v; want the admitted user text after the system prompt", firstMessages[1])
+	}
+
 	messages := chatMessagesOf(t, secondEnvelope.Chat)
-	if len(messages) != 3 {
-		t.Fatalf("second round messages = %d; want user + assistant tool_calls + tool result", len(messages))
+	if len(messages) != 4 {
+		t.Fatalf("second round messages = %d; want system + user + assistant tool_calls + tool result", len(messages))
 	}
-	if messages[0]["role"] != "user" || messages[0]["content"] != "the admitted input" {
-		t.Fatalf("message[0] = %v; want the admitted user text first", messages[0])
+	secondSystem := assertBaselineSystemMessage(t, messages[0])
+	if !strings.Contains(secondSystem, "- read_file: Read one bounded UTF-8 text chunk.") {
+		t.Fatalf("second round system content = %q; want the declared tool summary", secondSystem)
 	}
-	assistant := messages[1]
+	if messages[0]["content"] != firstMessages[0]["content"] {
+		t.Fatal("the baseline system prompt changed between rounds")
+	}
+	if messages[1]["role"] != "user" || messages[1]["content"] != "the admitted input" {
+		t.Fatalf("message[1] = %v; want the admitted user text after the system prompt", messages[1])
+	}
+	assistant := messages[2]
 	if assistant["role"] != "assistant" || assistant["content"] != "Looking up " {
 		t.Fatalf("assistant = %v; want the first round's text", assistant)
 	}
@@ -183,7 +202,7 @@ func TestManagedTurnContinuesToolRoundWithPairedResults(t *testing.T) {
 	if call["id"] != "call_a" || callFunction["name"] != "read_file" || callFunction["arguments"] != `{"path":"a.txt"}` {
 		t.Fatalf("assistant tool call = %v", call)
 	}
-	toolMessage := messages[2]
+	toolMessage := messages[3]
 	if toolMessage["role"] != "tool" || toolMessage["tool_call_id"] != "call_a" {
 		t.Fatalf("tool message = %v; want a result paired to call_a", toolMessage)
 	}
@@ -241,17 +260,21 @@ func TestManagedThreeRoundHistoryKeepsEveryPair(t *testing.T) {
 	}
 	third := decodeAdmissionBody(t, admissions[2])
 	messages := chatMessagesOf(t, third.Chat)
-	if len(messages) != 5 {
-		t.Fatalf("third round messages = %d; want user + two assistant/tool pairs", len(messages))
+	if len(messages) != 6 {
+		t.Fatalf("third round messages = %d; want system + user + two assistant/tool pairs", len(messages))
 	}
-	wantRoles := []string{"user", "assistant", "tool", "assistant", "tool"}
+	thirdSystem := assertBaselineSystemMessage(t, messages[0])
+	if !strings.Contains(thirdSystem, "- read_file: Read one bounded UTF-8 text chunk.") {
+		t.Fatalf("third round system content = %q; want the declared tool summary", thirdSystem)
+	}
+	wantRoles := []string{"system", "user", "assistant", "tool", "assistant", "tool"}
 	for index, want := range wantRoles {
 		if messages[index]["role"] != want {
 			t.Fatalf("message[%d] role = %v; want %q", index, messages[index]["role"], want)
 		}
 	}
-	if messages[2]["tool_call_id"] != "call_a" || messages[4]["tool_call_id"] != "call_b" {
-		t.Fatalf("paired tool ids = %v / %v; want call_a / call_b", messages[2]["tool_call_id"], messages[4]["tool_call_id"])
+	if messages[3]["tool_call_id"] != "call_a" || messages[5]["tool_call_id"] != "call_b" {
+		t.Fatalf("paired tool ids = %v / %v; want call_a / call_b", messages[3]["tool_call_id"], messages[5]["tool_call_id"])
 	}
 }
 

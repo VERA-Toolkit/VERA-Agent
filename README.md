@@ -69,6 +69,8 @@ curl -sS -X POST http://127.0.0.1:<port>/sessions/inputs \
 
 模型调用统一走 `internal/managedcall`：P1 准入、dispatch、Stop，只消费 VERA 自己的 SSE 投影，不直连 `/chat/completions`、不持有供方凭据。
 
+每个 managed 模型回合的 Chat `messages` 都以一条固定的基线 system prompt 开头（`systemPromptV1`；M1 与 M2 工具多轮都是首条且每条请求仅一条，tool 轮不重复插入），其后才是已准入的 user 文本与历史 tool 回合。该基线文本是版本化常量，不由准入输入、环境变量或用户文本拼接，也不随会话变化；按 ADR-035 它属于结构性种子，变更走「人类批准 + 评审过的 git 提交」慢通道，不是运行时可配置项。基线约束：VERA 本地开发助手身份、精确简洁可执行、允许 Markdown、没有对应 tool result 不得声称执行过工具或改过文件、不知道或不可用就直说、不泄露凭据/私有路径、不越过权限与沙箱边界。工具政策：只使用本次请求显式声明的工具；请求没有 tools 时 prompt 明写本 turn 无工具，不允许声称能调用或已经调用了任何工具；工具结果/拒因由宿主注入，权限与沙箱由宿主强制，不靠模型声明。请求声明了工具时，system prompt 末尾附一段由同一 `ToolDefinition` 注册表生成的 name + 单行 description 摘要（不复制 schema，仍以 `tools` 数组为权威）。
+
 ## PostgreSQL-gated tests (CI job `PostgreSQL-gated tests`)
 
 普通 `bash scripts/check.sh` 不连数据库：PG 测试在无 DSN 时**显式 SKIP**（用例以 `SKIP (PostgreSQL integration): VERA_TEST_PG_DSN is not set ...` 跳过；非 `-v` 运行不逐条打印，`-v` 或定向运行可见）。`scripts/check.sh` 末行也会说明本次是否有 DSN；SKIP 不是 PASS。
