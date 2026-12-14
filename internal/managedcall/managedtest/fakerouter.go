@@ -44,6 +44,12 @@ type Scenario struct {
 	// DeltaDelay is inserted before each delta; a dispatch that is stopped or
 	// canceled during the delay returns early.
 	DeltaDelay time.Duration
+	// HoldStream pauses the dispatch stream after call.started and before the
+	// first delta or terminal event. A test observes the hold point through
+	// Router.HoldReached and ends it through Router.ReleaseHold or an accepted
+	// Stop. A held dispatch that is stopped returns early without a terminal
+	// event. A Router supports one hold; create a new Router for another.
+	HoldStream bool
 	// Terminal selects the terminal event: "completed" (default), "failed" or
 	// "interrupted".
 	Terminal string
@@ -92,11 +98,21 @@ type Router struct {
 	paths    []string
 	stopCh   chan struct{}
 	stopOnce sync.Once
+
+	holdReached chan struct{}
+	holdRelease chan struct{}
+	holdOnce    sync.Once
+	releaseOnce sync.Once
 }
 
 // New starts a fake Router over an httptest server. Call Close when done.
 func New() *Router {
-	r := &Router{stopCh: make(chan struct{}), byCall: make(map[string]Scenario)}
+	r := &Router{
+		stopCh:      make(chan struct{}),
+		holdReached: make(chan struct{}),
+		holdRelease: make(chan struct{}),
+		byCall:      make(map[string]Scenario),
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+PathAdmit, r.handleAdmission)
 	mux.HandleFunc("POST "+PathDispatch, r.handleDispatch)
@@ -239,6 +255,49 @@ func (r *Router) SameEnvelope() bool {
 	return string(r.admins[0]) == string(r.disps[0])
 }
 
+// HoldReached returns a channel closed once a dispatch stream configured with
+// HoldStream has sent call.started and reached its hold point. It stays open
+// when the scenario does not set HoldStream.
+func (r *Router) HoldReached() <-chan struct{} {
+	return r.holdReached
+}
+
+// ReleaseHold ends a held dispatch stream so it can continue normally. It is
+// idempotent and also safe to call when no stream is held.
+func (r *Router) ReleaseHold() {
+	r.releaseOnce.Do(func() { close(r.holdRelease) })
+}
+
+// holdDispatch blocks a held dispatch stream at the hold point. It reports
+// false when the stream must end without a terminal event because a stop was
+// accepted or the dispatch request was canceled.
+func (r *Router) holdDispatch(rq *http.Request) bool {
+	r.holdOnce.Do(func() { close(r.holdReached) })
+	select {
+	case <-r.holdRelease:
+		return true
+	case <-r.stopCh:
+		return false
+	case <-rq.Context().Done():
+		return false
+	}
+}
+
+// startDispatchStream writes the dispatch SSE headers and call.started frame,
+// then applies the scripted stream hold. It reports false when a held stream
+// must end early without a terminal event.
+func (r *Router) startDispatchStream(w http.ResponseWriter, rq *http.Request, call map[string]string, sc Scenario) bool {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	fl, _ := w.(http.Flusher)
+	writeSSEFrame(w, fl, "call.started", eventData(call, "call.started", knowledge("committed", "started", "open", "unknown"), nil))
+	if sc.HoldStream {
+		return r.holdDispatch(rq)
+	}
+	return true
+}
+
 // callFromBody extracts the call identity of a request envelope. This is test
 // support: a malformed fake request yields an empty identity rather than a
 // panic.
@@ -346,11 +405,10 @@ func (r *Router) handleDispatch(w http.ResponseWriter, rq *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
+	if !r.startDispatchStream(w, rq, call, sc) {
+		return
+	}
 	fl, _ := w.(http.Flusher)
-	writeSSEFrame(w, fl, "call.started", eventData(call, "call.started", knowledge("committed", "started", "open", "unknown"), nil))
 
 	for _, delta := range sc.Deltas {
 		if !r.waitDelta(rq, sc.DeltaDelay) {
