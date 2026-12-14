@@ -167,23 +167,33 @@ func TestManagedTurnDeadlineIsReportedAsFailure(t *testing.T) {
 	}
 }
 
-// TestManagedTurnStopCancelsUpstream checks that an Agent Stop reaches the
-// Router stop operation and the turn ends stopped, not completed.
+// waitRouterHold waits for the fake Router to report that its dispatch stream
+// has reached the scripted hold point after call.started.
+func waitRouterHold(t *testing.T, router *managedtest.Router) {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-router.HoldReached():
+	case <-timer.C:
+		t.Fatal("fake router never reached its dispatch hold point")
+	}
+}
+
+// TestManagedTurnStopCancelsUpstream checks that an Agent Stop issued while
+// the Router dispatch stream is open reaches the Router stop operation and the
+// turn ends stopped, not completed. The fake Router holds the stream after
+// call.started and signals HoldReached; the Stop is sent only after that
+// signal, so the in-flight cancellation path is entered deterministically
+// instead of racing a wall-clock in-flight window.
 func TestManagedTurnStopCancelsUpstream(t *testing.T) {
 	svc, store, router := newManagedEnv(t, managedtest.Scenario{
 		Deltas:     []string{"one", "two", "three"},
-		DeltaDelay: 40 * time.Millisecond,
+		HoldStream: true,
 	})
+	defer router.ReleaseHold()
 	turn := startManagedTurn(t, svc, "request-1", "input-1", "the admitted input")
-	// Wait until the dispatch has actually reached the fake Router, so the Stop
-	// exercises the in-flight cancellation path rather than the pre-dispatch one.
-	dispatchDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(dispatchDeadline) {
-		if _, dispatch, _ := router.Counts(); dispatch >= 1 {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitRouterHold(t, router)
 
 	receipt, err := svc.Stop(context.Background(), testScope, turn.RunID, "stop-1")
 	if err != nil {
@@ -226,6 +236,56 @@ func TestManagedTurnStopCancelsUpstream(t *testing.T) {
 	dispatchCall := decodeCallOfBody(t, router.DispatchBodies()[0])
 	if call["call_id"] != dispatchCall["call_id"] || call["namespace"] != dispatchCall["namespace"] {
 		t.Fatalf("stop call = %v; want the dispatched call %v", call, dispatchCall)
+	}
+}
+
+// TestManagedTurnUnconfirmedStopStaysUnknown covers the other legal branch of
+// an in-flight Stop: when the Router does not confirm the stop (result
+// unknown), the turn must be recorded as unknown with stop_unconfirmed, never
+// washed into stopped or completed. The Stop receipt still reports only that
+// the request was accepted, and the held stream ends when the adapter cancels
+// it after the unconfirmed stop.
+func TestManagedTurnUnconfirmedStopStaysUnknown(t *testing.T) {
+	svc, store, router := newManagedEnv(t, managedtest.Scenario{
+		Deltas:     []string{"one", "two", "three"},
+		HoldStream: true,
+		StopResult: "unknown",
+	})
+	defer router.ReleaseHold()
+	turn := startManagedTurn(t, svc, "request-1", "input-1", "the admitted input")
+	waitRouterHold(t, router)
+
+	receipt, err := svc.Stop(context.Background(), testScope, turn.RunID, "stop-1")
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if receipt.Outcome != runflow.StopRequested {
+		t.Fatalf("stop outcome = %s; want stop-requested", receipt.Outcome)
+	}
+
+	view := waitManagedTerminal(t, svc, turn.RunID)
+	if view.Turn.State != runflow.StateUnknown {
+		t.Fatalf("state = %s; want unknown when the Router does not confirm the stop", view.Turn.State)
+	}
+	events := storeEvents(t, store, turn.RunID)
+	if got := events[len(events)-1].Type; got != runflow.EventTurnUnknown {
+		t.Fatalf("last event = %s; want turn.unknown", got)
+	}
+	if payload := lastPayload(t, events); !strings.Contains(payload, "stop_unconfirmed") {
+		t.Fatalf("turn.unknown payload = %s; want stop_unconfirmed", payload)
+	}
+	var completed int
+	for _, ev := range events {
+		if ev.Type == runflow.EventTurnCompleted {
+			completed++
+		}
+	}
+	if completed != 0 {
+		t.Fatal("unknown turn synthesized turn.completed")
+	}
+	admit, dispatch, stopCount := router.Counts()
+	if admit != 1 || dispatch != 1 || stopCount != 1 {
+		t.Fatalf("router counts = %d/%d/%d; want 1/1/1", admit, dispatch, stopCount)
 	}
 }
 
