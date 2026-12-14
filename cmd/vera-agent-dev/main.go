@@ -118,74 +118,218 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
-func run(args []string) int {
+// devFlags holds the pointers to every command-line flag of the development
+// host. Registration, parsing and startup validation are separated from the run
+// orchestration so the CLI surface is one small, test-pinnable function.
+type devFlags struct {
+	devUnauthenticated *bool
+	addr               *string
+	agentInstance      *string
+	accessPath         *string
+	workspaceRoot      *string
+	toolPermitVersion  *int
+	toolRootRef        *string
+	m3WorktreeBase     *string
+	m3TargetRepo       *string
+	m3VerifyManifest   *string
+	m3PrecheckReviewer *string
+	m3FileTier         *string
+	m3NetworkTier      *string
+	m3ShellWriteDomain *string
+	m3ShellBackend     *string
+	groupWorkspaceRoot *string
+	groupFileA         *string
+	groupFileB         *string
+	titleLLM           *bool
+}
+
+// registerDevFlags registers every flag of the development host on fs. The
+// names, defaults and usage strings are the CLI contract; run only consumes the
+// returned pointers. Keeping registration separate lets a test pin the whole
+// flag set without starting the host.
+func registerDevFlags(fs *flag.FlagSet) *devFlags {
+	f := &devFlags{}
+	f.devUnauthenticated = fs.Bool("dev-unauthenticated", false,
+		"enable the development-only host (required)")
+	f.addr = fs.String("addr", "127.0.0.1:0", "loopback listen address")
+	f.agentInstance = fs.String("agent-instance", "",
+		"agent instance id reported by GET /health; generated and logged when empty")
+	f.accessPath = fs.String("access-file", "",
+		"path to the owner-injected access file: {\"subject\",\"scope\",\"expires_at\"}")
+	f.workspaceRoot = fs.String("workspace-root", "",
+		"absolute workspace directory for the M2 read-only tool seam; empty disables the tool seam")
+	f.toolPermitVersion = fs.Int("tool-permit-version", 0,
+		"read-only range permit version; zero means 1 when --workspace-root is set")
+	f.toolRootRef = fs.String("tool-root-ref", "",
+		"opaque, non-secret root reference for the tool permit; empty means dev-workspace")
+	f.m3WorktreeBase = fs.String("m3-worktree-base", "",
+		"absolute directory below which the M3 host creates one detached worktree per task; empty leaves the /m3 surface not configured")
+	f.m3TargetRepo = fs.String("m3-target-repo", "",
+		"absolute root of the one target Git work tree the M3 host may use; a request can never supply or widen it")
+	f.m3VerifyManifest = fs.String("m3-verify-manifest", "",
+		"path to the task-level fixed-verification manifest JSON; empty leaves the /m3 surface not configured")
+	f.m3PrecheckReviewer = fs.String("m3-precheck-reviewer", "none",
+		"development-only deterministic M3 precheck reviewer: none|accept|reject|needs-human|unavailable")
+	f.m3FileTier = fs.String("m3-file-tier", "",
+		"declared M3 execution file tier: read-only|workspace-write; empty derives workspace-write from the task contract (the generic default without a contract is read-only)")
+	f.m3NetworkTier = fs.String("m3-network-tier", "",
+		"declared M3 execution network tier: none|allowlist; empty means none (allowlist is declared but has no egress enforcement, so network effects are refused)")
+	f.m3ShellWriteDomain = fs.String("m3-shell-write-domain", "",
+		"task-worktree-relative directory granted to the bounded M3 shell tool (must exist in --m3-target-repo); empty leaves the shell tool unexposed")
+	f.m3ShellBackend = fs.String("m3-shell-backend", m3ShellBackendNone,
+		"sandbox backend of the bounded M3 shell tool: none|podman; podman is the only implemented backend and its availability is probed at startup")
+	f.groupWorkspaceRoot = fs.String("group-workspace-root", "",
+		"absolute directory of the group workers' fixed M2 read-only root; empty leaves the /group run surface not configured")
+	f.groupFileA = fs.String("group-file-a", "",
+		"group workspace relative file read by roster worker 1; empty leaves the /group run surface not configured")
+	f.groupFileB = fs.String("group-file-b", "",
+		"group workspace relative file read by roster worker 2; empty leaves the /group run surface not configured")
+	f.titleLLM = fs.Bool("title-llm", false,
+		"generate an LLM session title after the first input (uses the configured Router; default off keeps model_calls at 0)")
+	return f
+}
+
+// parseDevFlags parses args through the development host's own flag set. A
+// parse error (including --help) keeps the flag package's stderr output and
+// returns status 2, exactly as the original inline parse did.
+func parseDevFlags(args []string) (*devFlags, int) {
 	fs := flag.NewFlagSet("vera-agent-dev", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	devUnauthenticated := fs.Bool("dev-unauthenticated", false,
-		"enable the development-only host (required)")
-	addr := fs.String("addr", "127.0.0.1:0", "loopback listen address")
-	agentInstance := fs.String("agent-instance", "",
-		"agent instance id reported by GET /health; generated and logged when empty")
-	accessPath := fs.String("access-file", "",
-		"path to the owner-injected access file: {\"subject\",\"scope\",\"expires_at\"}")
-	workspaceRoot := fs.String("workspace-root", "",
-		"absolute workspace directory for the M2 read-only tool seam; empty disables the tool seam")
-	toolPermitVersion := fs.Int("tool-permit-version", 0,
-		"read-only range permit version; zero means 1 when --workspace-root is set")
-	toolRootRef := fs.String("tool-root-ref", "",
-		"opaque, non-secret root reference for the tool permit; empty means dev-workspace")
-	m3WorktreeBase := fs.String("m3-worktree-base", "",
-		"absolute directory below which the M3 host creates one detached worktree per task; empty leaves the /m3 surface not configured")
-	m3TargetRepo := fs.String("m3-target-repo", "",
-		"absolute root of the one target Git work tree the M3 host may use; a request can never supply or widen it")
-	m3VerifyManifest := fs.String("m3-verify-manifest", "",
-		"path to the task-level fixed-verification manifest JSON; empty leaves the /m3 surface not configured")
-	m3PrecheckReviewer := fs.String("m3-precheck-reviewer", "none",
-		"development-only deterministic M3 precheck reviewer: none|accept|reject|needs-human|unavailable")
-	m3FileTier := fs.String("m3-file-tier", "",
-		"declared M3 execution file tier: read-only|workspace-write; empty derives workspace-write from the task contract (the generic default without a contract is read-only)")
-	m3NetworkTier := fs.String("m3-network-tier", "",
-		"declared M3 execution network tier: none|allowlist; empty means none (allowlist is declared but has no egress enforcement, so network effects are refused)")
-	m3ShellWriteDomain := fs.String("m3-shell-write-domain", "",
-		"task-worktree-relative directory granted to the bounded M3 shell tool (must exist in --m3-target-repo); empty leaves the shell tool unexposed")
-	m3ShellBackend := fs.String("m3-shell-backend", m3ShellBackendNone,
-		"sandbox backend of the bounded M3 shell tool: none|podman; podman is the only implemented backend and its availability is probed at startup")
-	groupWorkspaceRoot := fs.String("group-workspace-root", "",
-		"absolute directory of the group workers' fixed M2 read-only root; empty leaves the /group run surface not configured")
-	groupFileA := fs.String("group-file-a", "",
-		"group workspace relative file read by roster worker 1; empty leaves the /group run surface not configured")
-	groupFileB := fs.String("group-file-b", "",
-		"group workspace relative file read by roster worker 2; empty leaves the /group run surface not configured")
-	titleLLM := fs.Bool("title-llm", false,
-		"generate an LLM session title after the first input (uses the configured Router; default off keeps model_calls at 0)")
+	f := registerDevFlags(fs)
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return nil, 2
 	}
-	if !*devUnauthenticated {
+	return f, 0
+}
+
+// validateDevFlags applies the host's startup admission checks: the explicit
+// development opt-in, a loopback listen address and a usable access file. Every
+// refusal keeps its original stderr message and exits with status 2.
+func validateDevFlags(f *devFlags) (*devhttp.AccessFile, int) {
+	if !*f.devUnauthenticated {
 		fmt.Fprintln(os.Stderr, "refusing to start: --dev-unauthenticated is required")
 		fmt.Fprintln(os.Stderr, "this host is development-only, loopback-only and access-file-scoped")
-		return 2
+		return nil, 2
 	}
-	if err := devhttp.ValidateListenAddr(*addr); err != nil {
+	if err := devhttp.ValidateListenAddr(*f.addr); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid listen address: %v\n", err)
-		return 2
+		return nil, 2
 	}
-	if *accessPath == "" {
+	if *f.accessPath == "" {
 		fmt.Fprintln(os.Stderr, "refusing to start: --access-file is required")
-		return 2
+		return nil, 2
 	}
 
 	// The access file must yield a current access basis at startup; otherwise
 	// the host would serve nothing but denials.
-	accessFile, err := devhttp.LoadAccessFile(*accessPath)
+	accessFile, err := devhttp.LoadAccessFile(*f.accessPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "access file is not usable: %v\n", err)
-		return 2
+		return nil, 2
+	}
+	return accessFile, 0
+}
+
+// devHost owns every resource the development host assembles in run. close()
+// releases the acquired resources in the original reverse order (run service,
+// title service, backend); run defers it once so a partial assembly failure
+// releases exactly what had already been acquired.
+type devHost struct {
+	backend        store.Backend
+	signalDB       signallog.DB
+	source         string
+	statusLine     string
+	instanceID     string
+	accessPath     string
+	gate           *sessioninput.Gate
+	startupGrant   devhttp.AccessGrant
+	toolSeam       devhttp.ToolSeam
+	model          runflow.Model
+	modelLine      string
+	signalSink     runflow.SignalSink
+	signalLine     string
+	titleLine      string
+	titleScheduler devhttp.TitleScheduler
+	titleService   *titlegen.Service
+	runService     *runflow.Service
+	m3Config       *devhttp.M3HostConfig
+	m3Line         string
+	groupConfig    *devhttp.GroupHostConfig
+	groupLine      string
+	groupWriteLine string
+	hostAllowlist  []string
+	listener       net.Listener
+	handlerConfig  devhttp.Config
+	server         *http.Server
+	modelCalls     atomic.Int64
+	toolCalls      atomic.Int64
+}
+
+// close releases the owned resources in the same LIFO order the original
+// per-resource defers used: run service, then title service, then backend.
+func (h *devHost) close() {
+	if h.runService != nil {
+		h.runService.Close()
+	}
+	if h.titleService != nil {
+		h.titleService.Close()
+	}
+	if h.backend != nil {
+		_ = h.backend.Close()
+	}
+}
+
+// runCounters returns the shared model/tool counters every assembled seam
+// observes. The counters live on the host so the title service, the run
+// service, the M3 surface and the group host all report into the same pair.
+func (h *devHost) runCounters() runflow.Counters {
+	return runflow.Counters{ModelCalls: &h.modelCalls, ToolCalls: &h.toolCalls}
+}
+
+// run is the composition root of the development host: parse and validate the
+// flags, open the selected store, assemble the runtime and optional surfaces,
+// listen, build the handler and serve. Each step lives in its own small helper
+// so the orchestration itself stays within the function-length standard.
+func run(args []string) int {
+	opts, code := parseDevFlags(args)
+	if code != 0 {
+		return code
+	}
+	accessFile, code := validateDevFlags(opts)
+	if code != 0 {
+		return code
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	h := &devHost{accessPath: *opts.accessPath}
+	defer h.close()
+
+	if code := h.openStore(ctx); code != 0 {
+		return code
+	}
+	if code := h.initRuntime(accessFile, opts); code != 0 {
+		return code
+	}
+	if code := h.buildRunService(ctx, opts); code != 0 {
+		return code
+	}
+	if code := h.selectSurfaces(ctx, opts); code != 0 {
+		return code
+	}
+	if code := h.listen(*opts.addr); code != 0 {
+		return code
+	}
+	if code := h.buildHandler(accessFile); code != 0 {
+		return code
+	}
+	return h.serve(ctx)
+}
+
+// openStore selects the persistence backend and records its signal-log
+// transaction seam, origin label and startup status line on the host.
+func (h *devHost) openStore(ctx context.Context) int {
 	// Store selection: an explicit PostgreSQL DSN is the authoritative path.
 	// Without one, the host falls back to the single-user SQLite bootstrap
 	// store so that one device can run with zero external services. The SQLite
@@ -195,18 +339,25 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "store: %s\n", failureClass(err))
 		return 1
 	}
-	defer func() { _ = backend.Close() }()
+	h.backend, h.signalDB, h.source, h.statusLine = backend, signalDB, source, statusLine
+	return 0
+}
 
-	instanceID := *agentInstance
-	if instanceID == "" {
-		instanceID, err = devhttp.NewInstanceID()
+// initRuntime builds the request-independent runtime seams after the store is
+// open: the instance id, the input gate, the startup access read and the
+// read-only tool seam bound to its trusted scope.
+func (h *devHost) initRuntime(accessFile *devhttp.AccessFile, opts *devFlags) int {
+	var err error
+	h.instanceID = *opts.agentInstance
+	if h.instanceID == "" {
+		h.instanceID, err = devhttp.NewInstanceID()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "generate instance id: %v\n", err)
 			return 1
 		}
 	}
 
-	gate := sessioninput.NewGate(backend, nil, devhttp.AccessBasisVerifier)
+	h.gate = sessioninput.NewGate(h.backend, nil, devhttp.AccessBasisVerifier)
 
 	// The startup access read binds the tool permit to the trusted scope. The
 	// HTTP host re-reads the file on every request, so a rotated/expired basis
@@ -216,70 +367,86 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "access file is not usable: %v\n", err)
 		return 2
 	}
+	h.startupGrant = startupGrant
 	toolSeam, err := devhttp.BuildToolSeam(devhttp.ToolHostConfig{
-		WorkspaceRoot: *workspaceRoot,
-		PermitVersion: *toolPermitVersion,
-		RootRef:       *toolRootRef,
+		WorkspaceRoot: *opts.workspaceRoot,
+		PermitVersion: *opts.toolPermitVersion,
+		RootRef:       *opts.toolRootRef,
 	}, startupGrant.Scope)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "tool seam: %v\n", err)
 		return 2
 	}
+	h.toolSeam = toolSeam
+	return 0
+}
 
+// buildRunService selects the fail-closed model path, the optional signal sink
+// and the optional LLM title service, then builds and recovers the turn/run
+// service. Every failure keeps the original stderr text and exit status.
+func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 	// M1-A2: the managed call adapter is the only model path. It is configured
 	// exclusively from environment variables and fails closed when the Router
 	// connection configuration is absent; there is no silent fake-model fallback
 	// in the development host. Turn/run facts go to the durable PostgreSQL
 	// authority whenever that backend is the selected one; on the SQLite
 	// bootstrap path they are process-local.
-	model, modelLine := selectModel()
-	runStore := backend
+	h.model, h.modelLine = selectModel()
+	runStore := h.backend
 	// The turn signal trace is an optional audit seam. It is enabled only on
 	// the PostgreSQL path: the SQLite bootstrap store has no signal schema and
 	// startup never migrates or creates partitions, so the bootstrap path emits
 	// no signal at all.
-	signalSink, signalLine := selectSignalSink(signalDB)
-	var modelCalls, toolCalls atomic.Int64
-	titleGen, titleLine, err := selectTitleGenerator(*titleLLM)
+	h.signalSink, h.signalLine = selectSignalSink(h.signalDB)
+	titleGen, titleLine, err := selectTitleGenerator(*opts.titleLLM)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "title LLM: %v\n", err)
 		return 2
 	}
+	h.titleLine = titleLine
 	var titleScheduler devhttp.TitleScheduler
 	if titleGen != nil {
-		titleService, err := titlegen.NewService(backend, titleGen, titlegen.Config{
-			OnModelCall: func() { modelCalls.Add(1) },
+		titleService, err := titlegen.NewService(h.backend, titleGen, titlegen.Config{
+			OnModelCall: func() { h.modelCalls.Add(1) },
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "title LLM: %v\n", err)
 			return 1
 		}
-		// Close before the backend closes: the deferred order is LIFO, and the
-		// backend was deferred earlier in this function.
-		defer titleService.Close()
+		// Close before the backend closes: close() releases the run service
+		// first, then the title service, then the backend that was opened
+		// earlier by run.
+		h.titleService = titleService
 		titleScheduler = titleService
 	}
+	h.titleScheduler = titleScheduler
 	runService, err := runflow.NewService(runflow.Config{
 		Store:           runStore,
-		Model:           model,
-		Counters:        runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
-		ToolExecutor:    toolSeam.Executor,
-		ToolPermit:      toolSeam.Permit,
-		ToolDefinitions: toolSeam.Definitions,
-		Signals:         signalSink,
+		Model:           h.model,
+		Counters:        h.runCounters(),
+		ToolExecutor:    h.toolSeam.Executor,
+		ToolPermit:      h.toolSeam.Permit,
+		ToolDefinitions: h.toolSeam.Definitions,
+		Signals:         h.signalSink,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "build turn/run service: %v\n", err)
 		return 1
 	}
-	defer runService.Close()
-	if recovered, err := runService.Recover(ctx, startupGrant.Scope); err != nil {
+	h.runService = runService
+	if recovered, err := h.runService.Recover(ctx, h.startupGrant.Scope); err != nil {
 		fmt.Fprintf(os.Stderr, "recover open runs: %v\n", err)
 		return 1
 	} else if recovered > 0 {
 		log.Printf("recovered %d open run(s) as unknown after restart", recovered)
 	}
+	return 0
+}
 
+// selectSurfaces assembles the optional M3 controlled-change surface and the
+// optional stage-3 group-run surface from host-only flags. A failed M3 shell
+// selection keeps its classified exit status (m3ShellExitCode).
+func (h *devHost) selectSurfaces(ctx context.Context, opts *devFlags) int {
 	// M3 host surface: host-only configuration of the controlled-change
 	// worktree lifecycle, the task-bound run seams, the declared execution tiers,
 	// the policy audit sink and the optional bounded shell grant. A request can
@@ -288,19 +455,20 @@ func run(args []string) int {
 	// startup explicitly (selectM3Surface owns the validation and the startup
 	// line).
 	m3Config, m3Line, m3Err := selectM3SurfaceForHost(ctx, m3SurfaceFlags{
-		worktreeBase:     *m3WorktreeBase,
-		targetRepo:       *m3TargetRepo,
-		manifestPath:     *m3VerifyManifest,
-		reviewerVerdict:  *m3PrecheckReviewer,
-		fileTier:         *m3FileTier,
-		networkTier:      *m3NetworkTier,
-		shellWriteDomain: *m3ShellWriteDomain,
-		shellBackend:     *m3ShellBackend,
-	}, model, runflow.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls}, signalDB)
+		worktreeBase:     *opts.m3WorktreeBase,
+		targetRepo:       *opts.m3TargetRepo,
+		manifestPath:     *opts.m3VerifyManifest,
+		reviewerVerdict:  *opts.m3PrecheckReviewer,
+		fileTier:         *opts.m3FileTier,
+		networkTier:      *opts.m3NetworkTier,
+		shellWriteDomain: *opts.m3ShellWriteDomain,
+		shellBackend:     *opts.m3ShellBackend,
+	}, h.model, h.runCounters(), h.signalDB)
 	if m3Err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", m3Err)
 		return m3ShellExitCode(m3Err)
 	}
+	h.m3Config, h.m3Line = m3Config, m3Line
 
 	// Stage-3 group run surface: the dev-only POST /group/runs entry. Everything
 	// a request must not widen (workspace, roster files, permit scope, model) is
@@ -309,10 +477,16 @@ func run(args []string) int {
 	// progress state needs the exec layer, which the SQLite bootstrap backend
 	// explicitly does not have. An incomplete configuration leaves the route in
 	// the explicit 503 not_configured state instead of a half-enabled surface.
-	groupConfig, groupLine, groupWriteLine := selectGroupHost(*groupWorkspaceRoot, *groupFileA, *groupFileB,
-		backend, signalSink, model, startupGrant.Scope)
+	h.groupConfig, h.groupLine, h.groupWriteLine = selectGroupHost(*opts.groupWorkspaceRoot, *opts.groupFileA, *opts.groupFileB,
+		h.backend, h.signalSink, h.model, h.startupGrant.Scope)
+	return 0
+}
 
-	listener, err := net.Listen("tcp", *addr)
+// listen opens the loopback listener and derives its Host allowlist. A
+// non-loopback listener or an empty allowlist closes the listener and fails
+// startup instead of serving.
+func (h *devHost) listen(addr string) int {
+	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "listen: %v\n", err)
 		return 1
@@ -329,76 +503,95 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "refusing start: listener address yielded no Host allowlist")
 		return 1
 	}
+	h.listener = listener
+	h.hostAllowlist = hostAllowlist
+	return 0
+}
 
+// buildHandler completes the wire-facing configuration and builds the HTTP
+// handler. A handler refusal closes the listener and exits 1.
+func (h *devHost) buildHandler(accessFile *devhttp.AccessFile) int {
 	handlerConfig := hostWireConfig(devhttp.Config{
 		Enabled:       true,
-		Gate:          gate,
-		Titles:        titleScheduler,
-		Runs:          runService,
-		Reviews:       backend,
-		M3:            m3Config,
-		Group:         groupConfig,
-		InstanceID:    instanceID,
-		HostAllowlist: hostAllowlist,
+		Gate:          h.gate,
+		Titles:        h.titleScheduler,
+		Runs:          h.runService,
+		Reviews:       h.backend,
+		M3:            h.m3Config,
+		Group:         h.groupConfig,
+		InstanceID:    h.instanceID,
+		HostAllowlist: h.hostAllowlist,
 		Access:        accessFile,
-		Counters:      devhttp.Counters{ModelCalls: &modelCalls, ToolCalls: &toolCalls},
-	}, source, backend)
+		Counters:      devhttp.Counters{ModelCalls: &h.modelCalls, ToolCalls: &h.toolCalls},
+	}, h.source, h.backend)
+	h.handlerConfig = handlerConfig
 	handler, err := devhttp.NewHandler(handlerConfig)
 	if err != nil {
-		_ = listener.Close()
+		_ = h.listener.Close()
 		fmt.Fprintf(os.Stderr, "build handler: %v\n", err)
 		return 1
 	}
+	h.server = newDevHTTPServer(handler)
+	return 0
+}
 
-	srv := newDevHTTPServer(handler)
+// serve wires graceful shutdown, logs every startup line in the original order
+// and serves the listener until shutdown or a serve failure.
+func (h *devHost) serve(ctx context.Context) int {
+	srv := h.server
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
-
-	log.Printf("!!! DEVELOPMENT ONLY: loopback-only, access-file-scoped, no isolation !!!")
-	log.Printf("agent instance id: %s", instanceID)
-	log.Printf("access file: %s", *accessPath)
-	// The status line is decided once, together with the backend, by
-	// openBackend. It is never inferred from the schema version: a bootstrap
-	// schema that happened to reach the PostgreSQL version number must not be
-	// logged as PostgreSQL.
-	log.Printf("store: %s (internal schema version %d; wire schema_version %d)",
-		statusLine, backend.SchemaVersion(), handlerConfig.SchemaVersion)
-	capabilities := backend.Capabilities()
-	if capabilities.DurableRuns {
-		log.Printf("turn/run facts: durable (PostgreSQL authority)")
-	} else {
-		log.Printf("turn/run facts: process-local in-memory (durable PostgreSQL is the acceptance authority)")
-	}
-	if capabilities.DurableReviews {
-		log.Printf("review decisions: durable (%s)", source)
-	} else {
-		log.Printf("review decisions: process-local in-memory")
-	}
-	if capabilities.ExecLayer {
-		log.Printf("exec layer: task plans and append-only steps (%s)", source)
-	} else {
-		log.Printf("exec layer: unavailable (%s); the agent group requires PostgreSQL", source)
-	}
-	log.Printf("%s", modelLine)
-	log.Printf("%s", titleLine)
-	log.Printf("%s", signalLine)
-	log.Printf("%s", toolSeam.StatusLine())
-	log.Printf("%s", m3Line)
-	logGroupStartup(groupLine, groupWriteLine)
-	log.Printf("listening on http://%s", listener.Addr().String())
-	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	h.logStartup()
+	if err := srv.Serve(h.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintln(os.Stderr, "serve failed")
 		return 1
 	}
 	return 0
 }
 
-// logGroupStartup prints the bounded group startup lines. It is a helper so the
-// long allowlisted run() does not grow with the second line (R43).
+// logStartup prints the assembled host's startup lines. Their text and order
+// are the startup contract: existing acceptance checks and operators read them.
+func (h *devHost) logStartup() {
+	log.Printf("!!! DEVELOPMENT ONLY: loopback-only, access-file-scoped, no isolation !!!")
+	log.Printf("agent instance id: %s", h.instanceID)
+	log.Printf("access file: %s", h.accessPath)
+	// The status line is decided once, together with the backend, by
+	// openBackend. It is never inferred from the schema version: a bootstrap
+	// schema that happened to reach the PostgreSQL version number must not be
+	// logged as PostgreSQL.
+	log.Printf("store: %s (internal schema version %d; wire schema_version %d)",
+		h.statusLine, h.backend.SchemaVersion(), h.handlerConfig.SchemaVersion)
+	capabilities := h.backend.Capabilities()
+	if capabilities.DurableRuns {
+		log.Printf("turn/run facts: durable (PostgreSQL authority)")
+	} else {
+		log.Printf("turn/run facts: process-local in-memory (durable PostgreSQL is the acceptance authority)")
+	}
+	if capabilities.DurableReviews {
+		log.Printf("review decisions: durable (%s)", h.source)
+	} else {
+		log.Printf("review decisions: process-local in-memory")
+	}
+	if capabilities.ExecLayer {
+		log.Printf("exec layer: task plans and append-only steps (%s)", h.source)
+	} else {
+		log.Printf("exec layer: unavailable (%s); the agent group requires PostgreSQL", h.source)
+	}
+	log.Printf("%s", h.modelLine)
+	log.Printf("%s", h.titleLine)
+	log.Printf("%s", h.signalLine)
+	log.Printf("%s", h.toolSeam.StatusLine())
+	log.Printf("%s", h.m3Line)
+	logGroupStartup(h.groupLine, h.groupWriteLine)
+	log.Printf("listening on http://%s", h.listener.Addr().String())
+}
+
+// logGroupStartup prints the bounded group startup lines from the assembled
+// host's startup logging (R43).
 func logGroupStartup(line, writeLine string) {
 	log.Printf("%s", line)
 	if writeLine != "" {
