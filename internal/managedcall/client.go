@@ -263,14 +263,6 @@ func chatTools(definitions []runflow.ToolDefinition) ([]chatToolJSON, error) {
 func chatMessages(text string, batches []runflow.ToolBatchSummary, definitions []runflow.ToolDefinition, derived []runflow.DerivedSegment) ([]chatMessageJSON, error) {
 	messages := make([]chatMessageJSON, 0, 2+len(derived)+2*len(batches))
 	messages = append(messages, chatMessageJSON{Role: "system", Content: systemMessage(definitions)})
-	// Persisted compaction notes follow the baseline system message in history
-	// order. They are assistant-role notes (never system instructions, user
-	// authorization or tool results), clearly labelled as non-authoritative,
-	// and the original user text plus tool batches below stay unchanged. With
-	// no derived segments this loop adds nothing, keeping the request identical.
-	for _, segment := range derived {
-		messages = append(messages, compactionNoteMessage(segment))
-	}
 	messages = append(messages, chatMessageJSON{Role: "user", Content: text})
 	for _, batch := range batches {
 		if len(batch.Calls) != len(batch.Results) {
@@ -308,6 +300,15 @@ func chatMessages(text string, batches []runflow.ToolBatchSummary, definitions [
 		}
 		messages = append(messages, assistant)
 		messages = append(messages, results...)
+	}
+	// Persisted compaction notes are appended after the complete original
+	// system/user/tool sequence, preserving every existing message index and
+	// prefix byte (ADR-081: additions never reorder an existing prefix). They
+	// are assistant-role notes (never system instructions, user authorization
+	// or tool results), clearly labelled as non-authoritative. With no derived
+	// segments this loop adds nothing, keeping the request identical.
+	for _, segment := range derived {
+		messages = append(messages, compactionNoteMessage(segment))
 	}
 	return messages, nil
 }

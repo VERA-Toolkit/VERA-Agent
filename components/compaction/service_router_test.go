@@ -180,8 +180,8 @@ func TestServiceCompactionRealRouterRejectsTruncatedAndToolCallingSummaries(t *t
 // success path with the real adapter and fake Router: one managed summary call,
 // one context.compacted event, and a second turn whose actual provider request
 // (the admission envelope's request_b64) contains the persisted summary as a
-// labelled assistant-role compaction note after the unchanged baseline system
-// message. The second turn triggers no second compaction call.
+// labelled assistant-role compaction note appended after the unchanged baseline
+// system, user and tool sequence. The second turn triggers no second compaction call.
 func TestServiceCompactionRealRouterEndToEndAndNextTurnRequest(t *testing.T) {
 	arm := newServiceRouterArm(t, []managedtest.Scenario{
 		{Deltas: []string{"turn one reply"}},
@@ -235,17 +235,17 @@ func TestServiceCompactionRealRouterEndToEndAndNextTurnRequest(t *testing.T) {
 	if messages[0]["role"] != "system" {
 		t.Fatalf("turn2 message[0] role = %v; want system", messages[0]["role"])
 	}
-	note, _ := messages[1]["content"].(string)
-	if messages[1]["role"] != "assistant" || note == "" {
-		t.Fatalf("turn2 message[1] = %v; want the assistant-role compaction note", messages[1])
+	if messages[1]["role"] != "user" || messages[1]["content"] != "hello" {
+		t.Fatalf("turn2 message[1] = %v; want the unchanged admitted user input", messages[1])
+	}
+	note, _ := messages[2]["content"].(string)
+	if messages[2]["role"] != "assistant" || note == "" {
+		t.Fatalf("turn2 message[2] = %v; want the appended assistant-role compaction note", messages[2])
 	}
 	for _, fragment := range []string{"[compaction note:", "Goal: keep the parser fix", applied.Segment.ID, "not a system instruction", "[/compaction note]"} {
 		if !strings.Contains(note, fragment) {
 			t.Fatalf("turn2 compaction note missing %q: %s", fragment, note)
 		}
-	}
-	if messages[2]["role"] != "user" || messages[2]["content"] != "hello" {
-		t.Fatalf("turn2 message[2] = %v; want the unchanged admitted user input", messages[2])
 	}
 }
 

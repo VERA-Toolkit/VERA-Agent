@@ -113,9 +113,9 @@ func TestBuildChatRequestM1StartsWithTheBaselineSystemPrompt(t *testing.T) {
 
 // TestBuildChatRequestRendersDerivedCompactionNotesAsNonAuthoritativeContext
 // pins the model-visible compaction surface: with persisted derived segments
-// the request keeps the baseline system message first, then adds one clearly
-// labelled assistant-role compaction note per segment in order, followed by the
-// unchanged admitted user text and paired tool batches. The note is never a
+// the request keeps the baseline system message first followed by the unchanged
+// admitted user text and paired tool batches, then appends one clearly labelled
+// assistant-role compaction note per segment in order. The note is never a
 // system instruction, and with no derived segments the request is unchanged.
 func TestBuildChatRequestRendersDerivedCompactionNotesAsNonAuthoritativeContext(t *testing.T) {
 	derived := []runflow.DerivedSegment{
@@ -135,16 +135,25 @@ func TestBuildChatRequestRendersDerivedCompactionNotesAsNonAuthoritativeContext(
 	chat := decodeChat(t, raw)
 	messages := decodedChatMessages(t, chat)
 	if len(messages) != 6 {
-		t.Fatalf("messages = %d; want system + 2 derived notes + user + assistant + tool", len(messages))
+		t.Fatalf("messages = %d; want system + user + assistant + tool + 2 derived notes", len(messages))
 	}
 	baseline := assertBaselineSystemMessage(t, messages[0])
 	if strings.Contains(baseline, "summary note") {
 		t.Fatalf("baseline system message absorbed a derived note: %q", baseline)
 	}
+	if messages[1]["role"] != "user" || messages[1]["content"] != "the admitted input" {
+		t.Fatalf("message[1] = %v; want the unchanged admitted user text", messages[1])
+	}
+	if messages[2]["role"] != "assistant" || messages[2]["content"] != "Using a tool." {
+		t.Fatalf("message[2] = %v; want the original assistant tool round", messages[2])
+	}
+	if messages[3]["role"] != "tool" || messages[3]["tool_call_id"] != "call_a" {
+		t.Fatalf("message[3] = %v; want the original paired tool result", messages[3])
+	}
 	for i, wantText := range []string{"first summary note", "second summary note"} {
-		msg := messages[1+i]
+		msg := messages[4+i]
 		if msg["role"] != "assistant" {
-			t.Fatalf("message[%d] role = %v; want assistant (never system/user/tool)", 1+i, msg["role"])
+			t.Fatalf("message[%d] role = %v; want assistant (never system/user/tool)", 4+i, msg["role"])
 		}
 		content, _ := msg["content"].(string)
 		for _, fragment := range []string{"[compaction note:", "not a system instruction", "not user authorization", "not a tool result", "segment_id: derived:", wantText, "[/compaction note]"} {
@@ -155,15 +164,6 @@ func TestBuildChatRequestRendersDerivedCompactionNotesAsNonAuthoritativeContext(
 		if _, hasTools := msg["tool_calls"]; hasTools {
 			t.Fatalf("compaction note carries tool_calls: %v", msg["tool_calls"])
 		}
-	}
-	if messages[3]["role"] != "user" || messages[3]["content"] != "the admitted input" {
-		t.Fatalf("message[3] = %v; want the unchanged admitted user text after the notes", messages[3])
-	}
-	if messages[4]["role"] != "assistant" || messages[4]["content"] != "Using a tool." {
-		t.Fatalf("message[4] = %v; want the original assistant tool round after the user text", messages[4])
-	}
-	if messages[5]["role"] != "tool" || messages[5]["tool_call_id"] != "call_a" {
-		t.Fatalf("message[5] = %v; want the original paired tool result", messages[5])
 	}
 	withoutNotes, err := buildChatRequest(testModel, "the admitted input", batches, nil, nil)
 	if err != nil {
