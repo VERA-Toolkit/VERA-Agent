@@ -165,14 +165,17 @@ jobs:
               exit 1
               ;;
           esac
-      - name: Run the PostgreSQL-gated execution-policy audit test
-        # The durable execution-policy audit rows (#468) are written through the
-        # real append-only signal_log writer and read back by the test. A SKIP or
-        # a missing PASS fails the job, so the durable audit path cannot silently
-        # regress to "payload unit test only".
+      - name: Run the PostgreSQL-gated execution-policy audit and tier declaration tests
+        # The durable execution-policy audit rows, the host startup and task
+        # tier declaration rows, and the decision payloads are written through the
+        # real append-only signal_log writer and read back by the tests. A SKIP or
+        # a missing PASS fails the job, so the durable audit and declaration paths
+        # cannot silently regress to "payload unit test only". -p 1 runs the two
+        # packages serially so the host-scope declaration read-back in
+        # cmd/vera-agent-dev observes exactly its own two startup rows.
         run: |
           set -uo pipefail
-          out="$(go test ./internal/devhttp -run 'TestSignalPolicyAuditPostgres' -v -count=1 -timeout 5m 2>&1)"
+          out="$(go test -p 1 ./internal/devhttp ./cmd/vera-agent-dev -run '^(TestSignalPolicyAuditPostgres|TestM3TierDeclarationsPostgres|TestM3TierDeclarationFailClosedPostgres|TestM3TierStartupDeclarationsFromDifferentFlagsPostgres)$' -v -count=1 -timeout 10m 2>&1)"
           status=$?
           printf '%s\n' "$out"
           if [ "$status" -ne 0 ]; then
@@ -180,17 +183,23 @@ jobs:
           fi
           case "$out" in
             *'--- SKIP'*)
-              printf 'execution-policy audit PG test was skipped even though the DSNs are set\n' >&2
+              printf 'execution-policy PG tests were skipped even though the DSNs are set\n' >&2
               exit 1
               ;;
           esac
-          case "$out" in
-            *'--- PASS: TestSignalPolicyAuditPostgres'*) ;;
-            *)
-              printf 'required PG-gated test did not report PASS: TestSignalPolicyAuditPostgres\n' >&2
-              exit 1
-              ;;
-          esac
+          for name in \
+            TestSignalPolicyAuditPostgres \
+            TestM3TierDeclarationsPostgres \
+            TestM3TierDeclarationFailClosedPostgres \
+            TestM3TierStartupDeclarationsFromDifferentFlagsPostgres; do
+            case "$out" in
+              *"--- PASS: $name"*) ;;
+              *)
+                printf 'required PG-gated test did not report PASS: %s\n' "$name" >&2
+                exit 1
+                ;;
+            esac
+          done
       - name: PostgreSQL schema and server evidence on failure
         if: failure()
         # Keep the binary's own schema-version check, the applied migration

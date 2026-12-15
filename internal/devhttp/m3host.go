@@ -88,9 +88,9 @@ type M3HostConfig struct {
 	// none / shared-host. A request or the model can never supply or widen it.
 	Tiers *execpolicy.Tiers
 	// Audit is the optional durable execution-policy audit sink (deny/suspend/
-	// allow decisions). nil falls back to the bounded in-memory sink and the
-	// startup declaration says the policy audit is not durable; it is never
-	// presented as a signal_log write.
+	// allow decisions and host/task tier declarations). nil falls back to the
+	// bounded in-memory sink and the startup declaration says the policy audit
+	// is not durable; it is never presented as a signal_log write.
 	Audit execpolicy.AuditSink
 }
 
@@ -182,9 +182,16 @@ func (f fixedReviewer) Review(_ context.Context, _ m3precheck.ReviewRequest) (m3
 // the most recently recorded precheck and verification results (with their
 // capture time). The timestamps are kept for host-side ordering and are
 // deliberately not published on the bounded evidence read face.
+//
+// tiers is the read-only snapshot of the grant in effect when the task opened:
+// it is written once at open and never updated by any route. It is an audit
+// record of the open-time tiers, not a permanent authorization and not an
+// exemption from a later revocation or tightening; this slice has no runtime
+// tier-change API and the task table is never persisted.
 type m3TaskState struct {
 	task           *m3workspace.Task
 	spec           m3workspace.TaskSpec
+	tiers          execpolicy.Tiers
 	run            *m3RunHost
 	lastPrecheck   *m3precheck.Result
 	lastPrecheckAt time.Time
@@ -506,6 +513,7 @@ func m3TaskViewOf(state *m3TaskState) m3TaskView {
 		RepoRef:        filepath.Base(state.task.TargetRepo()),
 		WriteSetDigest: state.task.WriteSetDigest(),
 		WorktreeHead:   state.task.BaselineCommit(),
+		Tiers:          state.tiers.String(),
 	}
 }
 
@@ -568,14 +576,16 @@ func (h *handler) m3OpenTask(w http.ResponseWriter, r *http.Request) {
 		h.writeM3OpenError(w, err)
 		return
 	}
-	state := &m3TaskState{task: task, spec: spec}
+	state := &m3TaskState{task: task, spec: spec, tiers: h.m3Tiers()}
 	// The task-bound run service is created together with the task: its read
 	// root is this task's worktree and its permit is the task-level permission
 	// surface. A seam that cannot be assembled fails the open closed instead of
-	// leaving a half-bound task behind.
+	// leaving a half-bound task behind. It is assembled before any declaration
+	// row is appended, so a failed assembly leaves no durable declaration for a
+	// task that was never opened.
 	if h.cfg.M3.RunModel != nil {
 		runHost, runErr := buildM3RunHost(task, h.access(r).GrantedScope, h.cfg.M3.RunModel, h.cfg.M3.RunCounters,
-			h.m3Tiers(), h.m3Audit, h.cfg.M3.Shell)
+			state.tiers, h.m3Audit, h.cfg.M3.Shell)
 		if runErr != nil {
 			_ = m3CleanupUnboundTask(task, r.Context())
 			h.m3.abortOpen(req.TaskID)
@@ -583,6 +593,20 @@ func (h *handler) m3OpenTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		state.run = runHost
+	}
+	// The task-bound tier declaration is a durable requirement of the open: it
+	// names the same m3-task/<taskID> scope the decisions use, so it lands on the
+	// task trace before the first decision. A configured sink that refuses it
+	// fails the open closed: the assembled run service is closed, the worktree
+	// is cleaned up, no task is published and the id reservation is released.
+	// Without PostgreSQL the declaration goes to the declared bounded in-memory
+	// sink, which is NOT durable.
+	if err := h.recordTaskTierDeclaration(r.Context(), state); err != nil {
+		state.run.close()
+		_ = m3CleanupUnboundTask(task, r.Context())
+		h.m3.abortOpen(req.TaskID)
+		h.writeM3StorageUnknown(w, "m3-task")
+		return
 	}
 	h.m3.finishOpen(req.TaskID, state)
 	writeJSON(w, http.StatusCreated, m3TaskResponse{Outcome: "opened", Task: m3TaskViewOf(state)})
@@ -1079,6 +1103,9 @@ type m3TaskView struct {
 	RepoRef        string `json:"repo_ref"`
 	WriteSetDigest string `json:"write_set_digest"`
 	WorktreeHead   string `json:"worktree_head"`
+	// Tiers is the canonical token of the read-only open-time snapshot. A
+	// request can never supply or change it.
+	Tiers string `json:"tiers"`
 }
 
 type m3CandidateResponse struct {

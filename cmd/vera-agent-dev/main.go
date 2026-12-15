@@ -173,7 +173,7 @@ func registerDevFlags(fs *flag.FlagSet) *devFlags {
 	f.m3FileTier = fs.String("m3-file-tier", "",
 		"declared M3 execution file tier: read-only|workspace-write; empty derives workspace-write from the task contract (the generic default without a contract is read-only)")
 	f.m3NetworkTier = fs.String("m3-network-tier", "",
-		"declared M3 execution network tier: none|allowlist; empty means none (allowlist is declared but has no egress enforcement, so network effects are refused)")
+		"declared M3 execution network tier: none (allowlist stays in the closed vocabulary but is rejected at startup because this phase has no egress enforcement); empty keeps the task-contract baseline none")
 	f.m3ShellWriteDomain = fs.String("m3-shell-write-domain", "",
 		"task-worktree-relative directory granted to the bounded M3 shell tool (must exist in --m3-target-repo); empty leaves the shell tool unexposed")
 	f.m3ShellBackend = fs.String("m3-shell-backend", m3ShellBackendNone,
@@ -744,10 +744,10 @@ func selectM3Host(worktreeBase, targetRepo, manifestPath, reviewerVerdict string
 func selectM3Tiers(fileValue, networkValue string, shellExposed bool) (*execpolicy.Tiers, string, error) {
 	tiers, err := execpolicy.OverrideTiers(execpolicy.TaskContractTiers(), fileValue, networkValue, "")
 	if err != nil {
-		return nil, "", fmt.Errorf("execution tier flags are not in the closed set: %v", err)
+		return nil, "", fmt.Errorf("execution tier flags are not in the closed set: %w", err)
 	}
 	if err := tiers.ValidateForHost(); err != nil {
-		return nil, "", fmt.Errorf("execution tier flags are not usable: %v", err)
+		return nil, "", fmt.Errorf("execution tier flags are not usable: %w", err)
 	}
 	derivation := "derived: the task contract grants workspace-write; empty flags keep the contract baseline"
 	if strings.TrimSpace(fileValue) != "" || strings.TrimSpace(networkValue) != "" {

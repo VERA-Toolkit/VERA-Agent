@@ -86,10 +86,12 @@ func newM3ToolPolicy(tiers execpolicy.Tiers, contract m3WriteContract, scope str
 			// An exposed shell tool writes through a directory-granularity bind
 			// mount: the per-file write-set filters cannot run inside it, so the
 			// file axis is partial in every refusal/audit of this run. The partial
-			// is only live when the shell can actually execute under the grant; a
-			// read-only or network-allowlist tier refuses every shell call before
-			// it can write, so the file axis stays full. Without a shell tool the
-			// file axis is full (the compiled write tools check every path).
+			// is only live when the shell can actually execute under the grant. A
+			// read-only tier keeps the shell exposed and refuses every shell call at
+			// the policy face before it can write, so the file axis stays full; a
+			// network-allowlist tier is refused at host startup by ValidateForHost
+			// and never starts a host. Without a shell tool the file axis is full
+			// (the compiled write tools check every path).
 			FilePartial: execpolicy.FileMountPartial(tiers, shell != nil),
 		},
 		shell:  shell,

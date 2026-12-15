@@ -66,7 +66,7 @@ curl -sS 'http://127.0.0.1:<port>/sessions/<session_id>/inputs?limit=50' \
 | M2 只读工具 | 工具 seam | `list_files` / `search_text` / `read_file`，固定 root + 范围许可，零执行越界 |
 | M3 受控修改 | `/m3/*` | worktree/写域/候选 diff/前核/固定验证/五类证据/人审决定（仅显式启用） |
 | SL1-b 有界 shell | M3 任务 run 工具面 | `shell` 工具：argv 级、一次性 podman 容器、只读根 + 写域挂载；默认不启用，需宿主 grant + 沙箱可用（dev host 用 `--m3-shell-write-domain` / `--m3-shell-backend` 显式启用） |
-| SL1-b 执行权限档位 | M3 任务 run 工具面 | `read-only`/`workspace-write` × `none`/`allowlist` × `shared-host`；所有工具同一判定面、统一 8 类机读拒因、deny/suspend/allow 审计（仅显式启用） |
+| 执行权限档位 | M3 任务 run 工具面 | `read-only`/`workspace-write` × `none` × `shared-host`；闭集保留 `allowlist` 但宿主启动期拒绝；所有工具同一判定面、统一 8 类机读拒因、deny/suspend/allow 审计（仅显式启用） |
 | 阶段 3 组运行 | `POST /group/runs` | 1 确定性主管 + 2 只读 worker 的同步组运行：组内消息全量入同一外部 trace 子树，plan/steps 写回 `exec` 两张表（仅显式启用 + PostgreSQL） |
 | 审计链路 | `internal/signallog` | `signal.signal_log` 只追加写入：全局链哈希、trace_seq、payload 元数据白名单、月度分区 |
 | turn 信号链 | `internal/runsignals` | PostgreSQL 路径按 turn 生成 `trace_id`，写线性因果链（输入接纳 → turn 开始 → 每轮 dispatch/reply → 终态） |
@@ -185,8 +185,8 @@ go test ./internal/pgstore/... -run 'TestRunFlowPostgres' -v -count=1 -timeout 1
 go test ./internal/devhttp -run 'TestDevHTTPAgainstPostgres' -v -count=1 -timeout 10m
 ```
 
-- 覆盖：pgstore 腿（admin DSN）`TestRunFlowPostgresDurability`、`TestRunFlowPostgresStopAndRecovery`、`TestRunFlowPostgresConflictRecovery`（#257）、`TestStoreContractPostgres`（与 SQLite 同一份方言契约：自动标题、重命名/CAS、int32 越界前置条件的一致性）与 `TestSessionInputReadPostgres`（会话输入读取：排序/上限/8 KiB 截断/reference/expired/scope，以及自动标题回读、重命名版本递增与 CAS 冲突）；dev HTTP 腿（admin + 受限 app DSN）`TestDevHTTPAgainstPostgres` 实际执行 app role 的 INSERT/SELECT 面（含 `GET /sessions/{id}/inputs` 回读、`PATCH /sessions/{id}` 的列级 UPDATE 授权与越界 `expected_version` 的 400 一致性）；执行期权限审计腿（admin DSN）`TestSignalPolicyAuditPostgres` 用真实 signal_log writer 写 suspend/deny/allow 三行并回读。
-- CI 对三条腿都做显式断言防止假绿：出现 `--- SKIP`、或缺少上述用例中任一的 `--- PASS`（`-run` 模式选不中也会被该断言抓到），job 判红。
+- 覆盖：pgstore 腿（admin DSN）`TestRunFlowPostgresDurability`、`TestRunFlowPostgresStopAndRecovery`、`TestRunFlowPostgresConflictRecovery`、`TestStoreContractPostgres`（与 SQLite 同一份方言契约：自动标题、重命名/CAS、int32 越界前置条件的一致性）与 `TestSessionInputReadPostgres`（会话输入读取：排序/上限/8 KiB 截断/reference/expired/scope，以及自动标题回读、重命名版本递增与 CAS 冲突）；dev HTTP 腿（admin + 受限 app DSN）`TestDevHTTPAgainstPostgres` 实际执行 app role 的 INSERT/SELECT 面（含 `GET /sessions/{id}/inputs` 回读、`PATCH /sessions/{id}` 的列级 UPDATE 授权与越界 `expected_version` 的 400 一致性）；执行期权限审计腿（admin DSN）`TestSignalPolicyAuditPostgres` 用真实 signal_log writer 写 suspend/deny/allow 三行并回读（含同一 canonical `tiers` token）；权限档位声明腿 `TestM3TierDeclarationsPostgres` 回读 host 启动声明行、任务绑定行（同 task trace、trace_seq 先于首条 decision）、decision 行 `tiers` 与任务视图快照一致，`TestM3TierDeclarationFailClosedPostgres` 用真实 PG 连接失败证明启动/任务 open fail-closed；`cmd/vera-agent-dev` 的 `TestM3TierStartupDeclarationsFromDifferentFlagsPostgres` 用两次不同 `fileTier` 配置的 host 装配/启动（一次 `read-only`，一次空值派生 `workspace-write`；经 `selectM3SurfaceForHost` 与 `devhttp.NewHandler`，不经过 CLI flag 解析）并回读两条不同 `tiers` 的 host 声明行（`created_at` 追加序可辨）。
+- CI 的 PG 腿都做显式断言防止假绿：`go` job 无 DSN 时 PG 用例的 SKIP 是常态；`pg` job 的每个 PG 步骤在出现 `--- SKIP`、或缺少该步骤要求的任一 `--- PASS` 时判红（`-run` 模式选不中也会被断言抓到）。执行策略与档位声明步骤以 `-p 1` 依次运行 `./internal/devhttp` 与 `./cmd/vera-agent-dev`，显式要求 `TestSignalPolicyAuditPostgres`、`TestM3TierDeclarationsPostgres`、`TestM3TierDeclarationFailClosedPostgres`、`TestM3TierStartupDeclarationsFromDifferentFlagsPostgres` 全部 PASS。
 - app role 的 `UPDATE agent.turns`/`agent.messages` 属 M1 运行期写面：其**语义**由 admin DSN 的 pgstore 腿验证，但 app-role 下的 UPDATE **授权**本 job 尚未执行；若后续把 M1 HTTP 面纳入 app-DSN 测试，需先验证该授权。
 - 失败排查：先读 `-v` 输出里的**首个失败断言**；再核对 `agent.schema_migrations` 的最大版本与二进制要求的 schema 版本（失败步会跑 `vera-agent-maintain -check` 给出精确差异）。job 失败时还会打印 `agent.schema_migrations`、`agent` 表清单与 PostgreSQL service 日志尾部。版本不符先重跑 `-migrate`，不要改测试。
 
@@ -250,7 +250,7 @@ SL1-b 的有界 shell 工具（#467）让模型在 M3 任务 run 中提议**一�
 |---|---|---|
 | 命令形态 | `argv` 数组直接 exec，无 shell；重定向/管道/命令替换/控制流/heredoc/换行/进程替换/变量展开在判定面结构性拒绝；`sh`/`bash`、命令包装器（`env`/`xargs`/`nice`/`timeout`/`stdbuf` 等）、sandbox/host 控制命令与网络抓取器拒绝 | 结构检查只看**直接 argv[0]**：不解析命令自身派生子进程的语义（`find -exec`、`awk system()`、构建工具、解释器内部的命令），execve 级拦截属后续；接受 `python -c` 这类 argv 级解释器（受沙箱约束，不经本结构层） |
 | 文件效应 | 任务 worktree 只读挂载 + 授权写域以同路径读写挂载；`cwd` 必须落在写域内（`..`、绝对路径、symlink 越界、缺失目录均拒）；容器根只读 + `/tmp` tmpfs | Windows drvfs 不映射 ACL/mode；写域是挂载粒度；S4 起写域还必须被任务 WriteSet 的目录规则覆盖（`WriteSet.CoversSubtree`），但写域内逐文件 exclude/hard-deny 过滤仍不可在挂载内执行；宿主侧 junction/symlink 语义与 Linux 不同 |
-| 网络 | `--network none`（仅 lo、无路由、无 DNS） | 未实现 allowlist（显式拒绝，不静默降级）；不承诺 DNS 级拦截或数据外带防护 |
+| 网络 | `--network none`（仅 lo、无路由、无 DNS） | 未实现 allowlist；宿主以 `network=allowlist` 启动即被拒绝（`ErrTierNotSupported`），不静默映射为 `none`；不承诺 DNS 级拦截或数据外带防护 |
 | 进程/资源 | 每命令一个一次性容器；`--cpus/--memory/--pids-limit` 限额；watchdog 超时后 kill 整个容器 cgroup | Phase 2 单机恒 shared-host，不承诺内核隔离/防逃逸；限额不是安全边界 |
 | 输出 | stdout/stderr 各默认 64 KiB 上限；超限继续 drain 并标记 `output_truncated`；退出码/宿主 kill 事实/耗时如实回填 | 不回填编造的 signal 数值（宿主 kill 的是容器 cgroup，实际字段是 `kill_reason`）；Windows podman 客户端逐行吞吐约 50–60 KB/s，大产物应写工作区文件 |
 | 取消/清理 | ctx 取消、watchdog 超时或 **turn 级 Stop**（取消 run 级 ctx）→ `podman kill` + drain + 有界 `podman rm -f`；**host 启动时一次**按 `vera.sl1b.managed` label sweep 崩溃残留（并跳过本进程在跑 run 的容器）；关闭任务/宿主取消仍生效 | 宿主崩溃/强杀后只能尽力 sweep，partial 如实上报；`rm -f` 未确认时 `cleanup=partial`（不静默成功）；两 dev-host 进程共用同一 podman machine 不在支持面内（跨进程 sweep 无法区分） |
@@ -276,17 +276,17 @@ GOWORK=off VERA_TEST_PODMAN=1 go test ./internal/sandbox -run TestPodmanSandboxI
 |---|---|---|
 | `--m3-shell-write-domain` | `task-worktree-relative dir`；空 = 不启用 | 授予 shell 的 `workspace-write` 写域。启动时以 `--m3-target-repo` 为根校验：必须存在且是目录；`/` 与 `\` 统一规范化成同一个相对域；绝对路径、`..` 越界、symlink/junction 解析逃逸、文件、缺失一律启动即拒。任务打开时 devhttp 再针对该任务的 detached worktree 解析同一相对域（worktree 里不存在则任务 open 失败闭，不静默缩小） |
 | `--m3-shell-backend` | `none`（默认）/ `podman` | 沙箱后端。仅 `podman` 实现；其他值启动即拒。启动时对所选 backend 做一次 probe：失败即 fail-closed（`exit 1`），**不**启动成「已配置但永远拒」的死 shell |
-| 组合校验 | — | 只给写域不给 backend、只给 backend 不给写域、给了 shell flag 但 `/m3` 不可用、shell 与**不可用的档位声明**（闭集外、`danger-full-access`、`network full`、`process isolated`）冲突 → **启动显式失败**（配置类 `exit 2`），不静默禁用。**合法**的 `read-only` / `network allowlist` 声明不是启动错误：宿主启动、shell 仍暴露，每次调用在策略面被 `FORBIDDEN_TOOL` / `NETWORK_DENIED` 拒（文件轴仍 `full`） |
+| 组合校验 | — | 只给写域不给 backend、只给 backend 不给写域、给了 shell flag 但 `/m3` 不可用、shell 与**不可用的档位声明**（闭集外、`danger-full-access`、`network allowlist`、`network full`、`process isolated`）冲突 → **启动显式失败**（配置类 `exit 2`），不静默禁用。只有合法的 `read-only` 声明仍可启动：宿主启动、shell 仍暴露，每次调用在策略面被 `FORBIDDEN_TOOL` 拒（文件轴仍 `full`）；`allowlist` 不是可启动档位，任何声明路径都启动即拒（`ErrTierNotSupported`），不静默映射为 `none` |
 
 接线：仅当写域非空且 backend=`podman` 时，启动构造 `sandbox.NewPodmanBackend`、用 `shelltool.NewTool`（root=dev host 仓库 worktree 的 `--m3-target-repo`）校验写域并 probe，然后注入 `M3HostConfig.Shell`（grant = 规范化写域 + backend）。任务 run 的工具表/permits 由 devhttp 的 `buildM3ShellTool` 从该 grant 构造，**模型看不到 `--m3-shell-*` 的任何值**。
 
 启动日志始终声明 shell 状态（即使默认关），示例（合法组合）：
 
 ```
-M3 host surface: enabled (...); execution policy: tiers file=workspace-write network=none process=shared-host (derived: ...); enforcement file=partial network=full process=partial cleanup=partial; execution policy audit: in-memory only (...); M3 shell tool: enabled (backend=podman; write_domain=internal/admission; file=partial network=full process=partial cleanup=partial)
+M3 host surface: enabled (...); execution policy: tiers file=workspace-write network=none process=shared-host (derived: ...); enforcement file=partial network=full process=partial cleanup=partial; execution policy audit: in-memory only (no PostgreSQL signal_log; deny/suspend/allow decisions and tier declarations are NOT durable); M3 shell tool: enabled (backend=podman; write_domain=internal/admission; file=partial network=full process=partial cleanup=partial)
 ```
 
-默认关时同一位置是 `M3 shell tool: disabled (empty --m3-shell-write-domain; the model tool table and permit carry no shell)`。`file=partial` 只在 shell 挂载真能执行时出现（workspace-write + network `none`）；read-only 或 allowlist 下 shell 调用在执行前被拒，文件轴仍 `full`——此时宿主**照常启动**（`enabled ... file=full`），因此「`--m3-file-tier read-only` + shell flags」可用于取得 `FORBIDDEN_TOOL` 的真实拒绝读数，而不是启动错误。
+默认关时同一位置是 `M3 shell tool: disabled (empty --m3-shell-write-domain; the model tool table and permit carry no shell)`。`file=partial` 只在 shell 挂载真能执行时出现（workspace-write + network `none`）；read-only 下 shell 调用在执行前被拒，文件轴仍 `full`——此时宿主**照常启动**（`enabled ... file=full`），因此「`--m3-file-tier read-only` + shell flags」可用于取得 `FORBIDDEN_TOOL` 的真实拒绝读数，而不是启动错误。`network allowlist` 声明则启动即拒（`exit 2`），不会启动成可接受任务的宿主。
 
 **S5 阶段 B 真实 run 命令模板（host 侧）**：真实 run 由主仓 acceptance 驱动；驱动把下列 host flag 透传进 Agent 进程（主仓 `real_m3.py` 的透传属主仓改动，不在本仓）。模板在 **VERA 主仓根**执行，`VERA_ROOT` 同时作为 `go run`（agent 仓）与 target repo 路径的基准，逐行 cwd 自洽；零调用 preflight 通过后再花预算：
 
@@ -318,7 +318,7 @@ run 级 ctx，正在执行的 shell 走 kill + drain + `rm -f`（见上节）。
 文件并把内容带回 stdout 不受 M2 只读工具 hard-exclude 策略约束），输出侧泄露检测属 #94；本票不承诺输出侧
 防护，也未接真实 provider。
 
-## SL1-b execution permission tiers and refusal interface (M3 task-bound, development only)
+## Execution permission tiers and refusal interface (M3 task-bound, development only)
 
 SL1-b 的执行期权限档位（#468，S4）把「能读什么/能写哪里/能执行什么」变成**可判定数据结构**，并让 M3
 任务 run 的**所有工具调用（读/写/shell）在同一处判定**：`internal/devhttp` 的 `m3ToolPolicy` 实现
@@ -331,7 +331,7 @@ SL1-b 的执行期权限档位（#468，S4）把「能读什么/能写哪里/能
 | 轴 | 闭集取值 | 本阶段 | 说明 |
 |---|---|---|---|
 | 文件效应 | `read-only` / `workspace-write` / `danger-full-access` | 仅前两者 | `danger-full-access` 永不下发 provider（启动即拒） |
-| 网络 | `none` / `allowlist` / `full` | 仅 `none` 可执行 | `allowlist` 是闭集值但**没有** egress enforcement；声明它时每个执行/网络效应被 `NETWORK_DENIED` 显式拒，不静默降级；`full` 启动即拒 |
+| 网络 | `none` / `allowlist` / `full` | 仅 `none` 可启动、可执行 | `allowlist` 留在闭集词表用于显式报错，但本阶段**没有** egress enforcement，`Tiers.ValidateForHost` 以 `ErrTierNotSupported` 拒绝它，宿主启动非 0 退出且 stderr 指明不支持；不静默映射为 `none`；`full` 同样启动即拒 |
 | 进程/宿主可见性 | `shared-host` / `isolated` | 仅 `shared-host` | Phase 2 单机；`isolated` 启动即拒，process enforcement 恒 `partial` |
 
 - 无任务合同 → 默认 `read-only` + `none` + `shared-host`；`workspace-write` 只由任务合同（M3 打开任务时
@@ -346,8 +346,8 @@ SL1-b 的执行期权限档位（#468，S4）把「能读什么/能写哪里/能
 - **拒因边界**：8 码是**判定面（policy face）**的拒因闭集；runflow 生命周期级拒绝（未注册/未授权工具、
   malformed 或超量 proposal、Stop/过期重放）保留自己的有界 reason 码，不伪装成 8 码之一。只有当调用进入
   策略面（工具已注册、canonical、shape 合法）时，跨档/越界才会得到闭集 code。
-- 组合失败的显式性：不在闭集、`danger-full-access`、`network full`、`process isolated` 都在启动时
-  失败并让整个 `/m3` 保持 `not_configured`，绝不静默映射成更弱的值。
+- 组合失败的显式性：不在闭集、`danger-full-access`、`network allowlist`、`network full`、`process isolated` 都在启动时
+  显式失败（非 0 退出并打印原因），绝不静默映射成更弱的值或忽略为 `not_configured`。
 
 ### 单一判定面与判定顺序
 
@@ -386,7 +386,7 @@ junction 回退，宿主建不了 link 时显式 SKIP）证明「策略词法放
 |---|---|---|---|---|
 | `FORBIDDEN_WRITE_DOMAIN` | file | 写/删除目标越出任务写域（含 `..`、绝对路径、drive path 逃逸）；shell 写域未被任务写域目录规则覆盖 | 拒 | 否 |
 | `FORBIDDEN_TOOL` | policy | 工具不在本档位可授予集合；shell 命令命中编译期命令拒绝表（shell 解释器、launcher、网络抓取器等） | 拒 | 否 |
-| `NETWORK_DENIED` | network | 声明/请求的网络效应无法按档位执行（本阶段无 allowlist/full enforcement） | 拒 | 否 |
+| `NETWORK_DENIED` | network | 判定面收到非 `none` 声明的网络效应，或请求网络效应而本阶段无 allowlist/full enforcement（宿主启动门已先拒绝 allowlist/full，正常宿主路径不可达；闭集判定层仍保留该码作兜底） | 拒 | 否 |
 | `SANDBOX_UNAVAILABLE` | enforcement | 沙箱后端 probe/启动失败/未就绪 | 拒（不降级） | 是 |
 | `APPROVAL_REQUIRED` | policy | 越档（如 read-only 档位下的写）等高风险操作需人类确认 | 挂起；本开发宿主无批准通道，故关闭为不执行（`escalation=true`） | 是 |
 | `INVALID_REQUEST` | input | 参数/schema/命令结构不合法（结构性拒） | 拒 | 否 |
@@ -408,53 +408,153 @@ junction 回退，宿主建不了 link 时显式 SKIP）证明「策略词法放
 
 每次判定写一条 `signal.signal_log` 行（`internal/devhttp/m3audit.go`）：payload 为扁平审计元数据
 （`event`/`status`=decision/`code`/`axis`/`tool`/`target`/`scope`/`decision`/`audit_event_id`/
-`escalation`/`enforcement`），`audit_event_id` 同时是 signal id，因此拒因里的 id 直接指向审计链；
-每个任务一条 policy trace（topic=`execution-policy`，priority P1），无正文/命令输出/凭据。
+`escalation`/`enforcement`/`tiers`），`audit_event_id` 同时是 signal id，因此拒因里的 id 直接指向审计链；
+每个任务一条 policy trace（topic=`execution-policy`，priority P1），无正文/命令输出/凭据。`tiers` 是
+`execpolicy.Tiers.String()` 的 canonical token（`file=... network=... process=...`），既有 11 键与
+`enforcement` 取值不变。
 
 - **不可静默降级**：allow 决策写审计失败（或无 sink）→ 该调用转为 `POLICY_UNAVAILABLE` 拒绝，不产生
   「无审计的放行」；deny 决策的审计写失败保留拒绝并在宿主日志记显式 audit gap。
 - 未配置 PostgreSQL signal_log 时，M3 宿主使用**有界内存**审计（启动日志明写
-  `execution policy audit: in-memory only ... NOT durable`），不伪装成 signal_log 写入；任务 close 时
-  用 `MemoryAudit.Stats()` 打印 `retained/dropped`（进程级、非任务级），被丢弃的事件不会静默。
+  `execution policy audit: in-memory only ...; deny/suspend/allow decisions and tier declarations are NOT durable`），
+  不伪装成 signal_log 写入；任务 close 时用 `MemoryAudit.Stats()` 打印 `retained/dropped`（进程级、非任务级），
+  被丢弃的事件不会静默。档位声明行（启动）与任务绑定声明行也走同一个有界环形 sink，同样不 durable。
+- **payload 白名单只增 `tiers` 一键**：`internal/signallog/payload.go` 的 `payloadAuditKeys` 只新增
+  `tiers`（扁平标量；doc19 §六 metadata 注释）。`CheckPayload` 拒绝非 canonical/非闭集的三轴值
+  （缺轴、乱序、多轴、非字符串、闭集外值、未知键均 `ErrPayloadRejected`），不新增其它白名单键。
+- **档位声明行（`event=execution_policy_tier_declared`）**：payload 形状为
+  `event`/`status="declared"`/`scope`/`audit_event_id`/`tiers`（不带 decision/code/axis/tool/enforcement）。
+  - host 启动（`NewHandler` 构造时）写一条 host scope = 有界字面量 `vera-agent-host` 的声明行，内容是启动
+    生效档位；配置了 PostgreSQL/durable sink 时写失败 → **启动 fail-closed**（`NewHandler` 返回错误、
+    进程启动退出非 0）；无 PG 时写有界内存 sink 并在启动行明示 `NOT durable`。
+  - 任务 open 时把当前生效档位冻结为 `m3TaskState` 的只读快照（此后无更新路径），并先装配任务绑定
+    run 服务、成功后才写一条 scope=`m3-task/<taskID>` 的声明行：与任务 decision 共用同一个 sink 的
+    同一 trace；新任务实例的声明 `trace_seq=1` 先于该实例首条 decision（`trace_seq>=2` 为 decision）。
+    同一 `taskID` 关闭后在进程内重用会沿用同一 scope/trace（本阶段未阻止复用，属已知边界）；
+    `GET /m3/tasks/{id}` 的 `task.tiers` 返回该快照 canonical token。配置了 durable sink 时声明写失败
+    → **任务 open fail-closed**（关闭已装配的 run 服务、503 `unknown`，
+     `kind=m3-task`/`stage=storage`，清理 worktree、不发布任务、释放 task id 预留）；无 PG 时写同一
+    `NOT durable` 内存 sink。run 服务装配失败发生在声明写入之前，不会留下孤儿任务声明。
+    **不新增任务表/持久化 schema/迁移**：任务状态仍为进程内，重启即丢；
+    请求体不能提供 `tiers`（未知字段 400）。
+  - 声明行是**当前生效档位的留痕**：不强制 old/new、actor、原因；跨重启按追加声明行 `created_at`
+    时序重建；**不是未来的撤销/强制收紧豁免**，本阶段也**没有 runtime 热升/降档 API**，快照不代表
+    权限变更已生效（归独立后续热升降档决策票）。
 - **PG 端到端证据**：`TestSignalPolicyAuditPostgres`（PG-gated，无 `VERA_TEST_PG_DSN` 显式 SKIP）用真实
   `signallog.Writer` 写 suspend/deny/allow 三行并回读 `signal.signal_log`，断言 signal id = audit event id、
-  同一 trace 的 seq 1..3、payload 字段齐全、enforcement 带 `file=partial`/`process=partial`；CI 的
-  `PostgreSQL-gated tests` job 显式要求该用例 PASS（SKIP 判红）。
-- 拒因 `code`/`axis`/`target`/`scope`/`decision`/`audit_event_id` 字段与 #93/#94 共享（payload 白名单已
-  扩入这些键）；#93 输入侧扫描与 #94 输出侧内容分类不在本票。
+  同一 trace 的 seq 1..3、payload 字段齐全且含同一 `tiers` token、enforcement 带 `file=partial`/
+  `process=partial`。`TestM3TierDeclarationsPostgres` 走真实 host 启动 + 任务 open + read_file 判定，回读
+  host 声明行（`signal_id=audit_event_id`、`trace_seq=1`）、任务绑定声明行（`trace_seq=1`、同 decision
+  trace）、decision 行（12 键、`tiers` 一致、`enforcement` 保留）并断言与任务视图 `tiers` 一致；
+  `TestM3TierDeclarationFailClosedPostgres` 用真实 PG 连接关闭验证启动与任务 open fail-closed；
+  `TestM3TierStartupDeclarationsFromDifferentFlagsPostgres`（`cmd/vera-agent-dev`，PG-gated）用两次不同
+  `fileTier` 配置的 host 装配/启动（`read-only` 与空值派生 `workspace-write`；经 `selectM3SurfaceForHost`
+  与 `devhttp.NewHandler`，不经过 CLI flag 解析），回读两条不同 `tiers` 的 `vera-agent-host` 声明行且
+  `created_at` 先后可辨。
+  CI 的 `PostgreSQL-gated tests` job 以 `-p 1` 显式运行 `./internal/devhttp` 与 `./cmd/vera-agent-dev`
+  的上述四个 PG 用例（`TestSignalPolicyAuditPostgres`、`TestM3TierDeclarationsPostgres`、
+  `TestM3TierDeclarationFailClosedPostgres`、`TestM3TierStartupDeclarationsFromDifferentFlagsPostgres`），
+  要求全部 `--- PASS`，出现 `--- SKIP` 或缺任一 PASS 即判红。
+- **非 PG 负例/边界证据**（`internal/devhttp/m3tier_audit_test.go`）：`TestM3TierDeclarationStartupFailClosed`
+  与 `TestM3TierDeclarationTaskOpenFailClosed` 用可注入失败的 sink 证明启动与任务 open fail-closed 且
+  worktree 清理/预留释放；`TestM3TierDeclarationWithoutPostgresIsBoundedNonDurable` 证明无 PG 启动行
+  明示 `NOT durable` 且环形 sink 到上界后丢弃最旧事件；`TestM3TaskSnapshotIsReadOnlyAndProcessLocal`
+  证明快照打开后不再随 host 配置变化、重启丢任务、请求体不能传 `tiers`；
+  `TestM3TierDeclarationClosedSetIsCheckedBeforeWrite` 证明非闭集 token 写前就被拒。
+  `TestM3TierDeclarationPayloadsPassTheSignalLogGuard` 直接调用 `signallog.CheckPayload` 验证
+  declaration 与 decision 两种 payload 均被守卫接受（返回 nil），并验证非 canonical `tiers` 变异被拒。
+- 拒因 `code`/`axis`/`target`/`scope`/`decision`/`audit_event_id` 字段与既有输入/输出侧审计共用（payload 白名单只
+  扩入 `tiers` 一键）；输入侧扫描与输出侧内容分类不在本票范围。
 
 ### 保障等级声明（逐轴承诺/不承诺 + enforcement）
 
 | 轴 | 本阶段承诺 | 明确不承诺 | enforcement 事实 |
 |---|---|---|---|
-| 文件 | 读写在任务写域内；写域外一律拒；`danger-full-access` 不下发 | 不承诺跨用户/跨进程隔离，不承诺已删文件可恢复 | 无 shell 挂载时 = `full`（容器 bind mount + 逐文件写域判定）；shell 挂载在档位允许其真正执行时（workspace-write + network `none`）才是活的目录粒度边界、**逐文件** exclude/hard-deny 过滤不可执行 → 报 `partial`；read-only/allowlist 下 shell 调用在执行前被拒，文件轴仍 `full` |
-| 网络 | 默认 `none`；sandbox `--network none` | 不承诺 allowlist/DNS 级拦截、不承诺防数据外带 | `none` = `full`；allowlist/full 无 enforcement（显式拒绝） |
-| 进程/资源 | 超时/取消即 kill 容器并清理；输出有上限 | 不承诺内核级隔离/防逃逸（Phase 2 恒共享宿主） | 恒 `partial`，如实上报 |
+| 文件 | 读写在任务写域内；写域外一律拒；`danger-full-access` 不下发 | 不承诺跨用户/跨进程隔离，不承诺已删文件可恢复 | 无 shell 挂载时 = `full`（容器 bind mount + 逐文件写域判定）；shell 挂载在档位允许其真正执行时（workspace-write + network `none`）才是活的目录粒度边界、**逐文件** exclude/hard-deny 过滤不可执行 → 报 `partial`；read-only 下 shell 调用在执行前被拒，文件轴仍 `full`（allowlist 宿主启动即拒，不存在可启动路径） |
+| 网络 | 默认 `none`；sandbox `--network none` | 不承诺 allowlist/DNS 级拦截、不承诺防数据外带 | `none` = `full`；`allowlist` 在宿主启动期被 `ValidateForHost` 拒绝（`ErrTierNotSupported`），不存在可启动的 allowlist 宿主路径；`full` 启动即拒 |
+| 进程/资源 | 超时/取消即 kill 容器并清理；输出有上限 | 不承诺内核级隔离/防逃逸（Phase 2 恒共享宿主） | 恒 `partial`，如实上报；需要绝对边界的消费方经 `RequireAbsoluteBoundary` 必被拒 |
 | 清理 | 任务结束/失败清理临时 worktree 与容器 | 不承诺崩溃后必然清理（启动时尽力 sweep） | 尽力而为 = `partial`，按实际结果上报 |
 
 `partial` 进审计事件与**拒因**的 `enforcement` 字段（`internal/execpolicy/guarantee.go` 的
 `EnforcementStatement`，`Decider.FilePartial` 由「是否暴露目录粒度 shell 挂载」决定），也进已执行 shell
-输出的 `enforcement`；消费方按字段值判断，`partial` 不得当 full 用。
+输出的 `enforcement`。
+
+**消费方义务（绝对边界必须先过检查）**：任何需要绝对边界的消费方必须先调用
+`execpolicy.RequireAbsoluteBoundary(guarantees, requiredAxes...)`，传入生效的 typed `[]Guarantee`（如
+`Guarantees(tiers, FileMountPartial(...))`）与所需轴；该纯函数只读 typed `Enforcement` 事实，不解析展示字符串。
+任一被要求轴不是 `full` 即返回可 `errors.Is(err, execpolicy.ErrBoundaryNotAbsolute)` /
+`var boundaryErr *execpolicy.BoundaryError; errors.As(err, &boundaryErr)` 判定的错误，并由 `BoundaryError.Axis` / `BoundaryError.Enforcement`
+指明轴与实测事实；消费方遇 `partial`（或缺失/未知事实）**必须拒绝或上抛，不得当 `full` 用，也不得降级要求**。
+`process=partial` 恒被拒，仅所有被要求轴都是 `full` 才返回 nil；未列任何 required 轴是 fail-closed 错误
+（`ErrBoundaryRequirementEmpty`），不是空通过。本阶段所有面 `process` 恒为 `partial`，不存在 process 轴为 `full` 的声称；
+OS 隔离仍挂 ADR-051 观察项（ADR-068 §六 / ADR-064 §五），本项不交付真实进程隔离，也不新增伪生产消费方。
+
+### 能力披露（七字段）
+
+每项能力按 `声明 / 生效档位`、`已实现且可机械核验`、`未承载或限制`、`enforcement 事实`、
+`消费方要求`、`证据锚`、`未来归属` 七个字段披露。证据锚只列公开测试名或本仓可复跑的真实读数，
+不引用私有批次文档或路径。
+
+#### network allowlist
+
+| 字段 | 内容 |
+|---|---|
+| 声明 / 生效档位 | `network=allowlist` 保留在三轴闭集词表；本阶段**不可启动、不可生效**，宿主启动期由 `Tiers.ValidateForHost` 以 `ErrTierNotSupported` 拒绝，不静默映射为 `none` |
+| 已实现且可机械核验 | `Tiers.ValidateForHost` 拒绝 allowlist 与 full 网络档；dev host 在裸 flag、带 shell 配置与 read-only+allowlist 组合下均启动即拒；`internal/execpolicy`、`internal/devhttp`、`cmd/vera-agent-dev` 的启动拒绝测试锚定；宿主启动行断言测试锚定可启动档位只有 `none` |
+| 未承载或限制 | 没有 allowlist 目的地声明/解析、DNS 或连接级过滤、任何 egress enforcement；不存在「以 allowlist 启动后再逐调用 `NETWORK_DENIED`」的可运行宿主路径；判定层对非 `none` 网络档仍保留闭集 `NETWORK_DENIED` 作为防御性兜底 |
+| enforcement 事实 | `network=none` 时网络轴为 `full`（sandbox `--network none`）；allowlist 与 full 无可执行 enforcement，宿主启动即拒，不声称任何部分网络边界 |
+| 消费方要求 | 不得把 allowlist 当作可启动档位、成功目标或当前承诺；需要无网络执行时声明 `none`；需要绝对边界的消费方必须经 `RequireAbsoluteBoundary` 检查，不得把非 full 的网络事实当 `full` 用 |
+| 证据锚 | 公开测试：`TestTiersValidateForHostRefusesWhatThisPhaseCannotEnforce`（`internal/execpolicy/policy_test.go`）、`TestSelectM3SurfaceRefusesNetworkAllowlistTier`、`TestRunRefusesNetworkAllowlistTier`、`TestM3HostConfigAllowlistIsRefusedAtStartup`；真实进程读数：最终提交上 `vera-agent-dev` 带 `--m3-network-tier allowlist` 非 0 退出，stderr 含 `network "allowlist" is not enabled`（及带 shell/read-only 组合的同类读数） |
+| 未来归属 | allowlist egress enforcement 不在本阶段交付；是否引入、形状与边界由独立后续决策与合同确定，当前闭集词表不构成未来规范 |
+
+#### process 隔离
+
+| 字段 | 内容 |
+|---|---|
+| 声明 / 生效档位 | 本阶段 process 轴恒 `shared-host`；`isolated` 在宿主启动期被 `ValidateForHost` 以 `ErrTierNotSupported` 拒绝；不存在可启动的 `process=isolated` 或 `process=full` 档位 |
+| 已实现且可机械核验 | `RequireAbsoluteBoundary` 只读 typed `[]Guarantee` 的 `Enforcement` 事实，拒绝任何非 `full` 的必需轴（`errors.Is(err, ErrBoundaryNotAbsolute)` / `errors.As` 取 `*BoundaryError` 的 `Axis` 与 `Enforcement`），空要求 fail-closed 为 `ErrBoundaryRequirementEmpty`，不解析展示文本；`Guarantees` 对所有生效授权给出 `process=partial` |
+| 未承载或限制 | 不承诺内核级/命名空间隔离、防逃逸或跨进程边界；一次性 podman 容器不改变 `process=shared-host` 的事实；`RequireAbsoluteBoundary` 只是消费方 fail-closed 守卫，不交付隔离机制；本阶段不新增伪生产消费方 |
+| enforcement 事实 | process 恒 `partial`（真实 podman 允许执行的 shell 输出 `enforcement.process=partial`，notes 含 `process_isolation_is_shared_host`；审计事件与拒因同口径）；cleanup 在未确认移除容器时为 `partial` |
+| 消费方要求 | 任何需要绝对进程边界的消费方必须先调用 `RequireAbsoluteBoundary(guarantees, requiredAxes...)`；遇到 `partial`、缺失或未知事实必须拒绝或上抛，不得把 `partial` 当 `full` 用，也不得降级 required 轴 |
+| 证据锚 | 公开测试：`TestRequireAbsoluteBoundaryRejectsPartialAxes`、`TestRequireAbsoluteBoundaryIgnoresDisplayText`、`TestRequireAbsoluteBoundaryOnProductionGuarantees`（`internal/execpolicy/boundary_test.go`）；真实 podman 读数：`enforcement.process=partial`、notes `process_isolation_is_shared_host`、容器清理确认 `cleanup.container_removed=true` |
+| 未来归属 | 真实 OS 级隔离仍属 Phase 2 / ADR-051 观察项（ADR-068 §六 / ADR-064 §五）与独立后续决策；本阶段不交付，也不把 `partial` 的未来实现写成本期承诺 |
+
+#### runtime 热升/降档
+
+| 字段 | 内容 |
+|---|---|
+| 声明 / 生效档位 | 档位是**启动期静态声明**（host flags / `M3HostConfig.Tiers`）；任务 open 时冻结只读档位快照并写声明行；本阶段没有 runtime 热升/降档 API、审批流、old/new/actor/reason 字段或在途 run 语义 |
+| 已实现且可机械核验 | host 启动写 `execution_policy_tier_declared`（scope=`vera-agent-host`）；任务 open 在 run 服务装配成功后写同 scope `m3-task/<taskID>` 声明行（新任务实例 `trace_seq=1` 先于首条 decision）；每条 decision payload 带 canonical `tiers`；任务视图 `tiers` 返回 open 时快照且请求体传 `tiers` 被拒 400；durable sink 写声明失败使启动/任务 open fail-closed；无 PG 走有界内存 sink 且启动行声明 NOT durable；`signallog.CheckPayload` 接受两种 payload 并拒绝非 canonical `tiers` 变异 |
+| 未承载或限制 | 不提供运行时升/降档、权限撤销、强制收紧豁免、审批或原因记录；快照是 open 时的审计记录，不是永久授权，也不豁免后续撤销/收紧（本阶段无此类机制）；任务表仍进程内、不持久化、重启即丢；同一 `taskID` 关闭后重用会沿用同一 scope/trace（已知边界，未阻止复用）；无 schema/迁移变更 |
+| enforcement 事实 | 档位是判定面上限而非工具可见性过滤；任务 open 后的 decision payload 与任务视图携带同一 canonical token；声明行不含 `decision`/`code`/`axis`/`tool`/`enforcement`，不声称 enforcement 随声明变化 |
+| 消费方要求 | 不得把声明行或快照当作权限变更已生效或未来撤销的豁免；变更档位需在 host 启动时声明；需要绝对边界或权限变化保证的消费方必须等待独立未来合同，不能依赖不存在的运行时 API |
+| 证据锚 | 公开测试：`TestM3TierDeclarationsAndSnapshotThroughTheHost`、`TestM3TaskSnapshotIsReadOnlyAndProcessLocal`、`TestM3TierDeclarationStartupFailClosed`、`TestM3TierDeclarationTaskOpenFailClosed`、`TestM3TierDeclarationWithoutPostgresIsBoundedNonDurable`、`TestM3TierDeclarationClosedSetIsCheckedBeforeWrite`、`TestM3TierDeclarationPayloadsPassTheSignalLogGuard`；PG-gated：`TestM3TierDeclarationsPostgres`、`TestM3TierDeclarationFailClosedPostgres`、`TestM3TierStartupDeclarationsFromDifferentFlagsPostgres`（CI 显式要求 PASS、SKIP 判红） |
+| 未来归属 | runtime 热升/降档、权限撤销与审批属独立后续决策票与合同（不属于 Phase 2 本期静态规范）；本层静态声明不构成未来规范或豁免 |
 
 ### 配置入口（不写密钥）
 
 | 入口 | 说明 |
 |---|---|
 | `--m3-file-tier` | `read-only` / `workspace-write`；空 = 保留任务合同基线 `workspace-write`（无合同默认 read-only） |
-| `--m3-network-tier` | `none` / `allowlist`；空 = 保留基线 `none`。`allowlist` 可声明但无法执行网络效应，调用被 `NETWORK_DENIED` |
+| `--m3-network-tier` | `none`（可启动）；空 = 保留基线 `none`。`allowlist` 仍在闭集词表但宿主启动期即被拒绝（`ErrTierNotSupported`，非 0 退出、stderr 指明不支持），不静默映射为 `none`；`full` 同样拒绝 |
 | `--m3-shell-write-domain` | shell 的 `workspace-write` 写域（task-worktree-relative，必须在 `--m3-target-repo` 中存在）；空 = 不启用 shell（#473） |
 | `--m3-shell-backend` | `none`（默认）/ `podman`；仅 `podman` 实现；启动 probe 失败即 fail-closed（#473） |
 | 单轴声明 | 以任务合同基线为底只覆盖非空轴；只声明 network 不会把 file 轴降成 read-only（`OverrideTiers` + `TestSelectM3Tiers` 四情形断言） |
-| `M3HostConfig.Tiers` / `M3HostConfig.Audit` | 宿主配置层入口（进程模型/测试用）；`Audit=nil` 回退有界内存审计 |
-| 启动日志 | `M3 host surface: enabled (...); execution policy: tiers ...; execution policy audit: ...; M3 shell tool: enabled 或 disabled ...`（shell 行始终声明，含写域/backend/逐轴 enforcement） |
+| `M3HostConfig.Tiers` / `M3HostConfig.Audit` | 宿主配置层入口（进程模型/测试用）；`Tiers=nil` 取任务合同派生默认，`Audit=nil` 回退有界内存审计（启动行明示 `NOT durable`）；配置 durable sink 时 host 启动声明写失败使 `NewHandler` 返回错误（启动 fail-closed），任务 open 声明写失败返回 503 `unknown/m3-task/storage` |
+| 启动日志 | `M3 host surface: enabled (...); execution policy: tiers ...; execution policy audit: ...; M3 shell tool: enabled 或 disabled ...`（shell 行始终声明，含写域/backend/逐轴 enforcement；audit 行无 PG 时为 `in-memory only ... NOT durable` 且点名 tier declarations，durable 时为 `durable (... plus host and task tier declarations)`） |
 
-已知 partial / 未做：allowlist egress 实现；execve 级第二层拦截；shell 写域内逐文件 exclude 过滤（挂载粒度，
+已知 partial / 未做：allowlist egress 实现（当前宿主对 allowlist 启动期拒绝，不交付该能力）；execve 级第二层拦截；shell 写域内逐文件 exclude 过滤（挂载粒度，
 已按 partial 上报）；M2 主 service 只有只读工具（read-only 结构性成立，未接同一策略对象）；turn 级 Stop
 已能取消在跑 shell（#477，可选 `ContextToolExecutor` seam，既有 executor 行为不变）；#93/#94 的输入/输出侧扫描；
 真实 provider run 与 acceptance 由 S5 承担。
-**设计 §3.5「升档/降档留痕」明确未做**：档位是 host 级声明（启动日志 + 逐判定审计 `Tiers`），任务合同侧没有
-档位字段、也没有 durable 的升/降档记录；本票只落「判定事件 + 审计事件」两处，任务合同/绑定记录侧留痕属后续
-（S5/决策票）。
+**设计 §3.5「升档/降档留痕」的当前边界**：档位仍是**启动期静态声明**
+（host flags / `M3HostConfig.Tiers`），无 runtime 热升/降档 API、无审批流、无 old/new/actor/原因、无在途
+run 语义。已落地：启动行声明 + `signal_log` host 启动声明行（scope=`vera-agent-host`）+ 任务 open 时
+只读档位快照（进程内、任务视图 `tiers` 可见、不持久化、不是撤销豁免）+ 任务绑定声明行
+（scope=`m3-task/<taskID>`、同 task trace、先于首条 decision）+ 每条 decision payload 的同一
+`tiers` token；无 PG 时有界内存审计与启动行 `NOT durable` 如实声明；`tiers` 是 payload 白名单唯一新增键。
+**不新增任务表/持久化 schema/迁移**；跨重启按追加声明行时间序重建历史。未来运行期热升/降档与权限撤销
+必须另定合同（独立后续决策票），本层静态合同不构成未来规范或豁免。
 
 
 
@@ -630,7 +730,7 @@ NULL 根（外部请求信号）且可重建闭合；宿主不会让组自开 tr
   注入 managedcall 适配时生效。`GroupComm` 的内存实现是阶段 3 的物理载体，阶段 4 换中台实现不改调用方。
 - assembly criteria 消费尚未实现：模块内没有真实调用点，因此不预建接口；未来按真实调用方再建。
 - 有界 shell 工具默认关闭且不是通用隔离边界：它只在 M3 任务 run 上按宿主 grant 暴露，容器限额与 namespace 不等于内核级隔离，sandbox `process` 轴恒报 `partial`；无沙箱时拒绝而不会在宿主裸跑。
-- 执行权限档位是**判定面**不是隔离机制：`read-only`/`workspace-write` 与四轴保障声明只保证判定面承认的边界；shell 写域内逐文件 exclude/hard-deny 过滤、allowlist egress、execve 级拦截与崩溃后清理都仍是后续。
+- 执行权限档位是**判定面**不是隔离机制：`read-only`/`workspace-write` 与四轴保障声明只保证判定面承认的边界；shell 写域内逐文件 exclude/hard-deny 过滤、allowlist egress（宿主启动期拒绝 allowlist）、execve 级拦截与崩溃后清理都仍是后续。
 - shell 工具不审命令参数语义（`find -exec`/解释器内部子进程留给 execve 层）、不保证宿主崩溃后的清理；M2 主 service 只有只读工具，因此其 read-only 档位由结构保证、未接同一策略对象。
 
 ## Layout

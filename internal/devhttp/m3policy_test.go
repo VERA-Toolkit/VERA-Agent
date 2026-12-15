@@ -202,9 +202,11 @@ func TestM3PolicyShellWriteDomainCoveredRuns(t *testing.T) {
 	if _, _, runs := backend.counts(); runs != 1 {
 		t.Fatalf("sandbox runs = %d; want 1", runs)
 	}
-	events := audit.snapshot()
+	// The host and task tier declarations share the same sink, so the decision
+	// audit is the non-declaration subset: exactly the one shell allow.
+	events := tierDecisions(audit.snapshot())
 	if len(events) != 1 || events[0].Decision != execpolicy.DecisionAllow || events[0].Action != shelltool.ToolName {
-		t.Fatalf("allow audit = %+v", events)
+		t.Fatalf("allow audit events = %d; want the one shell allow decision", len(events))
 	}
 }
 
@@ -260,21 +262,10 @@ func TestM3PolicyRefusalCodesThroughTheHost(t *testing.T) {
 	}
 }
 
-// TestM3PolicyNetworkTierDeniesExecution proves a declared allowlist network
-// tier is fail-closed at decision time (no egress enforcement exists) rather
-// than running with a silently weaker tier.
-func TestM3PolicyNetworkTierDeniesExecution(t *testing.T) {
-	backend := &devhttpShellBackend{}
-	model := m3RunToolModel(t, []runflow.ToolCall{m3ShellCall(t, []string{"ls"})}, "done")
-	audit := &recordingPolicyAudit{}
-	tiers := execpolicy.Tiers{File: execpolicy.FileWorkspaceWrite, Network: execpolicy.NetworkAllowlist, Process: execpolicy.ProcessSharedHost}
-	env := newM3PolicyRunTestEnv(t, model, &shelltool.Grant{WriteDomain: ".", Backend: backend}, &tiers, audit)
-	result := runOnePolicyCall(t, env, model, "task-network", []string{"**"})
-	requirePolicyRefusal(t, result, string(execpolicy.CodeNetworkDenied), runflow.ToolDenied, audit)
-	if _, _, runs := backend.counts(); runs != 0 {
-		t.Fatalf("a net-denied shell call reached the sandbox: %d runs", runs)
-	}
-}
+// The former "start with network=allowlist and deny each shell call" host test
+// is retired: allowlist is now refused at host startup. The startup refusal is
+// pinned by TestM3HostConfigAllowlistIsRefusedAtStartup, and the decision-layer
+// closed vocabulary stays covered by internal/execpolicy/decision_test.go.
 
 // TestM3PolicyWriteOutsideWriteSetIsDenied proves a compiled write tool is
 // decided by the same face: a path outside the task WriteSet is
@@ -376,7 +367,7 @@ func TestM3PolicyReadOnlyTierRoutesRefusalsThroughPolicy(t *testing.T) {
 	if _, _, runs := backend.counts(); runs != 0 {
 		t.Fatalf("read-only tier executed a shell command: %d runs", runs)
 	}
-	events := audit.snapshot()
+	events := tierDecisions(audit.snapshot())
 	if len(events) != 2 {
 		t.Fatalf("audit events = %d; want the write suspend and the shell deny", len(events))
 	}
@@ -494,7 +485,8 @@ func TestPolicyAuditPayloadPassesTheSignalLogGuard(t *testing.T) {
 	}
 	for _, key := range []string{`"code":"FORBIDDEN_WRITE_DOMAIN"`, `"axis":"file"`, `"target":"docs/new.txt"`,
 		`"scope":"m3-task/t1"`, `"decision":"deny"`, `"audit_event_id":"0f5f0a6e-1111-4222-8333-444455556666"`,
-		`"escalation":false`, `"enforcement":"file=full network=full process=partial cleanup=partial"`} {
+		`"escalation":false`, `"enforcement":"file=full network=full process=partial cleanup=partial"`,
+		`"tiers":"file=workspace-write network=none process=shared-host"`} {
 		if !strings.Contains(string(payload), key) {
 			t.Fatalf("policy audit payload = %s; missing %s", payload, key)
 		}
@@ -504,6 +496,8 @@ func TestPolicyAuditPayloadPassesTheSignalLogGuard(t *testing.T) {
 	}
 	if line := PolicyAuditLine(nil); !strings.Contains(line, "in-memory") {
 		t.Fatalf("PolicyAuditLine(nil) = %q; want the explicit non-durable declaration", line)
+	} else if !strings.Contains(line, "NOT durable") || !strings.Contains(line, "tier declaration") {
+		t.Fatalf("PolicyAuditLine(nil) = %q; want the non-durable declaration to name tier declarations", line)
 	}
 	if line := PolicyAuditLine(newRecordingPolicyAudit()); !strings.Contains(line, "durable") {
 		t.Fatalf("PolicyAuditLine(sink) = %q; want the durable declaration", line)
