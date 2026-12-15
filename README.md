@@ -145,7 +145,28 @@ VERA_AGENT_ROUTER_MODEL='deepseek-flash' \
 | 单飞/防抖 | 同一会话同一时刻最多一个生成尝试；compaction 刷新另有最小间隔（默认 30s，可配置）防抖 |
 | 记录 | 成功写 `title_source=llm` 并 `title_version+1`；审计行含 session、model、prompt/completion/total tokens，**不含用户正文**。开启时该次调用计入 `/health` 的 `model_calls`（默认关闭时保持 0） |
 | 调用面 | 复用 `VERA_AGENT_ROUTER_BASE_URL/CREDENTIAL/MODEL` 与 managed-call 适配器，不新增 provider 凭据；`--title-llm` 缺 Router 配置时启动失败（fail-closed），不静默降级 |
-| compaction seam | `titlegen.SessionCompacted` + `titlegen.CompactionObserver` 已定义并由单测覆盖；**当前没有 compaction 实现**，运行时不会发布该事件。未来 compaction 落地后调用 observer，刷新输入只用 summary，不读会话全文 |
+| compaction seam | `titlegen.SessionCompacted` + `titlegen.CompactionObserver` 已定义并由单测覆盖；可供 compaction 实现调用，但 dev host 尚未把新的 compaction 触发接到该 observer（自动标题刷新目前仍不会发生）。未来接线后刷新输入只用 summary，不读会话全文 |
+
+### 上下文压缩（可替换组件，默认关闭）
+
+`components/compaction/` 是第一个按「可替换组件」目录落地的实现；内核只保留最小接缝与不变量（`kernel/runflow/compaction.go`）。接缝输入是**冻结上下文快照**（模型可见的 admitted prompt + 已结算的成对工具调用/结果、治理版本、prefix hash、字节大小），输出是**派生段**（稳定 id、分量实现名/版本、锚定 prefix hash、摘要文本、受管调用 accounting）。原文永不改写：派生段只作为 `context.compacted` 事件追加在 `message.completed` 之后、终态事件之前；compaction 失败只追加 `context.compaction_failed`（有界 reason，无 segment），不伪造成功，也不改写 turn 终态。
+
+默认装配**不注入** Compaction 配置：不建快照、不调用 compactor、不增加模型调用。显式开启需要同时给出实现与正数字节阈值（不发明默认阈值；字节数是确定性的预算代理，不是 provider token 计数）：
+
+```bash
+# llm-summary-v0：经既有 Router 受管调用生成摘要（需要 VERA_AGENT_ROUTER_* 配置，缺失则启动失败）
+go run ./cmd/vera-agent-dev ... --compaction=llm-summary-v0 --compaction-threshold-bytes 32768
+# noop：可替换实现，不产生派生段、零模型调用（仍受同一触发/阈值约束）
+go run ./cmd/vera-agent-dev ... --compaction=noop --compaction-threshold-bytes 32768
+```
+
+| 项 | 承诺 |
+|---|---|
+| 内建实现 | `llm-summary-v0`（`components/compaction`，经 `managedcall.GenerateSummary`：一次受管调用 = 一次 P1 admission + 一次 dispatch 同一 envelope；无工具声明；不重试/不降级）与 `noop`（无调用、无派生段）。没有外部注册/init 注册，装配层按名字显式选择 |
+| 触发 | 仅在成功完成的 turn 上、快照字节数**超过**阈值时触发；同一会话内最多触发一次（失败也不自动重试）；一次触发最多一次受管调用 |
+| 失败 | 受管调用失败/unknown、空摘要、超长摘要、非法派生段（id 非稳定、prefix hash 不匹配、快照被改动）都只产生 `context.compaction_failed`，不产生 `context.compacted`，也不追加派生段 |
+| 可观测 | `context.compacted` 事件携带派生段与 accounting（model、provider usage、Router `knowledge.cost` 状态、非结算的本地估价）；缺失的 usage 为 `null`、缺失估价为 `null`、cost 状态原样保留（如 `unknown`），**不补零**。开启 `llm-summary-v0` 时该次调用计入 `/health` 的 `model_calls`；`noop` 不计。PG 路径的 signal trace 额外追加 `context_compacted`/`context_compaction_failed`（只含 kind/model/digest/length/已知 token 数/耗时/有界 reason，不含摘要正文） |
+| 限制 | 当前触发点的「模型可见序列」是单 turn 的 admitted prompt + 工具回合（M1 尚无跨 turn 会话历史装配）；派生段落入 run 的只追加事件流，尚未被后续模型请求消费或取代旧批次；`compaction` 的会话级「一次」闩锁是进程内、有界（1024 会话），重启不保留 |
 
 ## PostgreSQL-gated tests (CI job `PostgreSQL-gated tests`)
 
@@ -756,6 +777,8 @@ internal/
   execpolicy/          # SL1-b 执行权限档位：三轴闭集、单一判定函数、8 类拒因、审计事件、保障声明
   tools/               # 只读工具
 group/                 # 阶段 3 组运行时：GroupComm、确定性主管、runflow worker（顶层公开包）
+components/
+  compaction/          # 首个可替换组件：Compactor 实现（llm-summary-v0 / noop），由装配层显式选择
 runtime/               # ADR-094 已批准占位（group → runtime → contracts，暂无接口；执行实现驻 kernel/runflow）
 ```
 

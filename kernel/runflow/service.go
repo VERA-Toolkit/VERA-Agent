@@ -85,6 +85,12 @@ type Config struct {
 	// id is generated per started turn and every signal of the turn shares it
 	// (doc19 §六, ADR-024).
 	Signals SignalSink
+	// Compaction is the optional auto-compaction seam. Nil (the default) keeps
+	// auto-compaction off: no snapshot is built, no Compactor is invoked and no
+	// context.compacted event is appended. The assembly layer opts in
+	// explicitly with a Compactor, a positive byte threshold and a governance
+	// version.
+	Compaction *CompactionConfig
 }
 
 // Service owns the turn/run state machine, the live event fan-out and the
@@ -116,6 +122,13 @@ type Service struct {
 	// permit is the host range permit, cloned at construction so a caller
 	// cannot mutate it after the service starts.
 	permit *ToolPermit
+	// compaction is the opted-in auto-compaction configuration; nil means off.
+	compaction *CompactionConfig
+
+	// compactionMu guards the bounded once-per-session trigger latch.
+	compactionMu        sync.Mutex
+	compactionTriggered map[string]struct{}
+	compactionOrder     []string
 }
 
 // NewService validates cfg and returns a run service. It starts no goroutines.
@@ -157,6 +170,10 @@ func NewService(cfg Config) (*Service, error) {
 			return nil, fmt.Errorf("%w: tool permit needs a scope and a positive version", ErrInvalid)
 		}
 	}
+	compaction, err := validateCompactionConfig(cfg.Compaction)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
 		cfg:                  cfg,
@@ -165,6 +182,8 @@ func NewService(cfg Config) (*Service, error) {
 		maxToolRounds:        maxToolRounds,
 		maxRefusedToolRounds: maxRefusedToolRounds,
 		permit:               permit,
+		compaction:           compaction,
+		compactionTriggered:  make(map[string]struct{}),
 		ctx:                  ctx,
 		cancel:               cancel,
 		live:                 make(map[RunID]*liveRun),
@@ -458,6 +477,12 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 	finalText := finalAssistantText(result, text.String(), len(toolBatches))
 	if !s.publishCompletedMessage(turn, live, msg, finalText) {
 		return
+	}
+	// Auto-compaction is opt-in and only runs after a normally completed model
+	// sequence. The derived segment is appended before the terminal event, so
+	// the original events and the terminal event both stay intact.
+	if genErr == nil {
+		s.maybeCompact(live.ctx, turn, live, chain, input, toolBatches)
 	}
 
 	// Completed wins a Stop race: a stream that actually finished is never

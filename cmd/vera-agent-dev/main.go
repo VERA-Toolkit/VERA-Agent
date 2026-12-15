@@ -62,6 +62,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/VERA-Toolkit/VERA-Agent/components/compaction"
 	"github.com/VERA-Toolkit/VERA-Agent/group"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/execpolicy"
@@ -122,25 +123,27 @@ func main() {
 // host. Registration, parsing and startup validation are separated from the run
 // orchestration so the CLI surface is one small, test-pinnable function.
 type devFlags struct {
-	devUnauthenticated *bool
-	addr               *string
-	agentInstance      *string
-	accessPath         *string
-	workspaceRoot      *string
-	toolPermitVersion  *int
-	toolRootRef        *string
-	m3WorktreeBase     *string
-	m3TargetRepo       *string
-	m3VerifyManifest   *string
-	m3PrecheckReviewer *string
-	m3FileTier         *string
-	m3NetworkTier      *string
-	m3ShellWriteDomain *string
-	m3ShellBackend     *string
-	groupWorkspaceRoot *string
-	groupFileA         *string
-	groupFileB         *string
-	titleLLM           *bool
+	devUnauthenticated  *bool
+	addr                *string
+	agentInstance       *string
+	accessPath          *string
+	workspaceRoot       *string
+	toolPermitVersion   *int
+	toolRootRef         *string
+	m3WorktreeBase      *string
+	m3TargetRepo        *string
+	m3VerifyManifest    *string
+	m3PrecheckReviewer  *string
+	m3FileTier          *string
+	m3NetworkTier       *string
+	m3ShellWriteDomain  *string
+	m3ShellBackend      *string
+	groupWorkspaceRoot  *string
+	groupFileA          *string
+	groupFileB          *string
+	titleLLM            *bool
+	compaction          *string
+	compactionThreshold *int64
 }
 
 // registerDevFlags registers every flag of the development host on fs. The
@@ -186,6 +189,10 @@ func registerDevFlags(fs *flag.FlagSet) *devFlags {
 		"group workspace relative file read by roster worker 2; empty leaves the /group run surface not configured")
 	f.titleLLM = fs.Bool("title-llm", false,
 		"generate an LLM session title after the first input (uses the configured Router; default off keeps model_calls at 0)")
+	f.compaction = fs.String("compaction", "off",
+		"automatic context compaction after an over-threshold turn: off|llm-summary-v0|noop (uses the configured Router for llm-summary-v0; default off adds no model calls)")
+	f.compactionThreshold = fs.Int64("compaction-threshold-bytes", 0,
+		"model-visible snapshot size in bytes above which automatic compaction triggers once per session; required when --compaction is not off")
 	return f
 }
 
@@ -251,6 +258,7 @@ type devHost struct {
 	titleLine      string
 	titleScheduler devhttp.TitleScheduler
 	titleService   *titlegen.Service
+	compactionLine string
 	runService     *runflow.Service
 	m3Config       *devhttp.M3HostConfig
 	m3Line         string
@@ -420,6 +428,12 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 		titleScheduler = titleService
 	}
 	h.titleScheduler = titleScheduler
+	compactionConfig, compactionLine, err := selectCompaction(*opts.compaction, *opts.compactionThreshold, func() { h.modelCalls.Add(1) })
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "compaction: %v\n", err)
+		return 2
+	}
+	h.compactionLine = compactionLine
 	runService, err := runflow.NewService(runflow.Config{
 		Store:           runStore,
 		Model:           h.model,
@@ -428,6 +442,7 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 		ToolPermit:      h.toolSeam.Permit,
 		ToolDefinitions: h.toolSeam.Definitions,
 		Signals:         h.signalSink,
+		Compaction:      compactionConfig,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "build turn/run service: %v\n", err)
@@ -583,6 +598,7 @@ func (h *devHost) logStartup() {
 	}
 	log.Printf("%s", h.modelLine)
 	log.Printf("%s", h.titleLine)
+	log.Printf("%s", h.compactionLine)
 	log.Printf("%s", h.signalLine)
 	log.Printf("%s", h.toolSeam.StatusLine())
 	log.Printf("%s", h.m3Line)
@@ -660,6 +676,51 @@ func selectTitleGenerator(enabled bool) (titlegen.Generator, string, error) {
 		return nil, "", err
 	}
 	return gen, "title LLM: enabled (first-input title only; failures keep the deterministic title)", nil
+}
+
+// compactionGovernanceVersion names the context governance version of this
+// development assembly. It enters the snapshot prefix hash and the stable
+// derived-segment id; it is a fixed host constant, not request data.
+const compactionGovernanceVersion = "dev-context-v1"
+
+// selectCompaction builds the optional auto-compaction policy at the assembly
+// layer. "off" (the default) injects no Compaction config at all, so the run
+// service builds no snapshot and invokes no Compactor (zero compaction model
+// calls). "llm-summary-v0" requires the configured Router and an explicit
+// positive threshold; "noop" requires an explicit positive threshold and never
+// calls a model. There is no invented default threshold.
+func selectCompaction(mode string, thresholdBytes int64, onModelCall func()) (*runflow.CompactionConfig, string, error) {
+	if mode == "" || mode == "off" {
+		return nil, "compaction: disabled (default; no automatic compaction and no extra model calls)", nil
+	}
+	if thresholdBytes <= 0 {
+		return nil, "", fmt.Errorf("compaction %q requires --compaction-threshold-bytes > 0", mode)
+	}
+	config := &runflow.CompactionConfig{ThresholdBytes: thresholdBytes, GovernanceVersion: compactionGovernanceVersion}
+	switch mode {
+	case compaction.NameNoop:
+		config.Compactor = compaction.Noop{}
+		return config, fmt.Sprintf("compaction: enabled compactor=%s version=%s threshold_bytes=%d (derives no segment; zero model calls)",
+			compaction.NameNoop, compaction.VersionNoop, thresholdBytes), nil
+	case compaction.NameLLMSummaryV0:
+		routerCfg, err := managedcall.LoadConfig(os.Getenv)
+		if err != nil {
+			return nil, "", fmt.Errorf("Router configuration unavailable: %w", err)
+		}
+		adapter, err := managedcall.NewAdapter(routerCfg)
+		if err != nil {
+			return nil, "", fmt.Errorf("Router configuration unusable: %w", err)
+		}
+		component, err := compaction.NewLLMSummaryV0(adapter, compaction.LLMSummaryConfig{OnModelCall: onModelCall})
+		if err != nil {
+			return nil, "", err
+		}
+		config.Compactor = component
+		return config, fmt.Sprintf("compaction: enabled compactor=%s version=%s threshold_bytes=%d (one managed Router call per trigger; failures produce no segment)",
+			compaction.NameLLMSummaryV0, compaction.VersionLLMSummaryV0, thresholdBytes), nil
+	default:
+		return nil, "", fmt.Errorf("unknown compaction mode %q (want off, %s or %s)", mode, compaction.NameLLMSummaryV0, compaction.NameNoop)
+	}
 }
 
 // selectM3Host assembles the optional M3 controlled-change host surface. Every

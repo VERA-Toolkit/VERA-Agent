@@ -83,6 +83,12 @@ const (
 	// model tool round, carrying the batch-level partial fact and disposition
 	// counts.
 	EventToolBatchSettled EventType = "tool_batch.settled"
+	// EventContextCompacted is the append-only derived context segment record
+	// produced by an opted-in Compactor. It never rewrites the original prefix.
+	EventContextCompacted EventType = "context.compacted"
+	// EventContextCompactionFailed reports a failed or invalid compaction
+	// attempt. It carries a bounded reason and never a derived segment.
+	EventContextCompactionFailed EventType = "context.compaction_failed"
 )
 
 // Valid reports whether t is one of the defined event types.
@@ -90,7 +96,7 @@ func (t EventType) Valid() bool {
 	switch t {
 	case EventTurnStarted, EventMessageStarted, EventMessageDelta, EventMessageCompleted,
 		EventTurnStopping, EventTurnCompleted, EventTurnStopped, EventTurnFailed, EventTurnUnknown,
-		EventToolCallSettled, EventToolBatchSettled:
+		EventToolCallSettled, EventToolBatchSettled, EventContextCompacted, EventContextCompactionFailed:
 		return true
 	default:
 		return false
