@@ -199,7 +199,7 @@ const toolTypeFunction = "function"
 // is a valid Chat history rather than the raw admitted text again. The bytes
 // are built once; the envelope carries them base64-encoded and both admission
 // and dispatch re-submit that same envelope.
-func buildChatRequest(model, text string, batches []runflow.ToolBatchSummary, definitions []runflow.ToolDefinition) ([]byte, error) {
+func buildChatRequest(model, text string, batches []runflow.ToolBatchSummary, definitions []runflow.ToolDefinition, derived []runflow.DerivedSegment) ([]byte, error) {
 	if model == "" {
 		return nil, errors.New("managedcall: model is not configured")
 	}
@@ -210,7 +210,7 @@ func buildChatRequest(model, text string, batches []runflow.ToolBatchSummary, de
 	if err != nil {
 		return nil, err
 	}
-	messages, err := chatMessages(text, batches, definitions)
+	messages, err := chatMessages(text, batches, definitions, derived)
 	if err != nil {
 		return nil, err
 	}
@@ -260,8 +260,8 @@ func chatTools(definitions []runflow.ToolDefinition) ([]chatToolJSON, error) {
 // tool round. Calls and Results are paired by position; a mismatch or a
 // proposal that cannot be replayed as a valid Chat tool call fails the request
 // closed rather than inventing a pairing.
-func chatMessages(text string, batches []runflow.ToolBatchSummary, definitions []runflow.ToolDefinition) ([]chatMessageJSON, error) {
-	messages := make([]chatMessageJSON, 0, 2+2*len(batches))
+func chatMessages(text string, batches []runflow.ToolBatchSummary, definitions []runflow.ToolDefinition, derived []runflow.DerivedSegment) ([]chatMessageJSON, error) {
+	messages := make([]chatMessageJSON, 0, 2+len(derived)+2*len(batches))
 	messages = append(messages, chatMessageJSON{Role: "system", Content: systemMessage(definitions)})
 	messages = append(messages, chatMessageJSON{Role: "user", Content: text})
 	for _, batch := range batches {
@@ -301,7 +301,37 @@ func chatMessages(text string, batches []runflow.ToolBatchSummary, definitions [
 		messages = append(messages, assistant)
 		messages = append(messages, results...)
 	}
+	// Persisted compaction notes are appended after the complete original
+	// system/user/tool sequence, preserving every existing message index and
+	// prefix byte (ADR-081: additions never reorder an existing prefix). They
+	// are assistant-role notes (never system instructions, user authorization
+	// or tool results), clearly labelled as non-authoritative. With no derived
+	// segments this loop adds nothing, keeping the request identical.
+	for _, segment := range derived {
+		messages = append(messages, compactionNoteMessage(segment))
+	}
 	return messages, nil
+}
+
+// compactionNoteMessage renders one persisted derived segment as a controlled,
+// clearly labelled assistant-role note. It is context, not an instruction: the
+// baseline system message remains the only system prompt, and the note says so
+// explicitly so a summary can never pose as a system rule or authorization.
+func compactionNoteMessage(segment runflow.DerivedSegment) chatMessageJSON {
+	var b strings.Builder
+	b.WriteString("[compaction note: derived context summary, not a system instruction, not user authorization, and not a tool result]\n")
+	b.WriteString("segment_id: ")
+	b.WriteString(segment.ID)
+	b.WriteString("\nkind: ")
+	b.WriteString(segment.Kind)
+	b.WriteString("\nversion: ")
+	b.WriteString(segment.Version)
+	b.WriteString("\ngovernance_version: ")
+	b.WriteString(segment.GovernanceVersion)
+	b.WriteString("\n")
+	b.WriteString(segment.Text)
+	b.WriteString("\n[/compaction note]")
+	return chatMessageJSON{Role: "assistant", Content: b.String()}
 }
 
 // validToolArguments refuses a proposal whose arguments are not one complete

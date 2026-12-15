@@ -25,4 +25,10 @@
 // fail-closed: a missing or invalid base URL, credential identifier or model
 // rejects the affected turn before any Router request is sent. Configured values
 // never appear in an error, a response or a log line.
+//
+// Auxiliary calls reuse this same managed surface with dedicated system
+// prompts and no tools: GenerateTitle for session titles and GenerateSummary
+// for the llm-summary-v0 compaction component. GenerateSummary preserves
+// unknown usage/cost as nil/unknown (never zero-filled) and returns no summary
+// on failure or an unconfirmed stream.
 package managedcall

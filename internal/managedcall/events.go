@@ -153,18 +153,30 @@ type toolCallJSON struct {
 	Arguments  string `json:"arguments,omitempty"`
 }
 
-// eventUsageJSON mirrors the provider usage the Router may report. The Agent
-// does not forward or act on it; it decodes it only so a projection event with
-// usage is not rejected as an unknown field.
+// eventUsageJSON mirrors the provider usage the Router may report. Pointer
+// fields keep "not reported" distinct from a reported zero: a missing token
+// count is unknown and is never silently turned into 0. CachedTokens is itself
+// optional because prompt_tokens_details is optional in the projection.
 type eventUsageJSON struct {
-	PromptTokens        int64                    `json:"prompt_tokens"`
-	CompletionTokens    int64                    `json:"completion_tokens"`
-	TotalTokens         int64                    `json:"total_tokens"`
+	PromptTokens        *int64                   `json:"prompt_tokens"`
+	CompletionTokens    *int64                   `json:"completion_tokens"`
+	TotalTokens         *int64                   `json:"total_tokens"`
 	PromptTokensDetails *promptTokensDetailsJSON `json:"prompt_tokens_details,omitempty"`
 }
 
 type promptTokensDetailsJSON struct {
-	CachedTokens int64 `json:"cached_tokens"`
+	CachedTokens *int64 `json:"cached_tokens"`
+}
+
+// projectedUsageValue reads one optional projected token count. A missing
+// field maps to 0 only for callers that keep the pre-existing value-shaped
+// TokenUsage; new callers that must distinguish unknown use the pointer fields
+// directly.
+func projectedUsageValue(v *int64) int64 {
+	if v == nil {
+		return 0
+	}
+	return *v
 }
 
 // eventEstimateJSON is the Router's clearly non-settled local price estimate.
@@ -269,10 +281,21 @@ func newSSEScanner(r io.Reader) *bufio.Scanner {
 type dispatchProjection struct {
 	Text      string
 	ToolCalls []runflow.ToolCall
+	// FinishReason is the provider finish_reason the completed projection
+	// reported. Normal turn/title paths keep their existing behavior; the
+	// summary path requires "stop" and rejects every other value.
+	FinishReason string
 	// Usage is the provider usage the terminal call.completed event projected.
-	// It is zero when the stream ended without a completed event; a title call
-	// records it in its audit line and never turns it into a bill.
+	// UsageReported records whether the terminal event carried a usage object
+	// at all: false means unknown, never zero-filled.
 	Usage eventUsageJSON
+	// UsageReported distinguishes an absent usage object from a reported one.
+	UsageReported bool
+	// Knowledge is the terminal event's Knowledge axes, including cost state.
+	Knowledge wireKnowledgeJSON
+	// CostEstimate is the Router's optional, explicitly non-settled local price
+	// estimate. nil means none was reported (unknown), never zero-filled.
+	CostEstimate *eventEstimateJSON
 }
 
 // readDispatchStream consumes one dispatch SSE stream and returns the assistant
@@ -348,9 +371,12 @@ func readDispatchStream(r io.Reader, want callIdentity, emit func(string) error)
 				// fabricated complete call.
 				return fail(err)
 			}
-			projection := dispatchProjection{Text: text.String(), ToolCalls: proposals}
+			projection := dispatchProjection{Text: text.String(), ToolCalls: proposals, FinishReason: ev.FinishReason}
+			projection.Knowledge = ev.Knowledge
+			projection.CostEstimate = ev.LocalPriceEstimate
 			if ev.Usage != nil {
 				projection.Usage = *ev.Usage
+				projection.UsageReported = true
 			}
 			return projection, nil
 		case eventCallFailed:

@@ -29,6 +29,10 @@ func pinnedDevFlagSurface() map[string]pinnedFlag {
 		"addr":        {"127.0.0.1:0", "loopback listen address"},
 		"agent-instance": {"",
 			"agent instance id reported by GET /health; generated and logged when empty"},
+		"compaction": {"off",
+			"automatic context compaction after an over-threshold turn: off|llm-summary-v0|noop (uses the configured Router for llm-summary-v0; default off adds no model calls)"},
+		"compaction-threshold-bytes": {"0",
+			"model-visible snapshot size in bytes above which automatic compaction triggers once per session; required when --compaction is not off"},
 		"dev-unauthenticated": {"false", "enable the development-only host (required)"},
 		"group-file-a": {"",
 			"group workspace relative file read by roster worker 1; empty leaves the /group run surface not configured"},
@@ -99,13 +103,16 @@ func TestRegisterDevFlagsPinsTheCLISurface(t *testing.T) {
 		"--addr=127.0.0.1:9",
 		"--tool-permit-version=2",
 		"--title-llm",
+		"--compaction=llm-summary-v0",
+		"--compaction-threshold-bytes=4096",
 		"--m3-shell-backend=podman",
 	})
 	if code != 0 || parsed == nil {
 		t.Fatalf("parseDevFlags(valid args) = (%v, %d); want (flags, 0)", parsed, code)
 	}
 	if !*parsed.devUnauthenticated || *parsed.addr != "127.0.0.1:9" || *parsed.toolPermitVersion != 2 ||
-		!*parsed.titleLLM || *parsed.m3ShellBackend != "podman" {
+		!*parsed.titleLLM || *parsed.m3ShellBackend != "podman" ||
+		*parsed.compaction != "llm-summary-v0" || *parsed.compactionThreshold != 4096 {
 		t.Fatalf("parseDevFlags bound wrong values: %+v", parsed)
 	}
 	if *parsed.agentInstance != "" || *parsed.m3PrecheckReviewer != "none" || *parsed.toolRootRef != "" {
@@ -148,6 +155,7 @@ func postgresStartupLogCase(listener net.Listener, addr string) startupLogCase {
 			accessPath:     "/tmp/access.json",
 			modelLine:      "model-line",
 			titleLine:      "title-line",
+			compactionLine: "compaction-line",
 			signalLine:     "signal-line",
 			m3Line:         "m3-line",
 			groupLine:      "group-line",
@@ -165,6 +173,7 @@ func postgresStartupLogCase(listener net.Listener, addr string) startupLogCase {
 			"exec layer: task plans and append-only steps (" + pgstore.SourceLabel + ")",
 			"model-line",
 			"title-line",
+			"compaction-line",
 			"signal-line",
 			disabledToolsStartupLine,
 			"m3-line",
@@ -188,6 +197,7 @@ func sqliteStartupLogCase(listener net.Listener, addr string) startupLogCase {
 			accessPath:     "/tmp/access.json",
 			modelLine:      "model-line",
 			titleLine:      "title-line",
+			compactionLine: "compaction-line",
 			signalLine:     "signal-line",
 			m3Line:         "m3-line",
 			groupLine:      "group run: not configured (missing --group-workspace-root, --group-file-a, --group-file-b)",
@@ -206,6 +216,7 @@ func sqliteStartupLogCase(listener net.Listener, addr string) startupLogCase {
 			"exec layer: unavailable (" + sqlitestore.SourceLabel + "); the agent group requires PostgreSQL",
 			"model-line",
 			"title-line",
+			"compaction-line",
 			"signal-line",
 			disabledToolsStartupLine,
 			"m3-line",
@@ -219,18 +230,19 @@ func processLocalStartupLogCase(listener net.Listener, addr string) startupLogCa
 	return startupLogCase{
 		name: "process-local review decisions",
 		host: &devHost{
-			backend:       startupLogBackend{version: 7, caps: store.Capabilities{}},
-			source:        "test-source",
-			statusLine:    "test store",
-			instanceID:    "agent-test",
-			accessPath:    "/tmp/access.json",
-			modelLine:     "model-line",
-			titleLine:     "title-line",
-			signalLine:    "signal-line",
-			m3Line:        "m3-line",
-			groupLine:     "group-line",
-			listener:      listener,
-			handlerConfig: devhttp.Config{SchemaVersion: 9},
+			backend:        startupLogBackend{version: 7, caps: store.Capabilities{}},
+			source:         "test-source",
+			statusLine:     "test store",
+			instanceID:     "agent-test",
+			accessPath:     "/tmp/access.json",
+			modelLine:      "model-line",
+			titleLine:      "title-line",
+			compactionLine: "compaction-line",
+			signalLine:     "signal-line",
+			m3Line:         "m3-line",
+			groupLine:      "group-line",
+			listener:       listener,
+			handlerConfig:  devhttp.Config{SchemaVersion: 9},
 		},
 		want: []string{
 			"!!! DEVELOPMENT ONLY: loopback-only, access-file-scoped, no isolation !!!",
@@ -242,6 +254,7 @@ func processLocalStartupLogCase(listener net.Listener, addr string) startupLogCa
 			"exec layer: unavailable (test-source); the agent group requires PostgreSQL",
 			"model-line",
 			"title-line",
+			"compaction-line",
 			"signal-line",
 			disabledToolsStartupLine,
 			"m3-line",

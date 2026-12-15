@@ -146,7 +146,7 @@ func (a *Adapter) prepare(req runflow.GenerateRequest) (preparedTurn, error) {
 	// The first round is exactly the M1 request. A continued round replays the
 	// earlier assistant tool_calls and their paired results so the provider
 	// receives a valid Chat history rather than the admitted text alone.
-	chatRequest, err := buildChatRequest(a.cfg.Model, input.Content.Text, req.ToolBatches, req.ToolDefinitions)
+	chatRequest, err := buildChatRequest(a.cfg.Model, input.Content.Text, req.ToolBatches, req.ToolDefinitions, req.DerivedSegments)
 	if err != nil {
 		return preparedTurn{}, modelFailure(reasonRequestBuild, err)
 	}

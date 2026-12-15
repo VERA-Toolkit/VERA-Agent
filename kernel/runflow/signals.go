@@ -51,6 +51,8 @@ const (
 	SignalTopicTurn = "turn"
 	// SignalTopicModel is the model/route stage of the chain.
 	SignalTopicModel = "model"
+	// SignalTopicContext is the optional context-compaction stage of the chain.
+	SignalTopicContext = "context"
 
 	// SignalPriorityP1 is the one priority of this bounded bootstrap chain.
 	SignalPriorityP1 = "P1"
@@ -71,6 +73,11 @@ const (
 	SignalEventTurnFailed          = "turn_failed"
 	SignalEventTurnInterrupted     = "turn_interrupted"
 	SignalEventTurnUnknown         = "turn_unknown"
+	// SignalEventContextCompacted records that one derived context segment was
+	// appended for the session (ADR-081: the compaction event is auditable).
+	SignalEventContextCompacted = "context_compacted"
+	// SignalEventContextCompactionFailed records a failed compaction attempt.
+	SignalEventContextCompactionFailed = "context_compaction_failed"
 )
 
 // Signal status vocabulary. A status is a small bounded state word; no status is
@@ -265,6 +272,60 @@ func (c *signalChain) providerReply(ctx context.Context, at time.Time, attempt i
 		destination: SignalDestinationAgent,
 		topic:       SignalTopicModel,
 		payload:     meta,
+	})
+}
+
+// compactionApplied records one appended derived context segment. The payload
+// is bounded flat metadata: stable session_id and turn_id association (so the
+// audit can answer which turn of which session was compacted), the component
+// kind, content digest/length, reported token counts and duration. The derived
+// text itself never enters the audit chain. An unknown usage (nil) omits the
+// token keys instead of writing zeros; cost stays in the context.compacted
+// event, not in this flat audit payload.
+func (c *signalChain) compactionApplied(ctx context.Context, at time.Time, turn Turn, segment DerivedSegment, took time.Duration) error {
+	meta := map[string]any{
+		"session_id":     string(turn.SessionID),
+		"turn_id":        string(turn.TurnID),
+		"kind":           segment.Kind,
+		"duration_ms":    took.Milliseconds(),
+		"content_length": len(segment.Text),
+		"content_sha256": DigestText(segment.Text),
+	}
+	if accounting := segment.Accounting; accounting != nil {
+		if accounting.Model != "" {
+			meta["model"] = accounting.Model
+		}
+		if usage := accounting.Usage; usage != nil {
+			meta["prompt_tokens"] = usage.PromptTokens
+			meta["completion_tokens"] = usage.CompletionTokens
+			meta["total_tokens"] = usage.TotalTokens
+		}
+	}
+	return c.emit(ctx, at, signalSpec{
+		event:       SignalEventContextCompacted,
+		status:      SignalStatusCompleted,
+		source:      SignalSourceAgent,
+		destination: SignalDestinationAgent,
+		topic:       SignalTopicContext,
+		payload:     meta,
+	})
+}
+
+// compactionFailed records a failed compaction attempt with its bounded reason
+// and the same session_id/turn_id association metadata.
+func (c *signalChain) compactionFailed(ctx context.Context, at time.Time, turn Turn, reason string, took time.Duration) error {
+	return c.emit(ctx, at, signalSpec{
+		event:       SignalEventContextCompactionFailed,
+		status:      SignalStatusFailed,
+		reason:      reason,
+		source:      SignalSourceAgent,
+		destination: SignalDestinationAgent,
+		topic:       SignalTopicContext,
+		payload: map[string]any{
+			"session_id":  string(turn.SessionID),
+			"turn_id":     string(turn.TurnID),
+			"duration_ms": took.Milliseconds(),
+		},
 	})
 }
 

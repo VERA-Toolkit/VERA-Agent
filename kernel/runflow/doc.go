@@ -61,8 +61,12 @@
 //   - when a Signals sink is injected, one trace id (UUID) is generated per
 //     started turn and every signal of that turn shares it; the chain is linear
 //     (client_input_accepted, turn_started, one router_dispatch/provider_reply
-//     pair per model round, then exactly one terminal signal) and each signal's
-//     parent is the previously appended one;
+//     pair per model round, optionally one context_compacted or
+//     context_compaction_failed signal after the model rounds, then exactly one
+//     terminal signal) and each signal's parent is the previously appended one.
+//     The optional compaction signal carries only bounded metadata (session_id,
+//     turn_id, kind/model, content digest/length, reported token counts,
+//     duration and a bounded reason), never the summary text;
 //   - the sink owns the signal id, the per-trace sequence and the chain hash;
 //     the run only supplies the bounded envelope vocabulary and flat audit
 //     metadata (event, status, reason, attempt, duration_ms, content length and
@@ -72,6 +76,39 @@
 //     bounded reason audit_write_failed instead of reporting an untraced
 //     success; a failed/interrupted/unknown terminal signal that cannot be
 //     written is an explicit audit gap and never rewrites the terminal fact;
+//   - compaction signals follow the same committed-first audit rule, but a
+//     compaction signal that cannot be written after its durable event is an
+//     explicit audit gap (logged) and never rewrites the completed turn or the
+//     appended derived segment; the compaction failure event itself is
+//     best-effort after a storage error and is logged as a gap if unwritable;
 //   - a nil sink means the feature is not configured: no trace id is generated
 //     and no signal is written (the SQLite bootstrap path).
+//
+// Context compaction (optional, off unless the host injects Compaction):
+//
+//   - Compactor is the replaceable seam. A frozen ContextSnapshot carries the
+//     pair-validated model-visible sequence of the turn, its governance version
+//     and canonical prefix hash/size; a compactor derives at most one
+//     DerivedSegment anchored to that prefix with a stable id. The kernel checks
+//     the segment and appends it as context.compacted after message.completed
+//     and before the terminal event; original events and prefix stay intact.
+//   - The trigger gate lives here (not the compaction policy): the snapshot
+//     size must exceed the configured threshold and the session must have no
+//     persisted context.compacted or context.compaction_failed event on any of
+//     its turns. That persistent fact check, under the in-process serialization
+//     mutex, is the authority for "once per session"; it survives a new Service
+//     over the same Store and is not an evictable in-memory latch. A failed
+//     attempt records context.compaction_failed (bounded reason, no segment) and
+//     is not retried; the turn itself keeps its own outcome.
+//   - Before a run's first model round, the service restores the session's
+//     persisted derived segments in history order from context.compacted events
+//     and passes them as GenerateRequest.DerivedSegments. The model adapter
+//     renders them as clearly labelled, non-authoritative compaction notes after
+//     the baseline system message; they are never system instructions or
+//     authorization, and the original admitted input and tool batches remain.
+//     When a session has no derived segments the request is unchanged.
+//   - Strategy (summary prompt text, transcript rendering/truncation, model
+//     choice, usage/cost mapping and the llm-summary-v0/noop implementations)
+//     lives in components/compaction; summary calls go through the existing
+//     managed-call adapter and reject truncated or tool-call completions.
 package runflow

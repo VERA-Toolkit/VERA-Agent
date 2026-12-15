@@ -206,6 +206,8 @@ func TestPayloadRulesAreFixed(t *testing.T) {
 		"content_sha256", "content_length", "digest", "length", "media_type",
 		"prompt_tokens", "completion_tokens", "total_tokens",
 		"tool", "tool_call_id", "model", "attempt", "duration_ms",
+		// Context-compaction association metadata (ADR-081): ids only.
+		"session_id", "turn_id",
 		"code", "axis", "target", "scope", "decision", "audit_event_id", "escalation", "enforcement",
 		"tiers",
 		"signal_id", "trace_id", "channel_type", "source", "destination", "topic", "priority",

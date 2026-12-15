@@ -34,6 +34,10 @@ var payloadAuditKeys = []string{
 	"prompt_tokens", "completion_tokens", "total_tokens",
 	// Tool/model execution metadata.
 	"tool", "tool_call_id", "model", "attempt", "duration_ms",
+	// Context-compaction association metadata (ADR-081): the stable session and
+	// turn identities let the audit answer which turn of which session was
+	// compacted. Ids only, never summary/context text.
+	"session_id", "turn_id",
 	// Execution-policy decision metadata (#468, shared with the #93/#94 fences):
 	// the closed refusal code, its axis, the bounded refusal target and scope,
 	// the allow/deny/suspend decision, the escalation flag, the audit event id

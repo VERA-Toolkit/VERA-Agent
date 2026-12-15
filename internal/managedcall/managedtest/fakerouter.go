@@ -61,6 +61,12 @@ type Scenario struct {
 	// DropAfterDeltas closes the response after the deltas without a terminal
 	// event, which models a lost stream.
 	DropAfterDeltas bool
+	// OmitUsage omits the usage object from call.completed, modelling a
+	// provider/projection that did not report usage (unknown, not zero).
+	OmitUsage bool
+	// OmitPriceEstimate omits the non-settled local price estimate from
+	// call.completed, modelling an absent cost estimate (unknown, not zero).
+	OmitPriceEstimate bool
 	// StopResult is the stop operation result; it defaults to stop_requested.
 	StopResult string
 	// AdmissionStatus, when non-zero, rejects P1 admission with that HTTP status.
@@ -444,15 +450,18 @@ func (r *Router) handleDispatch(w http.ResponseWriter, rq *http.Request) {
 				finishReason = "tool_calls"
 			}
 		}
-		writeSSEFrame(w, fl, "call.completed", eventData(call, "call.completed", knowledge("committed", "started", "ended", "unknown"), map[string]any{
-			"finish_reason": finishReason,
-			"usage":         map[string]any{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
-			"local_price_estimate": map[string]any{
+		completed := map[string]any{"finish_reason": finishReason}
+		if !sc.OmitUsage {
+			completed["usage"] = map[string]any{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+		}
+		if !sc.OmitPriceEstimate {
+			completed["local_price_estimate"] = map[string]any{
 				"currency": "USD", "unit": "micro-USD", "input_tokens": 3, "output_tokens": 5,
 				"input_micro_usd": 1, "output_micro_usd": 2, "total_micro_usd": 3,
 				"basis": "fixed-local-price, not a provider bill", "settled": false,
-			},
-		}))
+			}
+		}
+		writeSSEFrame(w, fl, "call.completed", eventData(call, "call.completed", knowledge("committed", "started", "ended", "unknown"), completed))
 	case "failed":
 		code := sc.FailureCode
 		if code == "" {

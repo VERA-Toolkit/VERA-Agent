@@ -91,9 +91,9 @@ func (a *Adapter) GenerateTitle(ctx context.Context, req TitleRequest) (TitleRes
 		Title: projection.Text,
 		Model: a.cfg.Model,
 		Usage: TokenUsage{
-			PromptTokens:     projection.Usage.PromptTokens,
-			CompletionTokens: projection.Usage.CompletionTokens,
-			TotalTokens:      projection.Usage.TotalTokens,
+			PromptTokens:     projectedUsageValue(projection.Usage.PromptTokens),
+			CompletionTokens: projectedUsageValue(projection.Usage.CompletionTokens),
+			TotalTokens:      projectedUsageValue(projection.Usage.TotalTokens),
 		},
 	}, nil
 }
