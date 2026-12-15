@@ -3,6 +3,7 @@
 package managedcall
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -83,7 +84,7 @@ func assertBaselineSystemMessage(t *testing.T, message map[string]any) string {
 // one baseline system message, then exactly one admitted user message, with no
 // tools array and no tool messages.
 func TestBuildChatRequestM1StartsWithTheBaselineSystemPrompt(t *testing.T) {
-	raw, err := buildChatRequest(testModel, "the admitted input", nil, nil)
+	raw, err := buildChatRequest(testModel, "the admitted input", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("buildChatRequest: %v", err)
 	}
@@ -107,6 +108,69 @@ func TestBuildChatRequestM1StartsWithTheBaselineSystemPrompt(t *testing.T) {
 	}
 	if messages[1]["role"] != "user" || messages[1]["content"] != "the admitted input" {
 		t.Fatalf("message[1] = %v; want the admitted user text", messages[1])
+	}
+}
+
+// TestBuildChatRequestRendersDerivedCompactionNotesAsNonAuthoritativeContext
+// pins the model-visible compaction surface: with persisted derived segments
+// the request keeps the baseline system message first, then adds one clearly
+// labelled assistant-role compaction note per segment in order, followed by the
+// unchanged admitted user text and paired tool batches. The note is never a
+// system instruction, and with no derived segments the request is unchanged.
+func TestBuildChatRequestRendersDerivedCompactionNotesAsNonAuthoritativeContext(t *testing.T) {
+	derived := []runflow.DerivedSegment{
+		{ID: "derived:first", Kind: "llm-summary-v0", Version: "v0", GovernanceVersion: "gov-v1", Text: "first summary note"},
+		{ID: "derived:second", Kind: "llm-summary-v0", Version: "v0", GovernanceVersion: "gov-v1", Text: "second summary note"},
+	}
+	batches := []runflow.ToolBatchSummary{{
+		BatchID: "run:tool:1",
+		Text:    "Using a tool.",
+		Calls:   []runflow.ToolCall{{ToolCallID: "call_a", Tool: "read_file", Arguments: json.RawMessage(`{"path":"a.txt"}`)}},
+		Results: []runflow.ToolCallResult{{ToolCallID: "call_a", Tool: "read_file", ToolDisposition: runflow.ToolExecuted, Output: json.RawMessage(`{"content":"x"}`)}},
+	}}
+	raw, err := buildChatRequest(testModel, "the admitted input", batches, nil, derived)
+	if err != nil {
+		t.Fatalf("buildChatRequest: %v", err)
+	}
+	chat := decodeChat(t, raw)
+	messages := decodedChatMessages(t, chat)
+	if len(messages) != 6 {
+		t.Fatalf("messages = %d; want system + 2 derived notes + user + assistant + tool", len(messages))
+	}
+	baseline := assertBaselineSystemMessage(t, messages[0])
+	if strings.Contains(baseline, "summary note") {
+		t.Fatalf("baseline system message absorbed a derived note: %q", baseline)
+	}
+	for i, wantText := range []string{"first summary note", "second summary note"} {
+		msg := messages[1+i]
+		if msg["role"] != "assistant" {
+			t.Fatalf("message[%d] role = %v; want assistant (never system/user/tool)", 1+i, msg["role"])
+		}
+		content, _ := msg["content"].(string)
+		for _, fragment := range []string{"[compaction note:", "not a system instruction", "not user authorization", "not a tool result", "segment_id: derived:", wantText, "[/compaction note]"} {
+			if !strings.Contains(content, fragment) {
+				t.Fatalf("compaction note %d missing %q: %q", i, fragment, content)
+			}
+		}
+		if _, hasTools := msg["tool_calls"]; hasTools {
+			t.Fatalf("compaction note carries tool_calls: %v", msg["tool_calls"])
+		}
+	}
+	if messages[3]["role"] != "user" || messages[3]["content"] != "the admitted input" {
+		t.Fatalf("message[3] = %v; want the unchanged admitted user text after the notes", messages[3])
+	}
+	if messages[4]["role"] != "assistant" || messages[4]["content"] != "Using a tool." {
+		t.Fatalf("message[4] = %v; want the original assistant tool round after the user text", messages[4])
+	}
+	if messages[5]["role"] != "tool" || messages[5]["tool_call_id"] != "call_a" {
+		t.Fatalf("message[5] = %v; want the original paired tool result", messages[5])
+	}
+	withoutNotes, err := buildChatRequest(testModel, "the admitted input", batches, nil, nil)
+	if err != nil {
+		t.Fatalf("buildChatRequest(no derived): %v", err)
+	}
+	if bytes.Equal(raw, withoutNotes) {
+		t.Fatal("derived notes did not change the request")
 	}
 }
 
@@ -135,7 +199,7 @@ func TestBuildChatRequestReplaysAssistantToolCallsAndPairedResults(t *testing.T)
 		Description: "Read one bounded chunk.",
 		Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}`),
 	}}
-	raw, err := buildChatRequest(testModel, "the admitted input", batches, definitions)
+	raw, err := buildChatRequest(testModel, "the admitted input", batches, definitions, nil)
 	if err != nil {
 		t.Fatalf("buildChatRequest: %v", err)
 	}
@@ -197,7 +261,7 @@ func TestBuildChatRequestRefusesAnUnpairedCall(t *testing.T) {
 		BatchID: "run:tool:1",
 		Calls:   []runflow.ToolCall{{ToolCallID: "call_a", Tool: "read_file", Arguments: json.RawMessage(`{"path":"a.txt"}`)}},
 	}}
-	if _, err := buildChatRequest(testModel, "text", batches, nil); err == nil {
+	if _, err := buildChatRequest(testModel, "text", batches, nil, nil); err == nil {
 		t.Fatal("buildChatRequest accepted a batch with calls but no results")
 	}
 }
@@ -210,7 +274,7 @@ func TestBuildChatRequestRefusesIncompleteArguments(t *testing.T) {
 		Calls:   []runflow.ToolCall{{ToolCallID: "call_a", Tool: "read_file", Arguments: json.RawMessage(`"half`)}},
 		Results: []runflow.ToolCallResult{{ToolCallID: "call_a", Tool: "read_file", ToolDisposition: runflow.ToolDenied}},
 	}}
-	if _, err := buildChatRequest(testModel, "text", batches, nil); err == nil {
+	if _, err := buildChatRequest(testModel, "text", batches, nil, nil); err == nil {
 		t.Fatal("buildChatRequest accepted a non-object tool argument")
 	}
 }

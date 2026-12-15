@@ -125,10 +125,11 @@ type Service struct {
 	// compaction is the opted-in auto-compaction configuration; nil means off.
 	compaction *CompactionConfig
 
-	// compactionMu guards the bounded once-per-session trigger latch.
-	compactionMu        sync.Mutex
-	compactionTriggered map[string]struct{}
-	compactionOrder     []string
+	// compactionMu serializes the check-then-compact-then-append step inside
+	// this process so two concurrent live runs of one session cannot both pass
+	// the persistent fact check. It is not the authority: the Store's persisted
+	// context.compacted/context.compaction_failed events are.
+	compactionMu sync.Mutex
 }
 
 // NewService validates cfg and returns a run service. It starts no goroutines.
@@ -183,7 +184,6 @@ func NewService(cfg Config) (*Service, error) {
 		maxRefusedToolRounds: maxRefusedToolRounds,
 		permit:               permit,
 		compaction:           compaction,
-		compactionTriggered:  make(map[string]struct{}),
 		ctx:                  ctx,
 		cancel:               cancel,
 		live:                 make(map[RunID]*liveRun),
@@ -392,6 +392,15 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 	if !ok {
 		return
 	}
+	// Restore the session's already-applied derived segments from durable
+	// events before the first model round. This is read-only: original inputs,
+	// tool batches and past events are never rewritten.
+	derivedSegments, err := s.restoreDerivedSegments(live.ctx, turn.Scope, turn.SessionID)
+	if err != nil {
+		log.Printf("runflow: cannot read the session derived context (class=storage)")
+		s.terminate(turn, live, chain, EventTurnFailed, StateFailed, OutcomeFailed, "context_history_unavailable", "")
+		return
+	}
 
 	var (
 		text        strings.Builder
@@ -423,6 +432,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 			Round:            round,
 			ToolBatches:      toolBatches,
 			ToolDefinitions:  s.cfg.ToolDefinitions,
+			DerivedSegments:  derivedSegments,
 		}, func(delta string) error {
 			if s.stopRequested(turn.RunID) {
 				return ErrStopRequested

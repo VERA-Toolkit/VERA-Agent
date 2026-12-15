@@ -9,8 +9,6 @@ import (
 	"log"
 	"strings"
 	"time"
-
-	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 )
 
 // validateCompactionConfig copies an opted-in compaction configuration and
@@ -32,10 +30,11 @@ func validateCompactionConfig(cfg *CompactionConfig) (*CompactionConfig, error) 
 	return &copied, nil
 }
 
-// maybeCompact is the whole kernel-side trigger policy: a configured compactor,
-// a snapshot whose canonical size exceeds the configured threshold, and one
-// claimed trigger per session. The zero (nil) configuration returns before any
-// work, so the default assembly performs zero compaction calls.
+// maybeCompact is the whole kernel-side trigger gate: a configured compactor,
+// a snapshot whose canonical size exceeds the configured threshold, and a
+// persistent per-session check against the Store's context.compacted /
+// context.compaction_failed events. The zero (nil) configuration returns before
+// any work, so the default assembly performs zero compaction calls.
 func (s *Service) maybeCompact(ctx context.Context, turn Turn, live *liveRun, chain *signalChain, input AdmittedInput, batches []ToolBatchSummary) {
 	if s.compaction == nil {
 		return
@@ -48,7 +47,18 @@ func (s *Service) maybeCompact(ctx context.Context, turn Turn, live *liveRun, ch
 	if snapshot.SizeBytes <= s.compaction.ThresholdBytes {
 		return
 	}
-	if !s.claimCompaction(turn.Scope, turn.SessionID) {
+	// Serialize the check → compact → append step inside this process. The
+	// persistent Store facts (not this mutex) are the authority: a new Service
+	// over the same Store, or a process restart, still sees the session's
+	// already-persisted compaction attempt.
+	s.compactionMu.Lock()
+	defer s.compactionMu.Unlock()
+	_, attempted, err := s.sessionCompactionFacts(ctx, turn.Scope, turn.SessionID)
+	if err != nil {
+		log.Printf("runflow: cannot read session compaction facts; skipping compaction (class=storage)")
+		return
+	}
+	if attempted {
 		return
 	}
 	startedAt := time.Now()
@@ -78,7 +88,7 @@ func (s *Service) maybeCompact(ctx context.Context, turn Turn, live *liveRun, ch
 		s.recordCompactionFailure(ctx, turn, live, chain, CompactionReasonRecordStorage, time.Since(startedAt))
 		return
 	}
-	if err := chain.compactionApplied(ctx, at, *segment, time.Since(startedAt)); err != nil {
+	if err := chain.compactionApplied(ctx, at, turn, *segment, time.Since(startedAt)); err != nil {
 		// The derived segment is already durable; an audit-chain gap is logged
 		// honestly instead of rewriting the compaction result.
 		log.Printf("runflow: cannot append the context_compacted signal; audit chain has a gap (class=signal)")
@@ -100,30 +110,9 @@ func (s *Service) recordCompactionFailure(ctx context.Context, turn Turn, live *
 	}
 	if _, err := s.appendAndPublish(turn, live, draft, nil); err != nil {
 		log.Printf("runflow: cannot persist the compaction failure record (class=storage)")
-	} else if err := chain.compactionFailed(ctx, at, reason, took); err != nil {
+	} else if err := chain.compactionFailed(ctx, at, turn, reason, took); err != nil {
 		log.Printf("runflow: cannot append the context_compaction_failed signal; audit chain has a gap (class=signal)")
 	}
-}
-
-// claimCompaction reserves the single session-scoped trigger. It is claimed
-// before the Compactor is invoked, so one threshold crossing yields at most one
-// managed call even when two live runs of the session race; a failed attempt
-// is not retried automatically. Only the newest entries are remembered.
-func (s *Service) claimCompaction(scope sessioninput.Scope, session sessioninput.SessionRef) bool {
-	key := string(scope) + "\x00" + string(session)
-	s.compactionMu.Lock()
-	defer s.compactionMu.Unlock()
-	if _, ok := s.compactionTriggered[key]; ok {
-		return false
-	}
-	s.compactionTriggered[key] = struct{}{}
-	s.compactionOrder = append(s.compactionOrder, key)
-	for len(s.compactionOrder) > maxTrackedCompactionSessions {
-		oldest := s.compactionOrder[0]
-		s.compactionOrder = s.compactionOrder[1:]
-		delete(s.compactionTriggered, oldest)
-	}
-	return true
 }
 
 // compactionFailureReason maps a compactor error to a bounded reason code. A

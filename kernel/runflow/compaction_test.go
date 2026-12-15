@@ -6,12 +6,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
 )
 
@@ -107,10 +111,11 @@ func TestContextSnapshotFreezesPairedSequence(t *testing.T) {
 	}
 }
 
-// TestDerivedSegmentAppendsWithoutRewritingPrefix pins AC1: a derived segment
-// has a stable id, cannot change the original prompt/prefix hash/pairing, is
-// appended (never rewriting existing segments), and is idempotent by id.
-func TestDerivedSegmentAppendsWithoutRewritingPrefix(t *testing.T) {
+// TestDerivedSegmentAnchorsToFrozenPrefix pins AC1: a derived segment has a
+// stable id and is anchored to the original prompt/prefix hash/pairing; creating
+// or verifying it never mutates the snapshot, and foreign/tampered anchors are
+// refused.
+func TestDerivedSegmentAnchorsToFrozenPrefix(t *testing.T) {
 	snapshot, err := NewContextSnapshot(compactionTestVersion, testScope, testSession, "hello", compactionTestBatches())
 	if err != nil {
 		t.Fatalf("NewContextSnapshot: %v", err)
@@ -137,31 +142,16 @@ func TestDerivedSegmentAppendsWithoutRewritingPrefix(t *testing.T) {
 	if other, _ := NewDerivedSegment(snapshot, "other-compactor", compactionTestCompVer, "x", at, nil); other.ID == segment.ID {
 		t.Fatal("a different compactor kind produced the same derived segment id")
 	}
-
-	var existing []DerivedSegment
-	appended, err := AppendDerivedSegment(existing, snapshot, segment)
-	if err != nil || len(appended) != 1 || appended[0].ID != segment.ID {
-		t.Fatalf("AppendDerivedSegment = (%d,%v); want one appended segment", len(appended), err)
-	}
-	if len(existing) != 0 {
-		t.Fatal("AppendDerivedSegment mutated the caller's existing slice")
+	if err := VerifyDerivedSegment(snapshot, segment); err != nil {
+		t.Fatalf("VerifyDerivedSegment: %v", err)
 	}
 	if snapshot.PrefixHash != originalHash || snapshot.Prompt != "hello" ||
 		len(snapshot.ToolBatches) != 1 || snapshot.ToolBatches[0].Calls[0].ToolCallID != "call-1" ||
 		snapshot.ToolBatches[0].Results[0].ToolCallID != "call-1" {
-		t.Fatal("appending a derived segment changed the original snapshot/pairing")
+		t.Fatal("deriving a segment changed the original snapshot/pairing")
 	}
 	if err := snapshot.VerifyFrozen(); err != nil {
-		t.Fatalf("VerifyFrozen after append: %v", err)
-	}
-	replayed, err := AppendDerivedSegment(appended, snapshot, segment)
-	if err != nil || len(replayed) != 1 || replayed[0].ID != segment.ID {
-		t.Fatalf("idempotent append = (%d,%v); want the unchanged one-segment log", len(replayed), err)
-	}
-	conflicting := segment
-	conflicting.Text = "rewritten"
-	if _, err := AppendDerivedSegment(appended, snapshot, conflicting); !errors.Is(err, ErrConflict) {
-		t.Fatalf("conflicting same-id append error = %v; want ErrConflict", err)
+		t.Fatalf("VerifyFrozen after derive: %v", err)
 	}
 
 	// A segment anchored to another prefix, or a mutated snapshot, is refused.
@@ -176,8 +166,8 @@ func TestDerivedSegmentAppendsWithoutRewritingPrefix(t *testing.T) {
 	if err := VerifyDerivedSegment(tampered, segment); err == nil {
 		t.Fatal("VerifyDerivedSegment accepted a snapshot mutated after freeze")
 	}
-	if _, err := AppendDerivedSegment(appended, snapshot, DerivedSegment{ID: "random-id", Kind: compactionTestKind, Version: compactionTestCompVer, GovernanceVersion: compactionTestVersion, BasePrefixHash: originalHash, Text: "x", CreatedAt: at}); err == nil {
-		t.Fatal("AppendDerivedSegment accepted a non-stable id")
+	if err := VerifyDerivedSegment(snapshot, DerivedSegment{ID: "random-id", Kind: compactionTestKind, Version: compactionTestCompVer, GovernanceVersion: compactionTestVersion, BasePrefixHash: originalHash, Text: "x", CreatedAt: at}); err == nil {
+		t.Fatal("VerifyDerivedSegment accepted a non-stable id")
 	}
 }
 
@@ -305,6 +295,40 @@ func TestCompactionDisabledByDefault(t *testing.T) {
 	}
 	if got := h.modelCalls.Load(); got != 1 {
 		t.Fatalf("model calls = %d; want only the turn's own model call", got)
+	}
+}
+
+// TestCompactionDisabledNeverSuppliesDerivedSegments pins that with the
+// default off configuration even later turns receive no derived segments in
+// their model requests (nothing to restore, no snapshot, no compaction call).
+func TestCompactionDisabledNeverSuppliesDerivedSegments(t *testing.T) {
+	store := NewMemoryStore()
+	model := &captureModel{}
+	svc, err := NewService(Config{Store: store, Model: model})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(svc.Close)
+	h := &harness{svc: svc, store: store}
+	for i := 1; i <= 2; i++ {
+		turn := h.start(t, testSession, fmt.Sprintf("off-req-%d", i), fmt.Sprintf("off-in-%d", i))
+		if view := h.waitTerminal(t, turn.RunID); view.Turn.State != StateCompleted {
+			t.Fatalf("turn %d state = %s; want completed", i, view.Turn.State)
+		}
+		for _, ev := range h.events(t, turn.RunID) {
+			if ev.Type == EventContextCompacted || ev.Type == EventContextCompactionFailed {
+				t.Fatalf("turn %d emitted %s with compaction disabled", i, ev.Type)
+			}
+		}
+	}
+	requests := model.Requests()
+	if len(requests) != 2 {
+		t.Fatalf("model requests = %d; want the two turn calls only", len(requests))
+	}
+	for i, req := range requests {
+		if len(req.DerivedSegments) != 0 {
+			t.Fatalf("request %d derived segments = %+v; want none with compaction off", i, req.DerivedSegments)
+		}
 	}
 }
 
@@ -506,11 +530,18 @@ func TestCompactionAuditSignalCarriesNoText(t *testing.T) {
 		switch event {
 		case SignalEventContextCompacted:
 			compactionIndex = i
+			if signal.draft.Payload["session_id"] != string(turn.SessionID) || signal.draft.Payload["turn_id"] != string(turn.TurnID) {
+				t.Fatalf("compaction signal association = (%v,%v); want session_id=%s turn_id=%s",
+					signal.draft.Payload["session_id"], signal.draft.Payload["turn_id"], turn.SessionID, turn.TurnID)
+			}
 			if signal.draft.Payload["content_length"] != len("derived summary") {
 				t.Fatalf("signal content_length = %v; want the derived text length", signal.draft.Payload["content_length"])
 			}
 			if _, hasText := signal.draft.Payload["text"]; hasText {
 				t.Fatal("compaction audit signal carried the derived text")
+			}
+			if strings.Contains(fmt.Sprint(signal.draft.Payload), "derived summary") {
+				t.Fatalf("compaction audit payload contains the derived text: %v", signal.draft.Payload)
 			}
 			if signal.draft.Payload["prompt_tokens"] != int64(3) || signal.draft.Payload["total_tokens"] != int64(8) {
 				t.Fatalf("compaction audit signal usage = %v; want the reported token counts", signal.draft.Payload)
@@ -611,5 +642,332 @@ func TestCompactionSnapshotFromToolRoundPreservesPairing(t *testing.T) {
 	}
 	if last := events[len(events)-1]; last.Type != EventTurnCompleted {
 		t.Fatalf("last event = %s; want turn.completed", last.Type)
+	}
+}
+
+// captureModel records every GenerateRequest (with its derived segments) and
+// returns a deterministic text reply. It lets tests prove what reaches the
+// model seam without any provider.
+type captureModel struct {
+	mu       sync.Mutex
+	requests []GenerateRequest
+}
+
+func (m *captureModel) Generate(_ context.Context, req GenerateRequest, emit func(string) error) (GenerateResult, error) {
+	copied := append([]DerivedSegment(nil), req.DerivedSegments...)
+	req.DerivedSegments = copied
+	m.mu.Lock()
+	m.requests = append(m.requests, req)
+	m.mu.Unlock()
+	if err := emit("captured reply"); err != nil {
+		return GenerateResult{}, err
+	}
+	return GenerateResult{Text: "captured reply"}, nil
+}
+
+func (m *captureModel) Requests() []GenerateRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]GenerateRequest(nil), m.requests...)
+}
+
+// waitTerminalTight waits for a terminal turn with a short poll so tests that
+// drive many sessions stay fast.
+func waitTerminalTight(t *testing.T, h *harness, runID RunID) TurnView {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		view := h.run(t, runID)
+		if view.Turn.State.Terminal() {
+			return view
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run %s did not reach a terminal state in time: %+v", runID, view.Turn)
+		}
+		runtime.Gosched()
+		time.Sleep(50 * time.Microsecond)
+	}
+}
+
+func newPersistentCompactionService(t *testing.T, store Store, model Model, compactor Compactor) *Service {
+	t.Helper()
+	svc, err := NewService(Config{
+		Store:      store,
+		Model:      model,
+		Compaction: &CompactionConfig{Compactor: compactor, ThresholdBytes: 1, GovernanceVersion: compactionTestVersion},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(svc.Close)
+	return svc
+}
+
+// TestCompactionOnceIsPersistedAcrossServiceRestart pins the durable
+// once-per-session fact check: a brand-new Service over the same Store must see
+// the first turn's context.compacted event and refuse a second attempt, while
+// the second turn's model request receives the persisted derived segment in
+// history order. The first turn's original events stay intact.
+func TestCompactionOnceIsPersistedAcrossServiceRestart(t *testing.T) {
+	store := NewMemoryStore()
+	firstCompactor := &stubCompactor{}
+	firstModel := &captureModel{}
+	firstSvc := newPersistentCompactionService(t, store, firstModel, firstCompactor)
+	firstHarness := &harness{svc: firstSvc, store: store}
+	turn1 := firstHarness.start(t, testSession, "restart-req-1", "restart-in-1")
+	if view := firstHarness.waitTerminal(t, turn1.RunID); view.Turn.State != StateCompleted {
+		t.Fatalf("turn1 state = %s; want completed", view.Turn.State)
+	}
+	if got := firstCompactor.Calls(); got != 1 {
+		t.Fatalf("first service compactor calls = %d; want 1", got)
+	}
+	reqs1 := firstModel.Requests()
+	if len(reqs1) == 0 || len(reqs1[0].DerivedSegments) != 0 {
+		t.Fatalf("first turn request derived segments = %+v; want none before any compaction", reqs1)
+	}
+	firstSvc.Close()
+
+	secondCompactor := &stubCompactor{}
+	secondModel := &captureModel{}
+	secondSvc := newPersistentCompactionService(t, store, secondModel, secondCompactor)
+	secondHarness := &harness{svc: secondSvc, store: store}
+	turn2 := secondHarness.start(t, testSession, "restart-req-2", "restart-in-2")
+	if view := secondHarness.waitTerminal(t, turn2.RunID); view.Turn.State != StateCompleted {
+		t.Fatalf("turn2 state = %s; want completed", view.Turn.State)
+	}
+	if got := secondCompactor.Calls(); got != 0 {
+		t.Fatalf("second service compactor calls = %d; want 0 (persisted context.compacted fact must suppress retrigger)", got)
+	}
+	events2 := secondHarness.events(t, turn2.RunID)
+	if countEvents(events2, EventContextCompacted) != 0 || countEvents(events2, EventContextCompactionFailed) != 0 {
+		t.Fatalf("turn2 emitted compaction events %v; want none", events2)
+	}
+	reqs2 := secondModel.Requests()
+	if len(reqs2) == 0 {
+		t.Fatal("second turn made no model request")
+	}
+	derived := reqs2[len(reqs2)-1].DerivedSegments
+	if len(derived) != 1 || derived[0].ID != DerivedSegmentID(mustSnapshot(t, "hello", nil), compactionTestKind, compactionTestCompVer) ||
+		derived[0].Text != "derived summary" || derived[0].Kind != compactionTestKind {
+		t.Fatalf("second turn model request derived segments = %+v; want the persisted summary", derived)
+	}
+	events1 := secondHarness.events(t, turn1.RunID)
+	if !hasEvent(events1, EventTurnStarted) || !hasEvent(events1, EventMessageCompleted) || countEvents(events1, EventContextCompacted) != 1 {
+		t.Fatal("first turn original events or applied compaction event changed after restart")
+	}
+}
+
+func mustSnapshot(t *testing.T, prompt string, batches []ToolBatchSummary) ContextSnapshot {
+	t.Helper()
+	snapshot, err := NewContextSnapshot(compactionTestVersion, testScope, testSession, prompt, batches)
+	if err != nil {
+		t.Fatalf("NewContextSnapshot: %v", err)
+	}
+	return snapshot
+}
+
+// TestCompactionFailureIsPersistedAcrossServiceRestart pins that a failed
+// attempt (context.compaction_failed) also consumes the session's one attempt:
+// a new Service over the same Store does not retry, even with a working
+// compactor, and no derived segment is visible to the next model request.
+func TestCompactionFailureIsPersistedAcrossServiceRestart(t *testing.T) {
+	store := NewMemoryStore()
+	failing := &stubCompactor{fn: func(context.Context, ContextSnapshot) (*DerivedSegment, error) {
+		return nil, NewModelFailure("provider_error", errors.New("provider detail"))
+	}}
+	firstSvc := newPersistentCompactionService(t, store, NewFakeModel(), failing)
+	firstHarness := &harness{svc: firstSvc, store: store}
+	turn1 := firstHarness.start(t, testSession, "fail-restart-req-1", "fail-restart-in-1")
+	firstHarness.waitTerminal(t, turn1.RunID)
+	if got := countEvents(firstHarness.events(t, turn1.RunID), EventContextCompactionFailed); got != 1 {
+		t.Fatalf("turn1 failure events = %d; want 1", got)
+	}
+	firstSvc.Close()
+
+	secondCompactor := &stubCompactor{}
+	secondModel := &captureModel{}
+	secondSvc := newPersistentCompactionService(t, store, secondModel, secondCompactor)
+	secondHarness := &harness{svc: secondSvc, store: store}
+	turn2 := secondHarness.start(t, testSession, "fail-restart-req-2", "fail-restart-in-2")
+	secondHarness.waitTerminal(t, turn2.RunID)
+	if got := secondCompactor.Calls(); got != 0 {
+		t.Fatalf("second service compactor calls after persisted failure = %d; want 0 (no automatic retry)", got)
+	}
+	events2 := secondHarness.events(t, turn2.RunID)
+	if countEvents(events2, EventContextCompacted) != 0 || countEvents(events2, EventContextCompactionFailed) != 0 {
+		t.Fatalf("turn2 events = %v; want no compaction attempt", events2)
+	}
+	if derived := secondModel.Requests()[0].DerivedSegments; len(derived) != 0 {
+		t.Fatalf("second turn derived segments = %+v; want none after a failed attempt", derived)
+	}
+}
+
+func newUUIDForCompactionTest(t *testing.T) string {
+	t.Helper()
+	raw, err := storeid.NewUUIDv4()
+	if err != nil {
+		t.Fatalf("NewUUIDv4: %v", err)
+	}
+	return storeid.FormatUUID(raw)
+}
+
+// TestCompactionOnceIsNotEvictedByManyOtherSessions pins the removal of the
+// old bounded in-memory FIFO latch: after more than 1024 other sessions have
+// triggered their own compaction, the original session still does not trigger
+// again because its applied event is a persistent Store fact.
+func TestCompactionOnceIsNotEvictedByManyOtherSessions(t *testing.T) {
+	store := NewMemoryStore()
+	compactor := &stubCompactor{}
+	model := &captureModel{}
+	svc := newPersistentCompactionService(t, store, model, compactor)
+	h := &harness{svc: svc, store: store}
+
+	original := testSession
+	turn1 := h.start(t, original, "flood-original-req-1", "flood-original-in-1")
+	waitTerminalTight(t, h, turn1.RunID)
+	if got := compactor.Calls(); got != 1 {
+		t.Fatalf("original session compactor calls = %d; want 1", got)
+	}
+	const otherSessions = 1030
+	for i := 0; i < otherSessions; i++ {
+		session := sessioninput.SessionRef(newUUIDForCompactionTest(t))
+		turn := startCompactionTurn(t, svc, session, fmt.Sprintf("flood-req-%d", i), fmt.Sprintf("flood-in-%d", i))
+		if view := waitTerminalTight(t, h, turn.RunID); view.Turn.State != StateCompleted {
+			t.Fatalf("other session %d state = %s; want completed", i, view.Turn.State)
+		}
+	}
+	if got := compactor.Calls(); got != 1+otherSessions {
+		t.Fatalf("compactor calls after %d other sessions = %d; want %d", otherSessions, got, 1+otherSessions)
+	}
+	turn2 := h.start(t, original, "flood-original-req-2", "flood-original-in-2")
+	if view := waitTerminalTight(t, h, turn2.RunID); view.Turn.State != StateCompleted {
+		t.Fatalf("original second turn state = %s; want completed", view.Turn.State)
+	}
+	if got := compactor.Calls(); got != 1+otherSessions {
+		t.Fatalf("original session retriggered after other sessions (%d calls); the once fact must not be evicted", got-otherSessions)
+	}
+	if got := countEvents(h.events(t, turn2.RunID), EventContextCompacted); got != 0 {
+		t.Fatalf("original second turn applied events = %d; want 0", got)
+	}
+	reqs := model.Requests()
+	if derived := reqs[len(reqs)-1].DerivedSegments; len(derived) != 1 || derived[0].Text != "derived summary" {
+		t.Fatalf("original second turn derived segments = %+v; want its persisted summary", derived)
+	}
+}
+
+// startCompactionTurn starts one turn for an arbitrary session with an
+// admitted input that belongs to that session.
+func startCompactionTurn(t *testing.T, svc *Service, session sessioninput.SessionRef, requestOp, inputOp string) Turn {
+	t.Helper()
+	content, err := sessioninput.BodyContent("hello")
+	if err != nil {
+		t.Fatalf("BodyContent: %v", err)
+	}
+	input := AdmittedInput{OperationID: inputOp, Scope: testScope, Session: session, Content: content}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	result, err := svc.StartTurn(ctx, testScope, session, requestOp, input)
+	if err != nil {
+		t.Fatalf("StartTurn(%s): %v", session, err)
+	}
+	return result.Turn
+}
+
+// blockingCompactor blocks its first Compact until released, proving two
+// concurrent over-threshold turns of one session are serialized and only one
+// managed compaction happens.
+type blockingCompactor struct {
+	calls   atomic.Int64
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingCompactor) Compact(_ context.Context, snapshot ContextSnapshot) (*DerivedSegment, error) {
+	n := b.calls.Add(1)
+	if n == 1 {
+		b.once.Do(func() { close(b.entered) })
+		<-b.release
+	}
+	segment, err := NewDerivedSegment(snapshot, compactionTestKind, compactionTestCompVer, "derived summary", time.Now().UTC(), nil)
+	if err != nil {
+		return nil, err
+	}
+	return &segment, nil
+}
+
+// TestCompactionConcurrentTurnsOfOneSessionTriggerOnce pins the in-process
+// serialization around the persistent fact check: two over-threshold runs of the
+// same session racing through maybeCompact yield one compactor call and one
+// context.compacted event.
+func TestCompactionConcurrentTurnsOfOneSessionTriggerOnce(t *testing.T) {
+	store := NewMemoryStore()
+	compactor := &blockingCompactor{entered: make(chan struct{}), release: make(chan struct{})}
+	svc := newPersistentCompactionService(t, store, NewFakeModel(), compactor)
+	h := &harness{svc: svc, store: store}
+	turn1 := h.start(t, testSession, "race-req-1", "race-in-1")
+	turn2 := h.start(t, testSession, "race-req-2", "race-in-2")
+	select {
+	case <-compactor.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocking compactor was never entered")
+	}
+	close(compactor.release)
+	view1 := waitTerminalTight(t, h, turn1.RunID)
+	view2 := waitTerminalTight(t, h, turn2.RunID)
+	if view1.Turn.State != StateCompleted || view2.Turn.State != StateCompleted {
+		t.Fatalf("turn states = (%s,%s); want both completed", view1.Turn.State, view2.Turn.State)
+	}
+	if got := compactor.calls.Load(); got != 1 {
+		t.Fatalf("concurrent compactor calls = %d; want 1", got)
+	}
+	total := countEvents(h.events(t, turn1.RunID), EventContextCompacted) + countEvents(h.events(t, turn2.RunID), EventContextCompacted)
+	if total != 1 {
+		t.Fatalf("concurrent context.compacted events = %d; want 1", total)
+	}
+}
+
+// TestCompactionFailureSignalCarriesAssociationMetadataAndNoText pins the
+// failure audit path: context_compaction_failed carries session_id/turn_id and
+// the bounded reason, but never the provider detail or a summary body.
+func TestCompactionFailureSignalCarriesAssociationMetadataAndNoText(t *testing.T) {
+	sink := &fakeSignalSink{}
+	failing := &stubCompactor{fn: func(context.Context, ContextSnapshot) (*DerivedSegment, error) {
+		return nil, NewModelFailure("provider_error", errors.New("secret-provider-detail"))
+	}}
+	modelCalls := &atomic.Int64{}
+	svc, err := NewService(Config{
+		Store:      NewMemoryStore(),
+		Model:      NewFakeModel(),
+		Counters:   Counters{ModelCalls: modelCalls},
+		Signals:    sink,
+		Compaction: &CompactionConfig{Compactor: failing, ThresholdBytes: 1, GovernanceVersion: compactionTestVersion},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(svc.Close)
+	turn := startSignalTurn(t, svc, "failure-signal-op")
+	waitSignalState(t, svc, turn.RunID, StateCompleted)
+	found := 0
+	for _, signal := range sink.snapshot() {
+		if signal.draft.Payload["event"] != SignalEventContextCompactionFailed {
+			continue
+		}
+		found++
+		if signal.draft.Payload["session_id"] != string(turn.SessionID) || signal.draft.Payload["turn_id"] != string(turn.TurnID) {
+			t.Fatalf("failure signal association = (%v,%v); want session_id/turn_id of the compacted turn",
+				signal.draft.Payload["session_id"], signal.draft.Payload["turn_id"])
+		}
+		if signal.draft.Payload["reason"] != "provider_error" || signal.draft.Payload["status"] != SignalStatusFailed {
+			t.Fatalf("failure signal payload = %v; want bounded reason/status", signal.draft.Payload)
+		}
+		payloadText := fmt.Sprint(signal.draft.Payload)
+		if strings.Contains(payloadText, "secret-provider-detail") || strings.Contains(payloadText, "derived summary") {
+			t.Fatalf("failure signal leaked provider/summary text: %s", payloadText)
+		}
+	}
+	if found != 1 {
+		t.Fatalf("context_compaction_failed signals = %d; want 1", found)
 	}
 }

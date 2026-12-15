@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"strings"
 	"time"
 
@@ -211,10 +210,11 @@ type CompactionAccounting struct {
 }
 
 // DerivedSegment is one append-only derived context segment. Its ID is stable
-// for the same frozen snapshot, compactor kind and implementation version, so
-// an idempotent replay is recognisable and never produces a second segment.
-// BasePrefixHash pins the original prefix the segment was derived from; the
-// prefix itself is never rewritten.
+// for the same frozen snapshot, compactor kind and implementation version, so a
+// replay is recognisable; the persistent once-per-session fact check in the
+// trigger prevents a second compaction segment for that session. BasePrefixHash
+// pins the original prefix the segment was derived from; the prefix itself is
+// never rewritten.
 type DerivedSegment struct {
 	ID                string                `json:"id"`
 	Kind              string                `json:"kind"`
@@ -244,10 +244,6 @@ type CompactionConfig struct {
 	ThresholdBytes    int64
 	GovernanceVersion string
 }
-
-// maxTrackedCompactionSessions bounds the once-per-session trigger memory so a
-// long-lived process cannot grow it without limit.
-const maxTrackedCompactionSessions = 1024
 
 // Bounded failure reasons recorded on a context.compaction_failed event.
 const (
@@ -343,32 +339,6 @@ func VerifyDerivedSegment(snapshot ContextSnapshot, segment DerivedSegment) erro
 		return fmt.Errorf("%w: derived segment id is not stable for its snapshot and implementation", ErrInvalid)
 	}
 	return validateAccounting(segment.Accounting)
-}
-
-// AppendDerivedSegment appends one verified derived segment to existing without
-// mutating existing (append-only; original prefix and earlier derived segments
-// are never rewritten). Re-appending the identical stable ID and content is
-// idempotent and returns an unchanged copy; the same ID with different content
-// is a conflict.
-func AppendDerivedSegment(existing []DerivedSegment, snapshot ContextSnapshot, segment DerivedSegment) ([]DerivedSegment, error) {
-	if err := VerifyDerivedSegment(snapshot, segment); err != nil {
-		return existing, err
-	}
-	for i := range existing {
-		if existing[i].ID != segment.ID {
-			continue
-		}
-		if reflect.DeepEqual(existing[i], segment) {
-			out := make([]DerivedSegment, len(existing))
-			copy(out, existing)
-			return out, nil
-		}
-		return existing, fmt.Errorf("%w: derived segment id %s already exists with different content", ErrConflict, segment.ID)
-	}
-	out := make([]DerivedSegment, len(existing)+1)
-	copy(out, existing)
-	out[len(existing)] = segment
-	return out, nil
 }
 
 func cloneAccounting(in *CompactionAccounting) *CompactionAccounting {

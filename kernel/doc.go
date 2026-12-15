@@ -21,8 +21,21 @@
 // The kernel does not own, and must not grow: purpose assembly and harness
 // presets, organization (group roster, supervisor policy, GroupComm), model
 // transport and provider dialects, storage backends and their schemas,
-// compaction/prompt policies, prompt text, tool selection policy, or retry and
-// backoff policy. Those are assembled around the kernel or injected into it.
+// prompt text, tool selection policy, or retry and backoff policy. Those are
+// assembled around the kernel or injected into it.
+//
+// # Context compaction boundary
+//
+// The kernel owns the minimal replaceable seam and its invariants: the
+// Compactor interface, the frozen ContextSnapshot and DerivedSegment contracts
+// (deep-copied paired sequence, canonical prefix hash/size, stable derived id,
+// append-only event checks), the trigger gate/state (threshold check, persistent
+// once-per-session fact check, failure semantics and the append order before the
+// terminal event). It contains no compaction policy. Summary prompt text,
+// transcript rendering/truncation, model selection, usage/cost mapping and the
+// concrete llm-summary-v0 / noop implementations live in components/compaction
+// (over internal/managedcall for the managed Router call). The default assembly
+// injects no Compactor, so auto-compaction is off unless the assembly opts in.
 //
 // # Boundary
 //

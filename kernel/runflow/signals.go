@@ -275,13 +275,17 @@ func (c *signalChain) providerReply(ctx context.Context, at time.Time, attempt i
 	})
 }
 
-// compactionApplied records one appended derived context segment. Only content
-// metadata (digest and length), the component kind and reported token counts
-// enter the audit chain: the derived text itself never does. An unknown usage
-// (nil) omits the token keys instead of writing zeros; cost stays in the
-// context.compacted event, not in this flat audit payload.
-func (c *signalChain) compactionApplied(ctx context.Context, at time.Time, segment DerivedSegment, took time.Duration) error {
+// compactionApplied records one appended derived context segment. The payload
+// is bounded flat metadata: stable session_id and turn_id association (so the
+// audit can answer which turn of which session was compacted), the component
+// kind, content digest/length, reported token counts and duration. The derived
+// text itself never enters the audit chain. An unknown usage (nil) omits the
+// token keys instead of writing zeros; cost stays in the context.compacted
+// event, not in this flat audit payload.
+func (c *signalChain) compactionApplied(ctx context.Context, at time.Time, turn Turn, segment DerivedSegment, took time.Duration) error {
 	meta := map[string]any{
+		"session_id":     string(turn.SessionID),
+		"turn_id":        string(turn.TurnID),
 		"kind":           segment.Kind,
 		"duration_ms":    took.Milliseconds(),
 		"content_length": len(segment.Text),
@@ -307,8 +311,9 @@ func (c *signalChain) compactionApplied(ctx context.Context, at time.Time, segme
 	})
 }
 
-// compactionFailed records a failed compaction attempt with its bounded reason.
-func (c *signalChain) compactionFailed(ctx context.Context, at time.Time, reason string, took time.Duration) error {
+// compactionFailed records a failed compaction attempt with its bounded reason
+// and the same session_id/turn_id association metadata.
+func (c *signalChain) compactionFailed(ctx context.Context, at time.Time, turn Turn, reason string, took time.Duration) error {
 	return c.emit(ctx, at, signalSpec{
 		event:       SignalEventContextCompactionFailed,
 		status:      SignalStatusFailed,
@@ -316,7 +321,11 @@ func (c *signalChain) compactionFailed(ctx context.Context, at time.Time, reason
 		source:      SignalSourceAgent,
 		destination: SignalDestinationAgent,
 		topic:       SignalTopicContext,
-		payload:     map[string]any{"duration_ms": took.Milliseconds()},
+		payload: map[string]any{
+			"session_id":  string(turn.SessionID),
+			"turn_id":     string(turn.TurnID),
+			"duration_ms": took.Milliseconds(),
+		},
 	})
 }
 

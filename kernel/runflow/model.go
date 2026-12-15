@@ -60,6 +60,14 @@ type GenerateRequest struct {
 	// model adapter that continues a tool round replays them with the tool
 	// results so the model can propose a further call.
 	ToolDefinitions []ToolDefinition
+	// DerivedSegments are the session's persisted compaction notes restored in
+	// history order from context.compacted events before this run's first model
+	// round. They are read-only, append-derived context for the model adapter:
+	// the adapter labels them as non-authoritative compaction notes and never
+	// treats them as system instructions, user authorization or tool results.
+	// The original admitted input, tool batches and baseline system prompt stay
+	// intact. Empty keeps the pre-compaction request unchanged.
+	DerivedSegments []DerivedSegment
 }
 
 // GenerateResult is what one model call produced. Text is the final assistant

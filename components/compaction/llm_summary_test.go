@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -313,4 +314,53 @@ func TestRenderTranscriptAndBound(t *testing.T) {
 	if got := boundTranscript("short", 100); got != "short" {
 		t.Fatalf("boundTranscript(short) = %q; want unchanged", got)
 	}
+}
+
+// TestRenderTranscriptTruncatesOnWholeBatchBoundaries pins the bounded
+// rendering over many tool rounds: a transcript over the limit is cut only
+// between whole batch blocks, with a visible marker, and never leaves a
+// TOOL_CALL without its paired TOOL_RESULT.
+func TestRenderTranscriptTruncatesOnWholeBatchBoundaries(t *testing.T) {
+	batches := make([]runflow.ToolBatchSummary, 0, 40)
+	for i := 0; i < 40; i++ {
+		id := fmt.Sprintf("call-%d", i)
+		batches = append(batches, runflow.ToolBatchSummary{
+			BatchID: fmt.Sprintf("batch-%d", i),
+			Text:    fmt.Sprintf("turn %d", i),
+			Calls:   []runflow.ToolCall{{ToolCallID: id, Tool: "read_file", Arguments: json.RawMessage(`{"path":"a.txt"}`)}},
+			Results: []runflow.ToolCallResult{{ToolCallID: id, Tool: "read_file", ToolDisposition: runflow.ToolExecuted, Output: json.RawMessage(`{"content":"` + strings.Repeat("x", 40) + `"}`)}},
+		})
+	}
+	snapshot, err := runflow.NewContextSnapshot("gov-v1", compactionTestScope, compactionTestSession, "hello", batches)
+	if err != nil {
+		t.Fatalf("NewContextSnapshot: %v", err)
+	}
+	const limit = 700
+	rendered := renderTranscript(snapshot, limit)
+	if len(rendered) > limit {
+		t.Fatalf("rendered length = %d; want <= %d", len(rendered), limit)
+	}
+	if !strings.HasSuffix(rendered, transcriptCutMarker) {
+		t.Fatalf("rendered transcript missing truncation marker: %q", rendered[maxInt(0, len(rendered)-60):])
+	}
+	calls := strings.Count(rendered, "TOOL_CALL id=")
+	results := strings.Count(rendered, "TOOL_RESULT id=")
+	if calls == 0 || calls != results || calls >= len(batches) {
+		t.Fatalf("rendered calls/results = (%d,%d) of %d batches; want equal, non-zero and truncated", calls, results, len(batches))
+	}
+	for i := 0; i < calls; i++ {
+		call := fmt.Sprintf("TOOL_CALL id=call-%d ", i)
+		result := fmt.Sprintf("TOOL_RESULT id=call-%d ", i)
+		callAt, resultAt := strings.Index(rendered, call), strings.Index(rendered, result)
+		if callAt < 0 || resultAt < 0 || callAt > resultAt {
+			t.Fatalf("rendered pair %d is missing or out of order (call=%d result=%d)", i, callAt, resultAt)
+		}
+	}
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }

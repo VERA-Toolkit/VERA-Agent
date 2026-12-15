@@ -162,11 +162,11 @@ go run ./cmd/vera-agent-dev ... --compaction=noop --compaction-threshold-bytes 3
 
 | 项 | 承诺 |
 |---|---|
-| 内建实现 | `llm-summary-v0`（`components/compaction`，经 `managedcall.GenerateSummary`：一次受管调用 = 一次 P1 admission + 一次 dispatch 同一 envelope；无工具声明；不重试/不降级）与 `noop`（无调用、无派生段）。没有外部注册/init 注册，装配层按名字显式选择 |
-| 触发 | 仅在成功完成的 turn 上、快照字节数**超过**阈值时触发；同一会话内最多触发一次（失败也不自动重试）；一次触发最多一次受管调用 |
-| 失败 | 受管调用失败/unknown、空摘要、超长摘要、非法派生段（id 非稳定、prefix hash 不匹配、快照被改动）都只产生 `context.compaction_failed`，不产生 `context.compacted`，也不追加派生段 |
-| 可观测 | `context.compacted` 事件携带派生段与 accounting（model、provider usage、Router `knowledge.cost` 状态、非结算的本地估价）；缺失的 usage 为 `null`、缺失估价为 `null`、cost 状态原样保留（如 `unknown`），**不补零**。开启 `llm-summary-v0` 时该次调用计入 `/health` 的 `model_calls`；`noop` 不计。PG 路径的 signal trace 额外追加 `context_compacted`/`context_compaction_failed`（只含 kind/model/digest/length/已知 token 数/耗时/有界 reason，不含摘要正文） |
-| 限制 | 当前触发点的「模型可见序列」是单 turn 的 admitted prompt + 工具回合（M1 尚无跨 turn 会话历史装配）；派生段落入 run 的只追加事件流，尚未被后续模型请求消费或取代旧批次；`compaction` 的会话级「一次」闩锁是进程内、有界（1024 会话），重启不保留 |
+| 内建实现 | `llm-summary-v0`（`components/compaction`，经 `managedcall.GenerateSummary`：一次受管调用 = 一次 P1 admission + 一次 dispatch 同一 envelope；无工具声明；不重试/不降级）与 `noop`（无调用、无派生段）。没有外部注册/init 注册，装配层按名字显式选择；启动日志由选中的组件 `Descriptor()` 生成（name/version/`derives_segment`/`managed_model_call`/`env=dev-host`/阈值），缺 descriptor 拒绝装配 |
+| 触发 | 仅在成功完成的 turn 上、快照字节数**超过**阈值时触发；同一会话内最多触发一次（失败也不自动重试），一次触发最多一次受管调用。该「一次」是**持久事实**：触发前扫描 Store 中该 scope/session 全部 turns 的事件，只要已有 `context.compacted` 或 `context.compaction_failed` 就不再触发——重建 Service/同 Store 重启后仍成立，不再使用有界的进程内会话集合；进程内互斥锁只负责把「检查→调用→追加」串行化 |
+| 失败 | 受管调用失败/unknown、摘要 `finish_reason != stop`（如 `length`/`content_filter`，有界 reason `summary_finish_reason_*`）、摘要返回 tool_calls（`summary_tool_calls_not_allowed`）、空摘要、超长摘要、非法派生段（id 非稳定、prefix hash 不匹配、快照被改动）都只产生 `context.compaction_failed`，不产生 `context.compacted`，也不追加派生段；普通 turn/title 的既有 finish_reason 行为未改 |
+| 可观测/模型可见 | `context.compacted` 事件携带派生段与 accounting（model、provider usage、Router `knowledge.cost` 状态、非结算的本地估价）；缺失的 usage 为 `null`、缺失估价为 `null`、cost 状态原样保留（如 `unknown`），**不补零**。同会话后续 turn 开始时，Service 从 Store 的 `context.compacted` 事件按历史顺序恢复派生段并放入 `GenerateRequest.DerivedSegments`；`internal/managedcall` 在 baseline system 消息之后、原 user 输入与工具批次之前，按顺序渲染为明确标注的 assistant-role `[compaction note ...]`（声明非 system 指令、非用户授权、非工具结果），不改写 system/user/工具前缀原文；无派生段时请求字节不变。开启 `llm-summary-v0` 时该次调用计入 `/health` 的 `model_calls`；`noop` 不计。PG 路径的 signal trace 额外追加 `context_compacted`/`context_compaction_failed`（受控元数据：session_id、turn_id、kind/model、digest/length、已知 token 数、耗时、有界 reason；绝不含摘要正文） |
+| 限制 | 触发点的「模型可见序列」仍是单 turn 的 admitted prompt + 工具回合（M1 尚无跨 turn 会话历史装配）；派生段只增不改原文/工具批次，不替代或删除旧批次；SQLite bootstrap 的 run 事件保持进程内（无 signal sink），跨进程持久事实与 signal_log 由 PostgreSQL 腿验证；若进程在受管摘要调用后、追加事件前崩溃，持久事实尚不存在，后续可能再次触发（无法用单次事件提交覆盖外部模型调用） |
 
 ## PostgreSQL-gated tests (CI job `PostgreSQL-gated tests`)
 

@@ -113,6 +113,9 @@ func (a *Adapter) GenerateSummary(ctx context.Context, req SummaryRequest) (Summ
 	if streamErr != nil {
 		return SummaryResult{}, summaryFailure(ctx, streamErr)
 	}
+	if err := verifySummaryCompletion(projection); err != nil {
+		return SummaryResult{}, err
+	}
 	costState := projection.Knowledge.Cost
 	if costState == "" {
 		costState = "unknown"
@@ -126,6 +129,41 @@ func (a *Adapter) GenerateSummary(ctx context.Context, req SummaryRequest) (Summ
 			Estimate: priceEstimateFrom(projection.CostEstimate),
 		},
 	}, nil
+}
+
+// verifySummaryCompletion enforces the summary call's completion contract: a
+// summary is only usable when the provider stopped normally and produced no
+// tool calls. A truncated (for example finish_reason=length) or tool-calling
+// response is an explicit bounded failure, never a derived-segment success;
+// the normal turn and title paths keep their existing behavior.
+func verifySummaryCompletion(projection dispatchProjection) error {
+	if len(projection.ToolCalls) > 0 || projection.FinishReason == "tool_calls" {
+		return modelFailure("summary_tool_calls_not_allowed", nil)
+	}
+	if projection.FinishReason != "stop" {
+		return modelFailure(summaryFinishReasonCode(projection.FinishReason), nil)
+	}
+	return nil
+}
+
+// summaryFinishReasonCode maps a non-stop finish_reason to a bounded reason
+// code. Only a short lowercase protocol token is echoed; anything else becomes
+// the generic summary_finish_reason code, so no provider text can leak.
+func summaryFinishReasonCode(reason string) string {
+	if reason == "" {
+		return "summary_finish_reason_missing"
+	}
+	if len(reason) > 24 {
+		return "summary_finish_reason"
+	}
+	for i := 0; i < len(reason); i++ {
+		c := reason[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+			continue
+		}
+		return "summary_finish_reason"
+	}
+	return "summary_finish_reason_" + reason
 }
 
 // buildSummaryChatRequest builds the one provider request of a summary call:

@@ -200,6 +200,80 @@ func TestGenerateSummaryLostStreamIsUnknown(t *testing.T) {
 	}
 }
 
+// TestGenerateSummaryRejectsTruncatedOrToolCallingCompletion pins the
+// host-verified completion contract for summaries: only finish_reason=stop
+// with no tool-call proposals is a usable summary. Truncated (length,
+// content_filter, ...) and tool-call responses are bounded failures and never
+// return a partial summary.
+func TestGenerateSummaryRejectsTruncatedOrToolCallingCompletion(t *testing.T) {
+	cases := []struct {
+		name     string
+		scenario managedtest.Scenario
+		want     string
+	}{
+		{
+			name:     "finish_reason length",
+			scenario: managedtest.Scenario{Deltas: []string{"partial summary"}, FinishReason: "length"},
+			want:     "summary_finish_reason_length",
+		},
+		{
+			name:     "finish_reason content_filter",
+			scenario: managedtest.Scenario{Deltas: []string{"filtered"}, FinishReason: "content_filter"},
+			want:     "summary_finish_reason_content_filter",
+		},
+		{
+			name: "completed tool_calls proposals",
+			scenario: managedtest.Scenario{
+				Deltas:       []string{"I will call a tool"},
+				ToolCalls:    []managedtest.ToolCallDelta{{Index: 0, ToolCallID: "call-1", Name: "read_file", Arguments: `{"path":"a.txt"}`}},
+				FinishReason: "tool_calls",
+			},
+			want: "summary_tool_calls_not_allowed",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			router := managedtest.New()
+			router.Configure(tc.scenario)
+			t.Cleanup(router.Close)
+			adapter := newTestAdapter(t, router.URL, 5*time.Second)
+			result, err := adapter.GenerateSummary(context.Background(), summaryTestRequest("USER:\nhello"))
+			if err == nil {
+				t.Fatalf("GenerateSummary = (%+v,nil); want a bounded failure for %s", result, tc.name)
+			}
+			if result != (SummaryResult{}) {
+				t.Fatalf("result = %+v; want no partial summary for %s", result, tc.name)
+			}
+			if !errors.Is(err, runflow.ErrModelFailure) {
+				t.Fatalf("error = %v; want a classified model failure", err)
+			}
+			if got := runflow.ModelErrorReason(err); got != tc.want {
+				t.Fatalf("failure reason = %q; want %q", got, tc.want)
+			}
+			if admit, dispatch, stop := router.Counts(); admit != 1 || dispatch != 1 || stop != 0 {
+				t.Fatalf("router counts = (%d,%d,%d); want one admission, one dispatch, no stop", admit, dispatch, stop)
+			}
+		})
+	}
+}
+
+// TestSummaryFinishReasonCodeIsBounded proves the finish_reason echo is limited
+// to a short lowercase protocol token; unexpected strings collapse to the
+// generic code and never leak provider text.
+func TestSummaryFinishReasonCodeIsBounded(t *testing.T) {
+	if got := summaryFinishReasonCode(""); got != "summary_finish_reason_missing" {
+		t.Fatalf("empty finish reason code = %q; want missing", got)
+	}
+	if got := summaryFinishReasonCode("length"); got != "summary_finish_reason_length" {
+		t.Fatalf("length code = %q; want summary_finish_reason_length", got)
+	}
+	for _, bad := range []string{"Provider said SECRET", "Stop!", strings.Repeat("a", 25)} {
+		if got := summaryFinishReasonCode(bad); got != "summary_finish_reason" {
+			t.Fatalf("unexpected finish reason %q code = %q; want the generic bounded code", bad, got)
+		}
+	}
+}
+
 // TestBoundSummaryInput proves the summary prompt is bounded on a rune boundary.
 func TestBoundSummaryInput(t *testing.T) {
 	if got := boundSummaryInput("  hello  "); got != "hello" {

@@ -3,11 +3,13 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/VERA-Toolkit/VERA-Agent/components/compaction"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
 func clearRouterEnv(t *testing.T) {
@@ -75,8 +77,8 @@ func TestSelectCompactionNoopIsSelectableWithoutRouter(t *testing.T) {
 	if cfg.ThresholdBytes != 4096 || cfg.GovernanceVersion == "" {
 		t.Fatalf("compaction config = %+v; want the configured threshold and a governance version", cfg)
 	}
-	if !strings.Contains(line, "compactor=noop") || !strings.Contains(line, "threshold_bytes=4096") || !strings.Contains(line, "zero model calls") {
-		t.Fatalf("noop compaction log line = %q; want mode/version/threshold/call declaration", line)
+	if !strings.Contains(line, "compactor=noop version=v0 env=dev-host derives_segment=false managed_model_call=false threshold_bytes=4096") {
+		t.Fatalf("noop compaction log line = %q; want the descriptor name/version/capabilities and threshold recorded", line)
 	}
 }
 
@@ -114,8 +116,8 @@ func TestSelectCompactionLLMSummaryUsesRouterWithoutLeakingValues(t *testing.T) 
 	if strings.Contains(line, "do-not-log-this-credential") || strings.Contains(line, "http://127.0.0.1:1") {
 		t.Fatalf("compaction log line leaked a configured value: %q", line)
 	}
-	if !strings.Contains(line, "compactor=llm-summary-v0") || !strings.Contains(line, "threshold_bytes=4096") {
-		t.Fatalf("llm compaction log line = %q; want the selected component and threshold recorded", line)
+	if !strings.Contains(line, "compactor=llm-summary-v0 version=v0 env=dev-host derives_segment=true managed_model_call=true threshold_bytes=4096") {
+		t.Fatalf("llm compaction log line = %q; want the descriptor name/version/capabilities and threshold recorded", line)
 	}
 }
 
@@ -125,5 +127,52 @@ func TestSelectCompactionRejectsUnknownMode(t *testing.T) {
 	cfg, line, err := selectCompaction("external-plugin", 4096, nil)
 	if err == nil || cfg != nil || line != "" {
 		t.Fatalf("selectCompaction(unknown) = (%+v,%q,%v); want a startup error", cfg, line, err)
+	}
+	if _, _, err := selectCompaction("external-plugin", 0, nil); err == nil || !strings.Contains(err.Error(), "unknown compaction mode") {
+		t.Fatalf("selectCompaction(unknown, 0) error = %v; want the unknown mode reported before threshold validation", err)
+	}
+}
+
+// fakeDescribedCompactor supplies its own descriptor so the test proves the
+// assembly log is generated from Descriptor() rather than hardcoded built-in
+// constants.
+type fakeDescribedCompactor struct {
+	descriptor compaction.Descriptor
+}
+
+func (fakeDescribedCompactor) Compact(context.Context, runflow.ContextSnapshot) (*runflow.DerivedSegment, error) {
+	return nil, nil
+}
+
+func (f fakeDescribedCompactor) Descriptor() compaction.Descriptor { return f.descriptor }
+
+type fakeUndescribedCompactor struct{}
+
+func (fakeUndescribedCompactor) Compact(context.Context, runflow.ContextSnapshot) (*runflow.DerivedSegment, error) {
+	return nil, nil
+}
+
+// TestCompactionAssemblyLineUsesDescriptor proves STD-3's real wiring: the
+// startup record is derived from the component's Descriptor (custom values
+// appear verbatim), and an undescribed component is refused instead of logged
+// with invented metadata.
+func TestCompactionAssemblyLineUsesDescriptor(t *testing.T) {
+	custom := fakeDescribedCompactor{descriptor: compaction.Descriptor{
+		Name: "custom-summarizer", Version: "v9", DerivesSegment: true, ManagedModelCall: false,
+	}}
+	line, err := compactionAssemblyLine(&runflow.CompactionConfig{Compactor: custom, ThresholdBytes: 77})
+	if err != nil {
+		t.Fatalf("compactionAssemblyLine: %v", err)
+	}
+	for _, want := range []string{"compactor=custom-summarizer", "version=v9", "env=dev-host", "derives_segment=true", "managed_model_call=false", "threshold_bytes=77"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("assembly line = %q; missing descriptor-derived %q", line, want)
+		}
+	}
+	if strings.Contains(line, compaction.NameLLMSummaryV0) || strings.Contains(line, compaction.NameNoop) {
+		t.Fatalf("assembly line = %q; contains hardcoded built-in names", line)
+	}
+	if _, err := compactionAssemblyLine(&runflow.CompactionConfig{Compactor: fakeUndescribedCompactor{}, ThresholdBytes: 77}); err == nil {
+		t.Fatal("compactionAssemblyLine accepted a compactor without a descriptor")
 	}
 }

@@ -281,6 +281,10 @@ func newSSEScanner(r io.Reader) *bufio.Scanner {
 type dispatchProjection struct {
 	Text      string
 	ToolCalls []runflow.ToolCall
+	// FinishReason is the provider finish_reason the completed projection
+	// reported. Normal turn/title paths keep their existing behavior; the
+	// summary path requires "stop" and rejects every other value.
+	FinishReason string
 	// Usage is the provider usage the terminal call.completed event projected.
 	// UsageReported records whether the terminal event carried a usage object
 	// at all: false means unknown, never zero-filled.
@@ -367,7 +371,7 @@ func readDispatchStream(r io.Reader, want callIdentity, emit func(string) error)
 				// fabricated complete call.
 				return fail(err)
 			}
-			projection := dispatchProjection{Text: text.String(), ToolCalls: proposals}
+			projection := dispatchProjection{Text: text.String(), ToolCalls: proposals, FinishReason: ev.FinishReason}
 			projection.Knowledge = ev.Knowledge
 			projection.CostEstimate = ev.LocalPriceEstimate
 			if ev.Usage != nil {

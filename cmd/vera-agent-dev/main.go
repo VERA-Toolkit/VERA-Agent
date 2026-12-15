@@ -693,6 +693,9 @@ func selectCompaction(mode string, thresholdBytes int64, onModelCall func()) (*r
 	if mode == "" || mode == "off" {
 		return nil, "compaction: disabled (default; no automatic compaction and no extra model calls)", nil
 	}
+	if mode != compaction.NameNoop && mode != compaction.NameLLMSummaryV0 {
+		return nil, "", fmt.Errorf("unknown compaction mode %q (want off, %s or %s)", mode, compaction.NameLLMSummaryV0, compaction.NameNoop)
+	}
 	if thresholdBytes <= 0 {
 		return nil, "", fmt.Errorf("compaction %q requires --compaction-threshold-bytes > 0", mode)
 	}
@@ -700,8 +703,6 @@ func selectCompaction(mode string, thresholdBytes int64, onModelCall func()) (*r
 	switch mode {
 	case compaction.NameNoop:
 		config.Compactor = compaction.Noop{}
-		return config, fmt.Sprintf("compaction: enabled compactor=%s version=%s threshold_bytes=%d (derives no segment; zero model calls)",
-			compaction.NameNoop, compaction.VersionNoop, thresholdBytes), nil
 	case compaction.NameLLMSummaryV0:
 		routerCfg, err := managedcall.LoadConfig(os.Getenv)
 		if err != nil {
@@ -716,11 +717,29 @@ func selectCompaction(mode string, thresholdBytes int64, onModelCall func()) (*r
 			return nil, "", err
 		}
 		config.Compactor = component
-		return config, fmt.Sprintf("compaction: enabled compactor=%s version=%s threshold_bytes=%d (one managed Router call per trigger; failures produce no segment)",
-			compaction.NameLLMSummaryV0, compaction.VersionLLMSummaryV0, thresholdBytes), nil
-	default:
-		return nil, "", fmt.Errorf("unknown compaction mode %q (want off, %s or %s)", mode, compaction.NameLLMSummaryV0, compaction.NameNoop)
 	}
+	line, err := compactionAssemblyLine(config)
+	if err != nil {
+		return nil, "", err
+	}
+	return config, line, nil
+}
+
+// compactionAssemblyLine builds the startup record from the selected
+// component's own Descriptor (doc34 §2: component version + capability
+// declaration + target environment). It never hardcodes a component's name,
+// version or capabilities; a component without a descriptor is refused rather
+// than logged with invented metadata.
+func compactionAssemblyLine(config *runflow.CompactionConfig) (string, error) {
+	if config == nil || config.Compactor == nil {
+		return "", fmt.Errorf("compaction assembly needs a compactor")
+	}
+	descriptor, ok := compaction.Describe(config.Compactor)
+	if !ok {
+		return "", fmt.Errorf("compaction component %T has no descriptor (name/version/capabilities cannot be recorded)", config.Compactor)
+	}
+	return fmt.Sprintf("compaction: enabled compactor=%s version=%s env=dev-host derives_segment=%t managed_model_call=%t threshold_bytes=%d",
+		descriptor.Name, descriptor.Version, descriptor.DerivesSegment, descriptor.ManagedModelCall, config.ThresholdBytes), nil
 }
 
 // selectM3Host assembles the optional M3 controlled-change host surface. Every

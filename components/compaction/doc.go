@@ -9,6 +9,10 @@
 // segment from a frozen snapshot; the kernel validates the segment (stable id,
 // unchanged prefix hash, unchanged governance version) and appends it to the
 // run's append-only event stream. The original sequence is never rewritten.
+// Persisted applied segments are restored by the Service from the Store on the
+// next turn and rendered by the managed-call adapter as clearly labelled,
+// non-authoritative compaction notes; the once-per-session trigger is a
+// persistent Store fact check, not an in-memory evictable set.
 //
 // Built-in implementations:
 //   - llm-summary-v0: one managed Router summary call through
