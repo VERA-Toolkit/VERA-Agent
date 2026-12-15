@@ -36,9 +36,10 @@ type NetworkTier string
 const (
 	// NetworkNone forbids every network effect.
 	NetworkNone NetworkTier = "none"
-	// NetworkAllowlist would admit declared destinations only. The value is in
-	// the closed vocabulary; this phase has no allowlist egress enforcement, so
-	// a network effect under it is refused (NETWORK_DENIED), not downgraded.
+	// NetworkAllowlist would admit declared destinations only. The value stays
+	// in the closed vocabulary for explicit reporting, but this phase has no
+	// allowlist egress enforcement: host startup refuses it with
+	// ErrTierNotSupported and never downgrades it to none.
 	NetworkAllowlist NetworkTier = "allowlist"
 	// NetworkFull is not enabled in this phase.
 	NetworkFull NetworkTier = "full"
@@ -98,14 +99,19 @@ func (t Tiers) Validate() error {
 }
 
 // ValidateForHost checks a host-declared grant at startup: the closed set, the
-// never-dispatchable file tier, and the combinations this phase cannot enforce.
-// An unusable declaration fails startup instead of silently narrowing.
+// never-dispatchable file tier, and the tiers this phase cannot enforce.
+// Allowlist remains a closed-set value but has no egress enforcement in this
+// phase, so it is refused here instead of starting a host that cannot honour
+// it. An unusable declaration fails startup instead of silently narrowing.
 func (t Tiers) ValidateForHost() error {
 	if err := t.Validate(); err != nil {
 		return err
 	}
 	if t.File == FileDangerFullAccess {
 		return fmt.Errorf("%w: file %q is never dispatched to a provider", ErrTierNotSupported, t.File)
+	}
+	if t.Network == NetworkAllowlist {
+		return fmt.Errorf("%w: network %q is not enabled in this phase (no allowlist egress enforcement exists)", ErrTierNotSupported, t.Network)
 	}
 	if t.Network == NetworkFull {
 		return fmt.Errorf("%w: network %q is not enabled in this phase", ErrTierNotSupported, t.Network)

@@ -410,13 +410,14 @@ func TestSelectM3SurfaceGrantOnWiresGrantAndDeclaresEnforcement(t *testing.T) {
 	}
 }
 
-// TestSelectM3SurfaceValidTierKeepsShellEnabled pins the actual (documented)
-// semantics of a *valid* tier that cannot execute the shell: read-only and
-// network-allowlist declarations do not fail startup, the shell stays exposed,
-// and the startup line reports the file axis as full (the mount can never
-// execute, so no mount-based partial is claimed). The refused-at-the-policy-face
-// leg is pinned by the e2e read-only test.
-func TestSelectM3SurfaceValidTierKeepsShellEnabled(t *testing.T) {
+// TestSelectM3SurfaceReadOnlyTierKeepsShellEnabled pins the actual documented
+// semantics of a *valid* tier that cannot execute the shell: a read-only
+// declaration does not fail startup, the shell stays exposed, and the startup
+// line reports the file axis as full (the mount can never execute, so no
+// mount-based partial is claimed). The refused-at-the-policy-face leg is pinned
+// by the e2e read-only test. Allowlist is no longer a startable tier and is
+// pinned separately by TestSelectM3SurfaceRefusesNetworkAllowlistTier.
+func TestSelectM3SurfaceReadOnlyTierKeepsShellEnabled(t *testing.T) {
 	repo := m3ShellTestRepo(t)
 	cases := []struct {
 		name        string
@@ -426,8 +427,6 @@ func TestSelectM3SurfaceValidTierKeepsShellEnabled(t *testing.T) {
 	}{
 		{name: "read-only file tier", fileTier: "read-only",
 			wantTiers: execpolicy.Tiers{File: execpolicy.FileReadOnly, Network: execpolicy.NetworkNone, Process: execpolicy.ProcessSharedHost}},
-		{name: "network allowlist tier", networkTier: "allowlist",
-			wantTiers: execpolicy.Tiers{File: execpolicy.FileWorkspaceWrite, Network: execpolicy.NetworkAllowlist, Process: execpolicy.ProcessSharedHost}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"os/exec"
@@ -553,8 +554,9 @@ func (b fakeGroupExecBackend) ListSteps(context.Context, string) ([]execstore.St
 // task-contract baseline, and a single declared axis never silently resets
 // another axis to the generic default. It also pins the enforcement statement
 // shape: the file axis is partial only when the exposed shell mount can
-// actually execute under the resulting grant (never for a read-only or
-// network-allowlist declaration, which refuse every shell call).
+// actually execute under the resulting grant (never for a read-only
+// declaration, which refuses every shell call; allowlist is rejected at
+// startup).
 func TestSelectM3Tiers(t *testing.T) {
 	baseline := execpolicy.TaskContractTiers()
 	cases := []struct {
@@ -570,12 +572,9 @@ func TestSelectM3Tiers(t *testing.T) {
 		{name: "all empty + shell mount is live", shellExposed: true, want: baseline, wantDerived: true, wantFile: "file=partial"},
 		{name: "only file downgrade", file: "read-only",
 			want: execpolicy.Tiers{File: execpolicy.FileReadOnly, Network: execpolicy.NetworkNone, Process: execpolicy.ProcessSharedHost}, wantFile: "file=full"},
-		{name: "only network keeps workspace-write", network: "allowlist",
-			want: execpolicy.Tiers{File: execpolicy.FileWorkspaceWrite, Network: execpolicy.NetworkAllowlist, Process: execpolicy.ProcessSharedHost}, wantFile: "file=full"},
+		{name: "explicit none keeps workspace-write", network: "none", want: baseline, wantFile: "file=full"},
 		{name: "read-only + shell cannot execute", file: "read-only", shellExposed: true,
 			want: execpolicy.Tiers{File: execpolicy.FileReadOnly, Network: execpolicy.NetworkNone, Process: execpolicy.ProcessSharedHost}, wantFile: "file=full"},
-		{name: "network allowlist + shell denied", network: "allowlist", shellExposed: true,
-			want: execpolicy.Tiers{File: execpolicy.FileWorkspaceWrite, Network: execpolicy.NetworkAllowlist, Process: execpolicy.ProcessSharedHost}, wantFile: "file=full"},
 		{name: "both declared", file: "workspace-write", network: "none", want: baseline, wantFile: "file=full"},
 	}
 	for _, tc := range cases {
@@ -599,13 +598,22 @@ func TestSelectM3Tiers(t *testing.T) {
 		})
 	}
 	for name, values := range map[string][2]string{
-		"unknown file tier":  {"read-write", ""},
-		"danger full access": {"danger-full-access", ""},
-		"unknown network":    {"", "egress"},
-		"network full":       {"", "full"},
+		"unknown file tier":             {"read-write", ""},
+		"danger full access":            {"danger-full-access", ""},
+		"unknown network":               {"", "egress"},
+		"network allowlist":             {"", "allowlist"},
+		"read-only + network allowlist": {"read-only", "allowlist"},
+		"network full":                  {"", "full"},
 	} {
-		if _, _, err := selectM3Tiers(values[0], values[1], false); err == nil {
+		_, _, err := selectM3Tiers(values[0], values[1], false)
+		if err == nil {
 			t.Errorf("%s: selectM3Tiers accepted an unenforceable declaration", name)
+			continue
+		}
+		if name == "network allowlist" || name == "read-only + network allowlist" {
+			if !errors.Is(err, execpolicy.ErrTierNotSupported) {
+				t.Errorf("%s: selectM3Tiers = %v; want ErrTierNotSupported", name, err)
+			}
 		}
 	}
 }

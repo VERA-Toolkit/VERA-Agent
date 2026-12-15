@@ -211,6 +211,13 @@ func NewHandler(c Config) (http.Handler, error) {
 		// decisions in bounded memory and never claims they were written to
 		// signal_log; the startup line declares the gap.
 		h.m3Audit = m3PolicyAuditOrFallback(c.M3.Audit)
+		// The host startup declaration is written before the handler is usable:
+		// a configured sink that refuses it fails startup closed. Without
+		// PostgreSQL it lands in the bounded in-memory sink (declared NOT
+		// durable by PolicyAuditLine).
+		if err := h.recordHostTierDeclaration(context.Background(), h.m3Tiers(), h.now()); err != nil {
+			return nil, fmt.Errorf("devhttp: declare the M3 execution tiers at startup: %w", err)
+		}
 	}
 
 	mux := http.NewServeMux()

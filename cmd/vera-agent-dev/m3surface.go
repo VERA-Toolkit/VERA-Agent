@@ -7,11 +7,12 @@ package main
 // host-only flags --m3-shell-write-domain and --m3-shell-backend put it into the
 // task-bound run's model tool table and permit, and an unusable grant fails
 // startup instead of being silently disabled. The grant is host configuration: a
-// request or a model can never supply, replace or widen it. A *valid* execution
-// tier that cannot execute the shell (read-only file tier or network allowlist)
-// is not a startup error: the tool stays exposed and every shell call is refused
-// at the policy face with the documented closed code, keeping the tier semantics
-// and the refusal-readings surface honest.
+// request or a model can never supply, replace or widen it. A read-only file
+// tier is not a startup error: the shell stays exposed and every shell call is
+// refused at the policy face with the documented closed code, keeping the tier
+// semantics and the refusal-readings surface honest. A network allowlist tier
+// is refused at startup because this phase has no egress enforcement; it is
+// never started and never silently mapped onto none.
 //
 // Everything here is startup-time selection. The per-task shelltool.Tool is
 // assembled by devhttp from the selected grant, bound to that task's detached
@@ -49,6 +50,7 @@ const (
 var (
 	errM3ShellConfig  = errors.New("M3 shell: the host configuration is not usable")
 	errM3ShellBackend = errors.New("M3 shell: the sandbox backend is unavailable")
+	errM3TierConfig   = errors.New("M3 execution tier declaration is not usable")
 )
 
 // m3ShellBackendFactory builds the selected sandbox backend. The command wires
@@ -112,21 +114,26 @@ func selectM3Surface(opts m3SurfaceOptions) (*devhttp.M3HostConfig, string, erro
 		return nil, "", err
 	}
 	if config == nil {
+		// Even without an enabled /m3 host surface, an explicitly declared
+		// unusable tier must fail startup closed: a CLI flag such as
+		// --m3-network-tier allowlist may never be ignored or mapped to none.
+		if _, _, tiersErr := selectM3Tiers(opts.fileTier, opts.networkTier, false); tiersErr != nil {
+			return nil, "", fmt.Errorf("%w: %w", errM3TierConfig, tiersErr)
+		}
 		return nil, line, nil
 	}
 	tiers, tiersLine, tiersErr := selectM3Tiers(opts.fileTier, opts.networkTier, grant != nil)
 	if tiersErr != nil {
-		// An unusable tier declaration fails the whole /m3 surface closed in the
-		// default (no shell) case. When a shell grant was requested, silently
-		// dropping that grant would hide the misconfiguration, so it fails startup
-		// explicitly. A *valid* read-only or network-allowlist declaration is not
-		// an error here: the host starts with the shell exposed and every shell
-		// call is refused at the policy face (FORBIDDEN_TOOL / NETWORK_DENIED),
-		// which is the documented tier semantics.
+		// An unusable tier declaration fails startup explicitly. With a shell
+		// grant requested it keeps the shell-configuration class; without one it
+		// keeps the tier-configuration class. A read-only declaration is still
+		// valid and starts with the shell exposed; every shell call is refused at
+		// the policy face (FORBIDDEN_TOOL). Allowlist, full network, isolated
+		// process and danger-full-access are refused here.
 		if grant != nil {
-			return nil, "", fmt.Errorf("%w: %v", errM3ShellConfig, tiersErr)
+			return nil, "", fmt.Errorf("%w: %w", errM3ShellConfig, tiersErr)
 		}
-		return nil, "M3 host surface: not configured (" + tiersErr.Error() + ")", nil
+		return nil, "", fmt.Errorf("%w: %w", errM3TierConfig, tiersErr)
 	}
 	config.RunModel = opts.model
 	config.RunCounters = opts.counters

@@ -10,18 +10,76 @@ import (
 
 func TestCheckPayloadAcceptsAuditMetadata(t *testing.T) {
 	for name, payload := range map[string]string{
-		"envelope":         `{"signal_id":"x","channel_type":"agent","status":"ok"}`,
-		"content metadata": `{"content_sha256":"abc","content_length":42,"digest":"def","length":42}`,
-		"token counts":     `{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}`,
-		"tool metadata":    `{"tool":"read_file","tool_call_id":"c1","model":"m","attempt":1,"duration_ms":12}`,
-		"event and state":  `{"event":"append","state":"done","outcome":"ok","kind":"turn","reason":"task-id risk-assessment"}`,
-		"normalized keys":  `{"Content-SHA256":"abc","Tool-Call-ID":"c1","PROMPT_TOKENS":1}`,
-		"null metadata":    `{"reason":null}`,
+		"envelope":                   `{"signal_id":"x","channel_type":"agent","status":"ok"}`,
+		"content metadata":           `{"content_sha256":"abc","content_length":42,"digest":"def","length":42}`,
+		"token counts":               `{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}`,
+		"tool metadata":              `{"tool":"read_file","tool_call_id":"c1","model":"m","attempt":1,"duration_ms":12}`,
+		"event and state":            `{"event":"append","state":"done","outcome":"ok","kind":"turn","reason":"task-id risk-assessment"}`,
+		"normalized keys":            `{"Content-SHA256":"abc","Tool-Call-ID":"c1","PROMPT_TOKENS":1}`,
+		"null metadata":              `{"reason":null}`,
+		"tier declaration":           `{"event":"execution_policy_tier_declared","tiers":"file=workspace-write network=none process=shared-host"}`,
+		"tiers read-only":            `{"tiers":"file=read-only network=none process=shared-host"}`,
+		"tiers with allowlist value": `{"tiers":"file=workspace-write network=allowlist process=shared-host"}`,
+		"normalized tiers key":       `{"Tiers":"file=workspace-write network=none process=shared-host"}`,
 	} {
 		if err := CheckPayload([]byte(payload)); err != nil {
-			t.Errorf("%s: CheckPayload(%s) = %v; want nil", name, payload, err)
+			t.Errorf("%s: CheckPayload = %v; want nil", name, err)
 		}
 	}
+}
+
+// The one additive whitelist key, tiers, is a flat scalar carrying the canonical
+// three-axis token. A missing axis, a non-canonical order, a non-string value or
+// a value outside the closed vocabulary is refused fail-closed.
+func TestCheckPayloadRejectsInvalidTiersValues(t *testing.T) {
+	cases := map[string]string{
+		"empty string":             `{"tiers":""}`,
+		"missing process axis":     `{"tiers":"file=workspace-write network=none"}`,
+		"missing network axis":     `{"tiers":"file=workspace-write process=shared-host"}`,
+		"extra axis":               `{"tiers":"file=workspace-write network=none process=shared-host cleanup=partial"}`,
+		"wrong order":              `{"tiers":"network=none file=workspace-write process=shared-host"}`,
+		"extra space":              `{"tiers":"file=workspace-write  network=none process=shared-host"}`,
+		"trailing space":           `{"tiers":"file=workspace-write network=none process=shared-host "}`,
+		"leading space":            `{"tiers":" file=workspace-write network=none process=shared-host"}`,
+		"file outside closed":      `{"tiers":"file=admin network=none process=shared-host"}`,
+		"network outside closed":   `{"tiers":"file=workspace-write network=egress process=shared-host"}`,
+		"process outside closed":   `{"tiers":"file=workspace-write network=none process=container"}`,
+		"empty file value":         `{"tiers":"file= network=none process=shared-host"}`,
+		"key with value":           `{"tiers":"file=workspace-write network=none process=shared-host=1"}`,
+		"number value":             `{"tiers":42}`,
+		"bool value":               `{"tiers":true}`,
+		"null value":               `{"tiers":null}`,
+		"array value":              `{"tiers":["file=workspace-write network=none process=shared-host"]}`,
+		"object value":             `{"tiers":{"file":"workspace-write","network":"none","process":"shared-host"}}`,
+		"normalized key bad":       `{"Tiers":"file=root network=none process=shared-host"}`,
+		"separator folded key bad": `{"tie-rs":"file=root network=none process=shared-host"}`,
+	}
+	for name, payload := range cases {
+		err := CheckPayload([]byte(payload))
+		if !errors.Is(err, ErrPayloadRejected) {
+			t.Errorf("%s: CheckPayload = %v; want ErrPayloadRejected", name, err)
+		}
+	}
+	// A secret-shaped or otherwise non-canonical tiers value is refused without
+	// echoing that value back in the error.
+	t.Run("secret-shaped and non-canonical values are not echoed", func(t *testing.T) {
+		const secret = "sk-live-Marker9f3a"
+		err := CheckPayload([]byte(`{"tiers":"file=workspace-write network=none process=` + secret + `"}`))
+		if !errors.Is(err, ErrPayloadRejected) {
+			t.Fatalf("secret-shaped tiers value = %v; want ErrPayloadRejected", err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatal("rejection error echoes the secret-shaped tiers value")
+		}
+		const canary = "canary-value-9f3a"
+		err = CheckPayload([]byte(`{"tiers":"file=workspace-write network=none process=` + canary + `"}`))
+		if !errors.Is(err, ErrPayloadRejected) {
+			t.Fatalf("non-canonical tiers value = %v; want ErrPayloadRejected", err)
+		}
+		if strings.Contains(err.Error(), canary) {
+			t.Fatal("rejection error echoes the non-canonical tiers value")
+		}
+	})
 }
 
 func TestCheckPayloadRejectsKeysOutsideTheWhitelist(t *testing.T) {
@@ -149,6 +207,7 @@ func TestPayloadRulesAreFixed(t *testing.T) {
 		"prompt_tokens", "completion_tokens", "total_tokens",
 		"tool", "tool_call_id", "model", "attempt", "duration_ms",
 		"code", "axis", "target", "scope", "decision", "audit_event_id", "escalation", "enforcement",
+		"tiers",
 		"signal_id", "trace_id", "channel_type", "source", "destination", "topic", "priority",
 	}
 	if len(payloadAuditKeys) != len(wantKeys) {

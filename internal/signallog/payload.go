@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/VERA-Toolkit/VERA-Agent/internal/execpolicy"
 )
 
 // payloadAuditKeys is the closed ADR-062/ADR-091 audit-metadata whitelist. The
@@ -39,6 +41,10 @@ var payloadAuditKeys = []string{
 	// a partial promise is visible in the audit chain instead of being consumed
 	// as full. All are metadata; none is command output or a body field.
 	"code", "axis", "target", "scope", "decision", "audit_event_id", "escalation", "enforcement",
+	// Tier declaration metadata: the canonical three-axis permission token
+	// (file=... network=... process=...). One flat scalar, never a body field;
+	// CheckPayload verifies it is canonical and stays inside the closed sets.
+	"tiers",
 	// Envelope mirrors, so an audit row can be read without joining the columns.
 	"signal_id", "trace_id", "channel_type", "source", "destination", "topic", "priority",
 }
@@ -119,14 +125,48 @@ func CheckPayload(payload []byte) error {
 // Errors name the key, never the value, so a rejected body is not echoed.
 func checkPayloadObject(object map[string]any) error {
 	for key, value := range object {
-		if !payloadAuditKeySet[normalizePayloadKey(key)] {
+		normalized := normalizePayloadKey(key)
+		if !payloadAuditKeySet[normalized] {
 			return fmt.Errorf("%w: payload key %q is not in the audit metadata whitelist", ErrPayloadRejected, key)
 		}
 		if !isAuditScalar(value) {
 			return fmt.Errorf("%w: payload value at %q is not a scalar audit metadata value", ErrPayloadRejected, key)
 		}
+		if normalized == "tiers" && !isCanonicalTiersToken(value) {
+			return fmt.Errorf("%w: payload key %q is not the canonical closed-set tier token", ErrPayloadRejected, key)
+		}
 	}
 	return nil
+}
+
+// isCanonicalTiersToken reports whether value is the exact canonical token
+// rendered by execpolicy.Tiers.String(): the three axes in the fixed order,
+// each one inside the closed vocabulary. Only closed-set membership is checked
+// here (Tiers.Validate); host usability is the startup gate's concern.
+func isCanonicalTiersToken(value any) bool {
+	token, ok := value.(string)
+	if !ok {
+		return false
+	}
+	parts := strings.Split(token, " ")
+	if len(parts) != 3 {
+		return false
+	}
+	file, okFile := strings.CutPrefix(parts[0], "file=")
+	network, okNetwork := strings.CutPrefix(parts[1], "network=")
+	process, okProcess := strings.CutPrefix(parts[2], "process=")
+	if !okFile || !okNetwork || !okProcess {
+		return false
+	}
+	tiers := execpolicy.Tiers{
+		File:    execpolicy.FileTier(file),
+		Network: execpolicy.NetworkTier(network),
+		Process: execpolicy.ProcessTier(process),
+	}
+	if err := tiers.Validate(); err != nil {
+		return false
+	}
+	return tiers.String() == token
 }
 
 // isAuditScalar reports whether value is a JSON scalar. Objects and arrays are

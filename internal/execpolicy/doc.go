@@ -19,7 +19,7 @@
 // process visibility), never one enum:
 //
 //	file:    read-only | workspace-write | danger-full-access (never dispatched)
-//	network: none | allowlist | full
+//	network: none | allowlist (closed-set value refused at host startup) | full (refused)
 //	process: shared-host | isolated (Phase 2 is always shared-host)
 //
 // Without an explicit task contract the effective tiers are read-only / none /

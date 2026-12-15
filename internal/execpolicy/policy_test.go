@@ -48,25 +48,36 @@ func TestTiersClosedSet(t *testing.T) {
 }
 
 // TestTiersValidateForHostRefusesWhatThisPhaseCannotEnforce proves the explicit
-// fail-closed startup refusal: danger-full-access is never dispatched, the full
-// network tier is not enabled and isolated process is not available.
+// fail-closed startup refusal: danger-full-access is never dispatched, allowlist
+// and full network tiers are not enabled and isolated process is not available.
 func TestTiersValidateForHostRefusesWhatThisPhaseCannotEnforce(t *testing.T) {
 	cases := map[string]Tiers{
-		"danger-full-access": {File: FileDangerFullAccess, Network: NetworkNone, Process: ProcessSharedHost},
-		"network full":       {File: FileWorkspaceWrite, Network: NetworkFull, Process: ProcessSharedHost},
-		"process isolated":   {File: FileWorkspaceWrite, Network: NetworkNone, Process: ProcessIsolated},
-		"unknown":            {File: FileTier("x"), Network: NetworkNone, Process: ProcessSharedHost},
+		"danger-full-access":          {File: FileDangerFullAccess, Network: NetworkNone, Process: ProcessSharedHost},
+		"network allowlist read-only": {File: FileReadOnly, Network: NetworkAllowlist, Process: ProcessSharedHost},
+		"network allowlist writable":  {File: FileWorkspaceWrite, Network: NetworkAllowlist, Process: ProcessSharedHost},
+		"network full":                {File: FileWorkspaceWrite, Network: NetworkFull, Process: ProcessSharedHost},
+		"process isolated":            {File: FileWorkspaceWrite, Network: NetworkNone, Process: ProcessIsolated},
+		"unknown":                     {File: FileTier("x"), Network: NetworkNone, Process: ProcessSharedHost},
 	}
 	for name, tiers := range cases {
-		if err := tiers.ValidateForHost(); err == nil {
+		err := tiers.ValidateForHost()
+		if err == nil {
 			t.Errorf("%s: ValidateForHost = nil; want an explicit refusal", name)
+			continue
+		}
+		if name == "unknown" {
+			if !errors.Is(err, ErrTierInvalid) {
+				t.Errorf("%s: ValidateForHost = %v; want ErrTierInvalid", name, err)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrTierNotSupported) {
+			t.Errorf("%s: ValidateForHost = %v; want ErrTierNotSupported", name, err)
 		}
 	}
 	accepted := []Tiers{
 		DefaultTiers(),
 		TaskContractTiers(),
-		{File: FileReadOnly, Network: NetworkAllowlist, Process: ProcessSharedHost},
-		{File: FileWorkspaceWrite, Network: NetworkAllowlist, Process: ProcessSharedHost},
 	}
 	for _, tiers := range accepted {
 		if err := tiers.ValidateForHost(); err != nil {
