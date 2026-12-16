@@ -199,6 +199,11 @@ var (
 	ErrStorePoisoned          = errors.New("controlledchange: durable store failed an append and must be reopened")
 	ErrRollbackPending        = errors.New("controlledchange: a previous open rollback is still pending")
 	ErrReviewOriginUnproven   = errors.New("controlledchange: existing review decision cannot be proven module-produced for this task generation")
+	// ErrEvidenceStore marks an evidence record that could not be committed or
+	// read back from the durable store (including ambiguous-commit read-back
+	// failures). The automatic gate must treat it as a retryable storage fault,
+	// never as an ordinary precheck/verification host failure terminal.
+	ErrEvidenceStore = errors.New("controlledchange: evidence could not be committed or read back")
 )
 
 // WorkspaceHandle is the opaque identity of one process-local live worktree
@@ -339,7 +344,17 @@ type ReviewCommitter interface {
 // (original OpenedAt/TraceID, same generation) instead of conflicting or
 // publishing a divergent snapshot.
 type TaskOpenedReader interface {
-	CommittedTaskOpened(ctx context.Context, taskID string, generation int64) (json.RawMessage, bool, error)
+	CommittedTaskOpened(ctx context.Context, taskID string) (json.RawMessage, bool, error)
+}
+
+// EvidenceReader is the optional read-back seam of a durable store adapter: it
+// returns the committed append-only evidence records of one task generation in
+// sequence order. The service uses it to adopt already-committed evidence after
+// an ambiguous commit (retry) and to reconcile its in-memory evidence chain
+// before appending a new record, so a retry that produces a fresh result
+// timestamp/digest never conflicts with the committed record.
+type EvidenceReader interface {
+	CommittedEvidence(ctx context.Context, taskID string, generation int64) ([]EvidenceRecord, bool, error)
 }
 
 // NewJournalRecord builds one canonical hash-chained journal record. It is the

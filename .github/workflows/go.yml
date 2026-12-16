@@ -203,7 +203,10 @@ jobs:
             TestJournalPGChangeStoreAtomicRollback \
             TestJournalPGM3ReplayOrderAcrossSixGenerationsFixedClock \
             TestJournalPGM3ConcurrentDecideIsIdempotent \
-            TestJournalPGM3AmbiguousTaskOpenRequestMismatchRejected; do
+            TestJournalPGM3AmbiguousTaskOpenRequestMismatchRejected \
+            TestJournalPGM3AmbiguousEvidenceEndRunRetries \
+            TestJournalPGM3AmbiguousTaskOpenInterleavedEventsRetry \
+            TestJournalPGM3ConcurrentCommitReviewDecision; do
             case "$out" in
               *"--- PASS: $name"*) ;;
               *)

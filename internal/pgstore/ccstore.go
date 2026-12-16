@@ -99,10 +99,51 @@ func TaskCaseExternalKey(taskID string, generation int64) string {
 }
 
 // CommittedTaskOpened implements controlledchange.TaskOpenedReader: it returns
-// the committed task.opened fact payload of one task generation, if any. The
-// service uses it to adopt the canonical Task (OpenedAt/TraceID) after an
-// ambiguous commit error on task open.
-func (s *ChangeStore) CommittedTaskOpened(ctx context.Context, taskID string, generation int64) (json.RawMessage, bool, error) {
+// the committed task.opened fact payload of the task id's currently OPEN row
+// (the unique open generation, whatever its server-assigned generation number
+// is). The service uses it to adopt the canonical Task (OpenedAt/TraceID and
+// original generation) after an ambiguous commit error on task open, even when
+// other task events advanced the in-memory sequence before the retry.
+func (s *ChangeStore) CommittedTaskOpened(ctx context.Context, taskID string) (json.RawMessage, bool, error) {
+	if err := s.requireConnected(); err != nil {
+		return nil, false, err
+	}
+	if taskID == "" {
+		return nil, false, fmt.Errorf("%w: task id is required", controlledchange.ErrStoreInvalid)
+	}
+	if err := s.validateActiveOwner(ctx); err != nil {
+		return nil, false, err
+	}
+	var generation int64
+	err := s.pool.pool.QueryRow(ctx, `SELECT generation FROM agent.cc_tasks
+		WHERE task_id = $1 AND scope = $2 AND state = 'open'`, taskID, s.fence.Scope).Scan(&generation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: read committed open task: %v", journal.ErrStore, err)
+	}
+	var payload string
+	err = s.pool.pool.QueryRow(ctx, `SELECT f.payload::text
+		FROM agent.journal_streams s
+		JOIN agent.journal_facts f ON f.stream_id = s.stream_id
+		WHERE s.kind='case' AND s.scope=$1 AND s.external_key=$2
+		  AND f.kind='task.opened'
+		ORDER BY f.seq ASC LIMIT 1`,
+		s.fence.Scope, TaskCaseExternalKey(taskID, generation)).Scan(&payload)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: read committed task.opened: %v", journal.ErrStore, err)
+	}
+	return json.RawMessage(payload), true, nil
+}
+
+// CommittedEvidence implements controlledchange.EvidenceReader: all committed
+// append-only evidence records of one task generation in sequence order, decoded
+// from the exact canonical record text stored by appendEvidence.
+func (s *ChangeStore) CommittedEvidence(ctx context.Context, taskID string, generation int64) ([]controlledchange.EvidenceRecord, bool, error) {
 	if err := s.requireConnected(); err != nil {
 		return nil, false, err
 	}
@@ -112,22 +153,28 @@ func (s *ChangeStore) CommittedTaskOpened(ctx context.Context, taskID string, ge
 	if err := s.validateActiveOwner(ctx); err != nil {
 		return nil, false, err
 	}
-	var payload string
-	err := s.pool.pool.QueryRow(ctx, `SELECT f.payload::text
-		FROM agent.journal_streams s
-		JOIN agent.journal_facts f ON f.stream_id = s.stream_id
-		WHERE s.kind='case' AND s.scope=$1
-		  AND left(s.external_key, length($2)) = $2
-		  AND f.kind='task.opened'
-		ORDER BY s.created_at ASC, f.seq ASC LIMIT 1`,
-		s.fence.Scope, TaskCaseExternalKey(taskID, generation)).Scan(&payload)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, false, nil
-	}
+	rows, err := s.pool.pool.Query(ctx, `SELECT record FROM agent.cc_evidence
+		WHERE task_id = $1 AND generation = $2 ORDER BY sequence ASC`, taskID, generation)
 	if err != nil {
-		return nil, false, fmt.Errorf("%w: read committed task.opened: %v", journal.ErrStore, err)
+		return nil, false, fmt.Errorf("%w: read committed evidence: %v", journal.ErrStore, err)
 	}
-	return json.RawMessage(payload), true, nil
+	defer rows.Close()
+	out := make([]controlledchange.EvidenceRecord, 0)
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, false, fmt.Errorf("%w: scan committed evidence: %v", journal.ErrStore, err)
+		}
+		var rec controlledchange.EvidenceRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			return nil, false, fmt.Errorf("%w: decode committed evidence: %v", controlledchange.ErrStoreCorrupt, err)
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, fmt.Errorf("%w: iterate committed evidence: %v", journal.ErrStore, err)
+	}
+	return out, len(out) > 0, nil
 }
 
 // EnsureTaskCaseStream returns the task case stream that the current fence
