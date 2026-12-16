@@ -208,47 +208,9 @@ func NewHandler(c Config) (http.Handler, error) {
 	}
 	h := &handler{cfg: c, maxListLimit: maxListLimit}
 	if c.M3 != nil {
-		// An enabled M3 host without the durable sink keeps the most recent
-		// decisions in bounded memory and never claims they were written to
-		// signal_log; the startup line declares the gap.
-		h.m3Audit = m3PolicyAuditOrFallback(c.M3.Audit)
-		// The host startup declaration is written before the handler is usable:
-		// a configured sink that refuses it fails startup closed. Without
-		// PostgreSQL it lands in the bounded in-memory sink (declared NOT
-		// durable by PolicyAuditLine).
-		if err := h.recordHostTierDeclaration(context.Background(), h.m3Tiers(), h.now()); err != nil {
-			return nil, fmt.Errorf("devhttp: declare the M3 execution tiers at startup: %w", err)
+		if err := h.setupM3(); err != nil {
+			return nil, err
 		}
-		h.m3live = newM3Adapters(h)
-		var journal controlledchange.Store
-		if c.M3.JournalPath != "" {
-			fileStore, err := controlledchange.OpenFileStore(c.M3.JournalPath)
-			if err != nil {
-				return nil, fmt.Errorf("devhttp: open the M3 controlled-change journal: %w", err)
-			}
-			journal = fileStore
-			h.m3Journal = fileStore
-		} else {
-			journal = controlledchange.NewMemoryStore()
-		}
-		var prechecker controlledchange.Prechecker
-		if c.M3.Reviewer != nil {
-			prechecker = h.m3live
-		}
-		service, err := controlledchange.NewService(controlledchange.Config{
-			Store:          journal,
-			Workspace:      h.m3live,
-			Prechecker:     prechecker,
-			Verifier:       h.m3live,
-			Reviews:        c.Reviews,
-			VerifyManifest: c.M3.VerifyManifest,
-			Now:            h.now,
-		})
-		if err != nil {
-			_ = h.Close()
-			return nil, fmt.Errorf("devhttp: assemble the M3 controlled-change module: %w", err)
-		}
-		h.cc = service
 	}
 
 	mux := http.NewServeMux()
@@ -270,6 +232,52 @@ func NewHandler(c Config) (http.Handler, error) {
 	h.registerGroupRoutes(mux, "")
 	h.registerGroupRoutes(mux, "/api")
 	return &wrappedHandler{Handler: h.wrap(mux), closer: h}, nil
+}
+
+// setupM3 assembles the M3 controlled-change module for the enabled surface.
+// The journal-backed PostgreSQL path (M3HostConfig.Journal) commits the host
+// startup tier declaration and every task fact through ExecutionJournal and
+// never constructs the legacy m3audit writer or the MemoryStore/FileStore
+// journal. The non-PG path keeps the legacy audit sink and store adapters.
+func (h *handler) setupM3() error {
+	c := h.cfg
+	var store controlledchange.Store
+	if jcfg := c.M3.Journal; jcfg != nil {
+		if err := h.declareHostTierDeclarationJournal(context.Background(), h.m3Tiers(), h.now()); err != nil {
+			return fmt.Errorf("devhttp: declare the M3 execution tiers at startup: %w", err)
+		}
+		store = jcfg.Store
+	} else {
+		h.m3Audit = m3PolicyAuditOrFallback(c.M3.Audit)
+		if err := h.recordHostTierDeclaration(context.Background(), h.m3Tiers(), h.now()); err != nil {
+			return fmt.Errorf("devhttp: declare the M3 execution tiers at startup: %w", err)
+		}
+		if c.M3.JournalPath != "" {
+			fileStore, err := controlledchange.OpenFileStore(c.M3.JournalPath)
+			if err != nil {
+				return fmt.Errorf("devhttp: open the M3 controlled-change journal: %w", err)
+			}
+			store = fileStore
+			h.m3Journal = fileStore
+		} else {
+			store = controlledchange.NewMemoryStore()
+		}
+	}
+	h.m3live = newM3Adapters(h)
+	var prechecker controlledchange.Prechecker
+	if c.M3.Reviewer != nil {
+		prechecker = h.m3live
+	}
+	service, err := controlledchange.NewService(controlledchange.Config{
+		Store: store, Workspace: h.m3live, Prechecker: prechecker, Verifier: h.m3live,
+		Reviews: c.Reviews, VerifyManifest: c.M3.VerifyManifest, Now: h.now,
+	})
+	if err != nil {
+		_ = h.Close()
+		return fmt.Errorf("devhttp: assemble the M3 controlled-change module: %w", err)
+	}
+	h.cc = service
+	return nil
 }
 
 // wrappedHandler keeps the wrapped HTTP handler and exposes Close so a host

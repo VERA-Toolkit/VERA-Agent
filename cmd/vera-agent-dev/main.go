@@ -280,10 +280,12 @@ type devHost struct {
 	// the scope ownership acquired at startup; the dispatcher projects the
 	// committed outbox into signal_log in the background without holding
 	// journal locks.
-	journalStore  *pgstore.JournalStore
-	journalFence  journal.OwnerFence
-	journalCancel context.CancelFunc
-	journalDone   chan struct{}
+	journalStore     *pgstore.JournalStore
+	journalPool      *pgstore.Pool
+	journalFence     journal.OwnerFence
+	journalHostFence journal.OwnerFence
+	journalCancel    context.CancelFunc
+	journalDone      chan struct{}
 }
 
 // close releases the owned resources in the same LIFO order the original
@@ -513,13 +515,22 @@ func (h *devHost) buildJournalRunConfig(pool *pgstore.Pool, cfg *runflow.Config)
 		_ = js.Close()
 		return fmt.Errorf("acquire journal owner: %w", err)
 	}
+	// The host startup tier declaration lives on its own host case stream in the
+	// fixed vera-agent-host scope, so the host also owns that scope's fence.
+	hostFence, err := js.AcquireOwner(ownerCtx, devhttp.M3PolicyHostScope)
+	if err != nil {
+		_ = js.Close()
+		return fmt.Errorf("acquire host journal owner: %w", err)
+	}
 	reader, ok := h.backend.(runflow.TurnReader)
 	if !ok {
 		_ = js.Close()
 		return errors.New("the PostgreSQL backend does not expose the run reader")
 	}
 	h.journalStore = js
+	h.journalPool = pool
 	h.journalFence = fence
+	h.journalHostFence = hostFence
 	cfg.Journal = js
 	cfg.Fence = fence
 	cfg.Reader = reader
@@ -576,6 +587,15 @@ func (h *devHost) startJournalDispatcher() {
 // optional stage-3 group-run surface from host-only flags. A failed M3 shell
 // selection keeps its classified exit status (m3ShellExitCode).
 func (h *devHost) selectSurfaces(ctx context.Context, opts *devFlags) int {
+	var m3Journal *devhttp.M3JournalConfig
+	if h.journalStore != nil {
+		built, err := h.buildM3JournalConfig()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "build M3 journal assembly: %v\n", err)
+			return 1
+		}
+		m3Journal = built
+	}
 	// M3 host surface: host-only configuration of the controlled-change
 	// worktree lifecycle, the task-bound run seams, the declared execution tiers,
 	// the policy audit sink and the optional bounded shell grant. A request can
@@ -592,7 +612,7 @@ func (h *devHost) selectSurfaces(ctx context.Context, opts *devFlags) int {
 		networkTier:      *opts.m3NetworkTier,
 		shellWriteDomain: *opts.m3ShellWriteDomain,
 		shellBackend:     *opts.m3ShellBackend,
-	}, h.model, h.runCounters(), h.signalDB)
+	}, h.model, h.runCounters(), h.signalDB, m3Journal)
 	if m3Err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", m3Err)
 		return m3ShellExitCode(m3Err)
@@ -609,6 +629,30 @@ func (h *devHost) selectSurfaces(ctx context.Context, opts *devFlags) int {
 	h.groupConfig, h.groupLine, h.groupWriteLine = selectGroupHost(*opts.groupWorkspaceRoot, *opts.groupFileA, *opts.groupFileB,
 		h.backend, h.signalSink, h.model, h.startupGrant.Scope)
 	return 0
+}
+
+// buildM3JournalConfig assembles the ExecutionJournal-backed M3 surface pieces
+// owned by the composition root: the same JournalStore/fence the M2 run path
+// uses, the host-scope fence, a ControlledChange ChangeStore that commits
+// domain rows and case facts in one PostgreSQL transaction, and the run reader.
+func (h *devHost) buildM3JournalConfig() (*devhttp.M3JournalConfig, error) {
+	if h.journalStore == nil || h.journalPool == nil {
+		return nil, errors.New("the journal host is not assembled")
+	}
+	reader, ok := h.backend.(runflow.TurnReader)
+	if !ok {
+		return nil, errors.New("the PostgreSQL backend does not expose the run reader")
+	}
+	store, err := pgstore.NewChangeStore(h.journalPool, h.journalStore, h.journalFence)
+	if err != nil {
+		return nil, fmt.Errorf("build controlled-change journal store: %w", err)
+	}
+	return &devhttp.M3JournalConfig{
+		Journal: h.journalStore, TxJournal: h.journalStore, Store: store,
+		RunReader: reader, CaseStreams: h.journalStore,
+		Fence: h.journalFence, HostFence: h.journalHostFence,
+		EnsureRunSession: store.EnsureRunSession,
+	}, nil
 }
 
 // listen opens the loopback listener and derives its Host allowlist. A

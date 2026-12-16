@@ -57,7 +57,12 @@ const policyTierDeclaredAction = "declare_execution_tiers"
 
 // policyHostScope is the bounded host scope of the startup tier declaration. It
 // is a fixed literal, not derived from host paths, flags or a request.
-const policyHostScope = "vera-agent-host"
+const policyHostScope = M3PolicyHostScope
+
+// M3PolicyHostScope is the fixed journal scope of the host startup tier
+// declaration on the ExecutionJournal-backed M3 path (EJ-3). It is exported so
+// the composition root acquires the owner fence of this exact scope.
+const M3PolicyHostScope = "vera-agent-host"
 
 // NewSignalPolicyAudit returns the durable execution-policy audit sink over the
 // append-only signal_log writer. A nil db returns nil: the caller then falls

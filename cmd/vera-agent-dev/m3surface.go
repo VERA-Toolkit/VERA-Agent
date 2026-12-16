@@ -86,6 +86,7 @@ type m3SurfaceOptions struct {
 	model    runflow.Model
 	counters runflow.Counters
 	signalDB signallog.DB
+	journal  *devhttp.M3JournalConfig
 
 	newShellBackend m3ShellBackendFactory
 }
@@ -139,8 +140,18 @@ func selectM3Surface(opts m3SurfaceOptions) (*devhttp.M3HostConfig, string, erro
 	config.RunCounters = opts.counters
 	config.Tiers = tiers
 	config.Shell = grant
-	config.Audit = devhttp.NewSignalPolicyAudit(opts.signalDB)
-	line += "; " + tiersLine + "; " + devhttp.PolicyAuditLine(config.Audit) + "; " +
+	auditLine := ""
+	if opts.journal != nil {
+		// PostgreSQL journal-backed M3 (EJ-3): policy decisions and both tier
+		// declarations are ExecutionJournal facts projected through the outbox;
+		// the independent signalPolicyAudit writer is not assembled.
+		config.Journal = opts.journal
+		auditLine = "execution policy audit: durable (ExecutionJournal policy.decision and policy.tier_declared facts; outbox -> signal.signal_log)"
+	} else {
+		config.Audit = devhttp.NewSignalPolicyAudit(opts.signalDB)
+		auditLine = devhttp.PolicyAuditLine(config.Audit)
+	}
+	line += "; " + tiersLine + "; " + auditLine + "; " +
 		m3ShellStatusLine(grant, backendName, *tiers)
 	return config, line, nil
 }
@@ -165,7 +176,11 @@ type m3SurfaceFlags struct {
 // the real podman backend factory, then delegates to selectM3Surface. Keeping the
 // bind here means the command and the tests assemble through one function.
 func selectM3SurfaceForHost(ctx context.Context, flags m3SurfaceFlags, model runflow.Model,
-	counters runflow.Counters, signalDB signallog.DB) (*devhttp.M3HostConfig, string, error) {
+	counters runflow.Counters, signalDB signallog.DB, journals ...*devhttp.M3JournalConfig) (*devhttp.M3HostConfig, string, error) {
+	var journal *devhttp.M3JournalConfig
+	if len(journals) > 0 {
+		journal = journals[0]
+	}
 	return selectM3Surface(m3SurfaceOptions{
 		ctx:              ctx,
 		worktreeBase:     flags.worktreeBase,
@@ -179,6 +194,7 @@ func selectM3SurfaceForHost(ctx context.Context, flags m3SurfaceFlags, model run
 		model:            model,
 		counters:         counters,
 		signalDB:         signalDB,
+		journal:          journal,
 		newShellBackend:  newM3ShellBackend,
 	})
 }

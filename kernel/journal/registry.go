@@ -257,6 +257,43 @@ var factRegistry = map[FactKind]FactSpec{
 			Keys: []string{"event", "status", "scope", "audit_event_id", "tiers"},
 		},
 	},
+	// ControlledChange task lifecycle (EJ-3). These facts are the durable
+	// authority of the M3 case stream; the task/gate/evidence/review tables are
+	// same-transaction domain projections of the same transaction.
+	FactTaskOpened: {
+		CountsAs: KindCase, WireVisible: false,
+		FactKeys: []string{
+			"schema_version", "task_id", "generation", "scope", "target_repo", "repo_ref",
+			"baseline_commit", "write_set", "write_set_digest", "tiers", "state",
+			"opened_at", "closed_at", "latest_run_id", "latest_operation_id", "gate",
+			"trace_id",
+		},
+	},
+	FactTaskClosed: {
+		CountsAs: KindCase, WireVisible: false,
+		FactKeys: []string{"task_id", "generation", "closed_at", "reason"},
+	},
+	FactGateTransitioned: {
+		CountsAs: KindCase, WireVisible: false,
+		FactKeys: []string{"task_id", "generation", "run_id", "operation_id", "gate", "at"},
+	},
+	FactEvidenceRecorded: {
+		CountsAs: KindCase, WireVisible: false,
+		RequiresEvidence: true,
+		FactKeys: []string{
+			"task_id", "generation", "sequence", "kind", "digest", "record_sha256",
+			"recorded_at",
+		},
+	},
+	FactReviewDecided: {
+		CountsAs: KindCase, WireVisible: false,
+		RequiresEvidence: true,
+		FactKeys: []string{
+			"schema_version", "task_id", "generation", "operation_id", "decision_id",
+			"candidate", "decision", "record_sha256", "evidence_sha256", "evidence_refs",
+			"bound", "recorded_at",
+		},
+	},
 }
 
 // Spec returns the registry declaration for kind.

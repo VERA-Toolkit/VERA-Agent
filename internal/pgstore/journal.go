@@ -573,6 +573,30 @@ func (s *JournalStore) List(ctx context.Context, scope, session string, after jo
 	return out, nil
 }
 
+// CaseStreamByExternalKey returns the case stream of one (scope, external_key)
+// identity. It is an adapter lookup used by the M3 host to resolve the task case
+// stream of a generation for policy-decision facts; the journal.Journal seam
+// itself stays unchanged.
+func (s *JournalStore) CaseStreamByExternalKey(ctx context.Context, scope, externalKey string) (journal.StreamView, error) {
+	if err := s.requireConnected(); err != nil {
+		return journal.StreamView{}, err
+	}
+	if scope == "" || externalKey == "" {
+		return journal.StreamView{}, fmt.Errorf("%w: scope and external key are required", journal.ErrInvalid)
+	}
+	row := s.pool.pool.QueryRow(ctx,
+		`SELECT `+streamColumns+` FROM agent.journal_streams WHERE kind = 'case' AND scope = $1 AND external_key = $2`,
+		scope, externalKey)
+	view, found, err := scanStreamRow(row)
+	if err != nil {
+		return journal.StreamView{}, err
+	}
+	if !found {
+		return journal.StreamView{}, journal.ErrNotFound
+	}
+	return view, nil
+}
+
 // requireStream verifies that stream exists with the requested kind.
 func (s *JournalStore) requireStream(ctx context.Context, stream journal.StreamRef) error {
 	if stream.ID == "" || !stream.Kind.Valid() {

@@ -13,6 +13,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
 )
 
 // SchemaVersion is the compiled schema version of the Task document.
@@ -90,6 +91,11 @@ type TaskSpec struct {
 	BaselineCommit string               `json:"baseline_commit"`
 	WriteSet       m3workspace.WriteSet `json:"write_set"`
 	Tiers          string               `json:"tiers"`
+	// TraceID is the pre-allocated ExecutionJournal trace of this task
+	// generation (one task, one trace). The M3 journal host allocates it before
+	// the task opens so the run stream and the task case stream share it. Empty
+	// on the legacy in-memory/file-store path.
+	TraceID string `json:"trace_id,omitempty"`
 }
 
 // Task is the durable record of one opened controlled change. Generation is the
@@ -112,6 +118,9 @@ type Task struct {
 	LatestRunID       string               `json:"latest_run_id,omitempty"`
 	LatestOperationID string               `json:"latest_operation_id,omitempty"`
 	Gate              Gate                 `json:"gate"`
+	// TraceID is the ExecutionJournal trace binding of this task generation on
+	// the journal-backed PostgreSQL path. Empty on the legacy store path.
+	TraceID string `json:"trace_id,omitempty"`
 	// Recovered is process-local: it marks a task replayed from the durable
 	// journal whose worktree handle belongs to a previous process. Adapters that
 	// can rehydrate the handle report HasTask=true; otherwise the task is
@@ -258,6 +267,9 @@ type OpenRequest struct {
 	BaselineCommit string
 	WriteSet       m3workspace.WriteSet
 	Tiers          string
+	// TraceID is allocated by the host when the journal-backed path is active;
+	// the run stream and the task case stream join this trace.
+	TraceID string
 }
 
 // DecideRequest is one human review decision as supplied to the module. Actor
@@ -304,4 +316,19 @@ type ReviewBinding struct {
 	EvidenceSHA256 string            `json:"evidence_sha256,omitempty"`
 	Bound          bool              `json:"bound"`
 	RecordedAt     string            `json:"recorded_at"`
+	// EvidenceRefs are the opaque evidence references carried by the
+	// review.decided journal fact (the accept packet classes, or the candidate
+	// manifest reference of a task-bound rejection). They never carry the
+	// evidence content itself; the content stays in the review record.
+	EvidenceRefs []journal.EvidenceRef `json:"evidence_refs,omitempty"`
+}
+
+// ReviewCommitter is the optional same-transaction review seam of a durable
+// store adapter (PostgreSQL). CommitReviewDecision persists the review decision
+// row, its binding row and the review.decided case fact in ONE database
+// transaction with the journal. On replay it returns the stored binding so the
+// service read face stays rebuildable from committed facts.
+type ReviewCommitter interface {
+	CommitReviewDecision(ctx context.Context, scope sessioninput.Scope, record m3review.Record,
+		binding ReviewBinding) (stored m3review.Record, storedBinding ReviewBinding, replayed bool, err error)
 }

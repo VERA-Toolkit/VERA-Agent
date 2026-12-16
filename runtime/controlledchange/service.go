@@ -221,7 +221,7 @@ func (s *Service) replayTaskOpened(record JournalRecord) error {
 	if err := json.Unmarshal(record.Payload, &task); err != nil {
 		return err
 	}
-	if task.SchemaVersion != SchemaVersion || task.TaskID == "" || task.Generation != record.Sequence ||
+	if task.SchemaVersion != SchemaVersion || task.TaskID == "" || task.Generation <= 0 ||
 		task.State != TaskStateOpen || task.OpenedAt == "" || task.WriteSetDigest != task.WriteSet.Digest() ||
 		!task.Gate.valid() {
 		return fmt.Errorf("invalid task.opened record")

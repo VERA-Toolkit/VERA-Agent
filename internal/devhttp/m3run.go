@@ -43,6 +43,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/shelltool"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/runtime/controlledchange"
 )
@@ -168,7 +169,7 @@ func (r *m3RunHost) close() {
 // the shell there), never a generic lifecycle denial that would fall outside the
 // documented refusal set. A read-only tier therefore keeps fail-closed behaviour
 // while the refusal is decided at the policy face.
-func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runflow.Model, counters runflow.Counters, tiers execpolicy.Tiers, audit execpolicy.AuditSink, shellGrant *shelltool.Grant) (*m3RunHost, error) {
+func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runflow.Model, counters runflow.Counters, tiers execpolicy.Tiers, audit execpolicy.AuditSink, shellGrant *shelltool.Grant, runJournal *m3RunJournal) (*m3RunHost, error) {
 	if task == nil {
 		return nil, errors.New("devhttp: M3 task is required")
 	}
@@ -215,8 +216,7 @@ func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runf
 	if shellTool != nil {
 		shellName = shellTool.Name()
 	}
-	policy := newM3ToolPolicy(tiers, m3WriteContract{set: task.WriteSet()}, m3RunRootRef(task.ID()), audit, shellTool,
-		toolDefinitionNames(readDefinitions), toolDefinitionNames(writeDefinitions))
+	policy := m3PolicyForTask(task, tiers, audit, shellTool, readDefinitions, writeDefinitions, runJournal)
 
 	sessionRef, err := newM3RunSession()
 	if err != nil {
@@ -225,15 +225,17 @@ func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runf
 		}
 		return nil, err
 	}
-	svc, err := runflow.NewService(runflow.Config{
-		Store:           runflow.NewMemoryStore(),
-		Model:           model,
-		Counters:        counters,
-		ToolExecutor:    executor,
-		ToolPolicy:      policy,
-		ToolPermit:      m3RunPermit(task, scope, readDefinitions, writeDefinitions, shellName),
-		ToolDefinitions: definitions,
-	})
+	if runJournal != nil && runJournal.EnsureSession != nil {
+		if err := runJournal.EnsureSession(context.Background(), scope, sessionRef); err != nil {
+			if shellCancel != nil {
+				shellCancel()
+			}
+			return nil, fmt.Errorf("devhttp: register the M3 run session mirror row: %w", err)
+		}
+	}
+	runConfig := m3RunConfig(model, counters, executor, policy,
+		m3RunPermit(task, scope, readDefinitions, writeDefinitions, shellName), definitions, runJournal)
+	svc, err := runflow.NewService(runConfig)
 	if err != nil {
 		if shellCancel != nil {
 			shellCancel()
@@ -241,6 +243,59 @@ func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runf
 		return nil, fmt.Errorf("devhttp: build the M3 task-bound run service: %w", err)
 	}
 	return &m3RunHost{svc: svc, scope: scope, session: sessionRef, shellCancel: shellCancel}, nil
+}
+
+// m3PolicyForTask builds the single policy decision face of one task-bound run:
+// the journal-backed RecordedToolPolicy on the journal path, or the legacy
+// audit-sink policy for the non-PG/SQLite path.
+func m3PolicyForTask(task *m3workspace.Task, tiers execpolicy.Tiers, audit execpolicy.AuditSink,
+	shellTool *shelltool.Tool, readDefinitions, writeDefinitions []runflow.ToolDefinition,
+	runJournal *m3RunJournal,
+) runflow.ToolPolicy {
+	contract := m3WriteContract{set: task.WriteSet()}
+	reads, writes := toolDefinitionNames(readDefinitions), toolDefinitionNames(writeDefinitions)
+	if runJournal != nil {
+		return newM3JournalToolPolicy(tiers, contract, m3RunRootRef(task.ID()), shellTool,
+			reads, writes, runJournal.Journal, runJournal.Fence, runJournal.CaseRef)
+	}
+	return newM3ToolPolicy(tiers, contract, m3RunRootRef(task.ID()), audit, shellTool, reads, writes)
+}
+
+// m3RunConfig builds the runflow configuration of one task-bound run. The
+// journal-backed path (EJ-3) commits every run fact/terminal through the shared
+// ExecutionJournal fence and joins the task case-stream trace (one task, one
+// trace) with no MemoryStore; the legacy path keeps the in-memory store.
+func m3RunConfig(model runflow.Model, counters runflow.Counters, executor runflow.ToolExecutor,
+	policy runflow.ToolPolicy, permit *runflow.ToolPermit, definitions []runflow.ToolDefinition,
+	runJournal *m3RunJournal,
+) runflow.Config {
+	cfg := runflow.Config{
+		Model: model, Counters: counters, ToolExecutor: executor, ToolPolicy: policy,
+		ToolPermit: permit, ToolDefinitions: definitions,
+	}
+	if runJournal != nil {
+		cfg.Journal = runJournal.Journal
+		cfg.Fence = runJournal.Fence
+		cfg.Reader = runJournal.Reader
+		cfg.TraceID = runJournal.TraceID
+	} else {
+		cfg.Store = runflow.NewMemoryStore()
+	}
+	return cfg
+}
+
+// m3RunJournal is the ExecutionJournal assembly of one task-bound run host.
+// TraceID is the task trace allocated before the task opens; CaseRef resolves
+// the task case stream for policy.decision facts.
+type m3RunJournal struct {
+	Journal journal.Journal
+	Reader  runflow.TurnReader
+	Fence   journal.OwnerFence
+	TraceID string
+	CaseRef func(context.Context) (journal.StreamRef, error)
+	// EnsureSession is the optional compatibility-mirror hook for the synthetic
+	// run session row (agent.turns FK).
+	EnsureSession func(context.Context, sessioninput.Scope, sessioninput.SessionRef) error
 }
 
 // toolDefinitionNames returns the declared tool names of one projected table.

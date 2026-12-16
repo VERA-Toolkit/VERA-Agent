@@ -168,10 +168,10 @@ func TestSessionTitleFormat(t *testing.T) {
 }
 
 func TestSchemaVersionAndMigrations(t *testing.T) {
-	if SchemaVersion != 10 {
-		t.Fatalf("SchemaVersion = %d; want 10", SchemaVersion)
+	if SchemaVersion != 11 {
+		t.Fatalf("SchemaVersion = %d; want 11", SchemaVersion)
 	}
-	var v2, v3, v4, v5, v6, v7, v9, v10 *migration
+	var v2, v3, v4, v5, v6, v7, v9, v10, v11 *migration
 	for i := range migrations {
 		switch migrations[i].version {
 		case 2:
@@ -190,6 +190,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 			v9 = &migrations[i]
 		case 10:
 			v10 = &migrations[i]
+		case 11:
+			v11 = &migrations[i]
 		}
 	}
 	if v2 == nil {
@@ -201,8 +203,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	if v4 == nil {
 		t.Fatal("v4 migration not found")
 	}
-	if migrations[len(migrations)-1].version != 10 {
-		t.Fatalf("last migration version = %d; want 10", migrations[len(migrations)-1].version)
+	if migrations[len(migrations)-1].version != 11 {
+		t.Fatalf("last migration version = %d; want 11", migrations[len(migrations)-1].version)
 	}
 
 	joinedV2 := strings.Join(v2.statements, "\n")
@@ -401,6 +403,26 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	for _, forbidden := range []string{"DELETE FROM", "DROP TABLE", "DROP COLUMN", "TRUNCATE", "ALTER TABLE AGENT.TURNS", "ALTER TABLE AGENT.SESSIONS", "ALTER TABLE SIGNAL."} {
 		if strings.Contains(strings.ToUpper(joinedV10), forbidden) {
 			t.Fatalf("v10 migration contains %q:\n%s", forbidden, joinedV10)
+		}
+	}
+
+	if v11 == nil {
+		t.Fatal("v11 migration not found")
+	}
+	joinedV11 := strings.Join(v11.statements, "\n")
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS agent.cc_tasks",
+		"CREATE TABLE IF NOT EXISTS agent.cc_evidence",
+		"CREATE TABLE IF NOT EXISTS agent.cc_review_bindings",
+		"cc_tasks_open_uq",
+	} {
+		if !strings.Contains(joinedV11, want) {
+			t.Fatalf("v11 migration missing %q:\n%s", want, joinedV11)
+		}
+	}
+	for _, forbidden := range []string{"DELETE FROM", "DROP TABLE", "DROP COLUMN", "TRUNCATE", "ALTER TABLE AGENT.TURNS", "ALTER TABLE AGENT.REVIEW_DECISIONS", "ALTER TABLE AGENT.JOURNAL", "ALTER TABLE SIGNAL."} {
+		if strings.Contains(strings.ToUpper(joinedV11), forbidden) {
+			t.Fatalf("v11 migration contains %q:\n%s", forbidden, joinedV11)
 		}
 	}
 }

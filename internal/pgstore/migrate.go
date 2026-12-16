@@ -462,6 +462,71 @@ var migrations = []migration{
 			`COMMENT ON CONSTRAINT journal_stream_terminal_chk ON agent.journal_streams IS 'Terminal state and terminal_seq are set or absent together; combined with journal_one_terminal_fact_uq this makes a second terminal fact impossible at the DDL layer.'`,
 		},
 	},
+	{
+		version: 11,
+		statements: []string{
+			// ExecutionJournal EJ-3: ControlledChange M3 domain rows. These are
+			// the same-transaction read-model rows of the task case stream: the
+			// PostgreSQL ControlledChange adapter writes them together with the
+			// case facts/outbox via TxJournal.AppendCaseTx, so there is one commit
+			// point. Pure addition; no existing table is altered.
+			`CREATE TABLE IF NOT EXISTS agent.cc_tasks (
+				task_id text NOT NULL,
+				generation bigint NOT NULL,
+				scope text NOT NULL,
+				target_repo text NOT NULL,
+				repo_ref text NOT NULL,
+				baseline_commit text NOT NULL,
+				write_set_digest text NOT NULL,
+				tiers text NOT NULL,
+				trace_id uuid NOT NULL REFERENCES agent.journal_traces(trace_id),
+				opened_at timestamptz NOT NULL,
+				closed_at timestamptz,
+				close_reason text NOT NULL DEFAULT '',
+				latest_run_id text NOT NULL DEFAULT '',
+				latest_operation_id text NOT NULL DEFAULT '',
+				gate jsonb NOT NULL DEFAULT '{}'::jsonb,
+				state text NOT NULL,
+				PRIMARY KEY (task_id, generation),
+				CONSTRAINT cc_tasks_state_chk CHECK (state IN ('open','closed')),
+				CONSTRAINT cc_tasks_open_closed_chk CHECK ((state = 'open') = (closed_at IS NULL)),
+				CONSTRAINT cc_tasks_generation_chk CHECK (generation >= 1),
+				CONSTRAINT cc_tasks_task_chk CHECK (task_id <> ''),
+				CONSTRAINT cc_tasks_scope_chk CHECK (scope <> ''),
+				CONSTRAINT cc_tasks_gate_object_chk CHECK (jsonb_typeof(gate) = 'object')
+			)`,
+			`CREATE UNIQUE INDEX cc_tasks_open_uq ON agent.cc_tasks (task_id) WHERE state = 'open'`,
+			`COMMENT ON TABLE agent.cc_tasks IS 'ControlledChange M3 task/gate domain rows, written in the same transaction as the task case-stream facts (task.opened/task.closed/gate.transitioned). Not a second journal: the ExecutionJournal case facts are the durable authority and these rows are the same-commit domain read model.'`,
+			`CREATE TABLE IF NOT EXISTS agent.cc_evidence (
+				task_id text NOT NULL,
+				generation bigint NOT NULL,
+				sequence bigint NOT NULL,
+				kind text NOT NULL,
+				record_sha256 text NOT NULL,
+				record text NOT NULL,
+				recorded_at timestamptz NOT NULL,
+				PRIMARY KEY (task_id, generation, sequence),
+				CONSTRAINT cc_evidence_kind_chk CHECK (kind IN ('precheck','verification')),
+				CONSTRAINT cc_evidence_seq_chk CHECK (sequence >= 1),
+				CONSTRAINT cc_evidence_record_uq UNIQUE (task_id, generation, record_sha256),
+				CONSTRAINT cc_evidence_record_chk CHECK (record <> '')
+			)`,
+			`COMMENT ON TABLE agent.cc_evidence IS 'ControlledChange append-only evidence records (exact canonical EvidenceRecord JSON incl. document content, stored as text so the record digest stays exact), written in the same transaction as the evidence.recorded case fact. The journal fact carries only the digest summary and opaque refs; the document body stays here.'`,
+			`CREATE TABLE IF NOT EXISTS agent.cc_review_bindings (
+				decision_id uuid PRIMARY KEY,
+				task_id text NOT NULL,
+				generation bigint NOT NULL,
+				operation_id text NOT NULL,
+				record_sha256 text NOT NULL,
+				binding jsonb NOT NULL,
+				recorded_at timestamptz NOT NULL,
+				CONSTRAINT cc_review_bindings_binding_object_chk CHECK (jsonb_typeof(binding) = 'object'),
+				CONSTRAINT cc_review_bindings_op_uq UNIQUE (task_id, generation, operation_id)
+			)`,
+			`CREATE INDEX cc_review_bindings_task_idx ON agent.cc_review_bindings (task_id, generation)`,
+			`COMMENT ON TABLE agent.cc_review_bindings IS 'ControlledChange review bindings written in the same transaction as the agent.review_decisions row and the review.decided case fact. ReviewBindings reads are rebuildable from the committed case facts; this table is the same-commit domain projection.'`,
+		},
+	},
 }
 
 // Migrate applies pending schema migrations under an advisory lock and records

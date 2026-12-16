@@ -252,6 +252,77 @@ func (s *JournalStore) replayOpenCase(ctx context.Context, tx pgx.Tx, spec journ
 	return journal.OpenResult{Stream: view, Replayed: true}, nil
 }
 
+// OpenCaseTx opens an append-only case stream (and its first facts, trace row
+// and outbox) inside the caller's PostgreSQL transaction. It is the
+// same-transaction companion of AppendCaseTx used by the ControlledChange
+// PostgreSQL adapter: the task domain row and the task.opened / tier-declared
+// facts commit together or not at all. It never commits or rolls back the
+// caller's transaction and takes the journal locks in owners -> trace order
+// (the new stream row is inserted unlocked by this transaction itself).
+func (s *JournalStore) OpenCaseTx(ctx context.Context, rawTx journal.Tx, spec journal.CaseSpec) (journal.OpenResult, error) {
+	if err := s.requireConnected(); err != nil {
+		return journal.OpenResult{}, err
+	}
+	if err := validateCaseSpec(spec); err != nil {
+		return journal.OpenResult{}, err
+	}
+	validated, err := journal.PrepareCase(spec.First)
+	if err != nil {
+		return journal.OpenResult{}, err
+	}
+	digest := journal.DigestOpenCase(spec, validated)
+	tx, ok := rawTx.(pgx.Tx)
+	if !ok || tx == nil {
+		return journal.OpenResult{}, fmt.Errorf("%w: OpenCaseTx requires a pgx.Tx", journal.ErrInvalid)
+	}
+	if err := s.requireOwnerFence(ctx, spec.Fence); err != nil {
+		return journal.OpenResult{}, err
+	}
+	if err := lockOwnerFence(ctx, tx, spec.Fence); err != nil {
+		return journal.OpenResult{}, err
+	}
+	now := s.clock().UTC()
+	traceID, err := resolveTrace(ctx, tx, spec.Trace, now)
+	if err != nil {
+		return journal.OpenResult{}, err
+	}
+	streamID, err := newJournalUUID()
+	if err != nil {
+		return journal.OpenResult{}, err
+	}
+	var inserted string
+	err = tx.QueryRow(ctx, insertCaseStreamSQL, streamID, spec.Scope, spec.ExternalKey,
+		traceID, spec.Fence.Epoch, now, digest).Scan(&inserted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return s.replayOpenCase(ctx, tx, spec, digest)
+	}
+	if err != nil {
+		return journal.OpenResult{}, fmt.Errorf("%w: insert case stream: %w", journal.ErrStore, err)
+	}
+	lastSeq := int64(0)
+	if len(validated) > 0 {
+		plan, err := s.planAfterStream(ctx, tx, streamID, traceID, 1, spec.Trace.ParentSignalID, validated)
+		if err != nil {
+			return journal.OpenResult{}, err
+		}
+		if err := insertWritePlan(ctx, tx, streamID, plan, now); err != nil {
+			return journal.OpenResult{}, err
+		}
+		if err := updateTraceOrdinal(ctx, tx, traceID, plan.NextOrdinal); err != nil {
+			return journal.OpenResult{}, err
+		}
+		lastSeq = plan.NextSeq - 1
+		if _, err := tx.Exec(ctx, updateStreamSeqSQL, streamID, lastSeq, ""); err != nil {
+			return journal.OpenResult{}, fmt.Errorf("%w: update case stream seq: %w", journal.ErrStore, err)
+		}
+	}
+	return journal.OpenResult{Stream: journal.StreamView{
+		ID: streamID, Kind: journal.KindCase, Scope: spec.Scope, ExternalKey: spec.ExternalKey,
+		TraceID: traceID, LastSeq: lastSeq, OwnerEpoch: spec.Fence.Epoch,
+		CreatedAt: now, StartedAt: now,
+	}}, nil
+}
+
 // Record appends non-terminal facts to a run or case stream in one
 // transaction. With a non-empty op key the canonical request digest makes the
 // call idempotent and rejects a different request with ErrConflict.

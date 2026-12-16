@@ -45,6 +45,7 @@ func (s *Service) Open(ctx context.Context, request OpenRequest) (Task, error) {
 		BaselineCommit: request.BaselineCommit,
 		WriteSet:       request.WriteSet.Clone(),
 		Tiers:          request.Tiers,
+		TraceID:        request.TraceID,
 	}
 	handle, err := s.cfg.Workspace.OpenTask(ctx, spec)
 	if err != nil {
@@ -174,6 +175,7 @@ func (s *Service) publishOpened(ctx context.Context, request OpenRequest, handle
 		State:          TaskStateOpen,
 		OpenedAt:       s.stamp(),
 		Gate:           Gate{},
+		TraceID:        request.TraceID,
 	}
 	if _, err := s.appendEventLocked(ctx, EventTaskOpened, task); err != nil {
 		return Task{}, err

@@ -36,8 +36,11 @@ import "errors"
 // ExecutionJournal EJ-1 tables agent.journal_owners, journal_traces,
 // journal_streams, journal_facts, journal_ops and journal_outbox, including the
 // DDL terminal-fact uniqueness constraints (pure addition; no existing table
-// is altered).
-const SchemaVersion = 10
+// is altered). Version 11 adds the ExecutionJournal EJ-3 ControlledChange M3
+// domain rows agent.cc_tasks, cc_evidence and cc_review_bindings, written in the
+// same transaction as the task case-stream facts via AppendCaseTx (pure
+// addition; no existing table is altered).
+const SchemaVersion = 11
 
 // WireSchemaVersion is the schema_version the P00-01 HTTP contract reserves for
 // the agent-postgres backend. It is frozen by docs/contracts/p00-01 (receipts and

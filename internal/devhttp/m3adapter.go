@@ -18,6 +18,8 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
 	"github.com/VERA-Toolkit/VERA-Agent/runtime/controlledchange"
 )
 
@@ -77,8 +79,29 @@ func (a *m3Adapters) OpenTask(ctx context.Context, spec controlledchange.TaskSpe
 	handle := &m3LiveHandle{taskID: spec.TaskID, task: task, tiers: tiers}
 	state := &m3TaskState{task: task, tiers: tiers}
 	if a.h.cfg.M3.RunModel != nil {
+		var runJournal *m3RunJournal
+		if a.h.journalMode() {
+			if spec.TraceID == "" {
+				_ = m3CleanupUnboundTask(task, ctx)
+				return nil, errors.New("devhttp: journal-backed M3 task open requires a trace id")
+			}
+			jcfg := a.h.cfg.M3.Journal
+			taskID := spec.TaskID
+			runJournal = &m3RunJournal{
+				Journal: jcfg.Journal, Reader: jcfg.RunReader, Fence: jcfg.Fence, TraceID: spec.TraceID,
+				EnsureSession: func(callCtx context.Context, callScope sessioninput.Scope, sessionID sessioninput.SessionRef) error {
+					if jcfg.EnsureRunSession == nil {
+						return nil
+					}
+					return jcfg.EnsureRunSession(callCtx, string(callScope), string(sessionID))
+				},
+				CaseRef: func(callCtx context.Context) (journal.StreamRef, error) {
+					return a.h.m3TaskCaseStream(callCtx, taskID)
+				},
+			}
+		}
 		runHost, runErr := buildM3RunHost(task, spec.Scope, a.h.cfg.M3.RunModel, a.h.cfg.M3.RunCounters,
-			tiers, a.h.m3Audit, a.h.cfg.M3.Shell)
+			tiers, a.h.m3Audit, a.h.cfg.M3.Shell, runJournal)
 		if runErr != nil {
 			_ = m3CleanupUnboundTask(task, ctx)
 			return nil, fmt.Errorf("%w: %v", errM3RunAssembly, runErr)
@@ -86,10 +109,17 @@ func (a *m3Adapters) OpenTask(ctx context.Context, spec controlledchange.TaskSpe
 		handle.run = runHost
 		state.run = runHost
 	}
-	if err := a.h.recordTaskTierDeclaration(ctx, state); err != nil {
-		handle.run.close()
-		_ = m3CleanupUnboundTask(task, ctx)
-		return nil, fmt.Errorf("%w: %v", errM3TierDeclaration, err)
+	if !a.h.journalMode() {
+		// Legacy non-PG path: the task tier declaration is a separate audit
+		// write before the task record is published. On the journal-backed path
+		// the task-level policy.tier_declared fact is the first fact of the
+		// task case stream, committed atomically with the task row by the
+		// ChangeStore task.opened transaction.
+		if err := a.h.recordTaskTierDeclaration(ctx, state); err != nil {
+			handle.run.close()
+			_ = m3CleanupUnboundTask(task, ctx)
+			return nil, fmt.Errorf("%w: %v", errM3TierDeclaration, err)
+		}
 	}
 	a.mu.Lock()
 	if _, exists := a.live[spec.TaskID]; exists {

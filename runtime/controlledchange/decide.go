@@ -16,6 +16,8 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // reviewClassPacket is the bounded server-produced content of one review
@@ -116,6 +118,9 @@ func (s *Service) commitReviewDecisionLocked(ctx context.Context, current Task, 
 	if err != nil {
 		return DecideResult{}, err
 	}
+	if committer, ok := s.cfg.Store.(ReviewCommitter); ok {
+		return s.commitReviewDecisionAtomicLocked(ctx, committer, current, request, existing, found, record, key, evidenceDigest, expectedPacket, evidenceSource)
+	}
 	if found {
 		return s.replayOrRepairExistingLocked(ctx, current, request, existing, key, evidenceDigest, expectedPacket, needPacket, evidenceSource)
 	}
@@ -142,6 +147,78 @@ func (s *Service) commitReviewDecisionLocked(ctx context.Context, current Task, 
 		return DecideResult{}, err
 	}
 	return DecideResult{Record: stored, Replayed: replayed, Bound: true, EvidenceSource: evidenceSource}, nil
+}
+
+// commitReviewDecisionAtomicLocked is the journal-backed (PostgreSQL) review
+// path: the review decision row, its binding row and the review.decided case
+// fact commit in ONE database transaction through the store's ReviewCommitter
+// seam. There is no separate intent row and no repair window: either all three
+// commit or none does. A replay returns the stored binding so the in-memory read
+// face stays rebuilt from committed facts.
+func (s *Service) commitReviewDecisionAtomicLocked(ctx context.Context, committer ReviewCommitter, current Task,
+	request DecideRequest, existing m3review.Record, found bool, record m3review.Record, key CandidateKey,
+	evidenceDigest string, expectedPacket []m3review.EvidenceRef, evidenceSource string,
+) (DecideResult, error) {
+	committed := record
+	if found {
+		if !sameStoredDecision(existing, request, key) {
+			return DecideResult{}, m3review.ErrConflict
+		}
+		if len(request.Evidence) > 0 && !sameEvidencePacket(request.Evidence, existing.Evidence) {
+			return DecideResult{}, ErrEvidenceNotCurrent
+		}
+		committed = existing
+	}
+	binding := ReviewBinding{
+		SchemaVersion: SchemaVersion, TaskID: current.TaskID, Generation: current.Generation,
+		OperationID: committed.OperationID, DecisionID: committed.DecisionID, Candidate: committed.Candidate,
+		Decision: committed.Decision, RecordSHA256: committed.RecordSHA256,
+		EvidenceSHA256: evidenceDigest, Bound: true, RecordedAt: committed.DecidedAt,
+		EvidenceRefs: reviewBindingEvidenceRefs(expectedPacket, key),
+	}
+	stored, storedBinding, replayed, err := committer.CommitReviewDecision(ctx, request.Scope, committed, binding)
+	if err != nil {
+		return DecideResult{}, err
+	}
+	if stored.DecisionID == "" || stored.RecordSHA256 == "" || storedBinding.DecisionID != stored.DecisionID ||
+		storedBinding.RecordSHA256 != stored.RecordSHA256 || !storedBinding.Bound ||
+		storedBinding.TaskID != current.TaskID || storedBinding.Generation != current.Generation ||
+		storedBinding.Candidate != stored.Candidate {
+		return DecideResult{}, ErrReviewOriginUnproven
+	}
+	s.rememberBindingLocked(storedBinding)
+	return DecideResult{Record: stored, Replayed: replayed, Bound: true, EvidenceSource: sourceFromBinding(storedBinding)}, nil
+}
+
+// reviewBindingEvidenceRefs builds the opaque evidence references of a
+// review.decided fact: the accept packet class refs, or the candidate manifest
+// ref for a task-bound rejection without a packet. Content never leaves the
+// review record: only the ref and the content digest travel as evidence refs.
+func reviewBindingEvidenceRefs(packet []m3review.EvidenceRef, key CandidateKey) []journal.EvidenceRef {
+	if len(packet) == 0 {
+		return []journal.EvidenceRef{{
+			Kind: contracts.EvidenceCandidateBaselineDiff,
+			Ref:  "controlledchange/candidate/" + key.TaskID + "/" + key.ManifestSHA256, SHA256: key.ManifestSHA256,
+		}}
+	}
+	refs := make([]journal.EvidenceRef, 0, len(packet))
+	for _, ref := range packet {
+		sum := sha256.Sum256([]byte(ref.Content))
+		refs = append(refs, journal.EvidenceRef{
+			Kind: contracts.EvidenceKind(ref.Kind), Ref: ref.Ref, SHA256: hex.EncodeToString(sum[:]),
+		})
+	}
+	return refs
+}
+
+// rememberBindingLocked records a committed review binding in the in-memory read
+// face once (idempotent).
+func (s *Service) rememberBindingLocked(binding ReviewBinding) {
+	if _, ok := s.bindingsByID[binding.DecisionID]; !ok {
+		s.bindings = append(s.bindings, binding)
+	}
+	s.boundDecisions[binding.DecisionID] = true
+	s.bindingsByID[binding.DecisionID] = binding
 }
 
 func sourceFromBinding(binding ReviewBinding) string {
@@ -598,9 +675,7 @@ func (s *Service) bindReviewDecisionLocked(ctx context.Context, taskID string, g
 	if err != nil {
 		return err
 	}
-	s.bindings = append(s.bindings, binding)
-	s.boundDecisions[record.DecisionID] = true
-	s.bindingsByID[record.DecisionID] = binding
+	s.rememberBindingLocked(binding)
 	return nil
 }
 
