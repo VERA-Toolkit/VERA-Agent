@@ -35,6 +35,12 @@ type JournalStore struct {
 	backoffFn      func(attempt int) time.Duration
 	projector      journal.Projector
 	dispatcher     *journal.Dispatcher
+	// legacyMirror enables the EJ-2 compatibility mirror: every run-stream
+	// commit also derives the legacy agent.turns/messages/run_events/run_stops
+	// read model in the same transaction. It is off by default so the EJ-1
+	// journal contract tests (which use synthetic sessions without legacy rows)
+	// keep exercising the pure journal path.
+	legacyMirror bool
 
 	mu     sync.Mutex
 	owners map[string]*ownedScope
@@ -93,6 +99,13 @@ func WithOutboxBackoff(backoff func(attempt int) time.Duration) JournalOption {
 // WithProjector configures the outbox projector used by Drain.
 func WithProjector(p journal.Projector) JournalOption {
 	return func(s *JournalStore) { s.projector = p }
+}
+
+// WithLegacyMirror enables the same-transaction legacy read-model mirror
+// (agent.turns/messages/run_events/run_stops) required by the M1/M2 cutover.
+// The mirror is a derived read model, never a second writer or commit point.
+func WithLegacyMirror() JournalOption {
+	return func(s *JournalStore) { s.legacyMirror = true }
 }
 
 // NewJournal builds a JournalStore over pool. Construction performs no I/O;

@@ -75,6 +75,21 @@ func PrepareFacts(streamKind StreamKind, facts []FactDraft) ([]ValidatedFact, er
 	return prepareFacts(streamKind, facts, false, false)
 }
 
+// ValidateStoredFact validates one fact reconstructed from stored or legacy
+// data against the closed registry: kind, non-zero timestamp, fact-plane
+// payload key set (including forbidden credential-shaped keys and structured
+// semantics) and evidence refs. Terminal and start-only kinds are accepted
+// because the caller is replaying stored history; state transitions remain the
+// journal write contract's responsibility.
+func ValidateStoredFact(kind FactKind, at time.Time, payload any, evidence []EvidenceRef) error {
+	spec, ok := factRegistry[kind]
+	if !ok {
+		return fmt.Errorf("%w: unknown fact kind %q", ErrInvalid, kind)
+	}
+	_, err := prepareOne(spec.CountsAs, FactDraft{Kind: kind, At: at, Payload: payload, Evidence: evidence}, true, true)
+	return err
+}
+
 func prepareFacts(streamKind StreamKind, facts []FactDraft, allowTerminal, allowStartOnly bool) ([]ValidatedFact, error) {
 	if len(facts) == 0 {
 		return nil, fmt.Errorf("%w: at least one fact is required", ErrInvalid)

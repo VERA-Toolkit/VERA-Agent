@@ -29,13 +29,18 @@ type FactKind string
 
 // Run-stream fact kinds.
 const (
-	FactInputAccepted           FactKind = "input.accepted"
-	FactRunStarted              FactKind = "run.started"
-	FactMessageStarted          FactKind = "message.started"
-	FactMessageDelta            FactKind = "message.delta"
-	FactMessageCompleted        FactKind = "message.completed"
-	FactModelDispatched         FactKind = "model.dispatched"
-	FactModelReplied            FactKind = "model.replied"
+	FactInputAccepted    FactKind = "input.accepted"
+	FactRunStarted       FactKind = "run.started"
+	FactMessageStarted   FactKind = "message.started"
+	FactMessageDelta     FactKind = "message.delta"
+	FactMessageCompleted FactKind = "message.completed"
+	FactModelDispatched  FactKind = "model.dispatched"
+	FactModelReplied     FactKind = "model.replied"
+	// FactToolCallIntent is the run-stream admission fact committed before an
+	// admitted tool call executes (design I6). It is fact-plane only: there is
+	// no legacy audit signal or run event for an intent, so it is neither
+	// WireVisible nor projected.
+	FactToolCallIntent          FactKind = "tool_call.intent"
 	FactToolCallSettled         FactKind = "tool_call.settled"
 	FactToolBatchSettled        FactKind = "tool_batch.settled"
 	FactContextCompacted        FactKind = "context.compacted"
@@ -166,8 +171,12 @@ type CaseSpec struct {
 }
 
 // Outcome is the request to finish a run stream. OpKey is required for
-// idempotency. Terminal is completed, stopped or failed; unknown is reserved
-// for the fenced RecoverOpen path.
+// idempotency. Terminal is completed, stopped or failed for the Journal.Finish
+// seam; unknown is reserved for the fenced RecoverOpen path. The PostgreSQL
+// runflow adapter extension FinishUnknown (D10/errata) additionally closes the
+// current fence owner's own active streaming/stopping stream as unknown to
+// preserve the M1 ErrModelUnknown contract; it never applies to terminal
+// streams, turn-started streams or old-epoch streams.
 type Outcome struct {
 	Terminal string
 	Reason   string

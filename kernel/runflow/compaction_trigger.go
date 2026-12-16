@@ -81,6 +81,7 @@ func (s *Service) maybeCompact(ctx context.Context, turn Turn, live *liveRun, ch
 		PrefixHash:    snapshot.PrefixHash,
 		SnapshotBytes: snapshot.SizeBytes,
 		Segment:       *segment,
+		DurationMS:    time.Since(startedAt).Milliseconds(),
 	}
 	at := s.now()
 	if _, err := s.appendAndPublish(turn, live, EventDraft{Type: EventContextCompacted, At: at, Payload: record}, nil); err != nil {
@@ -106,7 +107,7 @@ func (s *Service) recordCompactionFailure(ctx context.Context, turn Turn, live *
 	draft := EventDraft{
 		Type:    EventContextCompactionFailed,
 		At:      at,
-		Payload: compactionFailedRecord{Outcome: "failed", Reason: reason},
+		Payload: compactionFailedRecord{Outcome: "failed", Reason: reason, DurationMS: took.Milliseconds()},
 	}
 	if _, err := s.appendAndPublish(turn, live, draft, nil); err != nil {
 		log.Printf("runflow: cannot persist the compaction failure record (class=storage)")

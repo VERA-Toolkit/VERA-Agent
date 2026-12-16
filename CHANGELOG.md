@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+- Add the ExecutionJournal EJ-2 cutover for M1/M2 single turns. A
+  `runflow.Service` now takes `Journal` XOR the legacy `Store` (both or neither
+  is an error); the PostgreSQL M2/M1 host entry acquires a fenced scope owner,
+  commits run facts, terminal state and the audit outbox through the journal in
+  one transaction, and projects the committed outbox through a background
+  dispatcher. The same transaction mirrors the legacy read model
+  (`agent.turns`/`messages`/`run_events`/`run_stops`) as derived state; new
+  fact kinds never enter the legacy event table. Projection failure or a missing
+  signal partition only grows the visible outbox gap and never rewrites a
+  committed terminal outcome; model-dispatch, tool-intent and recorded
+  policy-decision facts gate execution fail-closed (allow only executes after
+  its decision fact commits; deny/suspend are not reported as recorded when the
+  commit fails and the run never completes). `vera-agent-maintain
+  -backfill-journal` idempotently maps legacy turns/events/messages/stops into
+  deterministically identified journal streams/facts/ops (ON CONFLICT, resumable
+  keyset batches, terminal facts keep the original seq, old non-terminal streams
+  keep `owner_epoch=0` and are recovered only by the fenced RecoverOpen, no
+  historical outbox/signal_log rows are fabricated). Model-uncertain turns keep
+  the existing `turn.unknown` terminal contract via the adapter's
+  `FinishUnknown`. The legacy `Store`/`SignalSink`/`signals.go`/`runsignals`
+  objects and the M3/group paths are retained unchanged for EJ-3/EJ-4; SQLite
+  bootstrap remains non-durable and not an acceptance anchor (D5). PostgreSQL
+  tests add `TestJournalPGAdmissionFailClosed`,
+  `TestJournalPGM2CutoverParity` and `TestJournalPGMigrationBackfill`. The
+  D1/F11 ruling recorded by lead under the owner's 2026-12-16 authorization is
+  documented in the README as a lead-ruling record (not a new ADR): audit
+  projection failure leaves only a gap, and a policy decision takes effect only
+  after its journal fact commits.
+  D10/errata (lead ruling): to preserve the existing M1 `ErrModelUnknown →
+  turn.unknown` contract, the current fence owner may close only its own active
+  streaming/stopping stream as `unknown` through the runflow adapter extension
+  `FinishUnknown` (same journal transaction; not crash recovery; `turn-started`,
+  terminal streams and old-epoch streams are refused; public `Finish` still
+  rejects unknown). `RecoverOpen(fence)` remains the only recovery path for old
+  epochs or lost owners. `RecordedToolPolicy` is a kernel seam with a test
+  implementation only in this slice (production M3 policy stays on its legacy
+  path until EJ-3). The backfill checks existing run streams (deterministic id,
+  run identity and unique keys) before inserting and skips already-backfilled
+  or journal-owned random-id streams, so a mixed v10 database (legacy fixture +
+  new journal turns) re-runs idempotently without orphan facts. Journal-path
+  compaction audit facts carry `duration_ms` like the legacy signal chain.
+  A Stop accepted in the turn-started window finishes the run as stopped instead
+  of leaving it non-terminal, and recorded-policy fatal failures take precedence
+  over a concurrent Stop (never stopped/completed).
+
 - Add the ExecutionJournal EJ-1 foundation (not yet wired into runflow, M3 or
   group). PostgreSQL schema v10 is a pure additive migration creating the
   `agent.journal_owners`, `journal_traces`, `journal_streams`, `journal_facts`,

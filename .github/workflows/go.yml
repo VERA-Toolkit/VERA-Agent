@@ -149,9 +149,11 @@ jobs:
                 ;;
             esac
           done
-      - name: Run the PostgreSQL-gated ExecutionJournal EJ-1 legs
-        # Every EJ-1 leg exercises the real journal tables, owner fencing and
-        # outbox dispatcher. A SKIP or a missing required PASS is a failure.
+      - name: Run the PostgreSQL-gated ExecutionJournal EJ-1/EJ-2 legs
+        # Every EJ-1/EJ-2 leg exercises the real journal tables, owner fencing
+        # and outbox dispatcher. The EJ-2 legs (admission fail-closed, M2
+        # cutover parity and legacy migration backfill) run on the same real
+        # PostgreSQL service. A SKIP or a missing required PASS is a failure.
         run: |-
           set -uo pipefail
           set +e
@@ -182,7 +184,15 @@ jobs:
             TestJournalPGAppRoleGrants \
             TestJournalPGPolicyTierDeclarations \
             TestJournalPGParentSignalBoundary \
-            TestJournalPGOwnerLivenessContextCancellation; do
+            TestJournalPGOwnerLivenessContextCancellation \
+            TestJournalPGAdmissionFailClosed \
+            TestJournalPGM2CutoverParity \
+            TestJournalPGMigrationBackfill \
+            TestJournalPGMigrationBackfillConflict \
+            TestJournalPGStopDuringTurnStartWindow \
+            TestJournalPGPolicyFatalBeatsStop \
+            TestJournalPGFinishUnknownContract \
+            TestJournalPGCompactionAuditParity; do
             case "$out" in
               *"--- PASS: $name"*) ;;
               *)
@@ -242,6 +252,32 @@ jobs:
             *'--- PASS: TestDevHTTPAgainstPostgres'*) ;;
             *)
               printf 'required PG-gated test did not report PASS: TestDevHTTPAgainstPostgres\n' >&2
+              exit 1
+              ;;
+          esac
+      - name: Run the PostgreSQL-gated ExecutionJournal dev-host wiring test
+        # Proves the development host composition root builds the journal-backed
+        # M1/M2 service (owner acquisition, Journal XOR Store, no legacy Signals,
+        # dispatcher start) and releasing the host frees the owner lock.
+        run: |
+          set -uo pipefail
+          set +e
+          out="$(go test ./cmd/vera-agent-dev -run '^TestJournalWiringBuildsJournalRunConfigPostgres$' -v -count=1 -timeout 5m 2>&1)"
+          status=$?
+          printf '%s\n' "$out"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          case "$out" in
+            *'--- SKIP'*)
+              printf 'dev-host journal wiring PG test was skipped even though the DSN is set\n' >&2
+              exit 1
+              ;;
+          esac
+          case "$out" in
+            *'--- PASS: TestJournalWiringBuildsJournalRunConfigPostgres'*) ;;
+            *)
+              printf 'required dev-host journal wiring PG test did not report PASS\n' >&2
               exit 1
               ;;
           esac

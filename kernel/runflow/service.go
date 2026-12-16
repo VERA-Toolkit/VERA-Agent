@@ -14,6 +14,7 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
 )
 
 // Counters is the injectable zero-call counter set the run increments for model
@@ -38,8 +39,24 @@ func (c Counters) addTool() {
 
 // Config is the run service configuration.
 type Config struct {
-	// Store is required: durable turn/message/event facts.
+	// Store is the legacy persistence path (durable turn/message/event facts
+	// plus the synchronous SignalSink trace). Exactly one of Store and Journal
+	// must be configured: a single Service instance has exactly one write path.
 	Store Store
+	// Journal is the ExecutionJournal-backed path of M1/M2 single turns. When
+	// set, Store and Signals must be nil; every run fact, terminal transition
+	// and audit outbox row is committed through the journal in one transaction,
+	// and Reader supplies the compatibility read model (the legacy mirror rows
+	// written by the same journal transaction). The legacy Store/SignalSink
+	// path stays for M3/group and the old unit tests until their migration.
+	Journal journal.Journal
+	// Fence is the scope ownership fence of a journal-backed service. Every
+	// journal write carries it; a stale fence is refused by the journal.
+	Fence journal.OwnerFence
+	// Reader is the read-only run-fact reader of a journal-backed service. It
+	// is required when Journal is set; when it is nil the legacy Store (or a
+	// test reader) is used.
+	Reader TurnReader
 	// Model is required: the only provider seam M1-A1 exercises (deterministic
 	// fake).
 	Model Model
@@ -99,6 +116,9 @@ type Service struct {
 	cfg         Config
 	now         func() time.Time
 	replayLimit int
+	// journal is the runflow-facing view of cfg.Journal (Journal plus the two
+	// adapter operations M1/M2 needs); nil on the legacy Store path.
+	journal journalRunBackend
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -134,11 +154,28 @@ type Service struct {
 
 // NewService validates cfg and returns a run service. It starts no goroutines.
 func NewService(cfg Config) (*Service, error) {
-	if cfg.Store == nil {
-		return nil, fmt.Errorf("%w: store is required", ErrInvalid)
+	if (cfg.Store == nil) == (cfg.Journal == nil) {
+		return nil, fmt.Errorf("%w: exactly one of store or journal is required", ErrInvalid)
 	}
 	if cfg.Model == nil {
 		return nil, fmt.Errorf("%w: model is required", ErrInvalid)
+	}
+	var journalBackend journalRunBackend
+	if cfg.Journal != nil {
+		if cfg.Signals != nil {
+			return nil, fmt.Errorf("%w: a journal-backed service must not inject a legacy signal sink", ErrInvalid)
+		}
+		backend, ok := cfg.Journal.(journalRunBackend)
+		if !ok {
+			return nil, fmt.Errorf("%w: the journal adapter does not support runflow operations", ErrInvalid)
+		}
+		if cfg.Reader == nil {
+			return nil, fmt.Errorf("%w: a journal-backed service requires a turn reader", ErrInvalid)
+		}
+		if cfg.Fence.Scope == "" || cfg.Fence.Holder == "" || cfg.Fence.Epoch <= 0 {
+			return nil, fmt.Errorf("%w: a journal-backed service requires a valid owner fence", ErrInvalid)
+		}
+		journalBackend = backend
 	}
 	now := cfg.Now
 	if now == nil {
@@ -184,6 +221,7 @@ func NewService(cfg Config) (*Service, error) {
 		maxRefusedToolRounds: maxRefusedToolRounds,
 		permit:               permit,
 		compaction:           compaction,
+		journal:              journalBackend,
 		ctx:                  ctx,
 		cancel:               cancel,
 		live:                 make(map[RunID]*liveRun),
@@ -216,9 +254,17 @@ func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, sessi
 	if err := validateStartInput(scope, session, requestOperationID, input); err != nil {
 		return StartResult{}, err
 	}
+	if s.journalBacked() {
+		if err := s.checkJournalScope(scope); err != nil {
+			return StartResult{}, err
+		}
+	}
 	turn, started, err := s.newStartedTurn(scope, session, requestOperationID, input)
 	if err != nil {
 		return StartResult{}, err
+	}
+	if s.journalBacked() {
+		return s.launchJournalTurn(ctx, turn, started, input)
 	}
 	return s.launchTurn(ctx, turn, started, input)
 }
@@ -390,6 +436,13 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 	startedAt := s.now()
 	msg, ok := s.startAssistantMessage(turn, live, startedAt)
 	if !ok {
+		if s.stopRequested(turn.RunID) {
+			// A Stop accepted in the window between the entry check and
+			// message.started leaves the stream in stopping, where
+			// message.started is refused by the registry. Finish legally as
+			// stopped from stopping instead of returning with no terminal state.
+			s.terminate(turn, live, chain, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", "")
+		}
 		return
 	}
 	// Restore the session's already-applied derived segments from durable
@@ -414,10 +467,10 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 	)
 	for round := 0; ; round++ {
 		attempt := round + 1
-		if err := chain.routerDispatch(s.ctx, s.now(), attempt); err != nil {
+		if err := s.recordDispatch(turn, live, chain, attempt); err != nil {
 			// A round that cannot be audited is not dispatched: the turn fails
 			// with the explicit audit reason instead of running untraced.
-			genErr = NewModelFailure(signalReasonAuditWriteFailed, err)
+			genErr = NewModelFailure(s.admissionFailureReason(reasonModelDispatchUnrecorded), err)
 			break
 		}
 		s.cfg.Counters.addModel()
@@ -450,8 +503,8 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		// broken audit write fails the turn rather than letting it complete
 		// untraced.
 		repliedAt := s.now()
-		if err := chain.providerReply(s.ctx, repliedAt, attempt, repliedAt.Sub(dispatchedAt), result.Text, genErr); err != nil {
-			genErr = NewModelFailure(signalReasonAuditWriteFailed, err)
+		if err := s.recordReply(turn, live, chain, attempt, repliedAt.Sub(dispatchedAt), result.Text, genErr); err != nil {
+			genErr = NewModelFailure(s.admissionFailureReason(reasonProviderReplyUnrecorded), err)
 			break
 		}
 		// A model that returns no tool calls keeps the M1 text path exactly:
@@ -465,7 +518,16 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 			// reported to the model as executable. Fail closed; the call's
 			// external side effect (if the tool has one) cannot be confirmed,
 			// so the run must not claim a clean non-execution.
-			genErr = NewModelFailure("tool_record_storage", err)
+			reason := "tool_record_storage"
+			if s.journalBacked() {
+				switch {
+				case errors.Is(err, errPolicyDecisionUnrecorded):
+					reason = reasonPolicyDecisionUnrecorded
+				case errors.Is(err, errToolIntentUnrecorded):
+					reason = reasonToolIntentUnrecorded
+				}
+			}
+			genErr = NewModelFailure(reason, err)
 			break
 		}
 		toolBatches = append(toolBatches, batches...)
@@ -501,6 +563,10 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 	switch {
 	case genErr == nil:
 		s.terminate(turn, live, chain, EventTurnCompleted, StateCompleted, OutcomeCompleted, "completed", finalText)
+	case isFatalAdmissionFailure(genErr):
+		// D6: an unrecorded admission/policy decision is fatal and must never be
+		// washed into stopped by a concurrent Stop or into completed.
+		s.terminate(turn, live, chain, EventTurnFailed, StateFailed, OutcomeFailed, ModelErrorReason(genErr), "")
 	case errors.Is(genErr, ErrStopRequested):
 		s.terminate(turn, live, chain, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", finalText)
 	case errors.Is(genErr, ErrModelUnknown):
@@ -509,6 +575,21 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		s.terminate(turn, live, chain, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", finalText)
 	default:
 		s.terminate(turn, live, chain, EventTurnFailed, StateFailed, OutcomeFailed, ModelErrorReason(genErr), "")
+	}
+}
+
+// isFatalAdmissionFailure reports whether genErr is one of the fail-closed
+// admission failures of the journal-backed path (model dispatch / provider
+// reply / tool intent / recorded policy decision not committed). Those must
+// terminate failed even when a Stop was accepted concurrently (D6), never be
+// overwritten as stopped or completed.
+func isFatalAdmissionFailure(err error) bool {
+	switch ModelErrorReason(err) {
+	case reasonModelDispatchUnrecorded, reasonProviderReplyUnrecorded,
+		reasonToolIntentUnrecorded, reasonPolicyDecisionUnrecorded:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -595,6 +676,10 @@ func (s *Service) publishCompletedMessage(turn Turn, live *liveRun, msg Message,
 // carry a turn_completed signal and a turn_failed signal for the same turn. The
 // turn fact stays the authority for the run state and the gap is logged.
 func (s *Service) terminate(turn Turn, live *liveRun, chain *signalChain, eventType EventType, state State, outcome TurnOutcome, reason, summary string) {
+	if s.journalBacked() {
+		s.journalTerminate(turn, live, state, outcome, reason, summary)
+		return
+	}
 	now := s.now()
 	if err := chain.terminal(s.ctx, now, eventType, reason, summary); err != nil {
 		if eventType == EventTurnCompleted {
@@ -629,6 +714,9 @@ func (s *Service) terminate(turn Turn, live *liveRun, chain *signalChain, eventT
 func (s *Service) appendAndPublish(turn Turn, live *liveRun, draft EventDraft, transition *Transition) (Event, error) {
 	live.publishMu.Lock()
 	defer live.publishMu.Unlock()
+	if s.journalBacked() {
+		return s.journalAppendAndPublish(turn, live, draft, transition)
+	}
 	ev, err := s.cfg.Store.AppendEvent(s.ctx, turn.Scope, turn.RunID, draft, transition)
 	if err != nil {
 		return Event{}, err
@@ -642,7 +730,7 @@ func (s *Service) GetRun(ctx context.Context, scope sessioninput.Scope, runID Ru
 	if scope == "" || runID == "" {
 		return TurnView{}, fmt.Errorf("%w: scope and run id are required", ErrInvalid)
 	}
-	view, found, err := s.cfg.Store.GetTurn(ctx, scope, runID)
+	view, found, err := s.reader().GetTurn(ctx, scope, runID)
 	if err != nil {
 		return TurnView{}, err
 	}
@@ -664,7 +752,7 @@ func (s *Service) ListTurns(ctx context.Context, scope sessioninput.Scope, sessi
 	if limit < 1 || limit > MaxPageLimit {
 		return nil, false, fmt.Errorf("%w: limit must be in [1,%d]", ErrInvalid, MaxPageLimit)
 	}
-	return s.cfg.Store.ListTurns(ctx, scope, session, after, limit)
+	return s.reader().ListTurns(ctx, scope, session, after, limit)
 }
 
 // Stop requests that a run stop. The operation id is idempotent; a replay
@@ -673,6 +761,9 @@ func (s *Service) ListTurns(ctx context.Context, scope sessioninput.Scope, sessi
 func (s *Service) Stop(ctx context.Context, scope sessioninput.Scope, runID RunID, operationID string) (StopReceipt, error) {
 	if scope == "" || runID == "" || operationID == "" {
 		return StopReceipt{}, fmt.Errorf("%w: scope, run id and operation id are required", ErrInvalid)
+	}
+	if s.journalBacked() {
+		return s.journalStop(ctx, scope, runID, operationID)
 	}
 	// Stop commits its own seq, so it must share the per-run "commit then
 	// publish" lock with appendAndPublish. Without it, a concurrently committed
@@ -692,9 +783,18 @@ func (s *Service) Stop(ctx context.Context, scope sessioninput.Scope, runID RunI
 		if event != nil {
 			live.publish(*event)
 		}
+		// Close the Stop signal while still holding the per-run publish lock: a
+		// concurrently executing run cannot pass from "entry check saw no Stop"
+		// to "record message.started" between the unlock and this signal. That
+		// window would otherwise let message.started be refused from stopping
+		// while stopRequested still reads false, leaving a run with no terminal
+		// state. signalStop takes only s.mu/liveRun internal state (never
+		// publishMu), so this ordering cannot deadlock.
+		if receipt.Outcome == StopRequested {
+			s.signalStop(runID)
+		}
 		live.publishMu.Unlock()
-	}
-	if receipt.Outcome == StopRequested {
+	} else if receipt.Outcome == StopRequested {
 		s.signalStop(runID)
 	}
 	return receipt, nil
@@ -733,6 +833,9 @@ func (s *Service) Recover(ctx context.Context, scope sessioninput.Scope) (int, e
 	if scope == "" {
 		return 0, fmt.Errorf("%w: scope is required", ErrInvalid)
 	}
+	if s.journalBacked() {
+		return s.journalRecover(ctx, scope)
+	}
 	events, err := s.cfg.Store.RecoverOpenRuns(ctx, scope, s.now())
 	if err != nil {
 		return 0, err
@@ -753,7 +856,7 @@ func (s *Service) OpenStream(ctx context.Context, scope sessioninput.Scope, runI
 	if afterSeq < 0 {
 		return Stream{}, fmt.Errorf("%w: after seq must not be negative", ErrInvalid)
 	}
-	view, found, err := s.cfg.Store.GetTurn(ctx, scope, runID)
+	view, found, err := s.reader().GetTurn(ctx, scope, runID)
 	if err != nil {
 		return Stream{}, err
 	}
@@ -770,7 +873,7 @@ func (s *Service) OpenStream(ctx context.Context, scope sessioninput.Scope, runI
 		live = nil
 	}
 	if live == nil {
-		events, err := s.cfg.Store.Events(ctx, scope, runID, afterSeq)
+		events, err := s.reader().Events(ctx, scope, runID, afterSeq)
 		if err != nil {
 			return Stream{}, err
 		}
@@ -788,7 +891,7 @@ func (s *Service) openLiveStream(ctx context.Context, scope sessioninput.Scope, 
 	window, oldest, ch := live.subscribe(afterSeq)
 	replay := window
 	if oldest > 0 && afterSeq+1 < oldest {
-		persisted, err := s.cfg.Store.Events(ctx, scope, runID, afterSeq)
+		persisted, err := s.reader().Events(ctx, scope, runID, afterSeq)
 		if err != nil {
 			live.unsubscribe(ch)
 			return Stream{}, err
@@ -890,6 +993,10 @@ type liveRun struct {
 	// finishLive cancels it as a cleanup.
 	ctx       context.Context
 	cancelRun context.CancelFunc
+
+	// journalStreamID is the journal stream id of a journal-backed run. It is
+	// set once, before the execution goroutine starts.
+	journalStreamID string
 
 	// inputEpoch is bumped when a new input is admitted for the same session
 	// while this run is live. A proposal prechecked against an older epoch is

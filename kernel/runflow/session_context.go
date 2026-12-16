@@ -24,12 +24,12 @@ import (
 func (s *Service) sessionCompactionFacts(ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef) (derived []DerivedSegment, attempted bool, err error) {
 	var after *Cursor
 	for {
-		page, hasMore, listErr := s.cfg.Store.ListTurns(ctx, scope, session, after, MaxPageLimit)
+		page, hasMore, listErr := s.reader().ListTurns(ctx, scope, session, after, MaxPageLimit)
 		if listErr != nil {
 			return nil, false, listErr
 		}
 		for _, view := range page {
-			events, eventsErr := s.cfg.Store.Events(ctx, scope, view.Turn.RunID, 0)
+			events, eventsErr := s.reader().Events(ctx, scope, view.Turn.RunID, 0)
 			if eventsErr != nil {
 				return nil, false, eventsErr
 			}

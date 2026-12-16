@@ -64,6 +64,15 @@ func TestSignalPartitionsWithoutDSNIsRefused(t *testing.T) {
 	}
 }
 
+// The legacy turn backfill is a PostgreSQL-only maintenance action.
+func TestBackfillJournalWithoutDSNIsRefused(t *testing.T) {
+	t.Setenv(dsnEnv, "")
+	t.Setenv(sqlitePathEnv, filepath.Join(t.TempDir(), "agent.db"))
+	if code := run([]string{"-backfill-journal"}); code != 2 {
+		t.Fatalf("run(-backfill-journal without DSN) = %d; want 2 (PostgreSQL only)", code)
+	}
+}
+
 const testPGDSNEnv = "VERA_TEST_PG_DSN"
 
 // TestMaintainAgainstPostgres exercises the real maintenance flow required by
