@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -132,7 +133,7 @@ func (ccTestPrechecker) Precheck(_ context.Context, taskID string, candidate *m3
 	}
 	return &m3precheck.Result{
 		SchemaVersion: 1, TaskID: taskID, Candidate: key,
-		Outcome: m3precheck.OutcomePassed, EvaluatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		Outcome: m3precheck.OutcomePassed, EvaluatedAt: "2026-12-16T09:00:00Z",
 		ResultSHA256: "sha256:" + strings.Repeat("11", 32),
 	}, nil
 }
@@ -147,6 +148,7 @@ func (ccTestVerifier) Verify(_ context.Context, taskID string, candidate *m3work
 	return &m3verify.Result{
 		SchemaVersion: 1, TaskID: taskID, Candidate: key, AttemptID: attemptID,
 		Outcome: m3verify.OutcomePassed, CandidateStillCurrent: true,
+		StartedAt: "2026-12-16T09:00:00Z", FinishedAt: "2026-12-16T09:00:01Z",
 		ResultSHA256: "sha256:" + strings.Repeat("22", 32),
 	}, nil
 }
@@ -297,6 +299,10 @@ func TestJournalPGM3RestartContinuesGateAndRebuildsReview(t *testing.T) {
 	if contID == oldStreamID || contTrace == oldTraceID || contEpoch != fenceB.Epoch {
 		t.Fatalf("continuation stream = %s trace %s epoch %d; want a new stream/trace of epoch %d", contID, contTrace, contEpoch, fenceB.Epoch)
 	}
+	latest, err := jsB.LatestTaskCaseStream(ctx, scope, taskID, task.Generation)
+	if err != nil || latest.ID != contID || latest.TraceID != contTrace || latest.OwnerEpoch != fenceB.Epoch {
+		t.Fatalf("LatestTaskCaseStream after restart = %+v, %v; want the new-epoch continuation stream %s (policy face resolution)", latest, err, contID)
+	}
 	oldFacts, err := jsB.Facts(ctx, journal.StreamRef{Kind: journal.KindCase, ID: oldStreamID}, 0)
 	if err != nil {
 		t.Fatalf("read old task facts: %v", err)
@@ -405,4 +411,691 @@ func TestJournalPGM3RestartContinuesGateAndRebuildsReview(t *testing.T) {
 	}
 	_ = restored
 	_ = task
+}
+
+// ccAmbiguousStore wraps the real ChangeStore and returns an "ambiguous commit"
+// error AFTER the underlying transaction committed, once, for the armed event.
+// It models a lost COMMIT acknowledgement (the caller sees an error while the
+// domain row, fact and op receipt are already durable).
+type ccAmbiguousStore struct {
+	inner controlledchange.Store
+	mu    sync.Mutex
+	arm   func(controlledchange.JournalRecord) bool
+	fired int
+	// failCommittedRead makes CommittedTaskOpened fail once (the ambiguous task
+	// open is then surfaced to the caller; the retry resolves it).
+	failCommittedRead bool
+}
+
+func (a *ccAmbiguousStore) Append(ctx context.Context, record controlledchange.JournalRecord) error {
+	if err := a.inner.Append(ctx, record); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	armed := a.arm != nil && a.arm(record)
+	if armed {
+		a.fired++
+		a.arm = nil
+	}
+	a.mu.Unlock()
+	if armed {
+		return errors.New("injected ambiguous commit error after the transaction committed")
+	}
+	return nil
+}
+
+func (a *ccAmbiguousStore) Replay(ctx context.Context) ([]controlledchange.JournalRecord, error) {
+	return a.inner.Replay(ctx)
+}
+
+func (a *ccAmbiguousStore) CommittedTaskOpened(ctx context.Context, taskID string, generation int64) (json.RawMessage, bool, error) {
+	a.mu.Lock()
+	if a.failCommittedRead {
+		a.failCommittedRead = false
+		a.mu.Unlock()
+		return nil, false, errors.New("injected read failure after the ambiguous task open")
+	}
+	a.mu.Unlock()
+	reader, ok := a.inner.(controlledchange.TaskOpenedReader)
+	if !ok {
+		return nil, false, nil
+	}
+	return reader.CommittedTaskOpened(ctx, taskID, generation)
+}
+
+func ccGateStatusOfRecord(t *testing.T, record controlledchange.JournalRecord) string {
+	t.Helper()
+	if record.Kind != controlledchange.EventGateChanged {
+		return ""
+	}
+	var ev struct {
+		Gate struct {
+			Status string `json:"status"`
+		} `json:"gate"`
+	}
+	if err := json.Unmarshal(record.Payload, &ev); err != nil {
+		t.Fatalf("decode gateChangedEvent: %v", err)
+	}
+	return ev.Gate.Status
+}
+
+// TestJournalPGM3AmbiguousCommitRetryIsIdempotent proves F1: when a
+// ControlledChange case event commits but the caller receives an ambiguous
+// commit error, the retry (which regenerates the event At/ClosedAt) is treated
+// as an idempotent replay by the stable semantic op key instead of failing
+// with ErrConflict, and the live in-memory state catches up with the durable
+// domain row/fact. Both the gate (EndRun -> commitGate) and the close
+// (Close -> task.closed) ambiguous windows are exercised on real PostgreSQL.
+func TestJournalPGM3AmbiguousCommitRetryIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	p, js, clock := ej1Setup(t)
+	scope := ej1Scope(t)
+	fence := mustAcquire(t, js, scope)
+	realStore, err := NewChangeStore(p, js, fence)
+	if err != nil {
+		t.Fatalf("NewChangeStore: %v", err)
+	}
+	realStore.WithClock(clock.Now)
+	amb := &ccAmbiguousStore{inner: realStore}
+	taskID := "task-ej3-ambig-" + ej1UUID(t)[:8]
+	candidate := ccTestCandidate(taskID, "diff-ambig\n")
+	ws := &ccTestWorkspace{tasks: map[string]*ccTestHandle{}, candidate: candidate}
+	svc, err := controlledchange.NewService(controlledchange.Config{
+		Store: amb, Workspace: ws, Prechecker: ccTestPrechecker{}, Verifier: ccTestVerifier{},
+		Reviews: p.NewStore(), VerifyManifest: m3verify.Manifest{}, Now: clock.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	task, err := svc.Open(ctx, controlledchange.OpenRequest{
+		TaskID: taskID, Scope: sessioninput.Scope(scope), TargetRepo: t.TempDir(),
+		BaselineCommit: candidate.BaselineCommit, WriteSet: m3workspace.WriteSet{Allow: []string{"internal/**"}},
+		Tiers: execpolicy.TaskContractTiers().String(), TraceID: ccNewUUID(t),
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	jobID := ccNewUUID(t)
+	// ---- evidence ambiguous commit: wrap the first evidence.appended event. ----
+	amb.mu.Lock()
+	amb.arm = func(record controlledchange.JournalRecord) bool {
+		return record.Kind == controlledchange.EventEvidenceAppended
+	}
+	amb.mu.Unlock()
+	if _, err := svc.Precheck(ctx, taskID); err == nil {
+		t.Fatal("first Precheck returned nil; the armed ambiguous evidence commit error should surface")
+	}
+	evidenceFactCount := func() int {
+		return countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+			JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+			WHERE s.scope=$1 AND f.kind='evidence.recorded'`, scope)
+	}
+	if got := evidenceFactCount(); got != 1 {
+		t.Fatalf("committed evidence.recorded facts = %d; want 1 (the ambiguous attempt did commit)", got)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_evidence WHERE task_id=$1`, taskID); got != 1 {
+		t.Fatalf("cc_evidence rows after ambiguous evidence commit = %d; want 1", got)
+	}
+	var evidenceSHA string
+	if err := p.pool.QueryRow(ctx, `SELECT record_sha256 FROM agent.cc_evidence WHERE task_id=$1 AND generation=$2 AND sequence=1`,
+		taskID, task.Generation).Scan(&evidenceSHA); err != nil {
+		t.Fatalf("read committed evidence sha: %v", err)
+	}
+	// Retry Precheck: the deterministic evidence record (result timestamp) makes
+	// the retry an idempotent replay; no PK violation, no duplicate fact, and the
+	// in-memory evidence chain matches the committed record.
+	if _, err := svc.Precheck(ctx, taskID); err != nil {
+		t.Fatalf("Precheck retry after ambiguous evidence commit = %v; want idempotent replay", err)
+	}
+	if got := evidenceFactCount(); got != 1 {
+		t.Fatalf("evidence.recorded facts after retry = %d; want still 1", got)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_evidence WHERE task_id=$1`, taskID); got != 1 {
+		t.Fatalf("cc_evidence rows after retry = %d; want still 1", got)
+	}
+	records, err := svc.EvidenceRecords(ctx, taskID)
+	if err != nil || len(records) != 1 || records[0].RecordSHA256 != evidenceSHA || records[0].Sequence != 1 {
+		t.Fatalf("live evidence records after retry = %+v, %v; want the committed record sha %s", records, err, evidenceSHA)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_ops o
+		JOIN agent.journal_streams s ON s.stream_id = o.stream_id
+		WHERE s.scope=$1 AND o.op_kind='record' AND o.op_key=$2`, scope,
+		fmt.Sprintf("evidence:%s:%d:1", taskID, task.Generation)); n != 1 {
+		t.Fatalf("evidence op receipts after retry = %d; want 1", n)
+	}
+	if gate, err := svc.BeginTurn(ctx, taskID, jobID, "op-turn-1"); err != nil || gate.Status != controlledchange.GateRunning {
+		t.Fatalf("BeginTurn = %+v, %v; want running", gate, err)
+	}
+	// Commit the run terminal fact the watcher would read.
+	at := clock.Now()
+	sessionID, turnID, messageID := ccNewUUID(t), ccNewUUID(t), ccNewUUID(t)
+	opened, err := js.Start(ctx, journal.StartSpec{
+		Fence: fence, Scope: scope, SessionID: sessionID, TurnID: turnID, RunID: jobID,
+		MessageID: messageID, RequestOperationID: "req-" + jobID, InputOperationID: "in-" + jobID,
+		Trace: journal.TraceSpec{ID: task.TraceID},
+		First: []journal.FactDraft{
+			{Kind: journal.FactInputAccepted, At: at, Payload: map[string]any{"kind": "body", "content_length": 2}},
+			{Kind: journal.FactRunStarted, At: at},
+		},
+	})
+	if err != nil {
+		t.Fatalf("journal.Start(run): %v", err)
+	}
+	runRef := journal.StreamRef{Kind: journal.KindRun, ID: opened.Stream.ID}
+	if _, err := js.Record(ctx, fence, runRef, "", journal.FactDraft{
+		Kind: journal.FactMessageStarted, At: at, Payload: map[string]any{"message_id": messageID},
+	}); err != nil {
+		t.Fatalf("message.started: %v", err)
+	}
+	if _, err := js.Finish(ctx, fence, runRef, journal.Outcome{
+		Terminal: journal.TerminalCompleted, Summary: "done", OpKey: journal.OpKey("finish-" + jobID),
+	}); err != nil {
+		t.Fatalf("Finish(run): %v", err)
+	}
+
+	// ---- gate ambiguous commit: wrap the awaiting_review gate.changed event. ----
+	amb.mu.Lock()
+	amb.arm = func(record controlledchange.JournalRecord) bool {
+		return ccGateStatusOfRecord(t, record) == "awaiting_review"
+	}
+	amb.mu.Unlock()
+	if _, err := svc.EndRun(ctx, taskID, jobID, controlledchange.RunEnd{Kind: controlledchange.RunEndCompleted}); err == nil {
+		t.Fatal("first EndRun returned nil; the armed ambiguous commit error should surface")
+	}
+	if amb.fired == 0 {
+		t.Fatal("ambiguous error was not injected for the awaiting_review gate transition")
+	}
+	gateFactCount := func() int {
+		return countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+			JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+			WHERE s.scope=$1 AND f.kind='gate.transitioned' AND f.payload->'gate'->>'status'='awaiting_review'`, scope)
+	}
+	if got := gateFactCount(); got != 1 {
+		t.Fatalf("committed awaiting_review gate facts = %d; want 1 (the ambiguous attempt did commit)", got)
+	}
+	var dbGate string
+	if err := p.pool.QueryRow(ctx, `SELECT gate::text FROM agent.cc_tasks WHERE task_id=$1 AND generation=$2`,
+		taskID, task.Generation).Scan(&dbGate); err != nil {
+		t.Fatalf("read cc_tasks gate: %v", err)
+	}
+	if !strings.Contains(dbGate, `"awaiting_review"`) {
+		t.Fatalf("DB gate after ambiguous commit = %s; want awaiting_review", dbGate)
+	}
+	if live, err := svc.Get(ctx, taskID); err != nil || live.Gate.Status != controlledchange.GateRunning {
+		t.Fatalf("live task after ambiguous commit = %+v, %v; want still running (stale memory)", live, err)
+	}
+	var gateAtBefore string
+	if err := p.pool.QueryRow(ctx, `SELECT f.payload->>'at' FROM agent.journal_facts f
+		JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+		WHERE s.scope=$1 AND f.kind='gate.transitioned' AND f.payload->'gate'->>'status'='awaiting_review'`, scope).Scan(&gateAtBefore); err != nil {
+		t.Fatalf("read committed gate fact at: %v", err)
+	}
+	// Retry with the same run/operation: must be an idempotent replay, not ErrConflict.
+	retried, err := svc.EndRun(ctx, taskID, jobID, controlledchange.RunEnd{Kind: controlledchange.RunEndCompleted})
+	if err != nil {
+		t.Fatalf("EndRun retry after ambiguous commit = %v; want idempotent replay", err)
+	}
+	if retried.Status != controlledchange.GateAwaitingReview || retried.Verification != string(m3verify.OutcomePassed) {
+		t.Fatalf("EndRun retry gate = %+v; want awaiting_review/passed", retried)
+	}
+	if got := gateFactCount(); got != 1 {
+		t.Fatalf("awaiting_review gate facts after retry = %d; want still 1", got)
+	}
+	var gateAtAfter string
+	if err := p.pool.QueryRow(ctx, `SELECT f.payload->>'at' FROM agent.journal_facts f
+		JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+		WHERE s.scope=$1 AND f.kind='gate.transitioned' AND f.payload->'gate'->>'status'='awaiting_review'`, scope).Scan(&gateAtAfter); err != nil {
+		t.Fatalf("read gate fact at after retry: %v", err)
+	}
+	if gateAtAfter != gateAtBefore {
+		t.Fatalf("gate fact At changed after retry: %q -> %q; the committed request must stay canonical", gateAtBefore, gateAtAfter)
+	}
+	if live, err := svc.Get(ctx, taskID); err != nil || live.Gate.Status != controlledchange.GateAwaitingReview {
+		t.Fatalf("live task after gate retry = %+v, %v; want awaiting_review (caught up with durable state)", live, err)
+	}
+	var opsCount int
+	if err := p.pool.QueryRow(ctx, `SELECT count(*) FROM agent.journal_ops o
+		JOIN agent.journal_streams s ON s.stream_id = o.stream_id
+		WHERE s.scope=$1 AND o.op_kind='record' AND o.op_key=$2`, scope,
+		fmt.Sprintf("gate:%s:%d:%s:awaiting_review", taskID, task.Generation, jobID)).Scan(&opsCount); err != nil || opsCount != 1 {
+		t.Fatalf("awaiting_review gate op receipts = %d err=%v; want 1", opsCount, err)
+	}
+
+	// ---- close ambiguous commit: wrap task.closed. ----
+	amb.mu.Lock()
+	amb.arm = func(record controlledchange.JournalRecord) bool {
+		return record.Kind == controlledchange.EventTaskClosed
+	}
+	amb.mu.Unlock()
+	if err := svc.Close(ctx, taskID); err == nil {
+		t.Fatal("first Close returned nil; the armed ambiguous commit error should surface")
+	}
+	if amb.fired != 3 {
+		t.Fatalf("ambiguous errors fired = %d; want the evidence + gate + close injections (3)", amb.fired)
+	}
+	closedFactCount := func() int {
+		return countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+			JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+			WHERE s.scope=$1 AND f.kind='task.closed'`, scope)
+	}
+	if got := closedFactCount(); got != 1 {
+		t.Fatalf("committed task.closed facts = %d; want 1 (the ambiguous attempt did commit)", got)
+	}
+	var closedAtBefore time.Time
+	if err := p.pool.QueryRow(ctx, `SELECT closed_at FROM agent.cc_tasks WHERE task_id=$1 AND generation=$2 AND state='closed'`,
+		taskID, task.Generation).Scan(&closedAtBefore); err != nil {
+		t.Fatalf("DB task after ambiguous close is not closed: %v", err)
+	}
+	// Retry Close: must return nil (replay), keep the first closed_at and add no fact.
+	if err := svc.Close(ctx, taskID); err != nil {
+		t.Fatalf("Close retry after ambiguous commit = %v; want idempotent success", err)
+	}
+	if got := closedFactCount(); got != 1 {
+		t.Fatalf("task.closed facts after retry = %d; want still 1", got)
+	}
+	var closedAtAfter time.Time
+	if err := p.pool.QueryRow(ctx, `SELECT closed_at FROM agent.cc_tasks WHERE task_id=$1 AND generation=$2`, taskID, task.Generation).Scan(&closedAtAfter); err != nil {
+		t.Fatalf("read closed_at after retry: %v", err)
+	}
+	if !closedAtAfter.Equal(closedAtBefore) {
+		t.Fatalf("closed_at changed after retry: %s -> %s; the committed close must stay canonical", closedAtBefore, closedAtAfter)
+	}
+	if _, err := svc.Get(ctx, taskID); !errors.Is(err, controlledchange.ErrTaskNotFound) {
+		t.Fatalf("Get after close retry = %v; want ErrTaskNotFound", err)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_ops o
+		JOIN agent.journal_streams s ON s.stream_id = o.stream_id
+		WHERE s.scope=$1 AND o.op_kind='record' AND o.op_key=$2`, scope,
+		fmt.Sprintf("closed:%s:%d", taskID, task.Generation)); n != 1 {
+		t.Fatalf("closed op receipts = %d; want 1", n)
+	}
+}
+
+// TestJournalPGChangeStoreAtomicRollback proves the same-transaction boundary of
+// the ControlledChange adapter in the failure direction: when
+// TxJournal.AppendCaseTx fails inside the caller's transaction (injected
+// PostgreSQL trigger on journal_facts), the already-written domain row rolls
+// back with it (no cc_tasks gate update, no cc_evidence row, no fact/op), and a
+// later retry after the fault is removed commits normally.
+func TestJournalPGChangeStoreAtomicRollback(t *testing.T) {
+	ctx := context.Background()
+	p, js, clock := ej1Setup(t)
+	scope := ej1Scope(t)
+	fence := mustAcquire(t, js, scope)
+	cs, err := NewChangeStore(p, js, fence)
+	if err != nil {
+		t.Fatalf("NewChangeStore: %v", err)
+	}
+	cs.WithClock(clock.Now)
+	taskID := "task-ej3-rollback-" + ej1UUID(t)[:8]
+	candidate := ccTestCandidate(taskID, "diff-rollback\n")
+	ws := &ccTestWorkspace{tasks: map[string]*ccTestHandle{}, candidate: candidate}
+	svc, err := controlledchange.NewService(controlledchange.Config{
+		Store: cs, Workspace: ws, Prechecker: ccTestPrechecker{}, Verifier: ccTestVerifier{},
+		Reviews: p.NewStore(), VerifyManifest: m3verify.Manifest{}, Now: clock.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	task, err := svc.Open(ctx, controlledchange.OpenRequest{
+		TaskID: taskID, Scope: sessioninput.Scope(scope), TargetRepo: t.TempDir(),
+		BaselineCommit: candidate.BaselineCommit, WriteSet: m3workspace.WriteSet{Allow: []string{"internal/**"}},
+		Tiers: execpolicy.TaskContractTiers().String(), TraceID: ccNewUUID(t),
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := p.pool.Exec(ctx, `CREATE OR REPLACE FUNCTION agent.ej3_fail_case_fact() RETURNS trigger AS $$
+		BEGIN RAISE EXCEPTION 'ej3 injected case fact failure'; END $$ LANGUAGE plpgsql`); err != nil {
+		t.Fatalf("create rollback fault function: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = p.pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS ej3_fail_gate_fact ON agent.journal_facts`)
+		_, _ = p.pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS ej3_fail_evidence_fact ON agent.journal_facts`)
+		_, _ = p.pool.Exec(context.Background(), `DROP FUNCTION IF EXISTS agent.ej3_fail_case_fact()`)
+	})
+
+	// ---- gate.changed: domain UPDATE happens before AppendCaseTx; the trigger
+	// fails AppendCaseTx, so the gate update must roll back with it. ----
+	if _, err := p.pool.Exec(ctx, `CREATE TRIGGER ej3_fail_gate_fact BEFORE INSERT ON agent.journal_facts
+		FOR EACH ROW WHEN (NEW.kind = 'gate.transitioned') EXECUTE FUNCTION agent.ej3_fail_case_fact()`); err != nil {
+		t.Fatalf("create gate rollback trigger: %v", err)
+	}
+	jobID := ccNewUUID(t)
+	if _, err := svc.BeginTurn(ctx, taskID, jobID, "op-turn-rollback"); err == nil {
+		t.Fatal("BeginTurn succeeded while AppendCaseTx(gate.transitioned) was failing")
+	}
+	var gateStatus string
+	if err := p.pool.QueryRow(ctx, `SELECT COALESCE(gate->>'status','') FROM agent.cc_tasks WHERE task_id=$1 AND generation=$2`,
+		taskID, task.Generation).Scan(&gateStatus); err != nil {
+		t.Fatalf("read cc_tasks gate after failed BeginTurn: %v", err)
+	}
+	if gateStatus != "" {
+		t.Fatalf("cc_tasks gate status after rolled-back BeginTurn = %q; want empty (domain row rolled back)", gateStatus)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+		JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+		WHERE s.scope=$1 AND f.kind='gate.transitioned'`, scope); n != 0 {
+		t.Fatalf("gate.transitioned facts after rolled-back BeginTurn = %d; want 0", n)
+	}
+	if _, err := p.pool.Exec(ctx, `DROP TRIGGER IF EXISTS ej3_fail_gate_fact ON agent.journal_facts`); err != nil {
+		t.Fatalf("drop gate rollback trigger: %v", err)
+	}
+	if gate, err := svc.BeginTurn(ctx, taskID, jobID, "op-turn-rollback"); err != nil || gate.Status != controlledchange.GateRunning {
+		t.Fatalf("BeginTurn retry after rollback = %+v, %v; want running", gate, err)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+		JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+		WHERE s.scope=$1 AND f.kind='gate.transitioned'`, scope); n != 1 {
+		t.Fatalf("gate.transitioned facts after retry = %d; want 1", n)
+	}
+
+	// ---- evidence.appended: cc_evidence INSERT happens before AppendCaseTx;
+	// the trigger fails AppendCaseTx, so the evidence row must disappear. ----
+	if _, err := p.pool.Exec(ctx, `CREATE TRIGGER ej3_fail_evidence_fact BEFORE INSERT ON agent.journal_facts
+		FOR EACH ROW WHEN (NEW.kind = 'evidence.recorded') EXECUTE FUNCTION agent.ej3_fail_case_fact()`); err != nil {
+		t.Fatalf("create evidence rollback trigger: %v", err)
+	}
+	if _, err := svc.Precheck(ctx, taskID); err == nil {
+		t.Fatal("Precheck succeeded while AppendCaseTx(evidence.recorded) was failing")
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_evidence WHERE task_id=$1`, taskID); n != 0 {
+		t.Fatalf("cc_evidence rows after rolled-back Precheck = %d; want 0", n)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+		JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+		WHERE s.scope=$1 AND f.kind='evidence.recorded'`, scope); n != 0 {
+		t.Fatalf("evidence.recorded facts after rolled-back Precheck = %d; want 0", n)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_ops o
+		JOIN agent.journal_streams s ON s.stream_id = o.stream_id
+		WHERE s.scope=$1 AND o.op_kind='record' AND o.op_key=$2`, scope,
+		fmt.Sprintf("evidence:%s:%d:1", taskID, task.Generation)); n != 0 {
+		t.Fatalf("evidence op receipts after rollback = %d; want 0", n)
+	}
+	if _, err := p.pool.Exec(ctx, `DROP TRIGGER IF EXISTS ej3_fail_evidence_fact ON agent.journal_facts`); err != nil {
+		t.Fatalf("drop evidence rollback trigger: %v", err)
+	}
+	if _, err := svc.Precheck(ctx, taskID); err != nil {
+		t.Fatalf("Precheck retry after rollback: %v", err)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_evidence WHERE task_id=$1`, taskID); n != 1 {
+		t.Fatalf("cc_evidence rows after Precheck retry = %d; want 1", n)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+		JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+		WHERE s.scope=$1 AND f.kind='evidence.recorded'`, scope); n != 1 {
+		t.Fatalf("evidence.recorded facts after Precheck retry = %d; want 1", n)
+	}
+}
+
+// TestJournalPGM3AmbiguousTaskOpenRetryIsIdempotent proves the task.opened arm
+// of ambiguous-commit idempotency: the first Open commits the task row + case
+// stream + tier/task facts but both the Append acknowledgement and the
+// CommittedTaskOpened read-back fail, so Open returns an error; the retry
+// (same task id/generation, deterministic trace) recovers the canonical
+// committed Task and restores the service chain position instead of
+// conflicting, duplicating facts or publishing a divergent snapshot.
+func TestJournalPGM3AmbiguousTaskOpenRetryIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	p, js, clock := ej1Setup(t)
+	scope := ej1Scope(t)
+	fence := mustAcquire(t, js, scope)
+	realStore, err := NewChangeStore(p, js, fence)
+	if err != nil {
+		t.Fatalf("NewChangeStore: %v", err)
+	}
+	realStore.WithClock(clock.Now)
+	amb := &ccAmbiguousStore{inner: realStore}
+	taskID := "task-ej3-open-ambig-" + ej1UUID(t)[:8]
+	candidate := ccTestCandidate(taskID, "diff-open-ambig\n")
+	ws := &ccTestWorkspace{tasks: map[string]*ccTestHandle{}, candidate: candidate}
+	svc, err := controlledchange.NewService(controlledchange.Config{
+		Store: amb, Workspace: ws, Prechecker: ccTestPrechecker{}, Verifier: ccTestVerifier{},
+		Reviews: p.NewStore(), VerifyManifest: m3verify.Manifest{}, Now: clock.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	trace := ccNewUUID(t)
+	request := controlledchange.OpenRequest{
+		TaskID: taskID, Scope: sessioninput.Scope(scope), TargetRepo: t.TempDir(),
+		BaselineCommit: candidate.BaselineCommit, WriteSet: m3workspace.WriteSet{Allow: []string{"internal/**"}},
+		Tiers: execpolicy.TaskContractTiers().String(), TraceID: trace,
+	}
+	amb.mu.Lock()
+	amb.arm = func(record controlledchange.JournalRecord) bool {
+		return record.Kind == controlledchange.EventTaskOpened
+	}
+	amb.failCommittedRead = true
+	amb.mu.Unlock()
+	if _, err := svc.Open(ctx, request); err == nil {
+		t.Fatal("first Open returned nil; the injected ambiguous commit + read-back failure should surface")
+	}
+	factCount := func(kind string) int {
+		return countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+			JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+			WHERE s.scope=$1 AND f.kind=$2`, scope, kind)
+	}
+	if got := factCount("task.opened"); got != 1 {
+		t.Fatalf("task.opened facts after ambiguous first Open = %d; want 1 (committed)", got)
+	}
+	if got := factCount("gate.transitioned"); got != 0 {
+		t.Fatalf("unexpected gate facts after failed Open: %d", got)
+	}
+	if _, err := svc.Get(ctx, taskID); !errors.Is(err, controlledchange.ErrTaskNotFound) {
+		t.Fatalf("live Get after failed first Open = %v; want ErrTaskNotFound (not published)", err)
+	}
+	var committedPayload string
+	if err := p.pool.QueryRow(ctx, `SELECT f.payload::text FROM agent.journal_facts f
+		JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+		WHERE s.scope=$1 AND f.kind='task.opened'`, scope).Scan(&committedPayload); err != nil {
+		t.Fatalf("read committed task.opened payload: %v", err)
+	}
+	var committed controlledchange.Task
+	if err := json.Unmarshal([]byte(committedPayload), &committed); err != nil {
+		t.Fatalf("decode committed task.opened: %v", err)
+	}
+	if committed.TraceID != trace || committed.TaskID != taskID {
+		t.Fatalf("committed task.opened = task %s trace %s; want task %s trace %s", committed.TaskID, committed.TraceID, taskID, trace)
+	}
+	// Retry Open with the same request: canonical commit is adopted, no duplicate.
+	opened, err := svc.Open(ctx, request)
+	if err != nil {
+		t.Fatalf("Open retry after ambiguous commit = %v; want idempotent success", err)
+	}
+	if opened.Generation != committed.Generation || opened.TraceID != committed.TraceID || opened.OpenedAt != committed.OpenedAt {
+		t.Fatalf("replayed task = gen %d trace %s opened %s; want canonical committed gen %d trace %s opened %s",
+			opened.Generation, opened.TraceID, opened.OpenedAt, committed.Generation, committed.TraceID, committed.OpenedAt)
+	}
+	if got := factCount("task.opened"); got != 1 {
+		t.Fatalf("task.opened facts after retry = %d; want still 1", got)
+	}
+	if got := factCount(string(journal.FactPolicyTierDeclared)); got != 1 {
+		t.Fatalf("policy.tier_declared facts after retry = %d; want still 1", got)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_tasks WHERE task_id=$1`, taskID); got != 1 {
+		t.Fatalf("cc_tasks rows after retry = %d; want 1", got)
+	}
+	live, err := svc.Get(ctx, taskID)
+	if err != nil || live.TraceID != trace || live.Generation != committed.Generation {
+		t.Fatalf("live task after Open retry = %+v, %v; want the canonical committed task", live, err)
+	}
+	// The restored chain position lets the next domain event commit normally.
+	if gate, err := svc.BeginTurn(ctx, taskID, ccNewUUID(t), "op-after-open-retry"); err != nil || gate.Status != controlledchange.GateRunning {
+		t.Fatalf("BeginTurn after Open retry = %+v, %v; want running", gate, err)
+	}
+	if got := factCount("gate.transitioned"); got != 1 {
+		t.Fatalf("gate.transitioned facts after BeginTurn = %d; want 1", got)
+	}
+}
+
+// TestJournalPGM3ReplayOrderAcrossSixGenerationsFixedClock proves P2a: with a
+// fixed clock every task case stream of every generation has the same
+// created_at, yet replay must order the generations deterministically (by
+// task.opened generation, then epoch), never by random stream UUID. Six
+// open/close generations of the same task id (the sixth left open) replay
+// through a fresh Service without treating the new generation as already open.
+func TestJournalPGM3ReplayOrderAcrossSixGenerationsFixedClock(t *testing.T) {
+	ctx := context.Background()
+	p, js, clock := ej1Setup(t)
+	scope := ej1Scope(t)
+	fence := mustAcquire(t, js, scope)
+	cs, err := NewChangeStore(p, js, fence)
+	if err != nil {
+		t.Fatalf("NewChangeStore: %v", err)
+	}
+	cs.WithClock(clock.Now)
+	taskID := "task-ej3-sixgen-" + ej1UUID(t)[:8]
+	candidate := ccTestCandidate(taskID, "diff-sixgen\n")
+	ws := &ccTestWorkspace{tasks: map[string]*ccTestHandle{}, candidate: candidate}
+	newSvc := func() *controlledchange.Service {
+		t.Helper()
+		svc, err := controlledchange.NewService(controlledchange.Config{
+			Store: cs, Workspace: ws, Prechecker: ccTestPrechecker{}, Verifier: ccTestVerifier{},
+			Reviews: p.NewStore(), VerifyManifest: m3verify.Manifest{}, Now: clock.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		return svc
+	}
+	svc := newSvc()
+	var generations []int64
+	for i := 0; i < 6; i++ {
+		task, err := svc.Open(ctx, controlledchange.OpenRequest{
+			TaskID: taskID, Scope: sessioninput.Scope(scope), TargetRepo: t.TempDir(),
+			BaselineCommit: candidate.BaselineCommit, WriteSet: m3workspace.WriteSet{Allow: []string{"internal/**"}},
+			Tiers: execpolicy.TaskContractTiers().String(), TraceID: ccNewUUID(t),
+		})
+		if err != nil {
+			t.Fatalf("Open generation %d: %v", i+1, err)
+		}
+		generations = append(generations, task.Generation)
+		if i < 5 {
+			if err := svc.Close(ctx, taskID); err != nil {
+				t.Fatalf("Close generation %d: %v", i+1, err)
+			}
+		}
+	}
+	for i := 1; i < len(generations); i++ {
+		if generations[i] <= generations[i-1] {
+			t.Fatalf("generations = %v; want strictly increasing", generations)
+		}
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+		JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+		WHERE s.scope=$1 AND f.kind='task.opened'`, scope); n != 6 {
+		t.Fatalf("task.opened facts = %d; want 6", n)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+		JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+		WHERE s.scope=$1 AND f.kind='task.closed'`, scope); n != 5 {
+		t.Fatalf("task.closed facts = %d; want 5", n)
+	}
+	// A fresh Service replays every generation with the same fixed created_at;
+	// deterministic generation ordering yields the sixth (open) generation last.
+	replayed := newSvc()
+	restored, err := replayed.Get(ctx, taskID)
+	if err != nil {
+		t.Fatalf("Get after fixed-clock multi-generation replay: %v", err)
+	}
+	if restored.Generation != generations[len(generations)-1] || restored.Recovered != true {
+		t.Fatalf("restored task = generation %d recovered %v; want the sixth generation %d", restored.Generation, restored.Recovered, generations[len(generations)-1])
+	}
+}
+
+// TestJournalPGM3ConcurrentDecideIsIdempotent drives concurrent identical
+// Decide calls through the real PostgreSQL atomic review path: every caller
+// succeeds with the same decision, exactly one commits the review row +
+// binding + review.decided fact, and the rest replay the stored binding.
+func TestJournalPGM3ConcurrentDecideIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	p, js, clock := ej1Setup(t)
+	scope := ej1Scope(t)
+	fence := mustAcquire(t, js, scope)
+	cs, err := NewChangeStore(p, js, fence)
+	if err != nil {
+		t.Fatalf("NewChangeStore: %v", err)
+	}
+	cs.WithClock(clock.Now)
+	taskID := "task-ej3-race-decide-" + ej1UUID(t)[:8]
+	candidate := ccTestCandidate(taskID, "diff-race-decide\n")
+	ws := &ccTestWorkspace{tasks: map[string]*ccTestHandle{}, candidate: candidate}
+	svc, err := controlledchange.NewService(controlledchange.Config{
+		Store: cs, Workspace: ws, Prechecker: ccTestPrechecker{}, Verifier: ccTestVerifier{},
+		Reviews: p.NewStore(), VerifyManifest: m3verify.Manifest{}, Now: clock.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if _, err := svc.Open(ctx, controlledchange.OpenRequest{
+		TaskID: taskID, Scope: sessioninput.Scope(scope), TargetRepo: t.TempDir(),
+		BaselineCommit: candidate.BaselineCommit, WriteSet: m3workspace.WriteSet{Allow: []string{"internal/**"}},
+		Tiers: execpolicy.TaskContractTiers().String(), TraceID: ccNewUUID(t),
+	}); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := svc.Precheck(ctx, taskID); err != nil {
+		t.Fatalf("Precheck: %v", err)
+	}
+	if _, err := svc.Verify(ctx, taskID, "attempt-race", "owner-race"); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	const callers = 4
+	type result struct {
+		res controlledchange.DecideResult
+		err error
+	}
+	results := make(chan result, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, derr := svc.Decide(ctx, controlledchange.DecideRequest{
+				Scope: sessioninput.Scope(scope), OperationID: "op-race-1",
+				CandidateManifest: candidate.ManifestJSON, Decision: m3review.DecisionAccept,
+				Reason: "concurrent review", Actor: "reviewer",
+			})
+			results <- result{res, derr}
+		}()
+	}
+	wg.Wait()
+	close(results)
+	decisionID := ""
+	committed := 0
+	for r := range results {
+		if r.err != nil {
+			t.Fatalf("concurrent Decide returned error: %v", r.err)
+		}
+		if !r.res.Bound || r.res.EvidenceSource != "module" {
+			t.Fatalf("concurrent Decide result = %+v; want module-bound", r.res)
+		}
+		if decisionID == "" {
+			decisionID = r.res.Record.DecisionID
+		} else if r.res.Record.DecisionID != decisionID {
+			t.Fatalf("concurrent Decide returned different decisions: %s vs %s", r.res.Record.DecisionID, decisionID)
+		}
+		if !r.res.Replayed {
+			committed++
+		}
+	}
+	if committed != 1 {
+		t.Fatalf("non-replayed Decide results = %d; want exactly 1 commit", committed)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.review_decisions WHERE scope=$1 AND operation_id='op-race-1'`, scope); n != 1 {
+		t.Fatalf("agent.review_decisions rows = %d; want 1", n)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_review_bindings WHERE decision_id=$1::uuid`, decisionID); n != 1 {
+		t.Fatalf("cc_review_bindings rows = %d; want 1", n)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+		JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+		WHERE s.scope=$1 AND f.kind='review.decided'`, scope); n != 1 {
+		t.Fatalf("review.decided facts = %d; want 1", n)
+	}
+	if bindings := svc.ReviewBindings(taskID); len(bindings) != 1 || bindings[0].DecisionID != decisionID {
+		t.Fatalf("ReviewBindings = %+v; want exactly one binding for %s", bindings, decisionID)
+	}
 }

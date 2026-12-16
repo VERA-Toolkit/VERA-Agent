@@ -597,6 +597,36 @@ func (s *JournalStore) CaseStreamByExternalKey(ctx context.Context, scope, exter
 	return view, nil
 }
 
+// LatestTaskCaseStream returns the newest task case stream of one task
+// generation: the initial task:<id>:gen:<gen> stream or the newest new-epoch
+// continuation stream task:<id>:gen:<gen>:epoch:<epoch>. The M3 policy face uses
+// it to resolve the case stream the current owner epoch may write after a
+// restart (D8 fences the old-epoch stream). It is an adapter lookup; the
+// journal.Journal seam is unchanged.
+func (s *JournalStore) LatestTaskCaseStream(ctx context.Context, scope, taskID string, generation int64) (journal.StreamView, error) {
+	if err := s.requireConnected(); err != nil {
+		return journal.StreamView{}, err
+	}
+	if scope == "" || taskID == "" || generation <= 0 {
+		return journal.StreamView{}, fmt.Errorf("%w: scope, task id and generation are required", journal.ErrInvalid)
+	}
+	prefix := journal.TaskCaseExternalKey(taskID, generation)
+	row := s.pool.pool.QueryRow(ctx,
+		`SELECT `+streamColumns+` FROM agent.journal_streams
+		WHERE kind = 'case' AND scope = $1 AND left(external_key, length($2)) = $2
+		ORDER BY created_at DESC,
+		  COALESCE((regexp_match(external_key, ':epoch:([0-9]+)$'))[1]::bigint, 0) DESC,
+		  stream_id DESC LIMIT 1`, scope, prefix)
+	view, found, err := scanStreamRow(row)
+	if err != nil {
+		return journal.StreamView{}, err
+	}
+	if !found {
+		return journal.StreamView{}, journal.ErrNotFound
+	}
+	return view, nil
+}
+
 // requireStream verifies that stream exists with the requested kind.
 func (s *JournalStore) requireStream(ctx context.Context, stream journal.StreamRef) error {
 	if stream.ID == "" || !stream.Kind.Valid() {

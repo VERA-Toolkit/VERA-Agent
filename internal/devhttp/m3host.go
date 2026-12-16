@@ -146,7 +146,7 @@ func (c *M3HostConfig) validate() error {
 		}
 	}
 	if j := c.Journal; j != nil {
-		if j.Journal == nil || j.TxJournal == nil || j.Store == nil || j.RunReader == nil || j.CaseStreams == nil {
+		if j.Journal == nil || j.Store == nil || j.RunReader == nil || j.CaseStreams == nil {
 			return errors.New("devhttp: M3 journal assembly is incomplete")
 		}
 		if j.Fence.Scope == "" || j.Fence.Epoch <= 0 ||
@@ -502,12 +502,11 @@ func (h *handler) m3OpenTask(w http.ResponseWriter, r *http.Request) {
 	}
 	traceID := ""
 	if h.journalMode() {
-		generated, genErr := newM3JournalToken()
-		if genErr != nil {
+		if h.m3TraceSalt == "" {
 			h.writeM3StorageUnknown(w, "m3-task")
 			return
 		}
-		traceID = generated
+		traceID = m3TaskTraceID(h.m3TraceSalt, string(h.access(r).GrantedScope), req.TaskID)
 	}
 	task, err := h.cc.Open(r.Context(), controlledchange.OpenRequest{
 		TaskID:         req.TaskID,

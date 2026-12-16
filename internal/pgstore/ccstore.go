@@ -4,8 +4,6 @@ package pgstore
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -100,6 +98,35 @@ func TaskCaseExternalKey(taskID string, generation int64) string {
 	return journal.TaskCaseExternalKey(taskID, generation)
 }
 
+// CommittedTaskOpened implements controlledchange.TaskOpenedReader: it returns
+// the committed task.opened fact payload of one task generation, if any. The
+// service uses it to adopt the canonical Task (OpenedAt/TraceID) after an
+// ambiguous commit error on task open.
+func (s *ChangeStore) CommittedTaskOpened(ctx context.Context, taskID string, generation int64) (json.RawMessage, bool, error) {
+	if err := s.requireConnected(); err != nil {
+		return nil, false, err
+	}
+	if taskID == "" || generation <= 0 {
+		return nil, false, fmt.Errorf("%w: task id and generation are required", controlledchange.ErrStoreInvalid)
+	}
+	var payload string
+	err := s.pool.pool.QueryRow(ctx, `SELECT f.payload::text
+		FROM agent.journal_streams s
+		JOIN agent.journal_facts f ON f.stream_id = s.stream_id
+		WHERE s.kind='case' AND s.scope=$1
+		  AND left(s.external_key, length($2)) = $2
+		  AND f.kind='task.opened'
+		ORDER BY s.created_at ASC, f.seq ASC LIMIT 1`,
+		s.fence.Scope, TaskCaseExternalKey(taskID, generation)).Scan(&payload)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: read committed task.opened: %v", journal.ErrStore, err)
+	}
+	return json.RawMessage(payload), true, nil
+}
+
 // taskContinuationExternalKey is the identity of a case stream opened by a NEW
 // owner epoch after a restart. D8 fences every write to an old-epoch stream, so
 // the new owner continues the task on a fresh stream/trace of its own epoch
@@ -126,8 +153,9 @@ func (s *ChangeStore) Append(ctx context.Context, record controlledchange.Journa
 	case controlledchange.EventReviewPrepared:
 		// The atomic PostgreSQL review path has no separate intent row: the
 		// review decision, its binding and the review.decided fact commit in one
-		// transaction (CommitReviewDecision). Nothing to persist here.
-		return nil
+		// transaction through CommitReviewDecision. A review.prepared event must
+		// never be silently dropped as if it were durable.
+		return fmt.Errorf("%w: review.prepared is not a standalone event on the atomic PostgreSQL store; commit the decision through CommitReviewDecision", controlledchange.ErrStoreInvalid)
 	case controlledchange.EventReviewBound:
 		return s.appendReviewBinding(ctx, record)
 	default:
@@ -153,6 +181,9 @@ func (s *ChangeStore) appendTaskOpened(ctx context.Context, record controlledcha
 	}
 	if task.TaskID == "" || task.Generation <= 0 || task.TraceID == "" || task.Tiers == "" {
 		return fmt.Errorf("%w: task.opened payload is incomplete", controlledchange.ErrStoreInvalid)
+	}
+	if string(task.Scope) != s.fence.Scope {
+		return fmt.Errorf("%w: task scope %q does not match the owner fence scope %q", controlledchange.ErrStoreInvalid, task.Scope, s.fence.Scope)
 	}
 	openedAt, err := parseCCEventTime(task.OpenedAt, s.now())
 	if err != nil {
@@ -231,8 +262,29 @@ func (s *ChangeStore) appendTaskClosed(ctx context.Context, record controlledcha
 		return fmt.Errorf("%w: begin task.closed: %v", journal.ErrStore, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := s.lockOpenTaskTx(ctx, tx, event.TaskID, event.Generation); err != nil {
-		return err
+	opKey := "closed:" + event.TaskID + ":" + fmt.Sprint(event.Generation)
+	var taskState string
+	err = tx.QueryRow(ctx, `SELECT state FROM agent.cc_tasks WHERE task_id = $1 AND generation = $2 FOR UPDATE`,
+		event.TaskID, event.Generation).Scan(&taskState)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return controlledchange.ErrTaskNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("%w: lock cc_tasks: %v", journal.ErrStore, err)
+	}
+	if taskState == "closed" {
+		// Ambiguous-commit replay: the close transaction committed (domain row +
+		// task.closed fact + op receipt) but the caller saw an error. The retry
+		// carries a fresh ClosedAt/payload digest, so the journal op receipt is
+		// matched by its stable semantic key instead of the request digest.
+		committed, cerr := s.ccEventAlreadyCommittedTx(ctx, tx, event.TaskID, event.Generation, opKey)
+		if cerr != nil {
+			return cerr
+		}
+		if committed {
+			return nil
+		}
+		return fmt.Errorf("%w: task generation is closed without a committed close receipt", controlledchange.ErrStoreCorrupt)
 	}
 	tag, err := tx.Exec(ctx, `UPDATE agent.cc_tasks
 		SET state = 'closed', closed_at = $3, close_reason = $4
@@ -245,7 +297,7 @@ func (s *ChangeStore) appendTaskClosed(ctx context.Context, record controlledcha
 		return fmt.Errorf("%w: task generation is not open", controlledchange.ErrTaskNotFound)
 	}
 	if _, err := s.appendEventFactTx(ctx, tx, event.TaskID, event.Generation, at,
-		"closed:"+event.TaskID+":"+fmt.Sprint(event.Generation),
+		opKey,
 		journal.FactDraft{Kind: journal.FactTaskClosed, At: at, Payload: json.RawMessage(record.Payload)}); err != nil {
 		return err
 	}
@@ -286,6 +338,20 @@ func (s *ChangeStore) appendGateChanged(ctx context.Context, record controlledch
 	if err := s.lockOpenTaskTx(ctx, tx, event.TaskID, event.Generation); err != nil {
 		return err
 	}
+	opKey := fmt.Sprintf("gate:%s:%d:%s:%s", event.TaskID, event.Generation, event.RunID, event.Gate.Status)
+	committed, err := s.ccEventAlreadyCommittedTx(ctx, tx, event.TaskID, event.Generation, opKey)
+	if err != nil {
+		return err
+	}
+	if committed {
+		// Ambiguous-commit replay (D8-safe): the previous attempt committed the
+		// gate row update + gate.transitioned fact + op receipt, but the caller
+		// received an error. A retry recomputes a fresh event At (so a different
+		// request digest); the stable semantic op key identifies the committed
+		// transition, so this is a replay and the domain row already carries the
+		// committed gate. Return success without a second fact/ordinal.
+		return nil
+	}
 	gateJSON, err := json.Marshal(event.Gate)
 	if err != nil {
 		return fmt.Errorf("%w: gate: %v", controlledchange.ErrStoreInvalid, err)
@@ -301,7 +367,6 @@ func (s *ChangeStore) appendGateChanged(ctx context.Context, record controlledch
 	if tag.RowsAffected() != 1 {
 		return fmt.Errorf("%w: task generation is not open", controlledchange.ErrTaskNotFound)
 	}
-	opKey := fmt.Sprintf("gate:%s:%d:%s:%s", event.TaskID, event.Generation, event.RunID, event.Gate.Status)
 	if _, err := s.appendEventFactTx(ctx, tx, event.TaskID, event.Generation, at, opKey,
 		journal.FactDraft{Kind: journal.FactGateTransitioned, At: at, Payload: json.RawMessage(record.Payload)}); err != nil {
 		return err
@@ -310,6 +375,28 @@ func (s *ChangeStore) appendGateChanged(ctx context.Context, record controlledch
 		return fmt.Errorf("%w: commit gate.changed: %v", journal.ErrStore, err)
 	}
 	return nil
+}
+
+// ccEventAlreadyCommittedTx reports whether the stable semantic op key of one
+// ControlledChange case event already has a committed journal_ops receipt on
+// any task case stream (initial or new-epoch continuation) of this task
+// generation. It is the idempotency check for retries after an ambiguous commit
+// (the event payload timestamp is regenerated per attempt, so the journal's
+// store-digest comparison would otherwise report ErrConflict).
+func (s *ChangeStore) ccEventAlreadyCommittedTx(ctx context.Context, tx pgx.Tx, taskID string, generation int64, opKey string) (bool, error) {
+	prefix := TaskCaseExternalKey(taskID, generation)
+	var exists bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM agent.journal_ops o
+		JOIN agent.journal_streams s ON s.stream_id = o.stream_id
+		WHERE s.kind = 'case' AND s.scope = $1
+		  AND left(s.external_key, length($2)) = $2
+		  AND o.op_kind = 'record' AND o.op_key = $3)`,
+		s.fence.Scope, prefix, opKey).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("%w: check committed case event: %v", journal.ErrStore, err)
+	}
+	return exists, nil
 }
 
 // ccEvidenceRecord mirrors controlledchange.EvidenceRecord (JSON shape shared
@@ -343,14 +430,28 @@ func (s *ChangeStore) appendEvidence(ctx context.Context, record controlledchang
 	}
 	tag, err := tx.Exec(ctx, `INSERT INTO agent.cc_evidence
 		(task_id, generation, sequence, kind, record_sha256, record, recorded_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (task_id, generation, sequence) DO NOTHING`,
 		ev.TaskID, ev.Generation, ev.Sequence, string(ev.Kind), ev.RecordSHA256,
 		string(record.Payload), at)
 	if err != nil {
 		return fmt.Errorf("%w: insert cc_evidence: %v", journal.ErrStore, err)
 	}
-	if tag.RowsAffected() != 1 {
-		return fmt.Errorf("%w: evidence row was not inserted", journal.ErrStore)
+	if tag.RowsAffected() == 0 {
+		// Ambiguous-commit replay: the evidence record of this sequence was
+		// already committed (its record digest is deterministic, derived from the
+		// result document timestamp). A retry with the identical record lets
+		// AppendCaseTx replay the committed fact/op; a retry with different
+		// content for an already committed sequence is a genuine conflict.
+		var existingSHA string
+		if err := tx.QueryRow(ctx, `SELECT record_sha256 FROM agent.cc_evidence
+			WHERE task_id=$1 AND generation=$2 AND sequence=$3`,
+			ev.TaskID, ev.Generation, ev.Sequence).Scan(&existingSHA); err != nil {
+			return fmt.Errorf("%w: read existing evidence record: %v", journal.ErrStore, err)
+		}
+		if existingSHA != ev.RecordSHA256 {
+			return fmt.Errorf("%w: evidence sequence %d is already committed with a different record", controlledchange.ErrConflict, ev.Sequence)
+		}
 	}
 	refKind, ok := evidenceKindForRecord(ev.Kind)
 	if !ok {
@@ -461,6 +562,10 @@ func (s *ChangeStore) CommitReviewDecision(ctx context.Context, scope sessioninp
 		binding.Candidate != record.Candidate || !binding.Bound {
 		return m3review.Record{}, controlledchange.ReviewBinding{}, false,
 			fmt.Errorf("%w: review binding does not match the review record", controlledchange.ErrStoreInvalid)
+	}
+	if len(binding.EvidenceRefs) == 0 {
+		return m3review.Record{}, controlledchange.ReviewBinding{}, false,
+			fmt.Errorf("%w: review.decided requires evidence refs (accept packet classes or the candidate manifest ref of a task-bound rejection)", controlledchange.ErrStoreInvalid)
 	}
 	at, err := parseCCEventTime(binding.RecordedAt, s.now())
 	if err != nil {
@@ -635,9 +740,9 @@ func (s *ChangeStore) Replay(ctx context.Context) ([]controlledchange.JournalRec
 		JOIN agent.journal_facts f ON f.stream_id = s.stream_id
 		WHERE s.kind = 'case' AND s.scope = $1
 		  AND f.kind IN ('task.opened','task.closed','gate.transitioned','evidence.recorded','review.decided')
-		ORDER BY s.created_at ASC,
+		ORDER BY COALESCE((regexp_match(s.external_key, ':gen:([0-9]+)(?::epoch:[0-9]+)?$'))[1]::bigint, 0) ASC,
 		  COALESCE((regexp_match(s.external_key, ':epoch:([0-9]+)$'))[1]::bigint, 0) ASC,
-		  s.stream_id ASC, f.seq ASC`, s.fence.Scope)
+		  s.created_at ASC, s.stream_id ASC, f.seq ASC`, s.fence.Scope)
 	if err != nil {
 		return nil, fmt.Errorf("%w: replay case facts: %v", journal.ErrStore, err)
 	}
@@ -668,7 +773,7 @@ func (s *ChangeStore) Replay(ctx context.Context) ([]controlledchange.JournalRec
 		if err != nil {
 			return nil, err
 		}
-		record, err := ccNewJournalRecord(lastSeq+1, prevSHA, kind, json.RawMessage(payload))
+		record, err := controlledchange.NewJournalRecord(lastSeq+1, prevSHA, kind, json.RawMessage(payload))
 		if err != nil {
 			return nil, err
 		}
@@ -677,32 +782,6 @@ func (s *ChangeStore) Replay(ctx context.Context) ([]controlledchange.JournalRec
 		prevSHA = record.RecordSHA256
 	}
 	return records, nil
-}
-
-// ccNewJournalRecord builds one hash-chained JournalRecord exactly like
-// controlledchange.newJournalRecord (unexported helper there) so the service's
-// replay validation accepts the rebuilt chain.
-func ccNewJournalRecord(sequence int64, previous string, kind controlledchange.EventKind, payload json.RawMessage) (controlledchange.JournalRecord, error) {
-	if kind == "" {
-		return controlledchange.JournalRecord{}, fmt.Errorf("%w: event kind is empty", controlledchange.ErrStoreInvalid)
-	}
-	record := controlledchange.JournalRecord{
-		SchemaVersion: controlledchange.JournalSchemaVersion, Sequence: sequence, Kind: kind,
-		Payload: append(json.RawMessage(nil), payload...), PrevSHA256: previous,
-	}
-	record.RecordSHA256 = ccRecordDigest(record)
-	return record, nil
-}
-
-func ccRecordDigest(r controlledchange.JournalRecord) string {
-	doc := r
-	doc.RecordSHA256 = ""
-	body, err := json.Marshal(doc)
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(body)
-	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 func (s *ChangeStore) replayEventPayload(ctx context.Context, factKind, payload string) (controlledchange.EventKind, string, error) {

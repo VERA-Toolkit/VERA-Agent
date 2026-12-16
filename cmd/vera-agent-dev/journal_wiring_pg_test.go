@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
@@ -48,9 +50,25 @@ func TestJournalWiringBuildsJournalRunConfigPostgres(t *testing.T) {
 		signalDB:     pool,
 		startupGrant: devhttp.AccessGrant{Subject: "dev:local", Scope: scope},
 	}
+	hostEpochBefore := journalOwnerEpoch(t, pool, devhttp.M3PolicyHostScope)
 	cfg := runflow.Config{Model: runflow.NewFakeModel()}
 	if err := h.buildJournalRunConfig(pool, &cfg); err != nil {
 		t.Fatalf("buildJournalRunConfig: %v", err)
+	}
+	// P2b: an M2-only devhost must NOT acquire the process-global
+	// vera-agent-host scope (it is acquired lazily only for an enabled M3
+	// journal surface), so it cannot be blocked by another host's M3 surface.
+	if got := journalOwnerEpoch(t, pool, devhttp.M3PolicyHostScope); got != hostEpochBefore {
+		t.Fatalf("M2-only buildJournalRunConfig advanced the vera-agent-host owner epoch %d -> %d; want unchanged", hostEpochBefore, got)
+	}
+	if err := h.attachM3HostOwner(ctx, nil); err != nil {
+		t.Fatalf("attachM3HostOwner(nil) = %v; want no-op for a disabled M3 surface", err)
+	}
+	if err := h.attachM3HostOwner(ctx, &devhttp.M3HostConfig{}); err != nil {
+		t.Fatalf("attachM3HostOwner(legacy M3 without journal) = %v; want no-op", err)
+	}
+	if got := journalOwnerEpoch(t, pool, devhttp.M3PolicyHostScope); got != hostEpochBefore {
+		t.Fatalf("legacy/disabled M3 surfaces advanced the host owner epoch %d -> %d; want unchanged", hostEpochBefore, got)
 	}
 	if h.journalStore == nil || h.journalFence.Epoch != 1 || h.journalFence.Scope != string(scope) {
 		t.Fatalf("journal store/fence = %v / %+v; want owned epoch 1 for scope", h.journalStore, h.journalFence)
@@ -61,6 +79,18 @@ func TestJournalWiringBuildsJournalRunConfigPostgres(t *testing.T) {
 	}
 	if cfg.Fence != h.journalFence {
 		t.Fatalf("config fence = %+v; want %+v", cfg.Fence, h.journalFence)
+	}
+	// The enabled M3 journal surface lazily acquires the host-scope fence.
+	m3Cfg := &devhttp.M3HostConfig{Journal: &devhttp.M3JournalConfig{Journal: h.journalStore, Fence: h.journalFence}}
+	if err := h.attachM3HostOwner(ctx, m3Cfg); err != nil {
+		t.Fatalf("attachM3HostOwner(enabled M3 journal): %v", err)
+	}
+	if m3Cfg.Journal.HostFence.Scope != devhttp.M3PolicyHostScope || m3Cfg.Journal.HostFence.Epoch != hostEpochBefore+1 {
+		t.Fatalf("attached host fence = %+v; want scope %s epoch %d", m3Cfg.Journal.HostFence, devhttp.M3PolicyHostScope, hostEpochBefore+1)
+	}
+	second := pgstore.NewJournal(pool)
+	if _, err := second.AcquireOwner(ctx, devhttp.M3PolicyHostScope); !errors.Is(err, journal.ErrOwnerBusy) {
+		t.Fatalf("second host owner acquire while the enabled M3 host holds the scope = %v; want ErrOwnerBusy", err)
 	}
 	if !strings.Contains(h.signalLine, "ExecutionJournal") {
 		t.Fatalf("signal audit startup line = %q; want the journal outbox description", h.signalLine)
@@ -83,15 +113,32 @@ func TestJournalWiringBuildsJournalRunConfigPostgres(t *testing.T) {
 	h.backend = nil
 	h.close()
 	svc.Close()
-	second := pgstore.NewJournal(pool)
-	defer func() { _ = second.Close() }()
-	fence2, err := second.AcquireOwner(ctx, string(scope))
+	secondScope := pgstore.NewJournal(pool)
+	defer func() { _ = secondScope.Close() }()
+	fence2, err := secondScope.AcquireOwner(ctx, string(scope))
 	if err != nil {
 		t.Fatalf("second AcquireOwner after host close: %v (owner lock leaked?)", err)
 	}
 	if fence2.Epoch != 2 {
 		t.Fatalf("second owner epoch = %d; want 2 after the first owner closed", fence2.Epoch)
 	}
+}
+
+// journalOwnerEpoch reads the current owner epoch of one journal scope (0 when
+// the scope has no owner row yet).
+func journalOwnerEpoch(t *testing.T, p *pgstore.Pool, scope string) int64 {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := p.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin owner epoch read: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var epoch int64
+	if err := tx.QueryRow(ctx, `SELECT COALESCE((SELECT epoch FROM agent.journal_owners WHERE scope=$1), 0)`, scope).Scan(&epoch); err != nil {
+		t.Fatalf("read owner epoch for scope %q: %v", scope, err)
+	}
+	return epoch
 }
 
 func ensureHostJournalPartition(t *testing.T, p *pgstore.Pool, at time.Time) {

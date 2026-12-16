@@ -175,6 +175,22 @@ func (s *JournalStore) OpenCase(ctx context.Context, spec journal.CaseSpec) (jou
 		return journal.OpenResult{}, fmt.Errorf("%w: begin open case: %w", journal.ErrStore, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	result, err := s.openCaseInTx(ctx, tx, spec, validated, digest)
+	if err != nil {
+		return journal.OpenResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return journal.OpenResult{}, fmt.Errorf("%w: commit open case: %w", journal.ErrStore, err)
+	}
+	return result, nil
+}
+
+// openCaseInTx is the shared body of OpenCase and OpenCaseTx: it locks the
+// owner fence row, resolves the trace, inserts the case stream and its first
+// facts/outbox inside the caller-owned transaction. It never commits.
+func (s *JournalStore) openCaseInTx(ctx context.Context, tx pgx.Tx, spec journal.CaseSpec,
+	validated []journal.ValidatedFact, digest string,
+) (journal.OpenResult, error) {
 	if err := lockOwnerFence(ctx, tx, spec.Fence); err != nil {
 		return journal.OpenResult{}, err
 	}
@@ -212,9 +228,6 @@ func (s *JournalStore) OpenCase(ctx context.Context, spec journal.CaseSpec) (jou
 		if _, err := tx.Exec(ctx, updateStreamSeqSQL, streamID, lastSeq, ""); err != nil {
 			return journal.OpenResult{}, fmt.Errorf("%w: update case stream seq: %w", journal.ErrStore, err)
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return journal.OpenResult{}, fmt.Errorf("%w: commit open case: %w", journal.ErrStore, err)
 	}
 	return journal.OpenResult{Stream: journal.StreamView{
 		ID: streamID, Kind: journal.KindCase, Scope: spec.Scope, ExternalKey: spec.ExternalKey,
@@ -278,49 +291,7 @@ func (s *JournalStore) OpenCaseTx(ctx context.Context, rawTx journal.Tx, spec jo
 	if err := s.requireOwnerFence(ctx, spec.Fence); err != nil {
 		return journal.OpenResult{}, err
 	}
-	if err := lockOwnerFence(ctx, tx, spec.Fence); err != nil {
-		return journal.OpenResult{}, err
-	}
-	now := s.clock().UTC()
-	traceID, err := resolveTrace(ctx, tx, spec.Trace, now)
-	if err != nil {
-		return journal.OpenResult{}, err
-	}
-	streamID, err := newJournalUUID()
-	if err != nil {
-		return journal.OpenResult{}, err
-	}
-	var inserted string
-	err = tx.QueryRow(ctx, insertCaseStreamSQL, streamID, spec.Scope, spec.ExternalKey,
-		traceID, spec.Fence.Epoch, now, digest).Scan(&inserted)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return s.replayOpenCase(ctx, tx, spec, digest)
-	}
-	if err != nil {
-		return journal.OpenResult{}, fmt.Errorf("%w: insert case stream: %w", journal.ErrStore, err)
-	}
-	lastSeq := int64(0)
-	if len(validated) > 0 {
-		plan, err := s.planAfterStream(ctx, tx, streamID, traceID, 1, spec.Trace.ParentSignalID, validated)
-		if err != nil {
-			return journal.OpenResult{}, err
-		}
-		if err := insertWritePlan(ctx, tx, streamID, plan, now); err != nil {
-			return journal.OpenResult{}, err
-		}
-		if err := updateTraceOrdinal(ctx, tx, traceID, plan.NextOrdinal); err != nil {
-			return journal.OpenResult{}, err
-		}
-		lastSeq = plan.NextSeq - 1
-		if _, err := tx.Exec(ctx, updateStreamSeqSQL, streamID, lastSeq, ""); err != nil {
-			return journal.OpenResult{}, fmt.Errorf("%w: update case stream seq: %w", journal.ErrStore, err)
-		}
-	}
-	return journal.OpenResult{Stream: journal.StreamView{
-		ID: streamID, Kind: journal.KindCase, Scope: spec.Scope, ExternalKey: spec.ExternalKey,
-		TraceID: traceID, LastSeq: lastSeq, OwnerEpoch: spec.Fence.Epoch,
-		CreatedAt: now, StartedAt: now,
-	}}, nil
+	return s.openCaseInTx(ctx, tx, spec, validated, digest)
 }
 
 // Record appends non-terminal facts to a run or case stream in one

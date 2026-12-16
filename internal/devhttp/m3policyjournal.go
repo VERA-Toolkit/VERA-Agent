@@ -142,7 +142,21 @@ func newM3JournalToolPolicy(tiers execpolicy.Tiers, contract m3WriteContract, sc
 // interface. The runflow lifecycle type-asserts RecordedToolPolicy and prefers
 // DecideRecorded; this method keeps the same recorded semantics as a fallback.
 func (p *m3JournalPolicy) Decide(ctx context.Context, proposal runflow.ToolProposal) *runflow.ToolRefusal {
-	refusal, _ := p.DecideRecorded(ctx, proposal)
+	refusal, err := p.DecideRecorded(ctx, proposal)
+	if err != nil {
+		// Fail closed: a caller of the plain ToolPolicy interface must never see
+		// a dropped DecideRecorded error as nil (= allow). The decision fact was
+		// not committed, so no tool may be admitted.
+		scope := ""
+		if p.m3ToolPolicy != nil && p.m3ToolPolicy.decider != nil {
+			scope = p.m3ToolPolicy.decider.Scope
+		}
+		return &runflow.ToolRefusal{
+			Code: "POLICY_UNAVAILABLE", Axis: "policy", Action: proposal.Tool, Scope: scope,
+			Message: "the execution-policy decision could not be committed to the journal",
+			Hint:    "do_not_retry_without_review", Escalation: true, AuditEventID: "policy-unavailable",
+		}
+	}
 	return refusal
 }
 

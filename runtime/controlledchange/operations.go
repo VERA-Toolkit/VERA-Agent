@@ -178,6 +178,27 @@ func (s *Service) publishOpened(ctx context.Context, request OpenRequest, handle
 		TraceID:        request.TraceID,
 	}
 	if _, err := s.appendEventLocked(ctx, EventTaskOpened, task); err != nil {
+		// Ambiguous-commit recovery: the store may have committed task.opened but
+		// returned an error. A durable store that exposes the committed task.opened
+		// payload lets the retry adopt the canonical Task (its original OpenedAt
+		// and TraceID) and restore the in-memory chain position instead of
+		// reporting a conflict or publishing a divergent live snapshot.
+		if reader, ok := s.cfg.Store.(TaskOpenedReader); ok {
+			if raw, found, rerr := reader.CommittedTaskOpened(ctx, request.TaskID, task.Generation); rerr == nil && found {
+				var canonical Task
+				if json.Unmarshal(raw, &canonical) == nil && canonical.TaskID == request.TaskID &&
+					canonical.Generation == task.Generation && canonical.State == TaskStateOpen {
+					record, nerr := newJournalRecord(s.lastSequence+1, s.lastRecordSHA, EventTaskOpened, canonical)
+					if nerr == nil {
+						s.lastSequence = record.Sequence
+						s.lastRecordSHA = record.RecordSHA256
+						delete(s.opening, request.TaskID)
+						s.tasks[request.TaskID] = &taskState{task: canonical, handle: handle}
+						return cloneTask(canonical), nil
+					}
+				}
+			}
+		}
 		return Task{}, err
 	}
 	delete(s.opening, request.TaskID)
@@ -338,7 +359,8 @@ func (s *Service) recordPrecheckResult(ctx context.Context, task Task, result *m
 	if err != nil {
 		return fmt.Errorf("controlledchange: encode precheck result: %w", err)
 	}
-	_, err = s.recordEvidence(ctx, task.TaskID, task.Generation, EvidencePrecheck, result.Candidate, result.ResultSHA256, document, s.now())
+	observedAt := evidenceObservedAt(result.EvaluatedAt, s.now())
+	_, err = s.recordEvidence(ctx, task.TaskID, task.Generation, EvidencePrecheck, result.Candidate, result.ResultSHA256, document, observedAt)
 	return err
 }
 
@@ -379,7 +401,8 @@ func (s *Service) Verify(ctx context.Context, taskID, attemptID, owner string) (
 	if err != nil {
 		return nil, fmt.Errorf("controlledchange: encode verification result: %w", err)
 	}
-	if _, err := s.recordEvidence(ctx, task.TaskID, task.Generation, EvidenceVerification, result.Candidate, result.ResultSHA256, document, s.now()); err != nil {
+	observedAt := evidenceObservedAt(firstNonEmptyStamp(result.FinishedAt, result.StartedAt), s.now())
+	if _, err := s.recordEvidence(ctx, task.TaskID, task.Generation, EvidenceVerification, result.Candidate, result.ResultSHA256, document, observedAt); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -442,6 +465,27 @@ func (s *Service) recordEvidence(ctx context.Context, taskID string, generation 
 	}
 	s.appendEvidenceRecordMemoryLocked(record)
 	return cloneEvidenceRecord(record), nil
+}
+
+// evidenceObservedAt returns the deterministic timestamp of one evidence record:
+// the result document's own evaluated/finished timestamp when it parses (so a
+// retry of the same result after an ambiguous commit rebuilds the identical
+// record and digest), otherwise the injected clock.
+func evidenceObservedAt(stamp string, fallback time.Time) time.Time {
+	if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(stamp)); err == nil && !parsed.IsZero() {
+		return parsed.UTC()
+	}
+	return fallback.UTC()
+}
+
+// firstNonEmptyStamp returns the first non-empty timestamp string.
+func firstNonEmptyStamp(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 // EvidenceRecords returns a copy of the append-only evidence history of the open

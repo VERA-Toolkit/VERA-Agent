@@ -22,6 +22,7 @@ package devhttp
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"time"
@@ -37,6 +38,9 @@ import (
 // PostgreSQL journal adapter implements it for the M3 policy/tier path.
 type CaseStreamLookup interface {
 	CaseStreamByExternalKey(ctx context.Context, scope, externalKey string) (journal.StreamView, error)
+	// LatestTaskCaseStream returns the current (newest-epoch) task case stream
+	// of one task generation (initial or continuation stream).
+	LatestTaskCaseStream(ctx context.Context, scope, taskID string, generation int64) (journal.StreamView, error)
 }
 
 // M3JournalConfig is the host-injected ExecutionJournal assembly of the M3
@@ -44,9 +48,6 @@ type CaseStreamLookup interface {
 type M3JournalConfig struct {
 	// Journal is the ExecutionJournal seam for run and case facts.
 	Journal journal.Journal
-	// TxJournal is the same-transaction case-fact seam (the PostgreSQL adapter
-	// implements both Journal and TxJournal).
-	TxJournal journal.TxJournal
 	// Store is the ControlledChange PG adapter (implements controlledchange.Store
 	// and ReviewCommitter; every append writes domain rows + case facts in one
 	// PostgreSQL transaction via TxJournal.AppendCaseTx).
@@ -79,6 +80,20 @@ func newM3JournalToken() (string, error) {
 		return "", fmt.Errorf("devhttp: generate journal id: %w", err)
 	}
 	return storeid.FormatUUID(raw), nil
+}
+
+// m3TaskTraceID returns the deterministic task trace of one (handler startup
+// salt, access scope, task id). Determinism makes an ambiguous-commit retry of
+// task open reuse the same trace as the committed task.opened fact, so the
+// service can adopt the canonical committed Task and the run host joins the
+// committed trace (one task, one trace).
+func m3TaskTraceID(salt, scope, taskID string) string {
+	sum := sha256.Sum256([]byte("vera-m3-task-trace:" + salt + "\x00" + scope + "\x00" + taskID))
+	var b [16]byte
+	copy(b[:], sum[:16])
+	b[6] = (b[6] & 0x0f) | 0x50 // version 5 (name-based, SHA-256 derived)
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant
+	return storeid.FormatUUID(b)
 }
 
 // declareHostTierDeclarationJournal writes the host startup tier declaration as
@@ -136,8 +151,15 @@ func (h *handler) m3TaskCaseStream(ctx context.Context, taskID string) (journal.
 	}
 	key := journal.TaskCaseExternalKey(task.TaskID, task.Generation)
 	view, err := jcfg.CaseStreams.CaseStreamByExternalKey(ctx, jcfg.Fence.Scope, key)
-	if err != nil {
-		return journal.StreamRef{}, fmt.Errorf("devhttp: resolve task case stream: %w", err)
+	if err != nil || view.OwnerEpoch != jcfg.Fence.Epoch {
+		// After a restart the initial stream belongs to an old epoch and D8
+		// forbids writing it; resolve the newest continuation stream of the
+		// current epoch instead.
+		latest, lerr := jcfg.CaseStreams.LatestTaskCaseStream(ctx, jcfg.Fence.Scope, task.TaskID, task.Generation)
+		if lerr != nil {
+			return journal.StreamRef{}, fmt.Errorf("devhttp: resolve task case stream: %w", lerr)
+		}
+		view = latest
 	}
 	if view.Kind != journal.KindCase || view.OwnerEpoch != jcfg.Fence.Epoch {
 		return journal.StreamRef{}, fmt.Errorf("%w: task case stream is not owned by the current fence epoch", journal.ErrFenced)

@@ -332,3 +332,19 @@ type ReviewCommitter interface {
 	CommitReviewDecision(ctx context.Context, scope sessioninput.Scope, record m3review.Record,
 		binding ReviewBinding) (stored m3review.Record, storedBinding ReviewBinding, replayed bool, err error)
 }
+
+// TaskOpenedReader is the optional replay seam of a durable store adapter: it
+// returns the committed task.opened payload of a task generation when one
+// exists, so Open can adopt the canonical Task after an ambiguous commit error
+// (original OpenedAt/TraceID, same generation) instead of conflicting or
+// publishing a divergent snapshot.
+type TaskOpenedReader interface {
+	CommittedTaskOpened(ctx context.Context, taskID string, generation int64) (json.RawMessage, bool, error)
+}
+
+// NewJournalRecord builds one canonical hash-chained journal record. It is the
+// single implementation used by the service and by durable store adapters that
+// rebuild the chain from committed facts (no second digest implementation).
+func NewJournalRecord(sequence int64, previous string, kind EventKind, payload any) (JournalRecord, error) {
+	return newJournalRecord(sequence, previous, kind, payload)
+}

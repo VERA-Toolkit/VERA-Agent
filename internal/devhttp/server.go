@@ -243,6 +243,13 @@ func (h *handler) setupM3() error {
 	c := h.cfg
 	var store controlledchange.Store
 	if jcfg := c.M3.Journal; jcfg != nil {
+		if h.m3TraceSalt == "" {
+			salt, err := newM3JournalToken()
+			if err != nil {
+				return fmt.Errorf("devhttp: generate the M3 trace salt: %w", err)
+			}
+			h.m3TraceSalt = salt
+		}
 		if err := h.declareHostTierDeclarationJournal(context.Background(), h.m3Tiers(), h.now()); err != nil {
 			return fmt.Errorf("devhttp: declare the M3 execution tiers at startup: %w", err)
 		}
@@ -367,6 +374,9 @@ type handler struct {
 	// is enabled without one. The fallback is declared at startup as a
 	// non-durable (partial) audit, never as a signal_log write.
 	m3Audit execpolicy.AuditSink
+	// m3TraceSalt is the per-handler startup salt of the deterministic M3 task
+	// trace ids on the journal-backed path (ambiguous-task-open retry stability).
+	m3TraceSalt string
 }
 
 type accessKey struct{}

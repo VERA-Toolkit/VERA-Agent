@@ -157,5 +157,10 @@ func TestJournalPGAppRoleGrants(t *testing.T) {
 	// cc_evidence is append-only for the app role as well.
 	if _, err := appPool.pool.Exec(ctx, `UPDATE agent.cc_evidence SET kind = kind WHERE task_id = $1`, taskID); err == nil {
 		t.Fatal("app role UPDATE cc_evidence succeeded; evidence rows must be append-only")
+	} else {
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "42501" {
+			t.Fatalf("app role UPDATE cc_evidence error = %v; want SQLSTATE 42501 permission denied", err)
+		}
 	}
 }

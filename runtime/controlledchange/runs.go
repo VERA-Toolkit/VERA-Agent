@@ -203,7 +203,8 @@ func (s *Service) recordAutoVerification(ctx context.Context, task Task, verifie
 	if err != nil {
 		return fmt.Errorf("controlledchange: encode verification result: %w", err)
 	}
-	_, err = s.recordEvidence(ctx, task.TaskID, task.Generation, EvidenceVerification, verified.Candidate, verified.ResultSHA256, document, s.now())
+	observedAt := evidenceObservedAt(firstNonEmptyStamp(verified.FinishedAt, verified.StartedAt), s.now())
+	_, err = s.recordEvidence(ctx, task.TaskID, task.Generation, EvidenceVerification, verified.Candidate, verified.ResultSHA256, document, observedAt)
 	return err
 }
 

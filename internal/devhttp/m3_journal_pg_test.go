@@ -32,6 +32,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/signallog"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/runtime/controlledchange"
 )
 
 // switchableJournalProjector lets a test keep the real signal_log projector
@@ -176,7 +177,7 @@ func newM3JournalPGEnv(t *testing.T, model runflow.Model, tiers *execpolicy.Tier
 		RunModel:       model,
 		Tiers:          tiers,
 		Journal: &M3JournalConfig{
-			Journal: js, TxJournal: js, Store: changeStore,
+			Journal: js, Store: changeStore,
 			RunReader: reader, CaseStreams: js,
 			Fence: fence, HostFence: hostFence,
 			EnsureRunSession: changeStore.EnsureRunSession,
@@ -550,11 +551,65 @@ func TestJournalPGM3SingleChain(t *testing.T) {
 			t.Fatalf("capability_ref leaked into the audit projection: %v", sigPayload)
 		}
 	}
+	// The task trace outbox is one linear causal chain: ordinals 1..N without
+	// gaps, parent_signal_id of each row equals the previous committed signal id
+	// (the task tier declaration first, then run facts and policy decisions).
+	chainRows, err := pg.raw.Query(ctx, `SELECT ordinal, signal_id::text, COALESCE(parent_signal_id::text, '')
+		FROM agent.journal_outbox WHERE trace_id=$1::uuid ORDER BY ordinal ASC`, taskTraceID)
+	if err != nil {
+		t.Fatalf("query task trace outbox chain: %v", err)
+	}
+	var chainSignals []string
+	expectedOrdinal := int64(1)
+	prevSignal := ""
+	for chainRows.Next() {
+		var ordinal int64
+		var signalID, parentID string
+		if err := chainRows.Scan(&ordinal, &signalID, &parentID); err != nil {
+			chainRows.Close()
+			t.Fatalf("scan task trace outbox row: %v", err)
+		}
+		if ordinal != expectedOrdinal {
+			chainRows.Close()
+			t.Fatalf("task trace outbox ordinal = %d; want %d (gap/duplicate)", ordinal, expectedOrdinal)
+		}
+		if parentID != prevSignal {
+			chainRows.Close()
+			t.Fatalf("task trace outbox ordinal %d parent = %q; want previous committed signal %q", ordinal, parentID, prevSignal)
+		}
+		prevSignal = signalID
+		chainSignals = append(chainSignals, signalID)
+		expectedOrdinal++
+	}
+	if err := chainRows.Err(); err != nil {
+		chainRows.Close()
+		t.Fatalf("iterate task trace outbox chain: %v", err)
+	}
+	chainRows.Close()
+	if len(chainSignals) < 5 || chainSignals[0] != tierAuditID {
+		t.Fatalf("task trace chain signals = %d first=%q; want the task tier declaration first and the run/policy rows in the same chain", len(chainSignals), chainSignals[0])
+	}
+	chainSet := make(map[string]bool, len(chainSignals))
+	for _, id := range chainSignals {
+		chainSet[id] = true
+	}
+	for _, d := range decisions {
+		if !chainSet[d.Payload["audit_event_id"].(string)] {
+			t.Fatalf("policy decision %v is not in the task trace causal chain", d.Payload["audit_event_id"])
+		}
+	}
+	var traceNextOrdinal int64
+	if err := pg.raw.QueryRow(ctx, `SELECT next_ordinal FROM agent.journal_traces WHERE trace_id=$1::uuid`, taskTraceID).Scan(&traceNextOrdinal); err != nil {
+		t.Fatalf("read task trace next_ordinal: %v", err)
+	}
+	if traceNextOrdinal-1 != int64(len(chainSignals)) {
+		t.Fatalf("task trace next_ordinal = %d with %d outbox rows; want contiguous ordinals", traceNextOrdinal, len(chainSignals))
+	}
 	if n := m3PGCount(t, pg.raw, `SELECT count(*) FROM agent.journal_outbox WHERE stream_id=$1::uuid AND delivered_at IS NULL`, taskStreamID); n != 0 {
 		t.Fatalf("pending outbox rows on the task stream = %d; want 0 after drain", n)
 	}
 	var gap journal.GapView
-	gap, err := pg.js.Gap(ctx, journal.TraceID(taskTraceID))
+	gap, err = pg.js.Gap(ctx, journal.TraceID(taskTraceID))
 	if err != nil {
 		t.Fatalf("Gap: %v", err)
 	}
@@ -1004,5 +1059,310 @@ func TestJournalPGPolicyTierDeclarations(t *testing.T) {
 	}
 	if n := m3PGCount(t, pg2.raw, `SELECT count(*) FROM agent.cc_tasks WHERE task_id=$1 AND state='open'`, gapTaskID); n != 1 {
 		t.Fatal("audit gap changed the committed task row")
+	}
+}
+
+// TestJournalPGM3PolicyDecisionCommitFailures covers the D6 deny/suspend arms
+// when their policy.decision fact cannot be committed (PostgreSQL trigger on
+// the real m3JournalPolicy path): the refusal is not reported as recorded and
+// the run fails closed with policy_decision_unrecorded — never completed, no
+// tool executed, no policy.decision fact durable, gate run_failed.
+func TestJournalPGM3PolicyDecisionCommitFailures(t *testing.T) {
+	m3JournalPGSkip(t)
+	ctx := context.Background()
+	readOnly := execpolicy.DefaultTiers()
+	arms := []struct {
+		name     string
+		decision string
+		tiers    *execpolicy.Tiers
+		writeSet []string
+		call     runflow.ToolCall
+		wantCode string
+	}{
+		{
+			name: "deny", decision: "deny", tiers: nil, writeSet: []string{"artifact.txt"},
+			call: m3ToolCall(t, "call-deny-fail", m3workspace.ToolCreateFile, map[string]string{
+				"path": "outside.txt", "content": "x", "expected_version": "absent",
+			}),
+			wantCode: "FORBIDDEN_WRITE_DOMAIN",
+		},
+		{
+			name: "suspend", decision: "suspend", tiers: &readOnly, writeSet: []string{"artifact.txt"},
+			call: m3ToolCall(t, "call-suspend-fail", m3workspace.ToolCreateFile, map[string]string{
+				"path": "artifact.txt", "content": "x", "expected_version": "absent",
+			}),
+			wantCode: "APPROVAL_REQUIRED",
+		},
+	}
+	for _, arm := range arms {
+		t.Run(arm.name, func(t *testing.T) {
+			model := m3RunToolModel(t, []runflow.ToolCall{arm.call}, "done")
+			pg := newM3JournalPGEnv(t, model, arm.tiers, m3precheck.VerdictAccept)
+			if _, err := pg.raw.Exec(ctx, `CREATE OR REPLACE FUNCTION agent.ej3_fail_policy_decision() RETURNS trigger AS $$
+				BEGIN
+					IF NEW.kind = 'policy.decision' AND NEW.payload->>'decision' = '`+arm.decision+`' THEN
+						RAISE EXCEPTION 'ej3 injected `+arm.decision+` policy decision failure';
+					END IF;
+					RETURN NEW;
+				END $$ LANGUAGE plpgsql`); err != nil {
+				t.Fatalf("create policy decision fault function: %v", err)
+			}
+			trigger := "ej3_fail_policy_" + arm.name
+			if _, err := pg.raw.Exec(ctx, `DROP TRIGGER IF EXISTS `+trigger+` ON agent.journal_facts`); err != nil {
+				t.Fatalf("drop stale policy fault trigger: %v", err)
+			}
+			if _, err := pg.raw.Exec(ctx, `CREATE TRIGGER `+trigger+` BEFORE INSERT ON agent.journal_facts
+				FOR EACH ROW EXECUTE FUNCTION agent.ej3_fail_policy_decision()`); err != nil {
+				t.Fatalf("create policy decision fault trigger: %v", err)
+			}
+			t.Cleanup(func() {
+				_, _ = pg.raw.Exec(context.Background(), `DROP TRIGGER IF EXISTS `+trigger+` ON agent.journal_facts`)
+			})
+			taskID := fmt.Sprintf("ej3-%s-fail-%x", arm.name, time.Now().UnixNano())
+			m3HostOpen(t, pg.env.handler, "", taskID, pg.env.baseline, arm.writeSet)
+			started := m3RunStart(t, pg.env.handler, taskID, "turn-1", "propose a "+arm.name+" tool call")
+			runID := runIDOf(t, started)
+			final := waitM3RunGate(t, pg.env.handler, taskID, runID)
+			if got := m3StringField(t, final, "state"); got != "failed" {
+				t.Fatalf("run state = %q; want failed (policy_decision_unrecorded) after %s fact commit failure", got, arm.decision)
+			}
+			if got := m3StringField(t, m3GateOf(t, final), "status"); got != m3GateRunFailed {
+				t.Fatalf("gate status = %q; want %q", got, m3GateRunFailed)
+			}
+			taskStreamID, _, _, _ := m3PGStreamIDs(t, pg.raw, string(pg.scope))
+			facts := loadM3PGFacts(t, pg.raw, taskStreamID)
+			if got := m3PGFactByKind(t, facts, string(journal.FactPolicyDecision)); len(got) != 0 {
+				t.Fatalf("policy.decision facts = %d after the injected %s commit failure; want 0", len(got), arm.decision)
+			}
+			var runState string
+			if err := pg.raw.QueryRow(ctx, `SELECT state FROM agent.journal_streams WHERE kind='run' AND scope=$1`,
+				string(pg.scope)).Scan(&runState); err != nil {
+				t.Fatalf("read run stream state: %v", err)
+			}
+			if runState != "failed" {
+				t.Fatalf("run stream state = %q; want failed", runState)
+			}
+			var dbGate string
+			if err := pg.raw.QueryRow(ctx, `SELECT COALESCE(gate->>'status','') FROM agent.cc_tasks WHERE task_id=$1 AND state='open'`, taskID).Scan(&dbGate); err != nil {
+				t.Fatalf("read cc_tasks gate: %v", err)
+			}
+			if dbGate != m3GateRunFailed {
+				t.Fatalf("DB gate status = %q; want %q", dbGate, m3GateRunFailed)
+			}
+			candRec := do(t, pg.env.handler, http.MethodGet, "/m3/tasks/"+taskID+"/candidate", "")
+			assertStatus(t, candRec, http.StatusOK)
+			cand := decodeBody(t, candRec)
+			if files, _ := object(t, cand, "candidate")["files"].([]any); len(files) != 0 {
+				t.Fatalf("candidate files = %v; the %s tool must not execute when its decision fact fails", files, arm.decision)
+			}
+			_ = arm.wantCode
+		})
+	}
+}
+
+// m3RestartStubHandle / m3RestartStubWorkspace are the minimal ControlledChange
+// workspace adapters of the continuation-policy test: the recovered task just
+// needs a live handle from LookupTaskHandle so the service exposes its replayed
+// state; no worktree operation is performed.
+type m3RestartStubHandle struct{ id string }
+
+func (h *m3RestartStubHandle) HandleTaskID() string { return h.id }
+
+type m3RestartStubWorkspace struct {
+	handles map[string]*m3RestartStubHandle
+}
+
+func (w *m3RestartStubWorkspace) OpenTask(context.Context, controlledchange.TaskSpec) (controlledchange.WorkspaceHandle, error) {
+	return nil, errors.New("m3RestartStubWorkspace: OpenTask not used")
+}
+
+func (w *m3RestartStubWorkspace) CloseTask(context.Context, string, controlledchange.WorkspaceHandle) error {
+	return nil
+}
+
+func (w *m3RestartStubWorkspace) Candidate(context.Context, string) (*m3workspace.Candidate, error) {
+	return nil, m3workspace.ErrTaskClosed
+}
+
+func (w *m3RestartStubWorkspace) LookupTaskHandle(taskID string) controlledchange.WorkspaceHandle {
+	if h := w.handles[taskID]; h != nil {
+		return h
+	}
+	return nil
+}
+
+type m3RestartStubVerifier struct{}
+
+func (m3RestartStubVerifier) Verify(context.Context, string, *m3workspace.Candidate, string, string) (*m3verify.Result, error) {
+	return nil, errors.New("m3RestartStubVerifier: Verify not used")
+}
+
+func (m3RestartStubVerifier) Unresolved(string) []m3verify.Unresolved { return nil }
+
+// TestJournalPGM3ContinuationPolicyStream proves P1c on real PostgreSQL: after
+// the owner epoch advances, the ControlledChange adapter writes on a new-epoch
+// continuation case stream (task:<id>:gen:<g>:epoch:<E>); the M3 policy face
+// must resolve that current-epoch stream (not the fenced initial stream) and a
+// real policy.decision fact (journal-injected audit id + outbox row) records
+// successfully on it. Writing the old-epoch stream with the new fence is
+// refused with ErrFenced.
+func TestJournalPGM3ContinuationPolicyStream(t *testing.T) {
+	m3JournalPGSkip(t)
+	ctx := context.Background()
+	pg := newM3JournalPGEnv(t, runflow.NewFakeModel(), nil, m3precheck.VerdictAccept)
+	taskID := fmt.Sprintf("ej3-cont-%x", time.Now().UnixNano())
+	m3HostOpen(t, pg.env.handler, "", taskID, pg.env.baseline, []string{"readme.txt"})
+	var generation int64
+	if err := pg.raw.QueryRow(ctx, `SELECT generation FROM agent.cc_tasks WHERE task_id=$1 AND state='open'`, taskID).Scan(&generation); err != nil {
+		t.Fatalf("read task generation: %v", err)
+	}
+	var initialStreamID, initialTraceID string
+	if err := pg.raw.QueryRow(ctx, `SELECT stream_id::text, trace_id::text FROM agent.journal_streams
+		WHERE kind='case' AND scope=$1 AND external_key=$2`,
+		string(pg.scope), journal.TaskCaseExternalKey(taskID, generation)).Scan(&initialStreamID, &initialTraceID); err != nil {
+		t.Fatalf("read initial task case stream: %v", err)
+	}
+	epochA := pg.fence.Epoch
+	pg.close()
+
+	jsB := pgstore.NewJournal(pg.pool,
+		pgstore.WithProjector(pg.project), pgstore.WithLegacyMirror(),
+		pgstore.WithOwnerHealthInterval(20*time.Millisecond),
+		pgstore.WithOutboxBackoff(func(int) time.Duration { return 0 }),
+	)
+	t.Cleanup(func() { _ = jsB.Close() })
+	fenceB, err := jsB.AcquireOwner(ctx, string(pg.scope))
+	if err != nil {
+		t.Fatalf("AcquireOwner(epoch B): %v", err)
+	}
+	if fenceB.Epoch != epochA+1 {
+		t.Fatalf("new owner epoch = %d; want %d", fenceB.Epoch, epochA+1)
+	}
+	csB, err := pgstore.NewChangeStore(pg.pool, jsB, fenceB)
+	if err != nil {
+		t.Fatalf("NewChangeStore(B): %v", err)
+	}
+	// A new-epoch ControlledChange gate event makes the adapter open the
+	// continuation case stream (old-epoch stream is fenced under D8).
+	gatePayload, err := json.Marshal(map[string]any{
+		"task_id": taskID, "generation": generation, "run_id": newPGTestUUID(t),
+		"operation_id": "op-cont-turn",
+		"gate":         map[string]any{"status": "running", "verification": "not_run"},
+		"at":           time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		t.Fatalf("marshal gate event: %v", err)
+	}
+	if err := csB.Append(ctx, controlledchange.JournalRecord{
+		SchemaVersion: controlledchange.JournalSchemaVersion, Sequence: 1,
+		Kind: controlledchange.EventGateChanged, Payload: gatePayload,
+	}); err != nil {
+		t.Fatalf("ChangeStore.Append(gate.changed) under epoch B: %v", err)
+	}
+	contKey := fmt.Sprintf("task:%s:gen:%d:epoch:%d", taskID, generation, fenceB.Epoch)
+	var contID, contTrace string
+	var contEpoch int64
+	if err := pg.raw.QueryRow(ctx, `SELECT stream_id::text, trace_id::text, owner_epoch FROM agent.journal_streams
+		WHERE kind='case' AND scope=$1 AND external_key=$2`, string(pg.scope), contKey).Scan(&contID, &contTrace, &contEpoch); err != nil {
+		t.Fatalf("read continuation case stream: %v", err)
+	}
+	if contID == initialStreamID || contTrace == initialTraceID || contEpoch != fenceB.Epoch {
+		t.Fatalf("continuation stream = %s trace %s epoch %d; want new stream/trace of epoch %d", contID, contTrace, contEpoch, fenceB.Epoch)
+	}
+	// Recovered task service over the new epoch (canonical facts replayed).
+	svcB, err := controlledchange.NewService(controlledchange.Config{
+		Store: csB,
+		Workspace: &m3RestartStubWorkspace{handles: map[string]*m3RestartStubHandle{
+			taskID: {id: taskID},
+		}},
+		Verifier: m3RestartStubVerifier{}, Reviews: pg.reader, VerifyManifest: m3verify.Manifest{}, Now: time.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewService(B): %v", err)
+	}
+	h := &handler{cc: svcB, cfg: Config{M3: &M3HostConfig{Journal: &M3JournalConfig{
+		Journal: jsB, Store: csB, CaseStreams: jsB, Fence: fenceB, HostFence: pg.hostFence,
+	}}}}
+	// The policy face resolves the current-epoch continuation stream.
+	ref, err := h.m3TaskCaseStream(ctx, taskID)
+	if err != nil {
+		t.Fatalf("m3TaskCaseStream after restart = %v; want the current-epoch continuation stream", err)
+	}
+	if ref.Kind != journal.KindCase || ref.ID != contID {
+		t.Fatalf("m3TaskCaseStream resolved %+v; want continuation stream %s", ref, contID)
+	}
+	// The new fence cannot write the old-epoch stream.
+	if _, err := jsB.Record(ctx, fenceB, journal.StreamRef{Kind: journal.KindCase, ID: initialStreamID}, "",
+		journal.FactDraft{Kind: journal.FactGateTransitioned, At: time.Now().UTC(),
+			Payload: map[string]any{"task_id": taskID, "generation": generation, "run_id": newPGTestUUID(t),
+				"gate": map[string]any{"status": "running"}, "at": time.Now().UTC().Format(time.RFC3339Nano)}}); !errors.Is(err, journal.ErrFenced) {
+		t.Fatalf("new-epoch write to initial case stream = %v; want ErrFenced", err)
+	}
+	// Record a real policy.decision fact on the resolved continuation stream.
+	event := execpolicy.AuditEvent{
+		Action: "read_file", Scope: "m3-task/" + taskID, Decision: execpolicy.DecisionAllow,
+		Tiers: execpolicy.DefaultTiers(), Enforcement: execpolicy.EnforcementStatement(execpolicy.DefaultTiers(), false),
+		At: time.Now().UTC(),
+	}
+	payload, err := policyDecisionFactPayload(event)
+	if err != nil {
+		t.Fatalf("policyDecisionFactPayload: %v", err)
+	}
+	res, err := jsB.Record(ctx, fenceB, ref, "", journal.FactDraft{
+		Kind: journal.FactPolicyDecision, At: event.At, Payload: payload,
+	})
+	if err != nil {
+		t.Fatalf("record policy.decision on continuation stream = %v; want success under the current epoch", err)
+	}
+	if res.AuditEventID == "" || res.Replayed {
+		t.Fatalf("policy.decision commit result = %+v; want a fresh journal-generated audit id", res)
+	}
+	facts, err := jsB.Facts(ctx, ref, 0)
+	if err != nil {
+		t.Fatalf("read continuation facts: %v", err)
+	}
+	foundDecision := false
+	for _, f := range facts {
+		if f.Kind != journal.FactPolicyDecision {
+			continue
+		}
+		foundDecision = true
+		var stored map[string]any
+		if err := json.Unmarshal(f.Payload, &stored); err != nil {
+			t.Fatalf("decode policy.decision payload: %v", err)
+		}
+		if stored["audit_event_id"] != res.AuditEventID {
+			t.Fatalf("stored audit_event_id = %v; want journal-generated %s", stored["audit_event_id"], res.AuditEventID)
+		}
+	}
+	if !foundDecision || len(facts) < 2 {
+		t.Fatalf("continuation facts = %v; want gate.transitioned + policy.decision", facts)
+	}
+	var outboxSignal string
+	if err := pg.raw.QueryRow(ctx, `SELECT signal_id::text FROM agent.journal_outbox
+		WHERE stream_id=$1::uuid AND fact_seq=$2`, contID, facts[len(facts)-1].Seq).Scan(&outboxSignal); err != nil {
+		t.Fatalf("policy.decision outbox row on continuation stream: %v", err)
+	}
+	if outboxSignal != res.AuditEventID {
+		t.Fatalf("outbox signal_id = %q; want audit id %q", outboxSignal, res.AuditEventID)
+	}
+	if err := drainM3Journal(t, jsB, ctx); err != nil {
+		t.Fatalf("drain continuation policy outbox: %v", err)
+	}
+	if trace, _, _, found := signalRowForAuditID(t, pg.raw, res.AuditEventID); !found || trace != contTrace {
+		t.Fatalf("projected continuation policy signal trace=%q found=%v; want continuation trace %q", trace, found, contTrace)
+	}
+	// The initial old-epoch stream still holds only its opening facts.
+	initialFacts, err := jsB.Facts(ctx, journal.StreamRef{Kind: journal.KindCase, ID: initialStreamID}, 0)
+	if err != nil {
+		t.Fatalf("read initial facts: %v", err)
+	}
+	if len(initialFacts) != 2 {
+		t.Fatalf("initial stream facts = %d; want 2 (tier declaration + task.opened, untouched by the new epoch)", len(initialFacts))
+	}
+	for _, f := range initialFacts {
+		if f.Kind == journal.FactPolicyDecision {
+			t.Fatal("policy.decision landed on the old-epoch initial stream")
+		}
 	}
 }

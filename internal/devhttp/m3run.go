@@ -169,7 +169,7 @@ func (r *m3RunHost) close() {
 // the shell there), never a generic lifecycle denial that would fall outside the
 // documented refusal set. A read-only tier therefore keeps fail-closed behaviour
 // while the refusal is decided at the policy face.
-func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runflow.Model, counters runflow.Counters, tiers execpolicy.Tiers, audit execpolicy.AuditSink, shellGrant *shelltool.Grant, runJournal *m3RunJournal) (*m3RunHost, error) {
+func buildM3RunHost(ctx context.Context, task *m3workspace.Task, scope sessioninput.Scope, model runflow.Model, counters runflow.Counters, tiers execpolicy.Tiers, audit execpolicy.AuditSink, shellGrant *shelltool.Grant, runJournal *m3RunJournal) (*m3RunHost, error) {
 	if task == nil {
 		return nil, errors.New("devhttp: M3 task is required")
 	}
@@ -226,7 +226,7 @@ func buildM3RunHost(task *m3workspace.Task, scope sessioninput.Scope, model runf
 		return nil, err
 	}
 	if runJournal != nil && runJournal.EnsureSession != nil {
-		if err := runJournal.EnsureSession(context.Background(), scope, sessionRef); err != nil {
+		if err := runJournal.EnsureSession(ctx, scope, sessionRef); err != nil {
 			if shellCancel != nil {
 				shellCancel()
 			}
