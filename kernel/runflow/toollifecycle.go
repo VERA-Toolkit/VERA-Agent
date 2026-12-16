@@ -30,7 +30,8 @@ type pendingToolCall struct {
 // budget"), while a round that executed anything — or that contains an expired
 // replay, a cancellation or an unconfirmed execution — does. The absolute
 // refusal-round bound in the run loop still terminates a refused-call loop.
-func (s *Service) executeToolRound(ctx context.Context, turn Turn, live *liveRun, round int, text string, calls []ToolCall) ([]ToolBatchSummary, toolRoundStats, error) {
+func (s *Service) executeToolRound(ctx context.Context, turn Turn, live *liveRun, round int, result GenerateResult) ([]ToolBatchSummary, toolRoundStats, error) {
+	text, calls := result.Text, result.ToolCalls
 	batchID := fmt.Sprintf("%s:tool:%d", turn.RunID, round+1)
 	inputEpoch := live.inputEpochValue()
 
@@ -101,13 +102,22 @@ func (s *Service) executeToolRound(ctx context.Context, turn Turn, live *liveRun
 	if _, err := s.appendAndPublish(turn, live, draft, nil); err != nil {
 		return nil, toolRoundStats{}, fmt.Errorf("runflow: persist tool batch record: %w", err)
 	}
-	return []ToolBatchSummary{{
+	summary := ToolBatchSummary{
 		BatchID: batchID,
 		Partial: partial,
 		Text:    text,
 		Calls:   append([]ToolCall(nil), calls...),
 		Results: results,
-	}}, stats, nil
+	}
+	if s.thinking.Enabled() && usableProviderReasoning(result) {
+		// Reasoning is kept only for an enabled run with provider provenance;
+		// a disabled run discards any stray reasoning even if a model supplied
+		// it. The adapter validates the same invariant before replay.
+		summary.ReasoningContent = result.ReasoningContent
+		summary.ReasoningPresent = true
+		summary.ReasoningProvenance = result.ReasoningProvenance
+	}
+	return []ToolBatchSummary{summary}, stats, nil
 }
 
 // firstFatalPrecheck returns the first fatal recorded-policy failure of a

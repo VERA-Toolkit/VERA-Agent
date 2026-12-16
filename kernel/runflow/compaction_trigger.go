@@ -39,6 +39,18 @@ func (s *Service) maybeCompact(ctx context.Context, turn Turn, live *liveRun, ch
 	if s.compaction == nil {
 		return
 	}
+	// C10: an enabled-thinking chain is never compacted, summarized, dropped or
+	// rewritten here. Any reasoning-bearing batch is also ineligible even if a
+	// loose model result reached the run, so the guarded path fails closed for
+	// reasoning content regardless of how it arrived.
+	if s.thinking.Enabled() {
+		return
+	}
+	for _, batch := range batches {
+		if batch.ReasoningPresent || batch.ReasoningContent != "" || batch.ReasoningProvenance != "" {
+			return
+		}
+	}
 	snapshot, err := NewContextSnapshot(s.compaction.GovernanceVersion, turn.Scope, turn.SessionID, input.Content.Text, batches)
 	if err != nil {
 		s.recordCompactionFailure(ctx, turn, live, chain, CompactionReasonInvalidSnapshot, 0)

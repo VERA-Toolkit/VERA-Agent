@@ -34,6 +34,25 @@ type Scenario struct {
 	// Deltas are the assistant text fragments sent between call.started and the
 	// terminal event.
 	Deltas []string
+	// ReasoningDeltas are the internal reasoning.delta fragments sent before
+	// the content deltas. They model the Router's separate reasoning channel.
+	ReasoningDeltas []string
+	// ReasoningContent overrides the final reasoning_content on call.completed.
+	// When nil and ReasoningDeltas is non-empty, the concatenation is sent
+	// unless OmitReasoningContent is set.
+	ReasoningContent *string
+	// OmitReasoningContent omits the final reasoning_content even when
+	// ReasoningDeltas were streamed (a malformed/legacy projection fixture).
+	OmitReasoningContent bool
+	// Transport metadata sent on call.completed when non-empty.
+	RequestedModel    string
+	ServedModel       string
+	SystemFingerprint string
+	// Usage overrides the default completed usage object. A non-nil map is
+	// marshaled verbatim, so explicit zero counts and details can be modeled.
+	Usage map[string]any
+	// Diagnostics are attached to a failed/interrupted terminal event.
+	Diagnostics []ScenarioDiagnostic
 	// ToolCalls are projected tool-call fragments sent after the text deltas, in
 	// stream order. Index may interleave. Empty fields are omitted from the
 	// frame, mirroring the Router projection.
@@ -84,6 +103,13 @@ type ToolCallDelta struct {
 	ToolCallID string
 	Name       string
 	Arguments  string
+}
+
+// ScenarioDiagnostic is one bounded unsupported-field diagnostic frame.
+type ScenarioDiagnostic struct {
+	Path   string `json:"path"`
+	Length int64  `json:"length"`
+	SHA256 string `json:"sha256"`
 }
 
 // Router is a running fake Router server. Configure Scenario (or a per-round
@@ -416,6 +442,12 @@ func (r *Router) handleDispatch(w http.ResponseWriter, rq *http.Request) {
 	}
 	fl, _ := w.(http.Flusher)
 
+	for _, delta := range sc.ReasoningDeltas {
+		if !r.waitDelta(rq, sc.DeltaDelay) {
+			return
+		}
+		writeSSEFrame(w, fl, "reasoning.delta", eventData(call, "reasoning.delta", knowledge("committed", "started", "open", "unknown"), map[string]any{"delta": delta}))
+	}
 	for _, delta := range sc.Deltas {
 		if !r.waitDelta(rq, sc.DeltaDelay) {
 			return
@@ -452,7 +484,29 @@ func (r *Router) handleDispatch(w http.ResponseWriter, rq *http.Request) {
 		}
 		completed := map[string]any{"finish_reason": finishReason}
 		if !sc.OmitUsage {
-			completed["usage"] = map[string]any{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+			if sc.Usage != nil {
+				completed["usage"] = sc.Usage
+			} else {
+				completed["usage"] = map[string]any{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+			}
+		}
+		if sc.RequestedModel != "" {
+			completed["requested_model"] = sc.RequestedModel
+		}
+		if sc.ServedModel != "" {
+			completed["served_model"] = sc.ServedModel
+		}
+		if sc.SystemFingerprint != "" {
+			completed["system_fingerprint"] = sc.SystemFingerprint
+		}
+		if sc.ReasoningContent != nil {
+			completed["reasoning_content"] = *sc.ReasoningContent
+		} else if len(sc.ReasoningDeltas) > 0 && !sc.OmitReasoningContent {
+			joined := ""
+			for _, delta := range sc.ReasoningDeltas {
+				joined += delta
+			}
+			completed["reasoning_content"] = joined
 		}
 		if !sc.OmitPriceEstimate {
 			completed["local_price_estimate"] = map[string]any{
@@ -467,17 +521,24 @@ func (r *Router) handleDispatch(w http.ResponseWriter, rq *http.Request) {
 		if code == "" {
 			code = "provider_error"
 		}
-		writeSSEFrame(w, fl, "call.failed", eventData(call, "call.failed", knowledge("committed", "started", "unknown", "unknown"), map[string]any{
-			"error": map[string]string{"code": code, "message": "fake provider failure detail"},
-		}))
+		failed := map[string]any{"error": map[string]string{"code": code, "message": "fake provider failure detail"}}
+		if len(sc.Diagnostics) > 0 {
+			failed["diagnostics"] = sc.Diagnostics
+		}
+		writeSSEFrame(w, fl, "call.failed", eventData(call, "call.failed", knowledge("committed", "started", "unknown", "unknown"), failed))
 	case "interrupted":
 		reason := sc.InterruptReason
 		if reason == "" {
 			reason = "stop_requested"
 		}
-		writeSSEFrame(w, fl, "call.interrupted", eventData(call, "call.interrupted", knowledge("committed", "started", "interrupted", "unknown"), map[string]any{
-			"reason": reason,
-		}))
+		interrupted := map[string]any{"reason": reason}
+		if sc.FinishReason != "" {
+			interrupted["finish_reason"] = sc.FinishReason
+		}
+		if len(sc.Diagnostics) > 0 {
+			interrupted["diagnostics"] = sc.Diagnostics
+		}
+		writeSSEFrame(w, fl, "call.interrupted", eventData(call, "call.interrupted", knowledge("committed", "started", "interrupted", "unknown"), interrupted))
 	}
 }
 

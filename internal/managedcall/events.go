@@ -20,6 +20,10 @@ import (
 const (
 	eventCallStarted  = "call.started"
 	eventContentDelta = "content.delta"
+	// eventReasoningDelta is the Router's internal reasoning channel. It is
+	// never a public Client event and its delta is never mixed into
+	// content.delta; the adapter accumulates it separately.
+	eventReasoningDelta = "reasoning.delta"
 	// eventToolCallDelta is one Router-projected provider tool-call fragment.
 	// It is not a complete proposal: this adapter aggregates fragments by index
 	// and only returns complete proposals for a completed stream.
@@ -47,6 +51,18 @@ const (
 	// proposal; the runflow proposal bound is 16 KiB.
 	maxToolArgumentsBytes = 16 << 10
 )
+
+// errProtocol is the sentinel for a malformed Router projection (unknown event,
+// unknown semantic field, invalid reasoning completion and similar). It is a
+// classified protocol_error failure, never a silent success or an unknown
+// provider outcome.
+var errProtocol = errors.New("protocol error")
+
+// protocolError wraps errProtocol while preserving the "protocol error:" prefix
+// of the existing diagnostics.
+func protocolError(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{errProtocol}, args...)...)
+}
 
 // errStreamLost reports a dispatch stream that ended without the one terminal
 // event. The call outcome is unconfirmed: it is never treated as success and
@@ -141,6 +157,45 @@ type dispatchEventJSON struct {
 	Reason             string             `json:"reason,omitempty"`
 	Error              *wireErrorJSON     `json:"error,omitempty"`
 	LocalPriceEstimate *eventEstimateJSON `json:"local_price_estimate,omitempty"`
+	// ReasoningContent is the optional full final provider reasoning on
+	// call.completed (enabled thinking only). It must equal the accumulated
+	// reasoning.delta fragments.
+	ReasoningContent *string `json:"reasoning_content,omitempty"`
+	// Transport metadata projected on call.completed when available.
+	RequestedModel    string `json:"requested_model,omitempty"`
+	ServedModel       string `json:"served_model,omitempty"`
+	SystemFingerprint string `json:"system_fingerprint,omitempty"`
+	// Diagnostics are bounded metadata (path/length/sha256, never raw values)
+	// attached by the Router when unknown response fields caused an explicit
+	// unsupported_response_field terminal failure.
+	Diagnostics []projectionDiagnosticJSON `json:"diagnostics,omitempty"`
+}
+
+// projectionDiagnosticJSON is the bounded unsupported-field diagnostic the
+// Router may attach to a terminal failure. It carries metadata only and is
+// never written to a log, audit payload or persisted history.
+type projectionDiagnosticJSON struct {
+	Path   string `json:"path"`
+	Length int64  `json:"length"`
+	SHA256 string `json:"sha256"`
+}
+
+// ProjectionDiagnostic is the exported metadata view of one Router diagnostic.
+type ProjectionDiagnostic struct {
+	Path   string
+	Length int64
+	SHA256 string
+}
+
+// ProjectionDiagnosticError carries Router unsupported-field diagnostics as
+// the internal cause of a classified model failure. Error() never includes raw
+// field values.
+type ProjectionDiagnosticError struct {
+	Diagnostics []ProjectionDiagnostic
+}
+
+func (e *ProjectionDiagnosticError) Error() string {
+	return fmt.Sprintf("managedcall: router reported %d unsupported response field diagnostic(s)", len(e.Diagnostics))
 }
 
 // toolCallJSON is one tool-call fragment of the Router projection. ID, name and
@@ -162,10 +217,19 @@ type eventUsageJSON struct {
 	CompletionTokens    *int64                   `json:"completion_tokens"`
 	TotalTokens         *int64                   `json:"total_tokens"`
 	PromptTokensDetails *promptTokensDetailsJSON `json:"prompt_tokens_details,omitempty"`
+	// CompletionTokensDetails carries reasoning_tokens, a breakdown of
+	// completion_tokens (never added to completion or total again).
+	CompletionTokensDetails *completionTokensDetailsJSON `json:"completion_tokens_details,omitempty"`
+	PromptCacheHitTokens    *int64                       `json:"prompt_cache_hit_tokens,omitempty"`
+	PromptCacheMissTokens   *int64                       `json:"prompt_cache_miss_tokens,omitempty"`
 }
 
 type promptTokensDetailsJSON struct {
 	CachedTokens *int64 `json:"cached_tokens"`
+}
+
+type completionTokensDetailsJSON struct {
+	ReasoningTokens *int64 `json:"reasoning_tokens"`
 }
 
 // projectedUsageValue reads one optional projected token count. A missing
@@ -213,7 +277,7 @@ func decodeDispatchEvent(frame sseFrame, want callIdentity) (*dispatchEventJSON,
 		return nil, fmt.Errorf("event name %q does not match payload type %q", frame.Event, ev.Type)
 	}
 	switch ev.Type {
-	case eventCallStarted, eventContentDelta, eventCallCompleted, eventCallFailed, eventCallInterrupted:
+	case eventCallStarted, eventContentDelta, eventReasoningDelta, eventCallCompleted, eventCallFailed, eventCallInterrupted:
 		if ev.ToolCall != nil {
 			return nil, fmt.Errorf("event type %q carries a tool_call payload", ev.Type)
 		}
@@ -233,6 +297,9 @@ func decodeDispatchEvent(frame sseFrame, want callIdentity) (*dispatchEventJSON,
 	if ev.Knowledge.P1 == "" || ev.Knowledge.Dispatch == "" || ev.Knowledge.Content == "" || ev.Knowledge.Cost == "" {
 		return nil, errors.New("event knowledge is incomplete")
 	}
+	if err := validateProjectionExtras(&ev); err != nil {
+		return nil, err
+	}
 	switch ev.Type {
 	case eventCallFailed:
 		if ev.Error == nil || ev.Error.Code == "" {
@@ -244,6 +311,69 @@ func decodeDispatchEvent(frame sseFrame, want callIdentity) (*dispatchEventJSON,
 		}
 	}
 	return &ev, nil
+}
+
+// validateProjectionExtras enforces the additive semantic field contract:
+// reasoning_content and transport metadata belong only to call.completed,
+// usage only to call.completed, and bounded diagnostics only to terminal
+// failures/interruptions.
+func validateProjectionExtras(ev *dispatchEventJSON) error {
+	if ev.ReasoningContent != nil && ev.Type != eventCallCompleted {
+		return fmt.Errorf("event type %q carries reasoning_content", ev.Type)
+	}
+	if (ev.RequestedModel != "" || ev.ServedModel != "" || ev.SystemFingerprint != "") && ev.Type != eventCallCompleted {
+		return fmt.Errorf("event type %q carries completed-only transport metadata", ev.Type)
+	}
+	if ev.Usage != nil && ev.Type != eventCallCompleted {
+		return fmt.Errorf("event type %q carries usage", ev.Type)
+	}
+	if len(ev.Diagnostics) > 0 {
+		if ev.Type != eventCallFailed && ev.Type != eventCallInterrupted {
+			return fmt.Errorf("event type %q carries diagnostics", ev.Type)
+		}
+		if err := validateProjectionDiagnostics(ev.Diagnostics); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const (
+	maxProjectionDiagnostics    = 16
+	maxProjectionDiagnosticPath = 256
+	sha256HexLength             = 64
+)
+
+func validateProjectionDiagnostics(diags []projectionDiagnosticJSON) error {
+	if len(diags) > maxProjectionDiagnostics {
+		return fmt.Errorf("diagnostics count %d exceeds the bound", len(diags))
+	}
+	for i, diag := range diags {
+		if diag.Path == "" || len(diag.Path) > maxProjectionDiagnosticPath {
+			return fmt.Errorf("diagnostic %d has an invalid path", i)
+		}
+		if diag.Length < 0 {
+			return fmt.Errorf("diagnostic %d has a negative length", i)
+		}
+		if !isLowerHexSHA256(diag.SHA256) {
+			return fmt.Errorf("diagnostic %d has an invalid sha256", i)
+		}
+	}
+	return nil
+}
+
+func isLowerHexSHA256(value string) bool {
+	if len(value) != sha256HexLength {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // terminalFailureReason maps a terminal event's Router code to a bounded reason.
@@ -258,7 +388,8 @@ func terminalFailureReason(ev *dispatchEventJSON) string {
 		code = ev.Reason
 	}
 	switch code {
-	case "provider_error", "stream_truncated", "stream_incomplete", "decode_error", "deadline_exceeded", "internal_error":
+	case "provider_error", "stream_truncated", "stream_incomplete", "decode_error", "deadline_exceeded", "internal_error",
+		"aborted", "insufficient_system_resource", "unsupported_response_field":
 		return code
 	case "canceled", "request_canceled":
 		return "canceled"
@@ -281,6 +412,12 @@ func newSSEScanner(r io.Reader) *bufio.Scanner {
 type dispatchProjection struct {
 	Text      string
 	ToolCalls []runflow.ToolCall
+	// ReasoningContent is the accumulated reasoning of an enabled-thinking
+	// call. ReasoningPresent is false for a disabled call (even if the Router
+	// sent reasoning, which is discarded) or an enabled call with no reasoning.
+	ReasoningContent    string
+	ReasoningPresent    bool
+	ReasoningProvenance string
 	// FinishReason is the provider finish_reason the completed projection
 	// reported. Normal turn/title paths keep their existing behavior; the
 	// summary path requires "stop" and rejects every other value.
@@ -296,6 +433,10 @@ type dispatchProjection struct {
 	// CostEstimate is the Router's optional, explicitly non-settled local price
 	// estimate. nil means none was reported (unknown), never zero-filled.
 	CostEstimate *eventEstimateJSON
+	// Transport metadata projected on call.completed when available.
+	RequestedModel    string
+	ServedModel       string
+	SystemFingerprint string
 }
 
 // readDispatchStream consumes one dispatch SSE stream and returns the assistant
@@ -310,8 +451,19 @@ type dispatchProjection struct {
 // terminal finish_reason is tool_calls; otherwise the outcome is reported as
 // unknown(partial) and no call is fabricated.
 func readDispatchStream(r io.Reader, want callIdentity, emit func(string) error) (dispatchProjection, error) {
+	return readDispatchStreamWithReasoning(r, want, false, emit)
+}
+
+// readDispatchStreamWithReasoning is readDispatchStream with the run's
+// immutable thinking mode. Under enabled thinking reasoning.delta fragments
+// are accumulated separately from content; the completed event's
+// reasoning_content must equal the accumulation. Under disabled thinking any
+// reasoning the Router sends is discarded and never enters the projection.
+func readDispatchStreamWithReasoning(r io.Reader, want callIdentity, reasoningEnabled bool, emit func(string) error) (dispatchProjection, error) {
 	sc := newSSEScanner(r)
 	var text strings.Builder
+	var reasoning strings.Builder
+	reasoningTotal := 0
 	toolCalls := newToolCallSet()
 	started := false
 	total := 0
@@ -328,21 +480,21 @@ func readDispatchStream(r io.Reader, want callIdentity, emit func(string) error)
 		}
 		ev, err := decodeDispatchEvent(frame, want)
 		if err != nil {
-			return fail(fmt.Errorf("protocol error: %w", err))
+			return fail(protocolError("%w", err))
 		}
 		switch ev.Type {
 		case eventCallStarted:
 			if started {
-				return fail(errors.New("protocol error: duplicate call.started"))
+				return fail(protocolError("duplicate call.started"))
 			}
 			started = true
 		case eventContentDelta:
 			if !started {
-				return fail(errors.New("protocol error: content.delta before call.started"))
+				return fail(protocolError("content.delta before call.started"))
 			}
 			total += len(ev.Delta)
 			if total > maxStreamBytes {
-				return fail(errors.New("protocol error: stream exceeds the text bound"))
+				return fail(protocolError("stream exceeds the text bound"))
 			}
 			text.WriteString(ev.Delta)
 			if emit != nil {
@@ -350,19 +502,42 @@ func readDispatchStream(r io.Reader, want callIdentity, emit func(string) error)
 					return fail(&emitFailure{err: err})
 				}
 			}
+		case eventReasoningDelta:
+			if !started {
+				return fail(protocolError("reasoning.delta before call.started"))
+			}
+			if !reasoningEnabled {
+				// C8: disabled thinking never projects, emits or persists
+				// upstream reasoning; the event is explicitly discarded.
+				continue
+			}
+			reasoningTotal += len(ev.Delta)
+			if reasoningTotal > maxStreamBytes {
+				return fail(protocolError("reasoning stream exceeds the bound"))
+			}
+			reasoning.WriteString(ev.Delta)
 		case eventToolCallDelta:
 			if !started {
-				return fail(errors.New("protocol error: tool_call.delta before call.started"))
+				return fail(protocolError("tool_call.delta before call.started"))
 			}
 			if err := toolCalls.add(ev.ToolCall); err != nil {
-				return fail(fmt.Errorf("protocol error: %w", err))
+				return fail(protocolError("%w", err))
 			}
 		case eventCallCompleted:
 			if !started {
-				return fail(errors.New("protocol error: call.completed before call.started"))
+				return fail(protocolError("call.completed before call.started"))
 			}
 			if err := ensureStreamEnd(sc); err != nil {
 				return fail(err)
+			}
+			switch ev.FinishReason {
+			case "aborted", "insufficient_system_resource":
+				// C11: an explicit interrupted/incomplete finish reason is
+				// never reported as a completed success or decode error.
+				return fail(modelFailure(ev.FinishReason, nil))
+			case "", "stop", "length", "content_filter", "tool_calls":
+			default:
+				return fail(protocolError("unsupported finish_reason %q", ev.FinishReason))
 			}
 			proposals, err := toolCalls.complete(ev.FinishReason)
 			if err != nil {
@@ -374,6 +549,25 @@ func readDispatchStream(r io.Reader, want callIdentity, emit func(string) error)
 			projection := dispatchProjection{Text: text.String(), ToolCalls: proposals, FinishReason: ev.FinishReason}
 			projection.Knowledge = ev.Knowledge
 			projection.CostEstimate = ev.LocalPriceEstimate
+			projection.RequestedModel = ev.RequestedModel
+			projection.ServedModel = ev.ServedModel
+			projection.SystemFingerprint = ev.SystemFingerprint
+			if reasoningEnabled {
+				accumulated := reasoning.String()
+				if ev.ReasoningContent != nil {
+					if *ev.ReasoningContent == "" {
+						return fail(protocolError("call.completed carried an empty reasoning_content"))
+					}
+					if *ev.ReasoningContent != accumulated {
+						return fail(protocolError("final reasoning_content does not match the accumulated reasoning deltas"))
+					}
+					projection.ReasoningContent = accumulated
+					projection.ReasoningPresent = true
+					projection.ReasoningProvenance = runflow.ReasoningProvenanceProvider
+				} else if accumulated != "" {
+					return fail(protocolError("reasoning deltas were not confirmed by the final reasoning_content"))
+				}
+			}
 			if ev.Usage != nil {
 				projection.Usage = *ev.Usage
 				projection.UsageReported = true
@@ -381,12 +575,12 @@ func readDispatchStream(r io.Reader, want callIdentity, emit func(string) error)
 			return projection, nil
 		case eventCallFailed:
 			if !started {
-				return fail(errors.New("protocol error: call.failed before call.started"))
+				return fail(protocolError("call.failed before call.started"))
 			}
-			return fail(modelFailure(terminalFailureReason(ev), nil))
+			return fail(modelFailure(terminalFailureReason(ev), diagnosticCause(ev.Diagnostics)))
 		case eventCallInterrupted:
 			if !started {
-				return fail(errors.New("protocol error: call.interrupted before call.started"))
+				return fail(protocolError("call.interrupted before call.started"))
 			}
 			switch ev.Reason {
 			case "stop_requested":
@@ -394,9 +588,22 @@ func readDispatchStream(r io.Reader, want callIdentity, emit func(string) error)
 			case "request_canceled":
 				return fail(errCanceledStream)
 			}
-			return fail(modelFailure(terminalFailureReason(ev), nil))
+			return fail(modelFailure(terminalFailureReason(ev), diagnosticCause(ev.Diagnostics)))
 		}
 	}
+}
+
+// diagnosticCause converts bounded Router diagnostics into the internal error
+// cause of a classified model failure. Raw field values are never present.
+func diagnosticCause(diags []projectionDiagnosticJSON) error {
+	if len(diags) == 0 {
+		return nil
+	}
+	out := make([]ProjectionDiagnostic, 0, len(diags))
+	for _, diag := range diags {
+		out = append(out, ProjectionDiagnostic{Path: diag.Path, Length: diag.Length, SHA256: diag.SHA256})
+	}
+	return &ProjectionDiagnosticError{Diagnostics: out}
 }
 
 // toolCallSet accumulates Router tool-call fragments by index. A fragment is
@@ -456,7 +663,7 @@ func (s *toolCallSet) add(fragment *toolCallJSON) error {
 func (s *toolCallSet) complete(finishReason string) ([]runflow.ToolCall, error) {
 	if len(s.byIndex) == 0 {
 		if finishReason == "tool_calls" {
-			return nil, errors.New("protocol error: call.completed reports tool_calls without tool call fragments")
+			return nil, protocolError("call.completed reports tool_calls without tool call fragments")
 		}
 		return nil, nil
 	}
@@ -502,7 +709,7 @@ func ensureStreamEnd(sc *bufio.Scanner) error {
 		return err
 	}
 	if frame.Event != "" || frame.sawData {
-		return errors.New("protocol error: data after the terminal event")
+		return protocolError("data after the terminal event")
 	}
 	return nil
 }

@@ -126,6 +126,12 @@ type Config struct {
 	// explicitly with a Compactor, a positive byte threshold and a governance
 	// version.
 	Compaction *CompactionConfig
+	// Thinking is the trusted host's immutable thinking policy for every run
+	// of this service. The zero value is the contract default disabled:
+	// enabled requires one of low/high/max and the journal-backed controlled
+	// model history (PostgreSQL is the authority). A run never lets the model
+	// choose or change the snapshot.
+	Thinking ThinkingSnapshot
 }
 
 // Service owns the turn/run state machine, the live event fan-out and the
@@ -162,6 +168,11 @@ type Service struct {
 	permit *ToolPermit
 	// compaction is the opted-in auto-compaction configuration; nil means off.
 	compaction *CompactionConfig
+	// thinking is the normalized immutable thinking snapshot of every run.
+	thinking ThinkingSnapshot
+	// binding is the immutable model binding persisted with every controlled
+	// model round and checked by history readers before reuse.
+	binding ModelBinding
 
 	// compactionMu serializes the check-then-compact-then-append step inside
 	// this process so two concurrent live runs of one session cannot both pass
@@ -243,6 +254,24 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	thinking, err := cfg.Thinking.Normalized()
+	if err != nil {
+		return nil, err
+	}
+	if thinking.Enabled() && cfg.Journal == nil {
+		return nil, fmt.Errorf("%w: enabled thinking requires the journal-backed controlled model history", ErrInvalid)
+	}
+	identity := ModelIdentity{}
+	if source, ok := cfg.Model.(ModelIdentitySource); ok {
+		identity = source.ModelIdentity()
+	}
+	binding := ModelBinding{
+		RequestedModel:        identity.RequestedModel,
+		Protocol:              identity.Protocol,
+		ThinkingMode:          thinking.Mode,
+		ReasoningEffort:       thinking.Effort,
+		ToolDefinitionsDigest: ToolDefinitionsDigest(cfg.ToolDefinitions),
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
 		cfg:                  cfg,
@@ -252,6 +281,8 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 		maxRefusedToolRounds: maxRefusedToolRounds,
 		permit:               permit,
 		compaction:           compaction,
+		thinking:             thinking,
+		binding:              binding,
 		journal:              journalBackend,
 		ctx:                  ctx,
 		cancel:               cancel,
@@ -547,6 +578,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 			ToolBatches:      toolBatches,
 			ToolDefinitions:  s.cfg.ToolDefinitions,
 			DerivedSegments:  derivedSegments,
+			Thinking:         s.thinking,
 		}, func(delta string) error {
 			if s.stopRequested(turn.RunID) {
 				return ErrStopRequested
@@ -564,7 +596,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		// broken audit write fails the turn rather than letting it complete
 		// untraced.
 		repliedAt := s.now()
-		if err := s.recordReply(turn, live, chain, attempt, repliedAt.Sub(dispatchedAt), result.Text, genErr); err != nil {
+		if err := s.recordReply(turn, live, chain, attempt, repliedAt.Sub(dispatchedAt), result, genErr); err != nil {
 			genErr = NewModelFailure(s.admissionFailureReason(reasonProviderReplyUnrecorded), err)
 			break
 		}
@@ -573,7 +605,14 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		if genErr != nil || len(result.ToolCalls) == 0 {
 			break
 		}
-		batches, stats, err := s.executeToolRound(live.ctx, turn, live, round, result.Text, result.ToolCalls)
+		if s.thinking.Enabled() && !usableProviderReasoning(result) {
+			// C5/C6: enabled thinking with tool continuation cannot be replayed
+			// without this round's non-empty provider-provenance reasoning.
+			// Fail before any tool executes or another request is built.
+			genErr = NewModelFailure(reasonReasoningHistoryUnavailable, nil)
+			break
+		}
+		batches, stats, err := s.executeToolRound(live.ctx, turn, live, round, result)
 		if err != nil {
 			// A tool call whose durable record cannot be written must not be
 			// reported to the model as executable. Fail closed; the call's

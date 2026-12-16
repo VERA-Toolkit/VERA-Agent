@@ -129,7 +129,11 @@ func cloneToolBatches(in []ToolBatchSummary) ([]ToolBatchSummary, error) {
 		if len(batch.Calls) != len(batch.Results) {
 			return nil, fmt.Errorf("%w: tool batch %q has %d calls and %d results", ErrInvalid, batch.BatchID, len(batch.Calls), len(batch.Results))
 		}
-		copied := ToolBatchSummary{BatchID: batch.BatchID, Partial: batch.Partial, Text: batch.Text}
+		copied := ToolBatchSummary{
+			BatchID: batch.BatchID, Partial: batch.Partial, Text: batch.Text,
+			ReasoningContent: batch.ReasoningContent, ReasoningPresent: batch.ReasoningPresent,
+			ReasoningProvenance: batch.ReasoningProvenance,
+		}
 		if batch.Calls != nil {
 			copied.Calls = make([]ToolCall, len(batch.Calls))
 		}

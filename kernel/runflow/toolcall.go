@@ -438,6 +438,15 @@ type ToolBatchSummary struct {
 	// proposed the calls. A continuing model replays it as the assistant turn
 	// of the Chat history; it is empty for a round that only proposed calls.
 	Text string `json:"text,omitempty"`
+	// ReasoningContent is the provider-returned reasoning of this round when
+	// thinking is enabled. It is replayed as the sibling reasoning_content of
+	// the assistant history message; it is never concatenated into Text.
+	// ReasoningPresent and ReasoningProvenance bind it to this run's provider
+	// reply so a missing, empty or non-provenance value fails closed before a
+	// request with enabled thinking and tools is built.
+	ReasoningContent    string `json:"reasoning_content,omitempty"`
+	ReasoningPresent    bool   `json:"reasoning_present,omitempty"`
+	ReasoningProvenance string `json:"reasoning_provenance,omitempty"`
 	// Calls are the complete proposals of this round, in projection order.
 	// Results is paired with Calls by position: Results[i] is the synthetic
 	// result of Calls[i]. Both are carried so a model adapter can replay the

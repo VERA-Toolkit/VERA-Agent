@@ -106,7 +106,10 @@ var factRegistry = map[FactKind]FactSpec{
 	FactModelDispatched: {
 		CountsAs: KindRun, WireVisible: false,
 		FromStates: []State{StateTurnStarted, StateStreaming},
-		FactKeys:   []string{"attempt"},
+		// binding is the immutable run model binding (requested model,
+		// protocol, thinking mode/effort, host tool-definition digest). It is
+		// fact-plane only and never projected into AuditSpec/signal_log.
+		FactKeys: []string{"attempt", "binding"},
 		Audit: &AuditSpec{
 			Event: "router_dispatch", Status: "dispatched", Topic: "model",
 			Source: "vera-agent", Destination: "vera-router",
@@ -118,6 +121,13 @@ var factRegistry = map[FactKind]FactSpec{
 		FromStates: []State{StateTurnStarted, StateStreaming, StateStopping},
 		FactKeys: []string{
 			"status", "reason", "attempt", "duration_ms", "content_length", "content_sha256",
+			// Controlled per-round model history (C1/C4/C9). These keys stay
+			// on the non-wire fact plane: AuditSpec.Keys below is unchanged
+			// and selects only bounded metadata, so reasoning/content/tool
+			// arguments never reach signal_log, run_events or Client payloads.
+			"history_schema", "message_id", "round", "content", "finish_reason",
+			"tool_calls", "reasoning_content", "reasoning_state", "reasoning_provenance",
+			"usage_status", "usage", "binding", "served_model", "system_fingerprint",
 		},
 		Audit: &AuditSpec{
 			Event: "provider_reply", Status: "", Topic: "model",
