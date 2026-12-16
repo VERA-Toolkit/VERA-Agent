@@ -26,7 +26,10 @@
   audit gap/retry, projection crash/ambiguous commit, policy decision audit
   ids, idempotency conflicts, concurrent lock order, delta non-projection and
   host/task policy tier declarations; `TestJournalPGParentSignalBoundary`
-  pins explicit-parent boundaries;
+  pins explicit-parent boundaries, and
+  `TestJournalPGOwnerLivenessContextCancellation` proves cancelled/deadline
+  Record, Finish and AcquireOwner calls do not revoke a healthy owner or
+  advance its epoch;
   `TestJournalPGAppRoleGrants` additionally exercises the restricted app-role
   journal write/read grants and proves facts/ops UPDATE/DELETE are denied.
 

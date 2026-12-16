@@ -3,8 +3,11 @@
 package journal
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 
@@ -453,8 +456,13 @@ func validateFactSemantics(kind FactKind, payload map[string]any) error {
 		return fmt.Errorf("%w: capability_ref is not JSON encodable: %v", ErrInvalid, err)
 	}
 	var ref contracts.CapabilityToolRef
-	if err := json.Unmarshal(encoded, &ref); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(encoded))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&ref); err != nil {
 		return fmt.Errorf("%w: capability_ref does not match contracts.CapabilityToolRef: %v", ErrInvalid, err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: capability_ref has trailing data", ErrInvalid)
 	}
 	if err := ref.Validate(); err != nil {
 		return fmt.Errorf("%w: capability_ref: %v", ErrInvalid, err)

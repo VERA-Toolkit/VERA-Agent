@@ -219,6 +219,10 @@ func TestJournalPGPolicyTierDeclarations(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION agent.ej1_reject_tier_fact()`); err != nil {
 		t.Fatalf("create tier rejection trigger: %v", err)
 	}
+	t.Cleanup(func() {
+		_, _ = p.pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS ej1_reject_tier_fact ON agent.journal_facts`)
+		_, _ = p.pool.Exec(context.Background(), `DROP FUNCTION IF EXISTS agent.ej1_reject_tier_fact()`)
+	})
 	failedScope := "m3-task/" + "task-" + ej1UUID(t)
 	fenceFailed := mustAcquire(t, js2, failedScope)
 	tracesBefore := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_traces`)
@@ -279,6 +283,9 @@ func TestJournalPGParentSignalBoundary(t *testing.T) {
 		t.Fatalf("OpenCase with explicit same-trace parent: %v", err)
 	}
 	caseRef := journal.StreamRef{Kind: journal.KindCase, ID: opened.Stream.ID}
+	if caseView, err := js.Get(ctx, caseRef); err != nil || caseView.LastSeq != 1 {
+		t.Fatalf("OpenCase First last_seq = %+v, %v; want 1", caseView, err)
+	}
 	outbox := allOutboxRows(t, p, runA.TraceID)
 	if len(outbox) != 3 {
 		t.Fatalf("outbox after OpenCase = %d; want 3", len(outbox))

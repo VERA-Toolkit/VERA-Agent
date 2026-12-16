@@ -181,7 +181,8 @@ jobs:
             TestJournalPGMessageDeltaNoAudit \
             TestJournalPGAppRoleGrants \
             TestJournalPGPolicyTierDeclarations \
-            TestJournalPGParentSignalBoundary; do
+            TestJournalPGParentSignalBoundary \
+            TestJournalPGOwnerLivenessContextCancellation; do
             case "$out" in
               *"--- PASS: $name"*) ;;
               *)

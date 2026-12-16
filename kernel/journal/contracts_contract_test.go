@@ -139,6 +139,9 @@ func TestCapabilityRefUsesContractsValidation(t *testing.T) {
 		{"digest mismatch", func(p map[string]any) { p["capability_digest"] = "other" }},
 		{"tool mismatch", func(p map[string]any) { p["tool"] = "write_file" }},
 		{"empty decision", func(p map[string]any) { p["decision"] = "" }},
+		{"unknown capability_ref field", func(p map[string]any) {
+			p["capability_ref"].(map[string]any)["unexpected"] = "x"
+		}},
 	}
 	for _, tc := range cases {
 		p := payload()

@@ -134,6 +134,11 @@ func (s *JournalStore) appendStoppingFact(ctx context.Context, tx pgx.Tx, stream
 }
 
 func stopOutcomeForTerminal(state journal.State) journal.StopOutcome {
+	// Lead ruling on R1: a new owner may not write an old-epoch stream, and
+	// RecoverOpen keeps the stream's old owner_epoch. A new-owner RequestStop
+	// on a recovered unknown stream is therefore ErrFenced before reaching this
+	// branch; StopUnknown is only a label for a current-fence terminal unknown
+	// stream if one is ever committed through a future path.
 	switch state {
 	case journal.StateStopped:
 		return journal.StopStopped

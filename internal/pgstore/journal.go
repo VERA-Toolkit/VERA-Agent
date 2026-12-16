@@ -175,6 +175,9 @@ func (s *JournalStore) AcquireOwner(ctx context.Context, scope string) (journal.
 	if scope == "" {
 		return journal.OwnerFence{}, fmt.Errorf("%w: scope is required", journal.ErrInvalid)
 	}
+	if err := ctx.Err(); err != nil {
+		return journal.OwnerFence{}, err
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -187,10 +190,22 @@ func (s *JournalStore) AcquireOwner(ctx context.Context, scope string) (journal.
 		// Synchronously confirm the dedicated connection still holds this
 		// scope's advisory lock before returning the existing fence. A stale
 		// local entry after lock/connection loss must advance the epoch.
-		if !existing.isClosed() && s.verifyOwnerAlive(ctx, existing) {
+		alive, lost, err := s.checkOwnerAlive(ctx, existing)
+		if err != nil {
+			return journal.OwnerFence{}, err
+		}
+		if alive {
+			if err := ctx.Err(); err != nil {
+				return journal.OwnerFence{}, err
+			}
 			return existing.fence, nil
 		}
-		s.markOwnerLost(existing)
+		if lost {
+			s.markOwnerLost(existing)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return journal.OwnerFence{}, err
 	}
 
 	conn, err := pgx.Connect(ctx, s.pool.config.ConnString())
@@ -262,7 +277,8 @@ func (s *JournalStore) watchOwner(entry *ownedScope) {
 		case <-entry.stop:
 			return
 		case <-ticker.C:
-			if !s.ownerHealthy(entry) {
+			_, lost, _ := s.checkOwnerAlive(context.Background(), entry)
+			if lost {
 				s.markOwnerLost(entry)
 				return
 			}
@@ -270,33 +286,41 @@ func (s *JournalStore) watchOwner(entry *ownedScope) {
 	}
 }
 
-func (s *JournalStore) ownerHealthy(entry *ownedScope) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	return s.verifyOwnerAlive(ctx, entry)
-}
-
-// verifyOwnerAlive synchronously checks on the dedicated connection that this
-// session still holds the scope's session advisory lock. It is the fail-closed
-// gate used by AcquireOwner early-return and every write path before any SQL
-// is issued on the pool.
-func (s *JournalStore) verifyOwnerAlive(ctx context.Context, entry *ownedScope) bool {
+// checkOwnerAlive synchronously checks on the dedicated connection that this
+// session still holds the scope's session advisory lock. alive=true means the
+// lock is confirmed held; lost=true means the connection is confirmed closed
+// or the lock query succeeded with ok=false. A query error on a connection
+// that is not confirmed closed returns err without declaring the owner lost.
+//
+// The liveness query uses a short timeout independent of the caller's context
+// cancellation: a cancelled or short-deadline caller must never revoke a
+// healthy owner. Callers check ctx.Err() themselves before/after this check.
+func (s *JournalStore) checkOwnerAlive(ctx context.Context, entry *ownedScope) (alive, lost bool, err error) {
 	if entry == nil || entry.conn == nil {
-		return false
+		return false, true, nil
 	}
-	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	entry.connMu.Lock()
 	defer entry.connMu.Unlock()
 	if entry.conn.PgConn().IsClosed() {
-		return false
+		return false, true, nil
 	}
 	var ok bool
-	if err := entry.conn.QueryRow(checkCtx, ownerLockAliveSQL, journalOwnerLockNS,
-		ownerLockKey(entry.fence.Scope)).Scan(&ok); err != nil {
-		return false
+	if qerr := entry.conn.QueryRow(checkCtx, ownerLockAliveSQL, journalOwnerLockNS,
+		ownerLockKey(entry.fence.Scope)).Scan(&ok); qerr != nil {
+		if entry.conn.PgConn().IsClosed() {
+			return false, true, nil
+		}
+		return false, false, fmt.Errorf("%w: verify owner lock: %w", journal.ErrStore, qerr)
 	}
-	return ok && !entry.conn.PgConn().IsClosed()
+	if entry.conn.PgConn().IsClosed() {
+		return false, true, nil
+	}
+	if !ok {
+		return false, true, nil
+	}
+	return true, false, nil
 }
 
 func (e *ownedScope) isClosed() bool {
@@ -332,6 +356,9 @@ func (s *JournalStore) shutdownOwner(entry *ownedScope) {
 // fence must name an ownership this adapter currently holds on a live
 // dedicated connection and advisory lock.
 func (s *JournalStore) requireOwned(ctx context.Context, fence journal.OwnerFence) (*ownedScope, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s == nil || fence.Scope == "" || fence.Holder == "" || fence.Epoch <= 0 {
 		return nil, journal.ErrFenced
 	}
@@ -357,11 +384,21 @@ func (s *JournalStore) requireOwned(ctx context.Context, fence journal.OwnerFenc
 	// holds the session advisory lock before any write starts. The first call
 	// after server-side lock loss must fail closed without waiting for the
 	// background watcher's next tick.
-	if !s.verifyOwnerAlive(ctx, entry) {
+	alive, lost, err := s.checkOwnerAlive(ctx, entry)
+	if err != nil {
+		return nil, err
+	}
+	if alive {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return entry, nil
+	}
+	if lost {
 		s.markOwnerLost(entry)
 		return nil, journal.ErrOwnerLost
 	}
-	return entry, nil
+	return nil, fmt.Errorf("%w: owner liveness is unconfirmed", journal.ErrStore)
 }
 
 // Close releases every dedicated owner connection (and its session advisory
