@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- Add the ExecutionJournal EJ-1 foundation (not yet wired into runflow, M3 or
+  group). PostgreSQL schema v10 is a pure additive migration creating the
+  `agent.journal_owners`, `journal_traces`, `journal_streams`, `journal_facts`,
+  `journal_ops` and `journal_outbox` tables, including the append-only fact
+  log, DDL-enforced single terminal fact per run stream, run/case identity
+  unique indexes, idempotency receipts and fixed audit outbox. The new
+  `kernel/journal` package owns the closed fact registry, run state machine,
+  owner-fenced write contracts, canonical request digests, journal-generated
+  `audit_event_id` injection and outbox dispatcher; `internal/pgstore`
+  implements the PostgreSQL adapter, fenced recovery and dedicated-connection
+  ownership lock, and `internal/journalaudit` projects committed outbox rows
+  onto the existing `signal.signal_log` writer with the frozen signal id,
+  timestamp and payload. The journal core consumes the merged public
+  `github.com/VERA-Toolkit/VERA-Core/contracts` module
+  (`v0.0.0-20261216020036-104c61269ea0`): run state and stop outcome constants
+  are contracts aliases, evidence kinds are contracts `EvidenceKind`, registry
+  wire events are contracts `EventType`s, and `policy.decision` validates
+  `capability_ref` against `contracts.CapabilityToolRef`. Real PostgreSQL tests
+  cover atomic commit including mid-transaction rollback, terminal uniqueness,
+  Stop/Cancel concurrency, fenced unknown recovery, stale fences (including
+  replay and DB/stream epoch mismatch) and immediate lock-loss fail-closed,
+  audit gap/retry, projection crash/ambiguous commit, policy decision audit
+  ids, idempotency conflicts, concurrent lock order, delta non-projection and
+  host/task policy tier declarations; `TestJournalPGParentSignalBoundary`
+  pins explicit-parent boundaries, and
+  `TestJournalPGOwnerLivenessContextCancellation` proves cancelled/deadline
+  Record, Finish and AcquireOwner calls do not revoke a healthy owner or
+  advance its epoch;
+  `TestJournalPGAppRoleGrants` additionally exercises the restricted app-role
+  journal write/read grants and proves facts/ops UPDATE/DELETE are denied.
+
 - Add an opt-in LLM session title and a compaction refresh seam. With the new
   `--title-llm` host flag (default off), a session created together with its
   first input gets a model-generated title asynchronously after admission, so

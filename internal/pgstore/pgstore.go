@@ -32,8 +32,12 @@ import "errors"
 // references intentionally unenforced during bootstrap). Version 9 makes
 // session titles mutable: it adds title_source, title_version and
 // title_updated_at, backfills existing rows as server/0, and enforces the
-// source vocabulary and the 1-80 character title bound.
-const SchemaVersion = 9
+// source vocabulary and the 1-80 character title bound. Version 10 adds the
+// ExecutionJournal EJ-1 tables agent.journal_owners, journal_traces,
+// journal_streams, journal_facts, journal_ops and journal_outbox, including the
+// DDL terminal-fact uniqueness constraints (pure addition; no existing table
+// is altered).
+const SchemaVersion = 10
 
 // WireSchemaVersion is the schema_version the P00-01 HTTP contract reserves for
 // the agent-postgres backend. It is frozen by docs/contracts/p00-01 (receipts and
