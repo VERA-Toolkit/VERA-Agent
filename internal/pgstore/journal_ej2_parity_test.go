@@ -78,6 +78,10 @@ type parityModel struct {
 	wantStop     atomic.Bool
 }
 
+func (m *parityModel) ModelIdentity() runflow.ModelIdentity {
+	return runflow.ModelIdentity{RequestedModel: "parity-test-model", Protocol: runflow.ModelProtocolOpenAIChat}
+}
+
 func (m *parityModel) Generate(_ context.Context, req runflow.GenerateRequest, emit func(string) error) (runflow.GenerateResult, error) {
 	m.calls.Add(1)
 	if m.blockInputOp != "" && req.InputOperationID == m.blockInputOp {

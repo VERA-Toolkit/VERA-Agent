@@ -214,6 +214,14 @@ type FakeModel struct {
 // NewFakeModel returns a fake model with no delay and no failure.
 func NewFakeModel() *FakeModel { return &FakeModel{} }
 
+// ModelIdentity gives the deterministic fake a stable requested model/protocol
+// for journal-backed binding in tests.
+func (m *FakeModel) ModelIdentity() ModelIdentity {
+	return ModelIdentity{RequestedModel: "fake-model", Protocol: ModelProtocolOpenAIChat}
+}
+
+var _ ModelIdentitySource = (*FakeModel)(nil)
+
 // Calls reports how many Generate calls this model received.
 func (m *FakeModel) Calls() int64 {
 	m.mu.Lock()

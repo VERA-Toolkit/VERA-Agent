@@ -144,6 +144,7 @@ var factRegistry = map[FactKind]FactSpec{
 			// and selects only bounded metadata, so reasoning/content/tool
 			// arguments never reach signal_log, run_events or Client payloads.
 			"history_schema", "message_id", "round", "content", "finish_reason",
+			"history_status",
 			"tool_calls", "reasoning_content", "reasoning_state", "reasoning_provenance",
 			"usage_status", "usage", "binding", "served_model", "system_fingerprint",
 		},

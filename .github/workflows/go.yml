@@ -197,6 +197,8 @@ jobs:
             TestJournalPGPolicyFatalBeatsStop \
             TestJournalPGFinishUnknownContract \
             TestJournalPGCompactionAuditParity \
+            TestJournalPGTraceParentV13 \
+            TestJournalPGTraceParentV12ToV13Migration \
             TestJournalPGM3RestartContinuesGateAndRebuildsReview \
             TestJournalPGM3AmbiguousCommitRetryIsIdempotent \
             TestJournalPGM3AmbiguousTaskOpenRetryIsIdempotent \
@@ -215,6 +217,67 @@ jobs:
               *"--- PASS: $name"*) ;;
               *)
                 printf 'required ExecutionJournal PG test did not report PASS: %s\n' "$name" >&2
+                exit 1
+                ;;
+            esac
+          done
+      - name: Run the PostgreSQL-gated SL2-a thinking controlled-history test
+        # Real PostgreSQL: enabled thinking + tools persists each assistant
+        # round's reasoning/content/tool_calls on the controlled fact plane,
+        # the pure-read history rebuilds it from a fresh service, and
+        # run_events/signal_log never receive reasoning or body text. A SKIP
+        # or missing exact PASS fails the job.
+        run: |
+          set -uo pipefail
+          set +e
+          out="$(go test ./internal/pgstore -run '^TestPGThinkingControlledHistoryRoundTripAndNoLeak$' -v -count=1 -timeout 10m 2>&1)"
+          status=$?
+          printf '%s\n' "$out"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          case "$out" in
+            *'--- SKIP'*)
+              printf 'SL2-a thinking PG history test was skipped even though the DSN is set\n' >&2
+              exit 1
+              ;;
+          esac
+          case "$out" in
+            *'--- PASS: TestPGThinkingControlledHistoryRoundTripAndNoLeak'*) ;;
+            *)
+              printf 'required SL2-a thinking PG history test did not report PASS\n' >&2
+              exit 1
+              ;;
+          esac
+      - name: Run the PostgreSQL-gated minimal run recovery and continuation legs
+        # Real PostgreSQL + real git worktrees: restart reattach, successor
+        # continuation with persisted reasoning/tool history, refusal without
+        # abandon, unclean-checkpoint refusal and binding-mismatch refusal.
+        # Every test must report an exact PASS; a SKIP or missing name fails.
+        run: |
+          set -uo pipefail
+          set +e
+          out="$(go test ./internal/devhttp -run '^(TestJournalPGM3RecoveryContinueAfterRestart|TestJournalPGM3RecoveryUnavailableWithoutAbandon|TestJournalPGM3ContinueRejectsUncleanCheckpoint|TestJournalPGM3ContinueRejectsBindingMismatch)$' -v -count=1 -timeout 10m 2>&1)"
+          status=$?
+          printf '%s\n' "$out"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          case "$out" in
+            *'--- SKIP'*)
+              printf 'SL2-a recovery PG tests were skipped even though the DSN is set\n' >&2
+              exit 1
+              ;;
+          esac
+          for name in \
+            TestJournalPGM3RecoveryContinueAfterRestart \
+            TestJournalPGM3RecoveryUnavailableWithoutAbandon \
+            TestJournalPGM3ContinueRejectsUncleanCheckpoint \
+            TestJournalPGM3ContinueRejectsBindingMismatch; do
+            case "$out" in
+              *"--- PASS: $name"*) ;;
+              *)
+                printf 'required SL2-a recovery PG test did not report PASS: %s\n' "$name" >&2
                 exit 1
                 ;;
             esac

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ThinkingMode is the explicit provider thinking switch of one run. It is
@@ -144,6 +145,18 @@ func (b ModelBinding) Digest() string {
 
 // Validate checks the binding's thinking rule consistency.
 func (b ModelBinding) Validate() error {
+	if strings.TrimSpace(b.RequestedModel) == "" {
+		return fmt.Errorf("%w: model binding requires a requested model", ErrInvalid)
+	}
+	if b.Protocol != ModelProtocolOpenAIChat {
+		return fmt.Errorf("%w: model binding protocol is unsupported", ErrInvalid)
+	}
+	if strings.TrimSpace(b.ToolDefinitionsDigest) == "" {
+		return fmt.Errorf("%w: model binding requires a tool definitions digest", ErrInvalid)
+	}
+	if strings.TrimSpace(b.PromptVersion) == "" {
+		return fmt.Errorf("%w: model binding requires a prompt version", ErrInvalid)
+	}
 	_, err := ThinkingSnapshot{Mode: b.ThinkingMode, Effort: b.ReasoningEffort}.Normalized()
 	if err != nil {
 		return fmt.Errorf("%w: model binding: %v", ErrInvalid, err)
@@ -188,6 +201,25 @@ const (
 // ModelHistorySchemaV1 identifies the controlled per-round model history
 // payload carried on the non-wire model.replied fact-plane fact.
 const ModelHistorySchemaV1 = "vera.model-history/v1"
+
+// ModelProtocolOpenAIChat is the only provider protocol bound into controlled
+// model history in this slice.
+const ModelProtocolOpenAIChat = "openai-chat"
+
+// Controlled history status. Only complete (successful received reply with a
+// complete finish reason) rounds may be replayed; incomplete rounds are kept
+// for diagnostics but fail closed in VerifyBinding/ToolBatches.
+const (
+	HistoryStatusComplete   = "complete"
+	HistoryStatusIncomplete = "incomplete"
+)
+
+// Bounds on controlled history loading/reconstruction.
+const (
+	maxModelHistoryRounds = 256
+	maxModelHistoryFacts  = 4096
+	maxModelHistoryBytes  = 32 << 20
+)
 
 // ErrModelHistoryUnavailable reports a controlled model history that cannot be
 // reused: legacy/unavailable rounds, a missing or empty required reasoning

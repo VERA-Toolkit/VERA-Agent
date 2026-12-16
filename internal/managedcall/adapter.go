@@ -59,7 +59,7 @@ var _ runflow.Model = (*Adapter)(nil)
 // ModelIdentity exposes the configured requested model and protocol to the run
 // service so the immutable binding is persisted with every controlled round.
 func (a *Adapter) ModelIdentity() runflow.ModelIdentity {
-	return runflow.ModelIdentity{RequestedModel: a.cfg.Model, Protocol: protocolOpenAIChat}
+	return runflow.ModelIdentity{RequestedModel: a.cfg.Model, Protocol: runflow.ModelProtocolOpenAIChat}
 }
 
 var _ runflow.ModelIdentitySource = (*Adapter)(nil)

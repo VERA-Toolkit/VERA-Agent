@@ -781,3 +781,124 @@ func TestAdapterExposesModelIdentity(t *testing.T) {
 		t.Fatalf("ModelIdentity = %+v", identity)
 	}
 }
+
+// TestRouterV2WireFixturesDecodeStrictly uses wire-shaped JSON matching the
+// merged Router PR17 (5dce2ac) projection: version 2 envelopes, reasoning.delta,
+// pointer-presence reasoning_content, usage breakdown/cache pointers,
+// interrupted observed facts, diagnostics and tool_call.delta index fragments.
+// Router rejects a response-only tool_calls[].index in request history; the
+// Agent request fixture below asserts it never emits one.
+func TestRouterV2WireFixturesDecodeStrictly(t *testing.T) {
+	call := `{"namespace":"dev:local","generation":"00000000-0000-4000-8000-000000000001","call_id":"` + testRunID + `"}`
+	knowledgeOpen := `{"p1":"committed","dispatch":"started","content":"open","cost":"unknown"}`
+	knowledgeEnded := `{"p1":"committed","dispatch":"started","content":"ended","cost":"pending"}`
+	knowledgeInterrupted := `{"p1":"committed","dispatch":"started","content":"interrupted","cost":"pending"}`
+	knowledgeFailed := `{"p1":"committed","dispatch":"started","content":"unknown","cost":"unknown"}`
+	estimate := `{"currency":"USD","unit":"micro-USD","input_tokens":10,"output_tokens":5,"input_micro_usd":5,"output_micro_usd":10,"total_micro_usd":15,"basis":"fixed-local-price, not a provider bill","settled":false}`
+	usage := `{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":4},"completion_tokens_details":{"reasoning_tokens":3},"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":6}`
+	started := testFrame("call.started", `{"version":2,"type":"call.started","call":`+call+`,"knowledge":`+knowledgeOpen+`}`)
+	wantCall := testCall(testRunID)
+
+	t.Run("completed-reasoning-usage", func(t *testing.T) {
+		stream := started +
+			testFrame("reasoning.delta", `{"version":2,"type":"reasoning.delta","call":`+call+`,"delta":"First think. ","knowledge":`+knowledgeOpen+`}`) +
+			testFrame("reasoning.delta", `{"version":2,"type":"reasoning.delta","call":`+call+`,"delta":"Second step.","knowledge":`+knowledgeOpen+`}`) +
+			testFrame("content.delta", `{"version":2,"type":"content.delta","call":`+call+`,"delta":"hi","knowledge":`+knowledgeOpen+`}`) +
+			testFrame("call.completed", `{"version":2,"type":"call.completed","call":`+call+`,"finish_reason":"stop","usage":`+usage+`,"knowledge":`+knowledgeEnded+`,"local_price_estimate":`+estimate+`,"reasoning_content":"First think. Second step.","requested_model":"deepseek-flash","served_model":"deepseek-flash","system_fingerprint":"fp_sse"}`)
+		projection, err := readDispatchStreamWithReasoning(strings.NewReader(stream), wantCall, true, nil)
+		if err != nil {
+			t.Fatalf("Router v2 completed fixture rejected: %v", err)
+		}
+		if projection.ReasoningContent != "First think. Second step." || !projection.ReasoningPresent ||
+			projection.ReasoningProvenance != runflow.ReasoningProvenanceProvider || projection.Text != "hi" {
+			t.Fatalf("completed projection = %+v", projection)
+		}
+		if projection.RequestedModel != "deepseek-flash" || projection.ServedModel != "deepseek-flash" ||
+			projection.SystemFingerprint != "fp_sse" || projection.CostEstimate == nil {
+			t.Fatalf("completed metadata = %+v", projection)
+		}
+		if !projection.UsageReported || projection.Usage.PromptTokens == nil || *projection.Usage.PromptTokens != 10 ||
+			projection.Usage.CompletionTokens == nil || *projection.Usage.CompletionTokens != 5 ||
+			projection.Usage.TotalTokens == nil || *projection.Usage.TotalTokens != 15 ||
+			projection.Usage.CompletionTokensDetails == nil || projection.Usage.CompletionTokensDetails.ReasoningTokens == nil ||
+			*projection.Usage.CompletionTokensDetails.ReasoningTokens != 3 ||
+			projection.Usage.PromptTokensDetails == nil || projection.Usage.PromptTokensDetails.CachedTokens == nil ||
+			*projection.Usage.PromptTokensDetails.CachedTokens != 4 ||
+			projection.Usage.PromptCacheHitTokens == nil || *projection.Usage.PromptCacheHitTokens != 4 ||
+			projection.Usage.PromptCacheMissTokens == nil || *projection.Usage.PromptCacheMissTokens != 6 {
+			t.Fatalf("completed usage = %+v", projection.Usage)
+		}
+	})
+
+	t.Run("interrupted-aborted-observed-facts", func(t *testing.T) {
+		stream := started +
+			testFrame("reasoning.delta", `{"version":2,"type":"reasoning.delta","call":`+call+`,"delta":"partial","knowledge":`+knowledgeOpen+`}`) +
+			testFrame("call.interrupted", `{"version":2,"type":"call.interrupted","call":`+call+`,"finish_reason":"aborted","usage":`+usage+`,"knowledge":`+knowledgeInterrupted+`,"reason":"aborted","local_price_estimate":`+estimate+`,"requested_model":"deepseek-flash","served_model":"deepseek-flash","system_fingerprint":"fp_abort"}`)
+		projection, err := readDispatchStreamWithReasoning(strings.NewReader(stream), wantCall, true, nil)
+		if err == nil || runflow.ModelErrorReason(err) != "aborted" {
+			t.Fatalf("interrupted fixture err = %v; want aborted", err)
+		}
+		if !projection.UsageReported || projection.Usage.CompletionTokensDetails == nil ||
+			projection.Usage.CompletionTokensDetails.ReasoningTokens == nil ||
+			*projection.Usage.CompletionTokensDetails.ReasoningTokens != 3 {
+			t.Fatalf("interrupted observed usage lost: %+v", projection)
+		}
+		if projection.ServedModel != "deepseek-flash" || projection.SystemFingerprint != "fp_abort" ||
+			projection.CostEstimate == nil || projection.Knowledge.Cost != "pending" || projection.Knowledge.Content != "interrupted" {
+			t.Fatalf("interrupted observed metadata = %+v", projection)
+		}
+		if projection.ReasoningPresent || projection.ReasoningContent != "" {
+			t.Fatalf("interrupted fixture kept partial reasoning: %+v", projection)
+		}
+	})
+
+	t.Run("failed-unsupported-diagnostics", func(t *testing.T) {
+		diag := `[{"path":"$.choices[0].message.annotations","length":12,"sha256":"` + strings.Repeat("a", 64) + `"}]`
+		stream := started +
+			testFrame("call.failed", `{"version":2,"type":"call.failed","call":`+call+`,"knowledge":`+knowledgeFailed+`,"error":{"code":"unsupported_response_field","message":"bounded"},"diagnostics":`+diag+`}`)
+		_, err := readDispatchStreamWithReasoning(strings.NewReader(stream), wantCall, true, nil)
+		if err == nil || runflow.ModelErrorReason(err) != "unsupported_response_field" {
+			t.Fatalf("failed fixture err = %v; want unsupported_response_field", err)
+		}
+		var diagErr *ProjectionDiagnosticError
+		if !errors.As(err, &diagErr) || len(diagErr.Diagnostics) != 1 ||
+			diagErr.Diagnostics[0].Path != "$.choices[0].message.annotations" {
+			t.Fatalf("failed fixture diagnostics = %v", err)
+		}
+	})
+
+	t.Run("tool-call-delta-index-and-request-without-index", func(t *testing.T) {
+		stream := started +
+			testFrame("tool_call.delta", `{"version":2,"type":"tool_call.delta","call":`+call+`,"tool_call":{"index":0,"tool_call_id":"call_a","name":"read_file","arguments":"{\"path\":\"a.txt\"}"},"knowledge":`+knowledgeOpen+`}`) +
+			testFrame("call.completed", `{"version":2,"type":"call.completed","call":`+call+`,"finish_reason":"tool_calls","knowledge":`+knowledgeEnded+`,"requested_model":"deepseek-flash"}`)
+		projection, err := readDispatchStreamWithReasoning(strings.NewReader(stream), wantCall, false, nil)
+		if err != nil {
+			t.Fatalf("tool_call.delta fixture rejected: %v", err)
+		}
+		if len(projection.ToolCalls) != 1 || projection.ToolCalls[0].ToolCallID != "call_a" ||
+			projection.ToolCalls[0].Tool != "read_file" || string(projection.ToolCalls[0].Arguments) != `{"path":"a.txt"}` {
+			t.Fatalf("tool_call.delta projection = %+v", projection.ToolCalls)
+		}
+		batch := reasoningBatch("reasoning", true, runflow.ReasoningProvenanceProvider)
+		raw, err := buildChatRequestWithThinking(testModel, "hi", []runflow.ToolBatchSummary{batch}, nil, nil, enabledSnapshot(runflow.ReasoningEffortLow))
+		if err != nil {
+			t.Fatalf("build request for history fixture: %v", err)
+		}
+		var chat map[string]any
+		if err := json.Unmarshal(raw, &chat); err != nil {
+			t.Fatal(err)
+		}
+		messages := chat["messages"].([]any)
+		assistant := messages[2].(map[string]any)
+		calls := assistant["tool_calls"].([]any)
+		callObj := calls[0].(map[string]any)
+		for _, forbidden := range []string{"index"} {
+			if _, present := callObj[forbidden]; present {
+				t.Fatalf("Agent request history emitted Router-rejected response-only field %q: %v", forbidden, callObj)
+			}
+		}
+		if callObj["id"] != "call-1" || callObj["type"] != "function" {
+			t.Fatalf("assistant tool_call fixture = %v", callObj)
+		}
+	})
+}

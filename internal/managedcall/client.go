@@ -30,7 +30,7 @@ const (
 )
 
 const (
-	protocolOpenAIChat = "openai-chat"
+	protocolOpenAIChat = runflow.ModelProtocolOpenAIChat
 	// projectionVersionHeader negotiates the Router->Agent SSE projection
 	// version. The Agent always sends 2 on every dispatch POST (including
 	// explicitly disabled title/summary calls): v2 carries reasoning.delta,

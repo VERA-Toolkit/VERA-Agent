@@ -240,6 +240,14 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 		return nil, fmt.Errorf("%w: enabled thinking requires the journal-backed controlled model history", ErrInvalid)
 	}
 	binding := modelBindingOf(cfg, thinking)
+	if cfg.Journal != nil {
+		// Controlled journal history is replayed by binding; every
+		// journal-backed run must have the transport identity of its model
+		// (requested model + protocol), never an empty binding.
+		if err := binding.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: journal-backed run requires a model identity source with requested model and protocol", err)
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
 		cfg:                  cfg,

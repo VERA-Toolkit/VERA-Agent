@@ -5,6 +5,7 @@ package pgstore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,10 @@ type thinkingHistoryPGModel struct {
 	mu       sync.Mutex
 	calls    int
 	sawBatch bool
+}
+
+func (m *thinkingHistoryPGModel) ModelIdentity() runflow.ModelIdentity {
+	return runflow.ModelIdentity{RequestedModel: "deepseek-flash", Protocol: runflow.ModelProtocolOpenAIChat}
 }
 
 func (m *thinkingHistoryPGModel) Generate(_ context.Context, req runflow.GenerateRequest, emit func(string) error) (runflow.GenerateResult, error) {
@@ -119,8 +124,31 @@ func TestPGThinkingControlledHistoryRoundTripAndNoLeak(t *testing.T) {
 		second.Usage == nil || second.Usage.ReasoningTokens == nil || *second.Usage.ReasoningTokens != 0 {
 		t.Fatalf("round 1 = %+v", second)
 	}
-	if err := history.VerifyBinding(history.Binding); err != nil {
-		t.Fatalf("VerifyBinding: %v", err)
+	if history.Binding.RequestedModel != "deepseek-flash" || history.Binding.Protocol != "openai-chat" ||
+		history.Binding.PromptVersion != runflow.ModelPromptVersionV1 || history.Binding.ThinkingMode != runflow.ThinkingEnabled ||
+		history.Binding.ReasoningEffort != runflow.ReasoningEffortHigh {
+		t.Fatalf("history binding = %+v; want explicit requested model/protocol/thinking/prompt version", history.Binding)
+	}
+	expected := runflow.ModelBinding{
+		RequestedModel: "deepseek-flash", Protocol: runflow.ModelProtocolOpenAIChat,
+		ThinkingMode: runflow.ThinkingEnabled, ReasoningEffort: runflow.ReasoningEffortHigh,
+		ToolDefinitionsDigest: runflow.ToolDefinitionsDigest(nil), PromptVersion: runflow.ModelPromptVersionV1,
+	}
+	if err := history.VerifyBinding(expected); err != nil {
+		t.Fatalf("VerifyBinding(expected explicit binding): %v", err)
+	}
+	wrongModel := expected
+	wrongModel.RequestedModel = "another-model"
+	if err := history.VerifyBinding(wrongModel); !errors.Is(err, runflow.ErrModelHistoryUnavailable) {
+		t.Fatalf("VerifyBinding(wrong requested model) = %v; want ErrModelHistoryUnavailable", err)
+	}
+	wrongProtocol := expected
+	wrongProtocol.Protocol = "another-protocol"
+	if err := history.VerifyBinding(wrongProtocol); !errors.Is(err, runflow.ErrInvalid) {
+		t.Fatalf("VerifyBinding(wrong protocol) = %v; want ErrInvalid", err)
+	}
+	if err := history.VerifyBinding(expected); err != nil {
+		t.Fatalf("VerifyBinding after mismatches: %v", err)
 	}
 	rebuilt, err := history.ToolBatches()
 	if err != nil || len(rebuilt) != 1 || rebuilt[0].ReasoningContent != "pg reasoning one" {

@@ -58,6 +58,12 @@ func (m *recoveryStubModel) Generate(ctx context.Context, req runflow.GenerateRe
 	return fn(call, req, emit)
 }
 
+// ModelIdentity gives the recovery stub the transport identity required for a
+// journal-backed controlled run binding.
+func (m *recoveryStubModel) ModelIdentity() runflow.ModelIdentity {
+	return runflow.ModelIdentity{RequestedModel: "recovery-test-model", Protocol: runflow.ModelProtocolOpenAIChat}
+}
+
 func (m *recoveryStubModel) snapshot() (calls int, requests []runflow.GenerateRequest) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -384,7 +384,73 @@ func TestNewServiceThinkingAdmission(t *testing.T) {
 	if h.svc.thinking.Mode != ThinkingEnabled || h.svc.thinking.Effort != ReasoningEffortLow {
 		t.Fatalf("service thinking = %+v", h.svc.thinking)
 	}
+	// Journal-backed runs require a real model identity; an enabled or
+	// journal-backed service with an identity-less/empty-identity model is
+	// refused before any run exists.
+	for _, tc := range []struct {
+		name    string
+		model   Model
+		enabled bool
+	}{
+		{"no-identity-enabled", noIdentityModel{}, true},
+		{"no-identity-journal-disabled", noIdentityModel{}, false},
+		{"empty-requested-model", fixedIdentityModel{ModelIdentity{Protocol: ModelProtocolOpenAIChat}}, true},
+		{"empty-protocol", fixedIdentityModel{ModelIdentity{RequestedModel: "deepseek-flash"}}, true},
+		{"wrong-protocol", fixedIdentityModel{ModelIdentity{RequestedModel: "deepseek-flash", Protocol: "other"}}, true},
+		{"empty-requested-model-disabled", fixedIdentityModel{ModelIdentity{Protocol: ModelProtocolOpenAIChat}}, false},
+	} {
+		fence := testFence()
+		mj := newMemoryJournal(fence)
+		thinking := ThinkingSnapshot{Mode: ThinkingDisabled}
+		if tc.enabled {
+			thinking = enabled
+		}
+		if _, err := newLegacyServiceForTest(Config{
+			Journal: mj, Fence: fence, Reader: mj, Model: tc.model, Thinking: thinking,
+		}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("newService(%s) = %v; want ErrInvalid", tc.name, err)
+		}
+	}
+	// Explicit ModelBinding validation rejects every missing identity/version
+	// component and an unsupported protocol.
+	complete := ModelBinding{
+		RequestedModel: "deepseek-flash", Protocol: ModelProtocolOpenAIChat,
+		ThinkingMode: ThinkingEnabled, ReasoningEffort: ReasoningEffortLow,
+		ToolDefinitionsDigest: ToolDefinitionsDigest(nil), PromptVersion: ModelPromptVersionV1,
+	}
+	if err := complete.Validate(); err != nil {
+		t.Fatalf("complete binding Validate: %v", err)
+	}
+	for _, mutate := range []func(*ModelBinding){
+		func(b *ModelBinding) { b.RequestedModel = "" },
+		func(b *ModelBinding) { b.Protocol = "" },
+		func(b *ModelBinding) { b.Protocol = "other" },
+		func(b *ModelBinding) { b.ToolDefinitionsDigest = "" },
+		func(b *ModelBinding) { b.PromptVersion = "" },
+		func(b *ModelBinding) { b.ReasoningEffort = "" },
+		func(b *ModelBinding) { b.ThinkingMode = ThinkingDisabled },
+	} {
+		bad := complete
+		mutate(&bad)
+		if err := bad.Validate(); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("ModelBinding.Validate(%+v) = %v; want ErrInvalid", bad, err)
+		}
+	}
 }
+
+type noIdentityModel struct{}
+
+func (noIdentityModel) Generate(context.Context, GenerateRequest, func(string) error) (GenerateResult, error) {
+	return GenerateResult{}, errors.New("noIdentityModel: unused")
+}
+
+type fixedIdentityModel struct{ identity ModelIdentity }
+
+func (fixedIdentityModel) Generate(context.Context, GenerateRequest, func(string) error) (GenerateResult, error) {
+	return GenerateResult{}, errors.New("fixedIdentityModel: unused")
+}
+
+func (m fixedIdentityModel) ModelIdentity() ModelIdentity { return m.identity }
 
 func TestEnabledThinkingToolLoopPersistsAndRebuildsControlledHistory(t *testing.T) {
 	snapshot := ThinkingSnapshot{Mode: ThinkingEnabled, Effort: ReasoningEffortHigh}
@@ -470,13 +536,23 @@ func TestEnabledThinkingToolLoopPersistsAndRebuildsControlledHistory(t *testing.
 		t.Fatalf("history legacy/rounds = %v/%d; want 2 controlled rounds", history.Legacy, len(history.Rounds))
 	}
 	if !history.BindingPresent || history.Binding.ThinkingMode != ThinkingEnabled ||
-		history.Binding.ReasoningEffort != ReasoningEffortHigh ||
+		history.Binding.ReasoningEffort != ReasoningEffortHigh || history.Binding.RequestedModel != "scripted-test-model" ||
+		history.Binding.Protocol != ModelProtocolOpenAIChat || history.Binding.PromptVersion != ModelPromptVersionV1 ||
 		history.Binding.ToolDefinitionsDigest != ToolDefinitionsDigest(h.definitions) {
 		t.Fatalf("history binding = %+v", history.Binding)
 	}
+	expectedBinding := ModelBinding{
+		RequestedModel: "scripted-test-model", Protocol: ModelProtocolOpenAIChat,
+		ThinkingMode: ThinkingEnabled, ReasoningEffort: ReasoningEffortHigh,
+		ToolDefinitionsDigest: ToolDefinitionsDigest(h.definitions), PromptVersion: ModelPromptVersionV1,
+	}
+	if history.Binding != expectedBinding {
+		t.Fatalf("history binding = %+v; want explicit %+v", history.Binding, expectedBinding)
+	}
 	first := history.Rounds[0]
 	if first.Attempt != 1 || first.Round != 0 || first.MessageID != turn.MessageID ||
-		first.Content != "Looking up " || first.FinishReason != "tool_calls" {
+		first.Content != "Looking up " || first.FinishReason != "tool_calls" ||
+		first.HistoryStatus != HistoryStatusComplete {
 		t.Fatalf("round 0 identity/content = %+v", first)
 	}
 	if first.ReasoningState != ReasoningStatePresent || !first.ReasoningPresent ||
@@ -502,22 +578,23 @@ func TestEnabledThinkingToolLoopPersistsAndRebuildsControlledHistory(t *testing.
 	}
 	second := history.Rounds[1]
 	if second.Attempt != 2 || second.Round != 1 || second.Content != "done" ||
-		second.ReasoningContent != "round two reasoning" || second.FinishReason != "stop" {
+		second.ReasoningContent != "round two reasoning" || second.FinishReason != "stop" ||
+		second.HistoryStatus != HistoryStatusComplete {
 		t.Fatalf("round 1 = %+v", second)
 	}
 	if second.Usage == nil || second.Usage.ReasoningTokens == nil || *second.Usage.ReasoningTokens != 0 {
 		t.Fatalf("round 1 explicit-zero reasoning_tokens = %+v; want reported 0", second.Usage)
 	}
 	// Pure-read binding verification and ToolBatches rebuild.
-	if err := history.VerifyBinding(history.Binding); err != nil {
-		t.Fatalf("VerifyBinding(same) = %v", err)
+	if err := history.VerifyBinding(expectedBinding); err != nil {
+		t.Fatalf("VerifyBinding(expected) = %v", err)
 	}
-	wrongEffort := history.Binding
+	wrongEffort := expectedBinding
 	wrongEffort.ReasoningEffort = ReasoningEffortLow
 	if err := history.VerifyBinding(wrongEffort); !errors.Is(err, ErrModelHistoryUnavailable) {
 		t.Fatalf("VerifyBinding(wrong effort) = %v; want ErrModelHistoryUnavailable", err)
 	}
-	wrongDigest := history.Binding
+	wrongDigest := expectedBinding
 	wrongDigest.ToolDefinitionsDigest = "sha256:other"
 	if err := history.VerifyBinding(wrongDigest); !errors.Is(err, ErrModelHistoryUnavailable) {
 		t.Fatalf("VerifyBinding(wrong digest) = %v; want ErrModelHistoryUnavailable", err)
@@ -563,6 +640,9 @@ func TestEnabledThinkingToolLoopPersistsAndRebuildsControlledHistory(t *testing.
 			}
 			if payload["history_schema"] != ModelHistorySchemaV1 || payload["message_id"] != string(turn.MessageID) {
 				t.Fatalf("model.replied controlled metadata = %v", payload)
+			}
+			if payload["history_status"] != HistoryStatusComplete {
+				t.Fatalf("model.replied history_status = %v; want complete", payload["history_status"])
 			}
 			if _, ok := payload["binding"]; !ok {
 				t.Fatalf("model.replied has no binding: %v", payload)
@@ -917,6 +997,9 @@ func TestInterruptedObservedUsageAndModelFactsPersisted(t *testing.T) {
 	if round.Status != SignalStatusFailed || round.Reason != "aborted" || round.FinishReason != "aborted" {
 		t.Fatalf("interrupted round status/reason/finish = %+v", round)
 	}
+	if round.HistoryStatus != HistoryStatusIncomplete {
+		t.Fatalf("interrupted round history_status = %q; want incomplete", round.HistoryStatus)
+	}
 	if round.UsageStatus != UsageStatusReported || round.Usage == nil ||
 		round.Usage.PromptTokens == nil || *round.Usage.PromptTokens != 10 ||
 		round.Usage.CompletionTokens == nil || *round.Usage.CompletionTokens != 7 ||
@@ -930,6 +1013,17 @@ func TestInterruptedObservedUsageAndModelFactsPersisted(t *testing.T) {
 	}
 	if round.ReasoningState != ReasoningStateAbsent || round.ReasoningPresent || round.ReasoningContent != "" {
 		t.Fatalf("interrupted round reasoning = %+v; partial reasoning must stay absent", round)
+	}
+	expectedBinding := ModelBinding{
+		RequestedModel: "scripted-test-model", Protocol: ModelProtocolOpenAIChat,
+		ThinkingMode: ThinkingEnabled, ReasoningEffort: ReasoningEffortLow,
+		ToolDefinitionsDigest: ToolDefinitionsDigest(nil), PromptVersion: ModelPromptVersionV1,
+	}
+	if err := history.VerifyBinding(expectedBinding); !errors.Is(err, ErrModelHistoryUnavailable) {
+		t.Fatalf("VerifyBinding(interrupted history) = %v; want ErrModelHistoryUnavailable", err)
+	}
+	if _, err := history.ToolBatches(); !errors.Is(err, ErrModelHistoryUnavailable) {
+		t.Fatalf("ToolBatches(interrupted history) = %v; want ErrModelHistoryUnavailable", err)
 	}
 	for _, fact := range h.journal.factsForRun(t, turn.RunID) {
 		if fact.Kind != journal.FactModelReplied {
@@ -1024,8 +1118,8 @@ func TestCompactionIsSkippedForThinkingWithReasoning(t *testing.T) {
 	}
 }
 
-func TestContextSnapshotCloneKeepsReasoningFields(t *testing.T) {
-	batch := ToolBatchSummary{
+func TestContextSnapshotRefusesReasoningBearingBatches(t *testing.T) {
+	reasoningBatch := ToolBatchSummary{
 		BatchID: "b1", Text: "calling read", ReasoningContent: "kept reasoning",
 		ReasoningPresent: true, ReasoningProvenance: ReasoningProvenanceProvider,
 		Calls: []ToolCall{readFileCall("call-1", "a.txt")},
@@ -1034,16 +1128,35 @@ func TestContextSnapshotCloneKeepsReasoningFields(t *testing.T) {
 			Output: json.RawMessage(`{"content":"alpha hello"}`),
 		}},
 	}
-	snapshot, err := NewContextSnapshot("gov-1", testScope, testSession, "prompt", []ToolBatchSummary{batch})
+	if _, err := NewContextSnapshot("gov-1", testScope, testSession, "prompt", []ToolBatchSummary{reasoningBatch}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("NewContextSnapshot(reasoning-bearing batch) = %v; want ErrInvalid", err)
+	}
+	// The legacy v1 snapshot encoding/hash for non-reasoning batches is
+	// unchanged and contains no reasoning fields.
+	plain := reasoningBatch
+	plain.ReasoningContent, plain.ReasoningPresent, plain.ReasoningProvenance = "", false, ""
+	snapshot, err := NewContextSnapshot("gov-1", testScope, testSession, "prompt", []ToolBatchSummary{plain})
 	if err != nil {
 		t.Fatalf("NewContextSnapshot: %v", err)
 	}
-	if len(snapshot.ToolBatches) != 1 || snapshot.ToolBatches[0].ReasoningContent != "kept reasoning" ||
-		!snapshot.ToolBatches[0].ReasoningPresent || snapshot.ToolBatches[0].ReasoningProvenance != ReasoningProvenanceProvider {
-		t.Fatalf("snapshot dropped reasoning fields: %+v", snapshot.ToolBatches)
+	if snapshot.SchemaVersion != ContextSnapshotSchema {
+		t.Fatalf("snapshot schema = %q; want unchanged v1", snapshot.SchemaVersion)
+	}
+	canonical, err := snapshot.canonicalPrefix()
+	if err != nil {
+		t.Fatalf("canonicalPrefix: %v", err)
+	}
+	if strings.Contains(string(canonical), "reasoning") {
+		t.Fatalf("v1 snapshot encoding gained reasoning: %s", canonical)
 	}
 	if err := snapshot.VerifyFrozen(); err != nil {
 		t.Fatalf("VerifyFrozen: %v", err)
+	}
+	// A frozen snapshot whose serialized copy carries reasoning is rejected.
+	mutated := snapshot
+	mutated.ToolBatches = []ToolBatchSummary{reasoningBatch}
+	if err := mutated.VerifyFrozen(); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("VerifyFrozen(reasoning-bearing) = %v; want ErrInvalid", err)
 	}
 }
 
@@ -1071,9 +1184,9 @@ func TestLegacyAndMismatchedHistoryFailClosedWithoutBackfill(t *testing.T) {
 		t.Fatal("legacy facts were rewritten/backfilled")
 	}
 	expected := ModelBinding{
-		RequestedModel: "deepseek-flash", Protocol: "openai-chat",
+		RequestedModel: "deepseek-flash", Protocol: ModelProtocolOpenAIChat,
 		ThinkingMode: ThinkingEnabled, ReasoningEffort: ReasoningEffortLow,
-		ToolDefinitionsDigest: ToolDefinitionsDigest(nil),
+		ToolDefinitionsDigest: ToolDefinitionsDigest(nil), PromptVersion: ModelPromptVersionV1,
 	}
 	if err := history.VerifyBinding(expected); !errors.Is(err, ErrModelHistoryUnavailable) {
 		t.Fatalf("VerifyBinding(legacy) = %v; want ErrModelHistoryUnavailable", err)
@@ -1085,13 +1198,15 @@ func TestLegacyAndMismatchedHistoryFailClosedWithoutBackfill(t *testing.T) {
 	// A controlled round whose binding disagrees with its dispatched binding fails closed.
 	enabledBinding := expected
 	disabledBinding := ModelBinding{
-		RequestedModel: "deepseek-flash", Protocol: "openai-chat",
+		RequestedModel: "deepseek-flash", Protocol: ModelProtocolOpenAIChat,
 		ThinkingMode: ThinkingDisabled, ToolDefinitionsDigest: ToolDefinitionsDigest(nil),
+		PromptVersion: ModelPromptVersionV1,
 	}
 	dispatchPayload, _ := json.Marshal(map[string]any{"attempt": 1, "binding": disabledBinding})
 	replyPayload, _ := json.Marshal(map[string]any{
 		"history_schema": ModelHistorySchemaV1, "message_id": string(stream.MessageID),
-		"round": 0, "attempt": 1, "status": "received", "content": "x", "finish_reason": "stop",
+		"history_status": HistoryStatusComplete,
+		"round":          0, "attempt": 1, "status": "received", "content": "x", "finish_reason": "stop",
 		"reasoning_state": ReasoningStatePresent, "reasoning_content": "r",
 		"reasoning_provenance": ReasoningProvenanceProvider,
 		"usage_status":         UsageStatusUnknown, "binding": enabledBinding,
@@ -1102,5 +1217,192 @@ func TestLegacyAndMismatchedHistoryFailClosedWithoutBackfill(t *testing.T) {
 	}
 	if _, err := BuildModelHistory(stream, mismatchedFacts); !errors.Is(err, ErrModelHistoryUnavailable) {
 		t.Fatalf("BuildModelHistory(binding mismatch) = %v; want ErrModelHistoryUnavailable", err)
+	}
+}
+
+func controlledHistoryFixture(calls []modelHistoryToolCall, results []ToolCallResult) (journal.StreamView, []journal.Fact, ModelBinding) {
+	binding := ModelBinding{
+		RequestedModel: "fixture-model", Protocol: ModelProtocolOpenAIChat,
+		ThinkingMode: ThinkingEnabled, ReasoningEffort: ReasoningEffortLow,
+		ToolDefinitionsDigest: ToolDefinitionsDigest(nil), PromptVersion: ModelPromptVersionV1,
+	}
+	stream := journal.StreamView{
+		ID: "stream-fixture", Kind: journal.KindRun, Scope: string(testScope),
+		RunID: "00000000-0000-4000-8000-000000000201", TurnID: "00000000-0000-4000-8000-000000000202",
+		MessageID: "00000000-0000-4000-8000-000000000203",
+	}
+	dispatchPayload, _ := json.Marshal(map[string]any{"attempt": 1, "binding": binding})
+	replyPayload, _ := json.Marshal(map[string]any{
+		"history_schema": ModelHistorySchemaV1, "history_status": HistoryStatusComplete,
+		"message_id": string(stream.MessageID), "round": 0, "attempt": 1, "status": SignalStatusReceived,
+		"content": "calling", "finish_reason": "tool_calls", "tool_calls": calls,
+		"reasoning_state": ReasoningStatePresent, "reasoning_content": "reasoning",
+		"reasoning_provenance": ReasoningProvenanceProvider,
+		"usage_status":         UsageStatusUnknown, "binding": binding,
+	})
+	facts := []journal.Fact{
+		{Seq: 1, Kind: journal.FactModelDispatched, Payload: dispatchPayload},
+		{Seq: 2, Kind: journal.FactModelReplied, Payload: replyPayload},
+	}
+	seq := int64(3)
+	for _, result := range results {
+		resultJSON, _ := json.Marshal(result)
+		payload, _ := json.Marshal(map[string]any{"batch_id": "b1", "result": json.RawMessage(resultJSON)})
+		facts = append(facts, journal.Fact{Seq: seq, Kind: journal.FactToolCallSettled, Payload: payload})
+		seq++
+	}
+	batchPayload, _ := json.Marshal(map[string]any{
+		"batch_id": "b1", "round": 1, "calls": len(calls), "executed": len(results),
+		"partial": false, "dispositions": map[string]int{"executed": len(results)},
+	})
+	facts = append(facts, journal.Fact{Seq: seq, Kind: journal.FactToolBatchSettled, Payload: batchPayload})
+	return stream, facts, binding
+}
+
+func TestControlledHistoryValidatesToolCallResultPairing(t *testing.T) {
+	call := func(id, tool string) modelHistoryToolCall {
+		return modelHistoryToolCall{ToolCallID: id, Tool: tool, Arguments: `{"path":"a.txt"}`}
+	}
+	result := func(id, tool string) ToolCallResult {
+		return ToolCallResult{
+			ToolCallID: id, Tool: tool, ToolDisposition: ToolExecuted,
+			Output: json.RawMessage(`{"content":"alpha hello"}`),
+		}
+	}
+	stream, facts, binding := controlledHistoryFixture(
+		[]modelHistoryToolCall{call("call-1", "read_file")},
+		[]ToolCallResult{result("call-1", "read_file")},
+	)
+	valid, err := BuildModelHistory(stream, facts)
+	if err != nil {
+		t.Fatalf("BuildModelHistory(valid pairing): %v", err)
+	}
+	if err := valid.VerifyBinding(binding); err != nil {
+		t.Fatalf("VerifyBinding(valid pairing): %v", err)
+	}
+	batches, err := valid.ToolBatches()
+	if err != nil || len(batches) != 1 || len(batches[0].Calls) != 1 || len(batches[0].Results) != 1 ||
+		batches[0].Results[0].ToolCallID != "call-1" || batches[0].Results[0].Tool != "read_file" {
+		t.Fatalf("ToolBatches(valid pairing) = %+v, %v", batches, err)
+	}
+
+	cases := []struct {
+		name      string
+		calls     []modelHistoryToolCall
+		results   []ToolCallResult
+		dropBatch bool
+	}{
+		{"mismatched-id", []modelHistoryToolCall{call("call-1", "read_file")}, []ToolCallResult{result("call-2", "read_file")}, false},
+		{"mismatched-tool", []modelHistoryToolCall{call("call-1", "read_file")}, []ToolCallResult{result("call-1", "other_tool")}, false},
+		{"missing-result", []modelHistoryToolCall{call("call-1", "read_file"), call("call-2", "read_file")}, []ToolCallResult{result("call-1", "read_file")}, false},
+		{"extra-result", []modelHistoryToolCall{call("call-1", "read_file")}, []ToolCallResult{result("call-1", "read_file"), result("call-2", "read_file")}, false},
+		{"reordered-results", []modelHistoryToolCall{call("call-1", "read_file"), call("call-2", "read_file")}, []ToolCallResult{result("call-2", "read_file"), result("call-1", "read_file")}, false},
+		{"duplicate-call-id", []modelHistoryToolCall{call("call-1", "read_file"), call("call-1", "read_file")}, []ToolCallResult{result("call-1", "read_file"), result("call-1", "read_file")}, false},
+		{"duplicate-result-id", []modelHistoryToolCall{call("call-1", "read_file"), call("call-2", "read_file")}, []ToolCallResult{result("call-1", "read_file"), result("call-1", "read_file")}, false},
+		{"incomplete-result", []modelHistoryToolCall{call("call-1", "read_file")}, []ToolCallResult{result("", "read_file")}, false},
+		{"results-without-batch", []modelHistoryToolCall{call("call-1", "read_file")}, []ToolCallResult{result("call-1", "read_file")}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stream, facts, _ := controlledHistoryFixture(tc.calls, tc.results)
+			if tc.dropBatch {
+				facts = facts[:len(facts)-1]
+			}
+			if _, err := BuildModelHistory(stream, facts); !errors.Is(err, ErrModelHistoryUnavailable) && !errors.Is(err, ErrInvalid) {
+				t.Fatalf("BuildModelHistory(%s) = %v; want fail-closed ErrInvalid/ErrModelHistoryUnavailable", tc.name, err)
+			}
+		})
+	}
+	// Empty, binding-only and legacy histories are never usable tool history.
+	if _, err := (ModelHistory{}).ToolBatches(); !errors.Is(err, ErrModelHistoryUnavailable) {
+		t.Fatalf("ToolBatches(empty) = %v; want ErrModelHistoryUnavailable", err)
+	}
+	boundOnly := ModelHistory{Binding: binding, BindingPresent: true}
+	if _, err := boundOnly.ToolBatches(); !errors.Is(err, ErrModelHistoryUnavailable) {
+		t.Fatalf("ToolBatches(binding-only) = %v; want ErrModelHistoryUnavailable", err)
+	}
+	if err := boundOnly.VerifyBinding(binding); !errors.Is(err, ErrModelHistoryUnavailable) {
+		t.Fatalf("VerifyBinding(binding-only) = %v; want ErrModelHistoryUnavailable", err)
+	}
+}
+
+func TestFailedRoundWithToolCallsIsRecordedButNeverReplayable(t *testing.T) {
+	snapshot := ThinkingSnapshot{Mode: ThinkingEnabled, Effort: ReasoningEffortLow}
+	model := newScriptedModel(func(GenerateRequest, func(string) error) (GenerateResult, error) {
+		return GenerateResult{
+			Text: "partial tool round", FinishReason: "tool_calls",
+			ToolCalls:        []ToolCall{readFileCall("call-1", "a.txt")},
+			ReasoningContent: "failed round reasoning", ReasoningPresent: true,
+			ReasoningProvenance: ReasoningProvenanceProvider,
+		}, NewModelFailure("provider_error", nil)
+	})
+	h := newJournalThinkingHarness(t, model, snapshot, true)
+	turn := h.harness.start(t, testSession, "request-1", "input-1")
+	view := h.harness.waitTerminal(t, turn.RunID)
+	if view.Turn.State != StateFailed {
+		t.Fatalf("state = %s; want failed", view.Turn.State)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	history, err := h.svc.ReadModelHistory(ctx, testScope, turn.RunID)
+	if err != nil {
+		t.Fatalf("ReadModelHistory: %v", err)
+	}
+	if len(history.Rounds) != 1 {
+		t.Fatalf("rounds = %d; want 1", len(history.Rounds))
+	}
+	round := history.Rounds[0]
+	if round.HistoryStatus != HistoryStatusIncomplete || round.Status != SignalStatusFailed ||
+		round.Reason != "provider_error" || len(round.ToolCalls) != 1 {
+		t.Fatalf("failed round = %+v; want incomplete failed round retaining tool calls for diagnostics", round)
+	}
+	expected := ModelBinding{
+		RequestedModel: "scripted-test-model", Protocol: ModelProtocolOpenAIChat,
+		ThinkingMode: ThinkingEnabled, ReasoningEffort: ReasoningEffortLow,
+		ToolDefinitionsDigest: ToolDefinitionsDigest(h.definitions), PromptVersion: ModelPromptVersionV1,
+	}
+	if err := history.VerifyBinding(expected); !errors.Is(err, ErrModelHistoryUnavailable) {
+		t.Fatalf("VerifyBinding(failed history) = %v; want ErrModelHistoryUnavailable", err)
+	}
+	if _, err := history.ToolBatches(); !errors.Is(err, ErrModelHistoryUnavailable) {
+		t.Fatalf("ToolBatches(failed history) = %v; want ErrModelHistoryUnavailable", err)
+	}
+	for _, fact := range h.journal.factsForRun(t, turn.RunID) {
+		if fact.Kind != journal.FactModelReplied {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(fact.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload["history_status"] != HistoryStatusIncomplete {
+			t.Fatalf("failed model.replied history_status = %v; want incomplete", payload["history_status"])
+		}
+	}
+}
+
+func TestModelHistoryBoundsFailClosed(t *testing.T) {
+	stream := journal.StreamView{
+		ID: "stream-bounds", Kind: journal.KindRun, Scope: string(testScope),
+		RunID: "00000000-0000-4000-8000-000000000301", TurnID: "00000000-0000-4000-8000-000000000302",
+		MessageID: "00000000-0000-4000-8000-000000000303",
+	}
+	tooManyFacts := make([]journal.Fact, maxModelHistoryFacts+1)
+	if _, err := BuildModelHistory(stream, tooManyFacts); !errors.Is(err, ErrModelHistoryUnavailable) {
+		t.Fatalf("BuildModelHistory(too many facts) = %v; want ErrModelHistoryUnavailable", err)
+	}
+	tooBig := []journal.Fact{{Seq: 1, Kind: journal.FactModelReplied, Payload: json.RawMessage(strings.Repeat("x", maxModelHistoryBytes+1))}}
+	if _, err := BuildModelHistory(stream, tooBig); !errors.Is(err, ErrModelHistoryUnavailable) {
+		t.Fatalf("BuildModelHistory(payload too large) = %v; want ErrModelHistoryUnavailable", err)
+	}
+	tooManyRounds := make([]journal.Fact, 0, maxModelHistoryRounds+1)
+	for i := 0; i < maxModelHistoryRounds+1; i++ {
+		tooManyRounds = append(tooManyRounds, journal.Fact{
+			Seq: int64(i + 1), Kind: journal.FactModelReplied,
+			Payload: json.RawMessage(`{"attempt":1,"status":"received"}`),
+		})
+	}
+	if _, err := BuildModelHistory(stream, tooManyRounds); !errors.Is(err, ErrModelHistoryUnavailable) {
+		t.Fatalf("BuildModelHistory(too many rounds) = %v; want ErrModelHistoryUnavailable", err)
 	}
 }

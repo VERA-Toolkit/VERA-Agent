@@ -199,16 +199,16 @@ func (s *Service) validateLineage(segments []*lineageSegment) (string, int, []To
 				}
 				return "", 0, nil, 0, 0, continueError(ErrLineageMismatch, "controlled history is unusable: %v", err)
 			}
+			segmentBatches, err := segment.history.ToolBatches()
+			if err != nil {
+				return "", 0, nil, 0, 0, continueError(ErrLegacyHistoryUnavailable, "predecessor tool history is unavailable: %v", err)
+			}
+			batches = append(batches, segmentBatches...)
 		}
 		totalRounds += len(segment.history.Rounds)
 		if totalRounds > maxLineageRounds {
 			return "", 0, nil, 0, 0, continueError(ErrRecoveryBound, "run lineage exceeds the round bound")
 		}
-		segmentBatches, err := segment.history.ToolBatches()
-		if err != nil {
-			return "", 0, nil, 0, 0, continueError(ErrLegacyHistoryUnavailable, "predecessor tool history is unavailable: %v", err)
-		}
-		batches = append(batches, segmentBatches...)
 	}
 	executed, refused := lineageToolRoundCounts(batches)
 	return root.text, totalRounds, batches, executed, refused, nil

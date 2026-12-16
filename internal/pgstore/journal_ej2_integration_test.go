@@ -308,6 +308,10 @@ type ej2ScriptModel struct {
 	calls atomic.Int64
 }
 
+func (m *ej2ScriptModel) ModelIdentity() runflow.ModelIdentity {
+	return runflow.ModelIdentity{RequestedModel: "ej2-script-model", Protocol: runflow.ModelProtocolOpenAIChat}
+}
+
 func (m *ej2ScriptModel) Generate(ctx context.Context, _ runflow.GenerateRequest, emit func(string) error) (runflow.GenerateResult, error) {
 	n := int(m.calls.Add(1))
 	m.mu.Lock()

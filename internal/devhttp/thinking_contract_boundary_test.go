@@ -3,9 +3,11 @@
 package devhttp
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
@@ -32,5 +34,18 @@ func TestPublicRunEventVocabularyStaysClosedWithoutReasoning(t *testing.T) {
 	// the public message shape has no such field and is used for turn views.
 	if !seen[contracts.EventMessageDelta] || !seen[contracts.EventTurnCompleted] {
 		t.Fatal("expected public lifecycle events are missing")
+	}
+	// Public history carriers exposed to clients must not gain a reasoning
+	// field. (The client module itself is a separate module with its own pin.)
+	for _, typ := range []reflect.Type{
+		reflect.TypeOf(runflow.TurnView{}), reflect.TypeOf(runflow.Message{}),
+		reflect.TypeOf(runflow.Event{}), reflect.TypeOf(contracts.EventEnvelope{}),
+	} {
+		for i := 0; i < typ.NumField(); i++ {
+			name := strings.ToLower(typ.Field(i).Name)
+			if strings.Contains(name, "reasoning") || strings.Contains(name, "thinking") {
+				t.Fatalf("public carrier %s gained field %q", typ.Name(), typ.Field(i).Name)
+			}
+		}
 	}
 }

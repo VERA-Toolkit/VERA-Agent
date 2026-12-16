@@ -50,6 +50,14 @@ func (s *Service) addControlledModelRound(meta map[string]any, turn Turn, attemp
 		}
 	}
 	meta["history_schema"] = ModelHistorySchemaV1
+	// Only a successfully received, complete reply may be replayed later. A
+	// failed, interrupted, aborted or finish-less round is recorded for
+	// diagnostics but is never usable controlled history.
+	historyStatus := HistoryStatusIncomplete
+	if genErr == nil && isCompleteFinishReason(result.FinishReason) {
+		historyStatus = HistoryStatusComplete
+	}
+	meta["history_status"] = historyStatus
 	meta["message_id"] = string(turn.MessageID)
 	meta["round"] = attempt - 1
 	meta["content"] = result.Text
@@ -108,6 +116,7 @@ type ModelRound struct {
 	Attempt             int
 	Round               int
 	MessageID           MessageID
+	HistoryStatus       string
 	Content             string
 	ReasoningContent    string
 	ReasoningPresent    bool
@@ -186,6 +195,7 @@ type dispatchBindingPayload struct {
 // strict decoder accepts facts written by the current code.
 type replyHistoryPayload struct {
 	HistorySchema       string                 `json:"history_schema"`
+	HistoryStatus       string                 `json:"history_status"`
 	MessageID           string                 `json:"message_id"`
 	Round               *int                   `json:"round"`
 	Attempt             int                    `json:"attempt"`
@@ -225,6 +235,16 @@ func BuildModelHistory(stream journal.StreamView, facts []journal.Fact) (ModelHi
 	if stream.Kind != "" && stream.Kind != journal.KindRun {
 		return ModelHistory{}, fmt.Errorf("%w: model history requires a run stream", ErrInvalid)
 	}
+	if len(facts) > maxModelHistoryFacts {
+		return ModelHistory{}, fmt.Errorf("%w: %w: model history has too many facts", ErrInvalid, ErrModelHistoryUnavailable)
+	}
+	totalBytes := 0
+	for _, fact := range facts {
+		totalBytes += len(fact.Payload)
+		if totalBytes > maxModelHistoryBytes {
+			return ModelHistory{}, fmt.Errorf("%w: %w: model history exceeds the payload bound", ErrInvalid, ErrModelHistoryUnavailable)
+		}
+	}
 	history := ModelHistory{
 		StreamID: stream.ID, RunID: RunID(stream.RunID), TurnID: TurnID(stream.TurnID),
 		MessageID: MessageID(stream.MessageID),
@@ -244,6 +264,9 @@ func BuildModelHistory(stream journal.StreamView, facts []journal.Fact) (ModelHi
 			if err != nil {
 				return ModelHistory{}, err
 			}
+			if len(history.Rounds) >= maxModelHistoryRounds {
+				return ModelHistory{}, fmt.Errorf("%w: %w: model history has too many rounds", ErrInvalid, ErrModelHistoryUnavailable)
+			}
 			history.Rounds = append(history.Rounds, round)
 		case journal.FactToolCallSettled:
 			var record toolCallSettledHistory
@@ -261,12 +284,18 @@ func BuildModelHistory(stream journal.StreamView, facts []journal.Fact) (ModelHi
 			if err := json.Unmarshal(fact.Payload, &batch); err != nil || batch.BatchID == "" || batch.Round < 1 {
 				return ModelHistory{}, fmt.Errorf("%w: malformed tool_batch.settled history fact", ErrInvalid)
 			}
+			if _, duplicate := batchMeta[batch.Round]; duplicate {
+				return ModelHistory{}, fmt.Errorf("%w: duplicate tool_batch.settled round %d", ErrInvalid, batch.Round)
+			}
 			batchMeta[batch.Round] = batch
 		case journal.FactMessageDelta, journal.FactMessageCompleted:
 			sawMessages = true
 		}
 	}
 	attachToolBatches(&history, batchMeta, resultsByBatch)
+	if err := validateHistoryToolPairing(&history, batchMeta, resultsByBatch); err != nil {
+		return ModelHistory{}, err
+	}
 	if len(history.Rounds) == 0 && (sawToolBatch || sawMessages) {
 		history.Legacy = true
 	}
@@ -353,9 +382,13 @@ func validateHistoryRound(history *ModelHistory, body *replyHistoryPayload) (Mod
 	}
 	round := ModelRound{
 		Attempt: body.Attempt, Round: *body.Round, MessageID: MessageID(body.MessageID),
-		Content: body.Content, FinishReason: body.FinishReason,
+		HistoryStatus: normalizeHistoryStatus(body.HistoryStatus),
+		Content:       body.Content, FinishReason: body.FinishReason,
 		Binding: *body.Binding, ServedModel: body.ServedModel, SystemFingerprint: body.SystemFingerprint,
 		Status: body.Status, Reason: body.Reason,
+	}
+	if err := validateHistoryStatus(&round, body); err != nil {
+		return ModelRound{}, err
 	}
 	if err := applyRoundReasoning(&round, body); err != nil {
 		return ModelRound{}, err
@@ -369,6 +402,34 @@ func validateHistoryRound(history *ModelHistory, body *replyHistoryPayload) (Mod
 	}
 	round.ToolCalls = calls
 	return round, nil
+}
+
+func normalizeHistoryStatus(status string) string {
+	if status == "" {
+		// A v1 fact written before the completeness marker is treated as
+		// incomplete/unavailable rather than implicitly replayable.
+		return HistoryStatusIncomplete
+	}
+	return status
+}
+
+func isCompleteFinishReason(reason string) bool {
+	return reason == "stop" || reason == "tool_calls"
+}
+
+func validateHistoryStatus(round *ModelRound, body *replyHistoryPayload) error {
+	switch round.HistoryStatus {
+	case HistoryStatusComplete:
+		if round.Status != SignalStatusReceived || !isCompleteFinishReason(round.FinishReason) || round.Reason != "" {
+			return fmt.Errorf("%w: complete model round is not a successful complete reply", ErrInvalid)
+		}
+		return nil
+	case HistoryStatusIncomplete:
+		_ = body
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown history status %q", ErrInvalid, round.HistoryStatus)
+	}
 }
 
 func applyRoundReasoning(round *ModelRound, body *replyHistoryPayload) error {
@@ -430,10 +491,15 @@ func historyToolCallsFrom(calls []modelHistoryToolCall) ([]ToolCall, error) {
 		return nil, nil
 	}
 	out := make([]ToolCall, 0, len(calls))
+	seen := make(map[string]bool, len(calls))
 	for _, call := range calls {
 		if call.ToolCallID == "" || call.Tool == "" {
 			return nil, fmt.Errorf("%w: controlled history has an incomplete tool call", ErrInvalid)
 		}
+		if seen[call.ToolCallID] {
+			return nil, fmt.Errorf("%w: controlled history has a duplicate tool call id", ErrInvalid)
+		}
+		seen[call.ToolCallID] = true
 		if call.Arguments != "" && !json.Valid([]byte(call.Arguments)) {
 			return nil, fmt.Errorf("%w: controlled history tool call arguments are not valid JSON", ErrInvalid)
 		}
@@ -442,6 +508,87 @@ func historyToolCallsFrom(calls []modelHistoryToolCall) ([]ToolCall, error) {
 		})
 	}
 	return out, nil
+}
+
+// validateHistoryToolPairing checks that every settled tool result belongs to
+// a recorded tool batch and that every controlled round's calls/results are
+// paired one-to-one by exact ToolCallID and Tool (no missing, extra, duplicate
+// or reordered/mismatched pairs). Failed/incomplete rounds may carry calls
+// without a settled batch, but any present result/batch must still be valid.
+func validateHistoryToolPairing(history *ModelHistory, batchMeta map[int]toolBatchHistory, resultsByBatch map[string][]ToolCallResult) error {
+	batchByID := make(map[string]bool, len(batchMeta))
+	for _, batch := range batchMeta {
+		batchByID[batch.BatchID] = true
+	}
+	for batchID := range resultsByBatch {
+		if !batchByID[batchID] {
+			return fmt.Errorf("%w: %w: tool results reference an unknown batch %q", ErrInvalid, ErrModelHistoryUnavailable, batchID)
+		}
+	}
+	for i := range history.Rounds {
+		round := history.Rounds[i]
+		if round.Legacy {
+			continue
+		}
+		if err := validateRoundToolPairing(round, round.HistoryStatus == HistoryStatusComplete); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateRoundToolPairing(round ModelRound, requireComplete bool) error {
+	if len(round.ToolCalls) == 0 {
+		if round.BatchID != "" || len(round.ToolResults) != 0 {
+			return fmt.Errorf("%w: %w: model round %d has tool results without calls", ErrInvalid, ErrModelHistoryUnavailable, round.Attempt)
+		}
+		return nil
+	}
+	if len(round.ToolResults) == 0 && round.BatchID == "" && !requireComplete {
+		// A failed/incomplete round may have been recorded before its tool
+		// batch was settled. It is still not replayable (VerifyBinding and
+		// ToolBatches reject it via history_status), but its call ids must be
+		// unique and complete.
+		return validateUniqueToolCallIDs(round.ToolCalls)
+	}
+	if round.BatchID == "" {
+		return fmt.Errorf("%w: %w: model round %d has no settled tool batch id", ErrInvalid, ErrModelHistoryUnavailable, round.Attempt)
+	}
+	if len(round.ToolResults) != len(round.ToolCalls) {
+		return fmt.Errorf("%w: %w: model round %d has %d calls and %d results", ErrInvalid, ErrModelHistoryUnavailable, round.Attempt, len(round.ToolCalls), len(round.ToolResults))
+	}
+	if err := validateUniqueToolCallIDs(round.ToolCalls); err != nil {
+		return err
+	}
+	seenResults := make(map[string]bool, len(round.ToolResults))
+	for i, call := range round.ToolCalls {
+		result := round.ToolResults[i]
+		if result.ToolCallID == "" || result.Tool == "" {
+			return fmt.Errorf("%w: %w: model round %d result %d is incomplete", ErrInvalid, ErrModelHistoryUnavailable, round.Attempt, i)
+		}
+		if result.ToolCallID != call.ToolCallID || result.Tool != call.Tool {
+			return fmt.Errorf("%w: %w: model round %d result %d does not pair with its call", ErrInvalid, ErrModelHistoryUnavailable, round.Attempt, i)
+		}
+		if seenResults[result.ToolCallID] {
+			return fmt.Errorf("%w: %w: model round %d has a duplicate tool result id", ErrInvalid, ErrModelHistoryUnavailable, round.Attempt)
+		}
+		seenResults[result.ToolCallID] = true
+	}
+	return nil
+}
+
+func validateUniqueToolCallIDs(calls []ToolCall) error {
+	seen := make(map[string]bool, len(calls))
+	for _, call := range calls {
+		if call.ToolCallID == "" || call.Tool == "" {
+			return fmt.Errorf("%w: %w: controlled history has an incomplete tool call", ErrInvalid, ErrModelHistoryUnavailable)
+		}
+		if seen[call.ToolCallID] {
+			return fmt.Errorf("%w: %w: controlled history has a duplicate tool call id", ErrInvalid, ErrModelHistoryUnavailable)
+		}
+		seen[call.ToolCallID] = true
+	}
+	return nil
 }
 
 func attachToolBatches(history *ModelHistory, batchMeta map[int]toolBatchHistory, resultsByBatch map[string][]ToolCallResult) {
@@ -466,6 +613,36 @@ func attachToolBatches(history *ModelHistory, batchMeta map[int]toolBatchHistory
 	}
 }
 
+// requireComplete rejects empty, unbound, legacy and non-complete histories.
+// It is the fail-closed gate shared by VerifyBinding and ToolBatches.
+func (h ModelHistory) requireComplete() error {
+	if h.Legacy {
+		return fmt.Errorf("%w: %w: history contains legacy/unavailable rounds", ErrInvalid, ErrModelHistoryUnavailable)
+	}
+	if !h.BindingPresent {
+		return fmt.Errorf("%w: %w: history has no controlled binding", ErrInvalid, ErrModelHistoryUnavailable)
+	}
+	if len(h.Rounds) == 0 {
+		return fmt.Errorf("%w: %w: history has no controlled model rounds", ErrInvalid, ErrModelHistoryUnavailable)
+	}
+	for _, round := range h.Rounds {
+		if round.Legacy {
+			return fmt.Errorf("%w: %w: legacy model round", ErrInvalid, ErrModelHistoryUnavailable)
+		}
+		if round.HistoryStatus != HistoryStatusComplete || round.Status != SignalStatusReceived ||
+			!isCompleteFinishReason(round.FinishReason) || round.Reason != "" {
+			return fmt.Errorf("%w: %w: model round %d is not a complete successful reply", ErrInvalid, ErrModelHistoryUnavailable, round.Attempt)
+		}
+		if round.Binding != h.Binding {
+			return fmt.Errorf("%w: %w: model round %d binding differs from history binding", ErrInvalid, ErrModelHistoryUnavailable, round.Attempt)
+		}
+		if err := validateRoundToolPairing(round, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // VerifyBinding compares the stored history binding (and every round binding)
 // against the reconstructed run's expected binding. Any mismatch, legacy round
 // or unusable reasoning under enabled thinking fails closed.
@@ -473,14 +650,14 @@ func (h ModelHistory) VerifyBinding(expected ModelBinding) error {
 	if err := expected.Validate(); err != nil {
 		return err
 	}
-	if h.Legacy {
-		return fmt.Errorf("%w: %w: history contains legacy/unavailable rounds", ErrInvalid, ErrModelHistoryUnavailable)
+	if err := h.requireComplete(); err != nil {
+		return err
 	}
-	if !h.BindingPresent || h.Binding != expected {
+	if h.Binding != expected {
 		return fmt.Errorf("%w: %w: model history binding does not match", ErrInvalid, ErrModelHistoryUnavailable)
 	}
 	for _, round := range h.Rounds {
-		if round.Legacy || round.Binding != expected {
+		if round.Binding != expected {
 			return fmt.Errorf("%w: %w: model round binding does not match", ErrInvalid, ErrModelHistoryUnavailable)
 		}
 		if expected.ThinkingMode == ThinkingEnabled && len(round.ToolCalls) > 0 {
@@ -497,19 +674,16 @@ func (h ModelHistory) VerifyBinding(expected ModelBinding) error {
 // original tool calls, reasoning and paired settled results) from the pure-read
 // ModelHistory. Legacy or incomplete rounds fail closed.
 func (h ModelHistory) ToolBatches() ([]ToolBatchSummary, error) {
-	if h.Legacy {
-		return nil, fmt.Errorf("%w: %w: history contains legacy/unavailable rounds", ErrInvalid, ErrModelHistoryUnavailable)
+	if err := h.requireComplete(); err != nil {
+		return nil, err
 	}
 	out := make([]ToolBatchSummary, 0, len(h.Rounds))
 	for _, round := range h.Rounds {
-		if round.Legacy {
-			return nil, fmt.Errorf("%w: %w: legacy model round", ErrInvalid, ErrModelHistoryUnavailable)
-		}
 		if len(round.ToolCalls) == 0 {
 			continue
 		}
-		if round.BatchID == "" || len(round.ToolResults) != len(round.ToolCalls) {
-			return nil, fmt.Errorf("%w: %w: model round %d has no complete settled tool batch", ErrInvalid, ErrModelHistoryUnavailable, round.Attempt)
+		if err := validateRoundToolPairing(round, true); err != nil {
+			return nil, err
 		}
 		summary := ToolBatchSummary{
 			BatchID: round.BatchID, Partial: round.BatchPartial, Text: round.Content,

@@ -46,6 +46,10 @@ func (m *scriptedModel) Generate(_ context.Context, req GenerateRequest, emit fu
 	return m.steps[index](req, emit)
 }
 
+func (m *scriptedModel) ModelIdentity() ModelIdentity {
+	return ModelIdentity{RequestedModel: "scripted-test-model", Protocol: ModelProtocolOpenAIChat}
+}
+
 func (m *scriptedModel) callCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()

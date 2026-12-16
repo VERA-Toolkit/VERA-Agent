@@ -462,155 +462,205 @@ func readDispatchStream(r io.Reader, want callIdentity, emit func(string) error)
 // reasoning_content must equal the accumulation. Under disabled thinking any
 // reasoning the Router sends is discarded and never enters the projection.
 func readDispatchStreamWithReasoning(r io.Reader, want callIdentity, reasoningEnabled bool, emit func(string) error) (dispatchProjection, error) {
-	sc := newSSEScanner(r)
-	var text strings.Builder
-	var reasoning strings.Builder
-	reasoningTotal := 0
-	toolCalls := newToolCallSet()
-	started := false
-	total := 0
-	fail := func(err error) (dispatchProjection, error) {
-		return dispatchProjection{Text: text.String()}, err
+	state := &dispatchStreamState{
+		sc: newSSEScanner(r), want: want, reasoningEnabled: reasoningEnabled,
+		emit: emit, toolCalls: newToolCallSet(),
 	}
+	return state.run()
+}
+
+// dispatchStreamState is the bounded accumulator of one dispatch SSE stream.
+// It keeps assistant text and reasoning separate and enforces the event order.
+type dispatchStreamState struct {
+	sc               *bufio.Scanner
+	want             callIdentity
+	reasoningEnabled bool
+	emit             func(string) error
+	text             strings.Builder
+	reasoning        strings.Builder
+	reasoningTotal   int
+	total            int
+	toolCalls        *toolCallSet
+	started          bool
+}
+
+func (s *dispatchStreamState) fail(err error) (dispatchProjection, error) {
+	return dispatchProjection{Text: s.text.String()}, err
+}
+
+// run reads one frame at a time until the one terminal event or a failure.
+func (s *dispatchStreamState) run() (dispatchProjection, error) {
 	for {
-		frame, err := readSSEFrame(sc)
+		frame, err := readSSEFrame(s.sc)
 		if errors.Is(err, io.EOF) {
-			return fail(errStreamLost)
+			return s.fail(errStreamLost)
 		}
 		if err != nil {
+			return s.fail(err)
+		}
+		ev, err := decodeDispatchEvent(frame, s.want)
+		if err != nil {
+			return s.fail(protocolError("%w", err))
+		}
+		done, projection, err := s.handleEvent(ev)
+		if done {
+			return projection, err
+		}
+		if err != nil {
+			return s.fail(err)
+		}
+	}
+}
+
+// handleEvent applies one decoded non-terminal event or completes the stream.
+func (s *dispatchStreamState) handleEvent(ev *dispatchEventJSON) (bool, dispatchProjection, error) {
+	var zero dispatchProjection
+	switch ev.Type {
+	case eventCallStarted:
+		if s.started {
+			return false, zero, protocolError("duplicate call.started")
+		}
+		s.started = true
+	case eventContentDelta:
+		if !s.started {
+			return false, zero, protocolError("content.delta before call.started")
+		}
+		s.total += len(ev.Delta)
+		if s.total > maxStreamBytes {
+			return false, zero, protocolError("stream exceeds the text bound")
+		}
+		s.text.WriteString(ev.Delta)
+		if s.emit != nil {
+			if err := s.emit(ev.Delta); err != nil {
+				return false, zero, &emitFailure{err: err}
+			}
+		}
+	case eventReasoningDelta:
+		if !s.started {
+			return false, zero, protocolError("reasoning.delta before call.started")
+		}
+		if !s.reasoningEnabled {
+			// C8: disabled thinking never projects, emits or persists
+			// upstream reasoning; the event is explicitly discarded.
+			return false, zero, nil
+		}
+		s.reasoningTotal += len(ev.Delta)
+		if s.reasoningTotal > maxStreamBytes {
+			return false, zero, protocolError("reasoning stream exceeds the bound")
+		}
+		s.reasoning.WriteString(ev.Delta)
+	case eventToolCallDelta:
+		if !s.started {
+			return false, zero, protocolError("tool_call.delta before call.started")
+		}
+		if err := s.toolCalls.add(ev.ToolCall); err != nil {
+			return false, zero, protocolError("%w", err)
+		}
+	case eventCallCompleted:
+		projection, err := s.complete(ev)
+		return true, projection, err
+	case eventCallFailed:
+		if !s.started {
+			return false, zero, protocolError("call.failed before call.started")
+		}
+		return true, dispatchProjection{Text: s.text.String()}, modelFailure(terminalFailureReason(ev), diagnosticCause(ev.Diagnostics))
+	case eventCallInterrupted:
+		projection, err := s.interrupted(ev)
+		return true, projection, err
+	}
+	return false, zero, nil
+}
+
+// complete validates the completed terminal, tool-call completeness, reasoning
+// presence and observed usage, and builds the projection.
+func (s *dispatchStreamState) complete(ev *dispatchEventJSON) (dispatchProjection, error) {
+	fail := func(err error) (dispatchProjection, error) {
+		return dispatchProjection{Text: s.text.String()}, err
+	}
+	if !s.started {
+		return fail(protocolError("call.completed before call.started"))
+	}
+	if err := ensureStreamEnd(s.sc); err != nil {
+		return fail(err)
+	}
+	switch ev.FinishReason {
+	case "aborted", "insufficient_system_resource":
+		// C11: an explicit interrupted/incomplete finish reason is never
+		// reported as a completed success or decode error.
+		return fail(modelFailure(ev.FinishReason, nil))
+	case "", "stop", "length", "content_filter", "tool_calls":
+	default:
+		return fail(protocolError("unsupported finish_reason %q", ev.FinishReason))
+	}
+	proposals, err := s.toolCalls.complete(ev.FinishReason)
+	if err != nil {
+		// The provider stream finished but the proposals cannot be proven
+		// complete: report an unconfirmed outcome, never a fabricated call.
+		return fail(err)
+	}
+	projection := dispatchProjection{
+		Text: s.text.String(), ToolCalls: proposals, FinishReason: ev.FinishReason,
+		Knowledge: ev.Knowledge, CostEstimate: ev.LocalPriceEstimate,
+		RequestedModel: ev.RequestedModel, ServedModel: ev.ServedModel,
+		SystemFingerprint: ev.SystemFingerprint,
+	}
+	if s.reasoningEnabled {
+		if err := s.applyCompletedReasoning(&projection, ev.ReasoningContent); err != nil {
 			return fail(err)
 		}
-		ev, err := decodeDispatchEvent(frame, want)
-		if err != nil {
-			return fail(protocolError("%w", err))
-		}
-		switch ev.Type {
-		case eventCallStarted:
-			if started {
-				return fail(protocolError("duplicate call.started"))
-			}
-			started = true
-		case eventContentDelta:
-			if !started {
-				return fail(protocolError("content.delta before call.started"))
-			}
-			total += len(ev.Delta)
-			if total > maxStreamBytes {
-				return fail(protocolError("stream exceeds the text bound"))
-			}
-			text.WriteString(ev.Delta)
-			if emit != nil {
-				if err := emit(ev.Delta); err != nil {
-					return fail(&emitFailure{err: err})
-				}
-			}
-		case eventReasoningDelta:
-			if !started {
-				return fail(protocolError("reasoning.delta before call.started"))
-			}
-			if !reasoningEnabled {
-				// C8: disabled thinking never projects, emits or persists
-				// upstream reasoning; the event is explicitly discarded.
-				continue
-			}
-			reasoningTotal += len(ev.Delta)
-			if reasoningTotal > maxStreamBytes {
-				return fail(protocolError("reasoning stream exceeds the bound"))
-			}
-			reasoning.WriteString(ev.Delta)
-		case eventToolCallDelta:
-			if !started {
-				return fail(protocolError("tool_call.delta before call.started"))
-			}
-			if err := toolCalls.add(ev.ToolCall); err != nil {
-				return fail(protocolError("%w", err))
-			}
-		case eventCallCompleted:
-			if !started {
-				return fail(protocolError("call.completed before call.started"))
-			}
-			if err := ensureStreamEnd(sc); err != nil {
-				return fail(err)
-			}
-			switch ev.FinishReason {
-			case "aborted", "insufficient_system_resource":
-				// C11: an explicit interrupted/incomplete finish reason is
-				// never reported as a completed success or decode error.
-				return fail(modelFailure(ev.FinishReason, nil))
-			case "", "stop", "length", "content_filter", "tool_calls":
-			default:
-				return fail(protocolError("unsupported finish_reason %q", ev.FinishReason))
-			}
-			proposals, err := toolCalls.complete(ev.FinishReason)
-			if err != nil {
-				// The provider stream finished but the proposals cannot be
-				// proven complete: report an unconfirmed outcome, never a
-				// fabricated complete call.
-				return fail(err)
-			}
-			projection := dispatchProjection{Text: text.String(), ToolCalls: proposals, FinishReason: ev.FinishReason}
-			projection.Knowledge = ev.Knowledge
-			projection.CostEstimate = ev.LocalPriceEstimate
-			projection.RequestedModel = ev.RequestedModel
-			projection.ServedModel = ev.ServedModel
-			projection.SystemFingerprint = ev.SystemFingerprint
-			if reasoningEnabled {
-				accumulated := reasoning.String()
-				if ev.ReasoningContent != nil {
-					if *ev.ReasoningContent != accumulated {
-						return fail(protocolError("final reasoning_content does not match the accumulated reasoning deltas"))
-					}
-					// Pointer presence is meaningful in projection v2: a
-					// present value (including an explicit empty string) is
-					// provider-returned reasoning; an absent key is omission.
-					// The value is never synthesized or concatenated.
-					projection.ReasoningContent = accumulated
-					projection.ReasoningPresent = true
-					projection.ReasoningProvenance = runflow.ReasoningProvenanceProvider
-				} else if accumulated != "" {
-					return fail(protocolError("reasoning deltas were not confirmed by the final reasoning_content"))
-				}
-			}
-			if ev.Usage != nil {
-				projection.Usage = *ev.Usage
-				projection.UsageReported = true
-			}
-			return projection, nil
-		case eventCallFailed:
-			if !started {
-				return fail(protocolError("call.failed before call.started"))
-			}
-			return fail(modelFailure(terminalFailureReason(ev), diagnosticCause(ev.Diagnostics)))
-		case eventCallInterrupted:
-			if !started {
-				return fail(protocolError("call.interrupted before call.started"))
-			}
-			switch ev.Reason {
-			case "stop_requested":
-				return fail(errStoppedByRouter)
-			case "request_canceled":
-				return fail(errCanceledStream)
-			}
-			// A provider-finish interruption (for example aborted or
-			// insufficient_system_resource) may carry the facts already
-			// observed before the interruption: usage, non-settled local price
-			// estimate and requested/served model metadata. Preserve them on
-			// the projection; reasoning is never completed here, so partial
-			// reasoning deltas remain dropped. Knowledge axes are carried
-			// verbatim (content=interrupted, cost=pending/unknown).
-			interrupted := dispatchProjection{
-				Text: text.String(), FinishReason: ev.FinishReason,
-				Knowledge: ev.Knowledge, CostEstimate: ev.LocalPriceEstimate,
-				RequestedModel: ev.RequestedModel, ServedModel: ev.ServedModel,
-				SystemFingerprint: ev.SystemFingerprint,
-			}
-			if ev.Usage != nil {
-				interrupted.Usage = *ev.Usage
-				interrupted.UsageReported = true
-			}
-			return interrupted, modelFailure(terminalFailureReason(ev), diagnosticCause(ev.Diagnostics))
-		}
 	}
+	if ev.Usage != nil {
+		projection.Usage = *ev.Usage
+		projection.UsageReported = true
+	}
+	return projection, nil
+}
+
+// applyCompletedReasoning enforces the projection v2 pointer-presence rule:
+// a present reasoning_content (including explicit empty) must equal the
+// accumulated reasoning.delta fragments; an absent key is allowed only when
+// the accumulation is empty.
+func (s *dispatchStreamState) applyCompletedReasoning(projection *dispatchProjection, final *string) error {
+	accumulated := s.reasoning.String()
+	if final == nil {
+		if accumulated != "" {
+			return protocolError("reasoning deltas were not confirmed by the final reasoning_content")
+		}
+		return nil
+	}
+	if *final != accumulated {
+		return protocolError("final reasoning_content does not match the accumulated reasoning deltas")
+	}
+	projection.ReasoningContent = accumulated
+	projection.ReasoningPresent = true
+	projection.ReasoningProvenance = runflow.ReasoningProvenanceProvider
+	return nil
+}
+
+// interrupted builds the provider-finish interrupted projection preserving the
+// observed usage, local price estimate and model metadata while dropping any
+// partial reasoning accumulation.
+func (s *dispatchStreamState) interrupted(ev *dispatchEventJSON) (dispatchProjection, error) {
+	if !s.started {
+		return s.fail(protocolError("call.interrupted before call.started"))
+	}
+	switch ev.Reason {
+	case "stop_requested":
+		return s.fail(errStoppedByRouter)
+	case "request_canceled":
+		return s.fail(errCanceledStream)
+	}
+	projection := dispatchProjection{
+		Text: s.text.String(), FinishReason: ev.FinishReason,
+		Knowledge: ev.Knowledge, CostEstimate: ev.LocalPriceEstimate,
+		RequestedModel: ev.RequestedModel, ServedModel: ev.ServedModel,
+		SystemFingerprint: ev.SystemFingerprint,
+	}
+	if ev.Usage != nil {
+		projection.Usage = *ev.Usage
+		projection.UsageReported = true
+	}
+	return projection, modelFailure(terminalFailureReason(ev), diagnosticCause(ev.Diagnostics))
 }
 
 // diagnosticCause converts bounded Router diagnostics into the internal error
