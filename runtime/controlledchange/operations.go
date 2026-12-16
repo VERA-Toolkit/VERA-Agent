@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -186,8 +187,16 @@ func (s *Service) publishOpened(ctx context.Context, request OpenRequest, handle
 		if reader, ok := s.cfg.Store.(TaskOpenedReader); ok {
 			if raw, found, rerr := reader.CommittedTaskOpened(ctx, request.TaskID, task.Generation); rerr == nil && found {
 				var canonical Task
-				if json.Unmarshal(raw, &canonical) == nil && canonical.TaskID == request.TaskID &&
-					canonical.Generation == task.Generation && canonical.State == TaskStateOpen {
+				if json.Unmarshal(raw, &canonical) == nil {
+					if !taskOpenedMatchesRequest(canonical, task) {
+						// Never adopt a committed task.opened of a different request
+						// (different baseline/write set/tiers/scope/target/trace): the
+						// host adapter has already built its handle for THIS request,
+						// so silent adoption would diverge domain state from the live
+						// handle. A mismatched retry is an explicit conflict.
+						return Task{}, fmt.Errorf("%w: committed task.opened for %q generation %d does not match this open request",
+							ErrConflict, request.TaskID, task.Generation)
+					}
 					record, nerr := newJournalRecord(s.lastSequence+1, s.lastRecordSHA, EventTaskOpened, canonical)
 					if nerr == nil {
 						s.lastSequence = record.Sequence
@@ -204,6 +213,26 @@ func (s *Service) publishOpened(ctx context.Context, request OpenRequest, handle
 	delete(s.opening, request.TaskID)
 	s.tasks[request.TaskID] = &taskState{task: task, handle: handle}
 	return task, nil
+}
+
+// taskOpenedMatchesRequest compares the committed canonical Task with the Task
+// built for the current open request on every identity/contract field the
+// adapter used to build the live handle and run host.
+func taskOpenedMatchesRequest(canonical, requested Task) bool {
+	return canonical.SchemaVersion == SchemaVersion &&
+		canonical.TaskID == requested.TaskID &&
+		canonical.Generation == requested.Generation &&
+		canonical.Scope == requested.Scope &&
+		canonical.TargetRepo == requested.TargetRepo &&
+		canonical.RepoRef == requested.RepoRef &&
+		canonical.BaselineCommit == requested.BaselineCommit &&
+		canonical.WriteSetDigest == requested.WriteSetDigest &&
+		canonical.WriteSet.Digest() == requested.WriteSet.Digest() &&
+		slices.Equal(canonical.WriteSet.Allow, requested.WriteSet.Allow) &&
+		slices.Equal(canonical.WriteSet.Exclude, requested.WriteSet.Exclude) &&
+		canonical.Tiers == requested.Tiers &&
+		canonical.TraceID == requested.TraceID &&
+		canonical.State == TaskStateOpen
 }
 
 // Get returns the open, still-live Task snapshot. A task whose workspace is

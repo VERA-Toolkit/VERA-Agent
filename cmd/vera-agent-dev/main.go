@@ -651,6 +651,7 @@ func (h *devHost) buildM3JournalConfig() (*devhttp.M3JournalConfig, error) {
 	return &devhttp.M3JournalConfig{
 		Journal: h.journalStore, Store: store,
 		RunReader: reader, CaseStreams: h.journalStore,
+		EnsureCaseStream: store,
 		Fence:            h.journalFence,
 		EnsureRunSession: store.EnsureRunSession,
 	}, nil

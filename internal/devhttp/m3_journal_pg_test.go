@@ -179,7 +179,8 @@ func newM3JournalPGEnv(t *testing.T, model runflow.Model, tiers *execpolicy.Tier
 		Journal: &M3JournalConfig{
 			Journal: js, Store: changeStore,
 			RunReader: reader, CaseStreams: js,
-			Fence: fence, HostFence: hostFence,
+			EnsureCaseStream: changeStore,
+			Fence:            fence, HostFence: hostFence,
 			EnsureRunSession: changeStore.EnsureRunSession,
 		},
 	}
@@ -1281,7 +1282,7 @@ func TestJournalPGM3ContinuationPolicyStream(t *testing.T) {
 		t.Fatalf("NewService(B): %v", err)
 	}
 	h := &handler{cc: svcB, cfg: Config{M3: &M3HostConfig{Journal: &M3JournalConfig{
-		Journal: jsB, Store: csB, CaseStreams: jsB, Fence: fenceB, HostFence: pg.hostFence,
+		Journal: jsB, Store: csB, CaseStreams: jsB, EnsureCaseStream: csB, Fence: fenceB, HostFence: pg.hostFence,
 	}}}}
 	// The policy face resolves the current-epoch continuation stream.
 	ref, err := h.m3TaskCaseStream(ctx, taskID)
@@ -1364,5 +1365,148 @@ func TestJournalPGM3ContinuationPolicyStream(t *testing.T) {
 		if f.Kind == journal.FactPolicyDecision {
 			t.Fatal("policy.decision landed on the old-epoch initial stream")
 		}
+	}
+}
+
+// TestJournalPGM3ContinuationPolicyFirstWrite proves R1 on real PostgreSQL: the
+// FIRST write of the new owner epoch is a policy.decision emitted by the real
+// m3JournalPolicy (the exact RecordedToolPolicy used by runflow), with no prior
+// gate/ControlledChange write and no pre-existing continuation stream. The
+// policy face lazily ensures the current-epoch continuation stream
+// (ChangeStore.EnsureTaskCaseStream) instead of resolving only existing streams
+// and failing with ErrFenced on the old-epoch stream.
+func TestJournalPGM3ContinuationPolicyFirstWrite(t *testing.T) {
+	m3JournalPGSkip(t)
+	ctx := context.Background()
+	pg := newM3JournalPGEnv(t, runflow.NewFakeModel(), nil, m3precheck.VerdictAccept)
+	taskID := fmt.Sprintf("ej3-polfirst-%x", time.Now().UnixNano())
+	m3HostOpen(t, pg.env.handler, "", taskID, pg.env.baseline, []string{"readme.txt"})
+	var generation int64
+	if err := pg.raw.QueryRow(ctx, `SELECT generation FROM agent.cc_tasks WHERE task_id=$1 AND state='open'`, taskID).Scan(&generation); err != nil {
+		t.Fatalf("read task generation: %v", err)
+	}
+	var initialStreamID, initialTraceID string
+	if err := pg.raw.QueryRow(ctx, `SELECT stream_id::text, trace_id::text FROM agent.journal_streams
+		WHERE kind='case' AND scope=$1 AND external_key=$2`,
+		string(pg.scope), journal.TaskCaseExternalKey(taskID, generation)).Scan(&initialStreamID, &initialTraceID); err != nil {
+		t.Fatalf("read initial task case stream: %v", err)
+	}
+	epochA := pg.fence.Epoch
+	pg.close()
+
+	jsB := pgstore.NewJournal(pg.pool,
+		pgstore.WithProjector(pg.project), pgstore.WithLegacyMirror(),
+		pgstore.WithOwnerHealthInterval(20*time.Millisecond),
+		pgstore.WithOutboxBackoff(func(int) time.Duration { return 0 }),
+	)
+	t.Cleanup(func() { _ = jsB.Close() })
+	fenceB, err := jsB.AcquireOwner(ctx, string(pg.scope))
+	if err != nil {
+		t.Fatalf("AcquireOwner(epoch B): %v", err)
+	}
+	if fenceB.Epoch != epochA+1 {
+		t.Fatalf("new owner epoch = %d; want %d", fenceB.Epoch, epochA+1)
+	}
+	csB, err := pgstore.NewChangeStore(pg.pool, jsB, fenceB)
+	if err != nil {
+		t.Fatalf("NewChangeStore(B): %v", err)
+	}
+	svcB, err := controlledchange.NewService(controlledchange.Config{
+		Store: csB,
+		Workspace: &m3RestartStubWorkspace{handles: map[string]*m3RestartStubHandle{
+			taskID: {id: taskID},
+		}},
+		Verifier: m3RestartStubVerifier{}, Reviews: pg.reader, VerifyManifest: m3verify.Manifest{}, Now: time.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewService(B): %v", err)
+	}
+	h := &handler{cc: svcB, cfg: Config{M3: &M3HostConfig{Journal: &M3JournalConfig{
+		Journal: jsB, Store: csB, CaseStreams: jsB, EnsureCaseStream: csB,
+		Fence: fenceB, HostFence: pg.hostFence,
+	}}}}
+	contKey := fmt.Sprintf("task:%s:gen:%d:epoch:%d", taskID, generation, fenceB.Epoch)
+	// No continuation stream exists yet: the first epoch-B write is the policy.
+	if n := m3PGCount(t, pg.raw, `SELECT count(*) FROM agent.journal_streams WHERE kind='case' AND scope=$1 AND external_key=$2`,
+		string(pg.scope), contKey); n != 0 {
+		t.Fatalf("continuation streams before the policy-first write = %d; want 0", n)
+	}
+	policy := newM3JournalToolPolicy(
+		execpolicy.DefaultTiers(),
+		m3WriteContract{set: m3workspace.WriteSet{Allow: []string{"readme.txt"}}},
+		"m3-task/"+taskID, nil, []string{"read_file"}, nil,
+		jsB, fenceB,
+		func(callCtx context.Context) (journal.StreamRef, error) {
+			return h.m3TaskCaseStream(callCtx, taskID)
+		},
+	)
+	proposal := runflow.ToolProposal{Tool: "read_file", Arguments: json.RawMessage(`{"path":"readme.txt"}`)}
+	refusal, err := policy.DecideRecorded(ctx, proposal)
+	if err != nil || refusal != nil {
+		t.Fatalf("policy-first DecideRecorded after restart = (%v, %v); want allow committed on a lazily ensured continuation stream", refusal, err)
+	}
+	// The continuation stream was created lazily by the policy write itself.
+	var contID, contTrace string
+	var contEpoch int64
+	if err := pg.raw.QueryRow(ctx, `SELECT stream_id::text, trace_id::text, owner_epoch FROM agent.journal_streams
+		WHERE kind='case' AND scope=$1 AND external_key=$2`, string(pg.scope), contKey).Scan(&contID, &contTrace, &contEpoch); err != nil {
+		t.Fatalf("read continuation case stream after policy-first write: %v", err)
+	}
+	if contID == initialStreamID || contTrace == initialTraceID || contEpoch != fenceB.Epoch {
+		t.Fatalf("continuation stream = %s trace %s epoch %d; want new stream/trace of epoch %d", contID, contTrace, contEpoch, fenceB.Epoch)
+	}
+	contFacts, err := jsB.Facts(ctx, journal.StreamRef{Kind: journal.KindCase, ID: contID}, 0)
+	if err != nil {
+		t.Fatalf("read continuation facts: %v", err)
+	}
+	if len(contFacts) != 1 || contFacts[0].Kind != journal.FactPolicyDecision {
+		t.Fatalf("continuation facts after policy-first write = %v; want exactly one policy.decision (no gate first)", contFacts)
+	}
+	var storedPolicy struct {
+		AuditEventID string `json:"audit_event_id"`
+		Decision     string `json:"decision"`
+	}
+	if err := json.Unmarshal(contFacts[0].Payload, &storedPolicy); err != nil {
+		t.Fatalf("decode policy.decision payload: %v", err)
+	}
+	if storedPolicy.AuditEventID == "" || storedPolicy.Decision != "allow" {
+		t.Fatalf("policy.decision payload = %+v; want allow with journal-generated audit_event_id", storedPolicy)
+	}
+	var outboxSignal string
+	if err := pg.raw.QueryRow(ctx, `SELECT signal_id::text FROM agent.journal_outbox
+		WHERE stream_id=$1::uuid AND fact_seq=$2`, contID, contFacts[0].Seq).Scan(&outboxSignal); err != nil {
+		t.Fatalf("policy.decision outbox row on continuation stream: %v", err)
+	}
+	if outboxSignal != storedPolicy.AuditEventID {
+		t.Fatalf("outbox signal_id = %q; want stored audit_event_id %q", outboxSignal, storedPolicy.AuditEventID)
+	}
+	if err := drainM3Journal(t, jsB, ctx); err != nil {
+		t.Fatalf("drain policy-first continuation outbox: %v", err)
+	}
+	if trace, _, _, found := signalRowForAuditID(t, pg.raw, storedPolicy.AuditEventID); !found || trace != contTrace {
+		t.Fatalf("projected policy-first signal trace=%q found=%v; want continuation trace %q", trace, found, contTrace)
+	}
+	// A second policy decision in the same epoch reuses the ensured stream.
+	if refusal, err := policy.DecideRecorded(ctx, proposal); err != nil || refusal != nil {
+		t.Fatalf("second policy decision = (%v, %v); want allow", refusal, err)
+	}
+	if n := m3PGCount(t, pg.raw, `SELECT count(*) FROM agent.journal_streams WHERE kind='case' AND scope=$1 AND left(external_key, length($2))=$2`,
+		string(pg.scope), fmt.Sprintf("task:%s:gen:%d", taskID, generation)); n != 2 {
+		t.Fatalf("task case streams after two policy decisions = %d; want initial + one continuation", n)
+	}
+	contFacts, err = jsB.Facts(ctx, journal.StreamRef{Kind: journal.KindCase, ID: contID}, 0)
+	if err != nil {
+		t.Fatalf("read continuation facts after second decision: %v", err)
+	}
+	if len(contFacts) != 2 || contFacts[0].Kind != journal.FactPolicyDecision || contFacts[1].Kind != journal.FactPolicyDecision {
+		t.Fatalf("continuation facts after second decision = %v; want two policy.decision facts", contFacts)
+	}
+	// The old-epoch initial stream is untouched (tier declaration + task.opened only).
+	initialFacts, err := jsB.Facts(ctx, journal.StreamRef{Kind: journal.KindCase, ID: initialStreamID}, 0)
+	if err != nil {
+		t.Fatalf("read initial facts: %v", err)
+	}
+	if len(initialFacts) != 2 {
+		t.Fatalf("initial stream facts = %d; want 2 (untouched)", len(initialFacts))
 	}
 }

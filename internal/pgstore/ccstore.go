@@ -109,6 +109,9 @@ func (s *ChangeStore) CommittedTaskOpened(ctx context.Context, taskID string, ge
 	if taskID == "" || generation <= 0 {
 		return nil, false, fmt.Errorf("%w: task id and generation are required", controlledchange.ErrStoreInvalid)
 	}
+	if err := s.validateActiveOwner(ctx); err != nil {
+		return nil, false, err
+	}
 	var payload string
 	err := s.pool.pool.QueryRow(ctx, `SELECT f.payload::text
 		FROM agent.journal_streams s
@@ -125,6 +128,44 @@ func (s *ChangeStore) CommittedTaskOpened(ctx context.Context, taskID string, ge
 		return nil, false, fmt.Errorf("%w: read committed task.opened: %v", journal.ErrStore, err)
 	}
 	return json.RawMessage(payload), true, nil
+}
+
+// EnsureTaskCaseStream returns the task case stream that the current fence
+// epoch may write. If the newest stream of the task generation is owned by an
+// older epoch (or none exists yet for this epoch), it lazily opens the
+// new-epoch continuation stream (task:<id>:gen:<g>:epoch:<epoch>) on a fresh
+// trace parented to the previous trace's last committed signal, inside one
+// transaction that locks the open cc_tasks row. Repeated calls in the same
+// epoch return the existing stream. This is the ensure-side companion used by
+// the M3 policy face so even the FIRST post-restart write being a
+// policy.decision (no prior gate/cc domain write) lands on a writable current-
+// epoch stream instead of failing with ErrFenced on the old-epoch stream.
+func (s *ChangeStore) EnsureTaskCaseStream(ctx context.Context, taskID string, generation int64) (journal.StreamView, error) {
+	if err := s.requireConnected(); err != nil {
+		return journal.StreamView{}, err
+	}
+	if taskID == "" || generation <= 0 {
+		return journal.StreamView{}, fmt.Errorf("%w: task id and generation are required", controlledchange.ErrStoreInvalid)
+	}
+	if err := s.validateActiveOwner(ctx); err != nil {
+		return journal.StreamView{}, err
+	}
+	tx, err := s.pool.pool.Begin(ctx)
+	if err != nil {
+		return journal.StreamView{}, fmt.Errorf("%w: begin ensure task case stream: %v", journal.ErrStore, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.lockOpenTaskTx(ctx, tx, taskID, generation); err != nil {
+		return journal.StreamView{}, err
+	}
+	view, err := s.activeCaseStreamTx(ctx, tx, taskID, generation, s.now())
+	if err != nil {
+		return journal.StreamView{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return journal.StreamView{}, fmt.Errorf("%w: commit ensure task case stream: %v", journal.ErrStore, err)
+	}
+	return view, nil
 }
 
 // taskContinuationExternalKey is the identity of a case stream opened by a NEW
@@ -166,6 +207,27 @@ func (s *ChangeStore) Append(ctx context.Context, record controlledchange.Journa
 func (s *ChangeStore) requireConnected() error {
 	if s == nil || s.pool == nil || s.pool.pool == nil || s.journal == nil {
 		return ErrNotConnected
+	}
+	return nil
+}
+
+// validateActiveOwner confirms that the ChangeStore fence is still the active
+// owner of its scope: the dedicated owner lock is alive on this process and the
+// journal_owners row still carries the same epoch. Read/ensure operations that
+// do not enter a journal write transaction (CommittedTaskOpened,
+// EnsureTaskCaseStream) must call it, so a stale ChangeStore can never return
+// or create state claimed under an old epoch.
+func (s *ChangeStore) validateActiveOwner(ctx context.Context) error {
+	if err := s.journal.requireOwnerFence(ctx, s.fence); err != nil {
+		return err
+	}
+	var epoch int64
+	err := s.pool.pool.QueryRow(ctx, `SELECT epoch FROM agent.journal_owners WHERE scope = $1`, s.fence.Scope).Scan(&epoch)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && epoch != s.fence.Epoch) {
+		return journal.ErrFenced
+	}
+	if err != nil {
+		return fmt.Errorf("%w: read current owner epoch: %v", journal.ErrStore, err)
 	}
 	return nil
 }
@@ -686,7 +748,8 @@ func (s *ChangeStore) activeCaseStreamTx(ctx context.Context, tx pgx.Tx, taskID 
 	prefix := TaskCaseExternalKey(taskID, generation)
 	row := tx.QueryRow(ctx, `SELECT `+streamColumns+` FROM agent.journal_streams
 		WHERE kind = 'case' AND scope = $1 AND left(external_key, length($2)) = $2
-		ORDER BY created_at DESC, stream_id DESC LIMIT 1`, s.fence.Scope, prefix)
+		ORDER BY COALESCE((regexp_match(external_key, ':epoch:([0-9]+)$'))[1]::bigint, 0) DESC,
+		  created_at DESC, stream_id DESC LIMIT 1`, s.fence.Scope, prefix)
 	view, found, err := scanStreamRow(row)
 	if err != nil {
 		return journal.StreamView{}, fmt.Errorf("%w: resolve task case stream: %v", journal.ErrStore, err)

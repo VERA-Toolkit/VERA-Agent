@@ -43,6 +43,15 @@ type CaseStreamLookup interface {
 	LatestTaskCaseStream(ctx context.Context, scope, taskID string, generation int64) (journal.StreamView, error)
 }
 
+// CaseStreamEnsurer lazily ensures the task case stream writable by the current
+// fence epoch: it returns the existing current-epoch stream or opens the
+// new-epoch continuation stream when the newest stream belongs to an older
+// epoch. The PostgreSQL ChangeStore implements it in one transaction that locks
+// the open cc_tasks row and runs OpenCaseTx for the continuation.
+type CaseStreamEnsurer interface {
+	EnsureTaskCaseStream(ctx context.Context, taskID string, generation int64) (journal.StreamView, error)
+}
+
 // M3JournalConfig is the host-injected ExecutionJournal assembly of the M3
 // surface. All members are required when it is set.
 type M3JournalConfig struct {
@@ -57,6 +66,10 @@ type M3JournalConfig struct {
 	RunReader runflow.TurnReader
 	// CaseStreams resolves task case streams for policy facts.
 	CaseStreams CaseStreamLookup
+	// EnsureCaseStream lazily ensures the current-epoch task case stream for
+	// policy facts (creating the continuation stream when the first write after
+	// a restart is a policy.decision).
+	EnsureCaseStream CaseStreamEnsurer
 	// Fence is the access-scope owner fence; HostFence is the vera-agent-host
 	// scope owner fence of the host startup tier declaration.
 	Fence     journal.OwnerFence
@@ -150,16 +163,16 @@ func (h *handler) m3TaskCaseStream(ctx context.Context, taskID string) (journal.
 		return journal.StreamRef{}, fmt.Errorf("devhttp: resolve task %q for a policy fact: %w", taskID, err)
 	}
 	key := journal.TaskCaseExternalKey(task.TaskID, task.Generation)
-	view, err := jcfg.CaseStreams.CaseStreamByExternalKey(ctx, jcfg.Fence.Scope, key)
-	if err != nil || view.OwnerEpoch != jcfg.Fence.Epoch {
-		// After a restart the initial stream belongs to an old epoch and D8
-		// forbids writing it; resolve the newest continuation stream of the
-		// current epoch instead.
-		latest, lerr := jcfg.CaseStreams.LatestTaskCaseStream(ctx, jcfg.Fence.Scope, task.TaskID, task.Generation)
-		if lerr != nil {
-			return journal.StreamRef{}, fmt.Errorf("devhttp: resolve task case stream: %w", lerr)
-		}
-		view = latest
+	if jcfg.EnsureCaseStream == nil {
+		return journal.StreamRef{}, fmt.Errorf("devhttp: resolve task case stream %q: no case-stream ensurer is configured", key)
+	}
+	// The first write of a new owner epoch may be a policy.decision (no prior
+	// gate/ControlledChange write). Querying only existing streams would return
+	// the old-epoch initial stream and fail with ErrFenced (D8); the ensurer
+	// lazily opens the current-epoch continuation stream in that case.
+	view, err := jcfg.EnsureCaseStream.EnsureTaskCaseStream(ctx, task.TaskID, task.Generation)
+	if err != nil {
+		return journal.StreamRef{}, fmt.Errorf("devhttp: ensure task case stream: %w", err)
 	}
 	if view.Kind != journal.KindCase || view.OwnerEpoch != jcfg.Fence.Epoch {
 		return journal.StreamRef{}, fmt.Errorf("%w: task case stream is not owned by the current fence epoch", journal.ErrFenced)

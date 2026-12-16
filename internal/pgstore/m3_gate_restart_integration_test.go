@@ -752,6 +752,7 @@ func TestJournalPGChangeStoreAtomicRollback(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = p.pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS ej3_fail_gate_fact ON agent.journal_facts`)
 		_, _ = p.pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS ej3_fail_evidence_fact ON agent.journal_facts`)
+		_, _ = p.pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS ej3_fail_review_fact ON agent.journal_facts`)
 		_, _ = p.pool.Exec(context.Background(), `DROP FUNCTION IF EXISTS agent.ej3_fail_case_fact()`)
 	})
 
@@ -826,6 +827,62 @@ func TestJournalPGChangeStoreAtomicRollback(t *testing.T) {
 		JOIN agent.journal_streams s ON s.stream_id = f.stream_id
 		WHERE s.scope=$1 AND f.kind='evidence.recorded'`, scope); n != 1 {
 		t.Fatalf("evidence.recorded facts after Precheck retry = %d; want 1", n)
+	}
+
+	// ---- review decision: CommitReviewDecision inserts the review row and the
+	// binding row before AppendCaseTx(review.decided); a failed AppendCaseTx must
+	// roll back all three (review_decisions, cc_review_bindings, fact/op). ----
+	if _, err := svc.Verify(ctx, taskID, "attempt-rollback", "owner-rollback"); err != nil {
+		t.Fatalf("Verify before review rollback arm: %v", err)
+	}
+	if _, err := p.pool.Exec(ctx, `CREATE TRIGGER ej3_fail_review_fact BEFORE INSERT ON agent.journal_facts
+		FOR EACH ROW WHEN (NEW.kind = 'review.decided') EXECUTE FUNCTION agent.ej3_fail_case_fact()`); err != nil {
+		t.Fatalf("create review rollback trigger: %v", err)
+	}
+	reviewReq := controlledchange.DecideRequest{
+		Scope: sessioninput.Scope(scope), OperationID: "op-review-rollback",
+		CandidateManifest: candidate.ManifestJSON, Decision: m3review.DecisionAccept,
+		Reason: "review rollback arm", Actor: "reviewer",
+	}
+	if _, err := svc.Decide(ctx, reviewReq); err == nil {
+		t.Fatal("Decide succeeded while AppendCaseTx(review.decided) was failing")
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.review_decisions WHERE scope=$1 AND operation_id='op-review-rollback'`, scope); n != 0 {
+		t.Fatalf("agent.review_decisions rows after rolled-back Decide = %d; want 0", n)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_review_bindings WHERE task_id=$1`, taskID); n != 0 {
+		t.Fatalf("cc_review_bindings rows after rolled-back Decide = %d; want 0", n)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+		JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+		WHERE s.scope=$1 AND f.kind='review.decided'`, scope); n != 0 {
+		t.Fatalf("review.decided facts after rolled-back Decide = %d; want 0", n)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_ops o
+		JOIN agent.journal_streams s ON s.stream_id = o.stream_id
+		WHERE s.scope=$1 AND o.op_kind='record' AND left(o.op_key, 7)='review:'`, scope); n != 0 {
+		t.Fatalf("review op receipts after rollback = %d; want 0", n)
+	}
+	if _, err := p.pool.Exec(ctx, `DROP TRIGGER IF EXISTS ej3_fail_review_fact ON agent.journal_facts`); err != nil {
+		t.Fatalf("drop review rollback trigger: %v", err)
+	}
+	decided, err := svc.Decide(ctx, reviewReq)
+	if err != nil {
+		t.Fatalf("Decide retry after rollback: %v", err)
+	}
+	if !decided.Bound || decided.Record.DecisionID == "" {
+		t.Fatalf("Decide retry result = %+v; want module-bound decision", decided)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.review_decisions WHERE scope=$1 AND operation_id='op-review-rollback'`, scope); n != 1 {
+		t.Fatalf("agent.review_decisions rows after retry = %d; want 1", n)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_review_bindings WHERE task_id=$1`, taskID); n != 1 {
+		t.Fatalf("cc_review_bindings rows after retry = %d; want 1", n)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+		JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+		WHERE s.scope=$1 AND f.kind='review.decided'`, scope); n != 1 {
+		t.Fatalf("review.decided facts after retry = %d; want 1", n)
 	}
 }
 
@@ -1097,5 +1154,156 @@ func TestJournalPGM3ConcurrentDecideIsIdempotent(t *testing.T) {
 	}
 	if bindings := svc.ReviewBindings(taskID); len(bindings) != 1 || bindings[0].DecisionID != decisionID {
 		t.Fatalf("ReviewBindings = %+v; want exactly one binding for %s", bindings, decisionID)
+	}
+}
+
+// TestJournalPGM3AmbiguousTaskOpenRequestMismatchRejected proves R2: after a
+// task.opened commit whose acknowledgement was lost, the ambiguous-commit
+// read-back must not silently adopt the old canonical Task when the retry
+// request differs (baseline, write set, tiers, trace, target repo, scope). A
+// mismatched retry returns ErrConflict, leaves the live workspace handle rolled
+// back, does not publish a task, and never changes the committed row/facts.
+// CommittedTaskOpened also validates the active owner fence/epoch.
+func TestJournalPGM3AmbiguousTaskOpenRequestMismatchRejected(t *testing.T) {
+	ctx := context.Background()
+	p, js, clock := ej1Setup(t)
+	scope := ej1Scope(t)
+	fence := mustAcquire(t, js, scope)
+	realStore, err := NewChangeStore(p, js, fence)
+	if err != nil {
+		t.Fatalf("NewChangeStore: %v", err)
+	}
+	realStore.WithClock(clock.Now)
+	amb := &ccAmbiguousStore{inner: realStore}
+	taskID := "task-ej3-open-mismatch-" + ej1UUID(t)[:8]
+	candidate := ccTestCandidate(taskID, "diff-open-mismatch\n")
+	ws := &ccTestWorkspace{tasks: map[string]*ccTestHandle{}, candidate: candidate}
+	svc, err := controlledchange.NewService(controlledchange.Config{
+		Store: amb, Workspace: ws, Prechecker: ccTestPrechecker{}, Verifier: ccTestVerifier{},
+		Reviews: p.NewStore(), VerifyManifest: m3verify.Manifest{}, Now: clock.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	trace := ccNewUUID(t)
+	baseRequest := controlledchange.OpenRequest{
+		TaskID: taskID, Scope: sessioninput.Scope(scope), TargetRepo: t.TempDir(),
+		BaselineCommit: candidate.BaselineCommit, WriteSet: m3workspace.WriteSet{Allow: []string{"internal/**"}},
+		Tiers: execpolicy.TaskContractTiers().String(), TraceID: trace,
+	}
+	amb.mu.Lock()
+	amb.arm = func(record controlledchange.JournalRecord) bool {
+		return record.Kind == controlledchange.EventTaskOpened
+	}
+	amb.failCommittedRead = true
+	amb.mu.Unlock()
+	if _, err := svc.Open(ctx, baseRequest); err == nil {
+		t.Fatal("first Open returned nil; the injected ambiguous commit + read-back failure should surface")
+	}
+	var canonicalGeneration int64
+	if err := p.pool.QueryRow(ctx, `SELECT generation FROM agent.cc_tasks WHERE task_id=$1 AND state='open'`, taskID).Scan(&canonicalGeneration); err != nil {
+		t.Fatalf("committed canonical task row: %v", err)
+	}
+	factCount := func(kind string) int {
+		return countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+			JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+			WHERE s.scope=$1 AND f.kind=$2`, scope, kind)
+	}
+
+	mutations := []struct {
+		name   string
+		mutate func(*controlledchange.OpenRequest)
+	}{
+		{"baseline", func(r *controlledchange.OpenRequest) { r.BaselineCommit = strings.Repeat("b", 40) }},
+		{"write_set", func(r *controlledchange.OpenRequest) {
+			r.WriteSet = m3workspace.WriteSet{Allow: []string{"other/**"}}
+		}},
+		{"tiers", func(r *controlledchange.OpenRequest) {
+			r.Tiers = execpolicy.DefaultTiers().String()
+		}},
+		{"trace", func(r *controlledchange.OpenRequest) { r.TraceID = ccNewUUID(t) }},
+		{"target_repo", func(r *controlledchange.OpenRequest) { r.TargetRepo = t.TempDir() }},
+		{"scope", func(r *controlledchange.OpenRequest) {
+			r.Scope = sessioninput.Scope(scope + "-other")
+		}},
+	}
+	for _, mutation := range mutations {
+		t.Run(mutation.name, func(t *testing.T) {
+			request := baseRequest
+			mutation.mutate(&request)
+			_, err := svc.Open(ctx, request)
+			if !errors.Is(err, controlledchange.ErrConflict) {
+				t.Fatalf("Open with mismatched %s = %v; want ErrConflict (no silent canonical adoption)", mutation.name, err)
+			}
+			if ws.tasks[taskID] != nil {
+				t.Fatalf("workspace handle left live after mismatched %s Open", mutation.name)
+			}
+			if _, err := svc.Get(ctx, taskID); !errors.Is(err, controlledchange.ErrTaskNotFound) {
+				t.Fatalf("live Get after mismatched %s Open = %v; want ErrTaskNotFound (not published)", mutation.name, err)
+			}
+			if n := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_tasks WHERE task_id=$1 AND state='open' AND generation=$2`,
+				taskID, canonicalGeneration); n != 1 {
+				t.Fatalf("canonical cc_tasks rows = %d after mismatched %s Open; want 1", n, mutation.name)
+			}
+			var storedBaseline, storedTrace string
+			if err := p.pool.QueryRow(ctx, `SELECT baseline_commit, trace_id::text FROM agent.cc_tasks WHERE task_id=$1 AND generation=$2`,
+				taskID, canonicalGeneration).Scan(&storedBaseline, &storedTrace); err != nil {
+				t.Fatalf("read canonical task row: %v", err)
+			}
+			if storedBaseline != candidate.BaselineCommit || storedTrace != trace {
+				t.Fatalf("committed task row changed by mismatched %s Open: baseline=%s trace=%s", mutation.name, storedBaseline, storedTrace)
+			}
+			if got := factCount("task.opened"); got != 1 {
+				t.Fatalf("task.opened facts = %d after mismatched %s Open; want 1", got, mutation.name)
+			}
+			if got := factCount(string(journal.FactPolicyTierDeclared)); got != 1 {
+				t.Fatalf("policy.tier_declared facts = %d after mismatched %s Open; want 1", got, mutation.name)
+			}
+		})
+	}
+	// The exact original request still succeeds and adopts the canonical Task.
+	opened, err := svc.Open(ctx, baseRequest)
+	if err != nil {
+		t.Fatalf("canonical Open retry after rejected mismatches: %v", err)
+	}
+	if opened.Generation != canonicalGeneration || opened.TraceID != trace || opened.BaselineCommit != candidate.BaselineCommit {
+		t.Fatalf("adopted task = gen %d trace %s baseline %s; want the canonical committed task", opened.Generation, opened.TraceID, opened.BaselineCommit)
+	}
+	if got := factCount("task.opened"); got != 1 {
+		t.Fatalf("task.opened facts after canonical retry = %d; want 1", got)
+	}
+
+	// CommittedTaskOpened validates the active owner fence/epoch: after the old
+	// store is closed and a new owner advances the epoch, the stale ChangeStore
+	// is refused with ErrFenced and only the new-epoch store can read back.
+	if err := js.Close(); err != nil {
+		t.Fatalf("close epoch A journal store: %v", err)
+	}
+	jsB := NewJournal(p, WithJournalClock(clock.Now), WithOutboxBackoff(func(int) time.Duration { return 0 }))
+	t.Cleanup(func() { _ = jsB.Close() })
+	fenceB, err := jsB.AcquireOwner(ctx, scope)
+	if err != nil {
+		t.Fatalf("AcquireOwner(epoch B): %v", err)
+	}
+	if fenceB.Epoch != fence.Epoch+1 {
+		t.Fatalf("new owner epoch = %d; want %d", fenceB.Epoch, fence.Epoch+1)
+	}
+	if _, _, err := realStore.CommittedTaskOpened(ctx, taskID, canonicalGeneration); !errors.Is(err, journal.ErrFenced) {
+		t.Fatalf("stale ChangeStore CommittedTaskOpened = %v; want ErrFenced", err)
+	}
+	csB, err := NewChangeStore(p, jsB, fenceB)
+	if err != nil {
+		t.Fatalf("NewChangeStore(B): %v", err)
+	}
+	raw, found, err := csB.CommittedTaskOpened(ctx, taskID, canonicalGeneration)
+	if err != nil || !found {
+		t.Fatalf("new-epoch CommittedTaskOpened = found %v err %v; want the committed payload", found, err)
+	}
+	var canonical controlledchange.Task
+	if err := json.Unmarshal(raw, &canonical); err != nil {
+		t.Fatalf("decode canvas task.opened: %v", err)
+	}
+	if canonical.TraceID != trace || canonical.BaselineCommit != candidate.BaselineCommit {
+		t.Fatalf("new-epoch CommittedTaskOpened payload = trace %s baseline %s; want canonical", canonical.TraceID, canonical.BaselineCommit)
 	}
 }

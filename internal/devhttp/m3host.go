@@ -146,7 +146,7 @@ func (c *M3HostConfig) validate() error {
 		}
 	}
 	if j := c.Journal; j != nil {
-		if j.Journal == nil || j.Store == nil || j.RunReader == nil || j.CaseStreams == nil {
+		if j.Journal == nil || j.Store == nil || j.RunReader == nil || j.CaseStreams == nil || j.EnsureCaseStream == nil {
 			return errors.New("devhttp: M3 journal assembly is incomplete")
 		}
 		if j.Fence.Scope == "" || j.Fence.Epoch <= 0 ||

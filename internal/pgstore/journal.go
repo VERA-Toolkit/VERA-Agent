@@ -614,8 +614,8 @@ func (s *JournalStore) LatestTaskCaseStream(ctx context.Context, scope, taskID s
 	row := s.pool.pool.QueryRow(ctx,
 		`SELECT `+streamColumns+` FROM agent.journal_streams
 		WHERE kind = 'case' AND scope = $1 AND left(external_key, length($2)) = $2
-		ORDER BY created_at DESC,
-		  COALESCE((regexp_match(external_key, ':epoch:([0-9]+)$'))[1]::bigint, 0) DESC,
+		ORDER BY COALESCE((regexp_match(external_key, ':epoch:([0-9]+)$'))[1]::bigint, 0) DESC,
+		  created_at DESC,
 		  stream_id DESC LIMIT 1`, scope, prefix)
 	view, found, err := scanStreamRow(row)
 	if err != nil {
