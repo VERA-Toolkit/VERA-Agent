@@ -6,11 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall/managedtest"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
@@ -208,5 +211,111 @@ func TestPGThinkingControlledHistoryRoundTripAndNoLeak(t *testing.T) {
 	}
 	if strings.Contains(auditText, "pg reasoning") || strings.Contains(auditText, "calling the host tool") {
 		t.Fatalf("signal_log provider_reply leaked controlled content: %s", auditText)
+	}
+}
+
+// TestPGThinkingPresentEmptyReasoningAdapterRoundTrip covers the real
+// adapter→runflow→PostgreSQL journal→ReadModelHistory path for the v2
+// pointer-presence rule: an enabled tool round with provider reasoning is
+// replayable, and the final non-tool round's explicitly present empty
+// reasoning_content is persisted/read as present+"" (never rewritten absent),
+// while an empty value is still never replayed into a tool history.
+func TestPGThinkingPresentEmptyReasoningAdapterRoundTrip(t *testing.T) {
+	p, js, _, fence, scope := ej2Setup(t)
+	session := ej2SeedSession(t, p, scope)
+	router := managedtest.New()
+	t.Cleanup(router.Close)
+	empty := ""
+	router.ConfigureSequence([]managedtest.Scenario{
+		{
+			ProjectionVersion: 2,
+			ReasoningDeltas:   []string{"tool reasoning"},
+			Deltas:            []string{"calling"},
+			ToolCalls: []managedtest.ToolCallDelta{{
+				Index: 0, ToolCallID: "call-1", Name: "lookup", Arguments: `{"q":"x"}`,
+			}},
+		},
+		{ProjectionVersion: 2, Deltas: []string{"done"}, ReasoningContent: &empty},
+	})
+	adapter, err := managedcall.NewAdapter(managedcall.Config{
+		BaseURL: router.URL, Credential: "test-credential", Model: "deepseek-flash",
+	})
+	if err != nil {
+		t.Fatalf("managedcall.NewAdapter: %v", err)
+	}
+	cfg := runflow.Config{
+		Journal: js, Fence: fence, Reader: p.NewStore(), Model: adapter,
+		Thinking: runflow.ThinkingSnapshot{Mode: runflow.ThinkingEnabled, Effort: runflow.ReasoningEffortLow},
+		Now:      time.Now,
+	}
+	svc, err := runflow.NewService(cfg)
+	if err != nil {
+		t.Fatalf("runflow.NewService: %v", err)
+	}
+	t.Cleanup(svc.Close)
+	input := ej2AdmittedInput(t, sessioninput.Scope(scope), session, "thinking-present-empty-input-1")
+	result, err := svc.StartTurn(context.Background(), sessioninput.Scope(scope), session, "thinking-present-empty-request-1", input)
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	view := ej2WaitTerminal(t, svc, sessioninput.Scope(scope), result.Turn.RunID)
+	if view.Turn.State != runflow.StateCompleted {
+		t.Fatalf("turn state = %s; want completed", view.Turn.State)
+	}
+	if admit, dispatch, _ := router.Counts(); admit != 2 || dispatch != 2 {
+		t.Fatalf("router admit/dispatch = %d/%d; want 2/2", admit, dispatch)
+	}
+	history, err := svc.ReadModelHistory(context.Background(), sessioninput.Scope(scope), result.Turn.RunID)
+	if err != nil {
+		t.Fatalf("ReadModelHistory: %v", err)
+	}
+	if history.Legacy || len(history.Rounds) != 2 {
+		t.Fatalf("history = %+v; want two controlled rounds", history)
+	}
+	first, second := history.Rounds[0], history.Rounds[1]
+	if first.HistoryStatus != runflow.HistoryStatusComplete || first.ReasoningState != runflow.ReasoningStatePresent ||
+		first.ReasoningContent != "tool reasoning" || len(first.ToolCalls) != 1 || len(first.ToolResults) != 1 {
+		t.Fatalf("tool round = %+v", first)
+	}
+	if second.HistoryStatus != runflow.HistoryStatusComplete || second.ReasoningState != runflow.ReasoningStatePresent ||
+		!second.ReasoningPresent || second.ReasoningContent != "" || second.FinishReason != "stop" {
+		t.Fatalf("present-empty final round = %+v; want complete present-empty reasoning preserved", second)
+	}
+	expected := runflow.ModelBinding{
+		RequestedModel: "deepseek-flash", Protocol: runflow.ModelProtocolOpenAIChat,
+		ThinkingMode: runflow.ThinkingEnabled, ReasoningEffort: runflow.ReasoningEffortLow,
+		ToolDefinitionsDigest: runflow.ToolDefinitionsDigest(nil), PromptVersion: runflow.ModelPromptVersionV1,
+	}
+	if history.Binding != expected {
+		t.Fatalf("history binding = %+v; want explicit %+v", history.Binding, expected)
+	}
+	if err := history.VerifyBinding(expected); err != nil {
+		t.Fatalf("VerifyBinding(present-empty final round) = %v; want success", err)
+	}
+	batches, err := history.ToolBatches()
+	if err != nil || len(batches) != 1 || batches[0].ReasoningContent != "tool reasoning" {
+		t.Fatalf("ToolBatches = %+v, %v; want one replayable tool batch", batches, err)
+	}
+	// PostgreSQL fact-plane preserves explicit present-empty; run_events never
+	// receives any reasoning content.
+	ctx := context.Background()
+	var factsText string
+	if err := p.pool.QueryRow(ctx, `SELECT COALESCE(string_agg(f.payload::text, ''), '')
+		FROM agent.journal_facts f JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+		WHERE s.run_id = $1::uuid AND s.kind = 'run' AND f.kind = 'model.replied'`,
+		string(result.Turn.RunID)).Scan(&factsText); err != nil {
+		t.Fatalf("query journal facts: %v", err)
+	}
+	if !regexp.MustCompile(`"reasoning_content":\s*""`).MatchString(factsText) ||
+		!regexp.MustCompile(`"reasoning_state":\s*"present"`).MatchString(factsText) {
+		t.Fatalf("present-empty reasoning was not persisted as present+empty: %s", factsText)
+	}
+	var runEventsText string
+	if err := p.pool.QueryRow(ctx, `SELECT COALESCE(string_agg(payload::text, ''), '')
+		FROM agent.run_events WHERE run_id = $1::uuid`, string(result.Turn.RunID)).Scan(&runEventsText); err != nil {
+		t.Fatalf("query run_events: %v", err)
+	}
+	if strings.Contains(runEventsText, "tool reasoning") || strings.Contains(runEventsText, "reasoning_content") {
+		t.Fatalf("run_events mirror leaked reasoning: %s", runEventsText)
 	}
 }

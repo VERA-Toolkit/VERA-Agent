@@ -226,11 +226,18 @@ const (
 // value, an incomplete tool batch or a binding mismatch. Callers fail closed.
 var ErrModelHistoryUnavailable = errors.New("runflow: controlled model history unavailable")
 
+// providerPresentReasoning reports whether the provider returned the reasoning
+// key at all (pointer presence) with the provider provenance of this run. The
+// value may be the empty string: present-empty is distinct from absent and is
+// persisted/read as present with an empty value.
+func providerPresentReasoning(result GenerateResult) bool {
+	return result.ReasoningPresent && result.ReasoningProvenance == ReasoningProvenanceProvider
+}
+
 // usableProviderReasoning reports whether a model result carries a non-empty
-// reasoning value with the provider provenance of this run. It is the single
-// predicate the run loop uses before keeping reasoning in a tool batch and the
-// one the adapter uses before replaying history under enabled thinking.
+// reasoning value with provider provenance. This is the replay/tool-round
+// capability predicate: C5 still refuses to replay an empty reasoning value,
+// while persistence and history decoding preserve present-empty faithfully.
 func usableProviderReasoning(result GenerateResult) bool {
-	return result.ReasoningPresent && result.ReasoningContent != "" &&
-		result.ReasoningProvenance == ReasoningProvenanceProvider
+	return providerPresentReasoning(result) && result.ReasoningContent != ""
 }

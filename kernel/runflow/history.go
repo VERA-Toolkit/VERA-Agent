@@ -52,9 +52,12 @@ func (s *Service) addControlledModelRound(meta map[string]any, turn Turn, attemp
 	meta["history_schema"] = ModelHistorySchemaV1
 	// Only a successfully received, complete reply may be replayed later. A
 	// failed, interrupted, aborted or finish-less round is recorded for
-	// diagnostics but is never usable controlled history.
+	// diagnostics but is never usable controlled history. An enabled tool
+	// round whose reasoning is absent/empty/unprovenanced is also incomplete:
+	// its reply may be present-empty (persisted faithfully) but it cannot be
+	// replayed and the run fails before executing tools.
 	historyStatus := HistoryStatusIncomplete
-	if genErr == nil && isCompleteFinishReason(result.FinishReason) {
+	if s.completeHistoryReply(result, genErr) {
 		historyStatus = HistoryStatusComplete
 	}
 	meta["history_status"] = historyStatus
@@ -72,7 +75,7 @@ func (s *Service) addControlledModelRound(meta map[string]any, turn Turn, attemp
 	if result.SystemFingerprint != "" {
 		meta["system_fingerprint"] = result.SystemFingerprint
 	}
-	if s.thinking.Enabled() && usableProviderReasoning(result) {
+	if s.thinking.Enabled() && providerPresentReasoning(result) {
 		meta["reasoning_content"] = result.ReasoningContent
 		meta["reasoning_state"] = ReasoningStatePresent
 		meta["reasoning_provenance"] = ReasoningProvenanceProvider
@@ -86,6 +89,21 @@ func (s *Service) addControlledModelRound(meta map[string]any, turn Turn, attemp
 	if status == UsageStatusReported && result.Usage != nil {
 		meta["usage"] = cloneTokenUsage(result.Usage)
 	}
+}
+
+// completeHistoryReply reports whether one model reply is a complete,
+// replayable controlled reply: no error, a finish reason matching the
+// tool-call shape, and for an enabled tool round a non-empty
+// provider-provenance reasoning value. A non-tool final round may be
+// present-empty and still complete.
+func (s *Service) completeHistoryReply(result GenerateResult, genErr error) bool {
+	if genErr != nil || !isCompleteReplyShape(result.FinishReason, len(result.ToolCalls)) {
+		return false
+	}
+	if s.thinking.Enabled() && len(result.ToolCalls) > 0 && !usableProviderReasoning(result) {
+		return false
+	}
+	return true
 }
 
 // normalizedUsageStatus keeps reported/unknown/unsettled honest. A missing or
@@ -387,9 +405,6 @@ func validateHistoryRound(history *ModelHistory, body *replyHistoryPayload) (Mod
 		Binding: *body.Binding, ServedModel: body.ServedModel, SystemFingerprint: body.SystemFingerprint,
 		Status: body.Status, Reason: body.Reason,
 	}
-	if err := validateHistoryStatus(&round, body); err != nil {
-		return ModelRound{}, err
-	}
 	if err := applyRoundReasoning(&round, body); err != nil {
 		return ModelRound{}, err
 	}
@@ -401,6 +416,9 @@ func validateHistoryRound(history *ModelHistory, body *replyHistoryPayload) (Mod
 		return ModelRound{}, err
 	}
 	round.ToolCalls = calls
+	if err := validateHistoryStatus(&round, body); err != nil {
+		return ModelRound{}, err
+	}
 	return round, nil
 }
 
@@ -413,14 +431,21 @@ func normalizeHistoryStatus(status string) string {
 	return status
 }
 
-func isCompleteFinishReason(reason string) bool {
-	return reason == "stop" || reason == "tool_calls"
+func isCompleteReplyShape(finishReason string, callCount int) bool {
+	switch finishReason {
+	case "stop":
+		return callCount == 0
+	case "tool_calls":
+		return callCount > 0
+	default:
+		return false
+	}
 }
 
 func validateHistoryStatus(round *ModelRound, body *replyHistoryPayload) error {
 	switch round.HistoryStatus {
 	case HistoryStatusComplete:
-		if round.Status != SignalStatusReceived || !isCompleteFinishReason(round.FinishReason) || round.Reason != "" {
+		if round.Status != SignalStatusReceived || !isCompleteReplyShape(round.FinishReason, len(round.ToolCalls)) || round.Reason != "" {
 			return fmt.Errorf("%w: complete model round is not a successful complete reply", ErrInvalid)
 		}
 		return nil
@@ -435,9 +460,13 @@ func validateHistoryStatus(round *ModelRound, body *replyHistoryPayload) error {
 func applyRoundReasoning(round *ModelRound, body *replyHistoryPayload) error {
 	switch body.ReasoningState {
 	case ReasoningStatePresent:
-		if body.ReasoningContent == nil || *body.ReasoningContent == "" ||
-			body.ReasoningProvenance != ReasoningProvenanceProvider {
-			return fmt.Errorf("%w: present reasoning is empty or lacks provider provenance", ErrInvalid)
+		// Pointer presence is meaningful: a present empty string ("") is a
+		// provider-reported value distinct from an absent key. Whether an
+		// empty value is *replayable* is decided separately by
+		// requireComplete/VerifyBinding/ToolBatches (enabled tool rounds
+		// require non-empty reasoning).
+		if body.ReasoningContent == nil || body.ReasoningProvenance != ReasoningProvenanceProvider {
+			return fmt.Errorf("%w: present reasoning lacks a content pointer or provider provenance", ErrInvalid)
 		}
 		if body.Binding.ThinkingMode != ThinkingEnabled {
 			return fmt.Errorf("%w: disabled thinking round carries reasoning", ErrInvalid)
@@ -630,7 +659,7 @@ func (h ModelHistory) requireComplete() error {
 			return fmt.Errorf("%w: %w: legacy model round", ErrInvalid, ErrModelHistoryUnavailable)
 		}
 		if round.HistoryStatus != HistoryStatusComplete || round.Status != SignalStatusReceived ||
-			!isCompleteFinishReason(round.FinishReason) || round.Reason != "" {
+			!isCompleteReplyShape(round.FinishReason, len(round.ToolCalls)) || round.Reason != "" {
 			return fmt.Errorf("%w: %w: model round %d is not a complete successful reply", ErrInvalid, ErrModelHistoryUnavailable, round.Attempt)
 		}
 		if round.Binding != h.Binding {
@@ -638,6 +667,12 @@ func (h ModelHistory) requireComplete() error {
 		}
 		if err := validateRoundToolPairing(round, true); err != nil {
 			return err
+		}
+		if round.Binding.ThinkingMode == ThinkingEnabled && len(round.ToolCalls) > 0 {
+			if round.ReasoningState != ReasoningStatePresent || round.ReasoningContent == "" ||
+				round.ReasoningProvenance != ReasoningProvenanceProvider {
+				return fmt.Errorf("%w: %w: enabled tool round requires non-empty provider reasoning", ErrInvalid, ErrModelHistoryUnavailable)
+			}
 		}
 	}
 	return nil

@@ -770,24 +770,27 @@ func TestLegacyEnabledHistoryRetainedButNotReplayedByDisabledRun(t *testing.T) {
 
 func TestEnabledThinkingToolRoundWithoutProviderReasoningFailsClosed(t *testing.T) {
 	cases := []struct {
-		name  string
-		build func() GenerateResult
+		name        string
+		build       func() GenerateResult
+		wantState   string
+		wantPresent bool
+		wantContent string
 	}{
 		{"missing", func() GenerateResult {
 			return GenerateResult{Text: "call", ToolCalls: []ToolCall{readFileCall("call-1", "a.txt")}}
-		}},
+		}, ReasoningStateAbsent, false, ""},
 		{"empty", func() GenerateResult {
 			return GenerateResult{
 				Text: "call", ToolCalls: []ToolCall{readFileCall("call-1", "a.txt")},
 				ReasoningContent: "", ReasoningPresent: true, ReasoningProvenance: ReasoningProvenanceProvider,
 			}
-		}},
+		}, ReasoningStatePresent, true, ""},
 		{"no-provenance", func() GenerateResult {
 			return GenerateResult{
 				Text: "call", ToolCalls: []ToolCall{readFileCall("call-1", "a.txt")},
 				ReasoningContent: "forged", ReasoningPresent: true, ReasoningProvenance: "",
 			}
-		}},
+		}, ReasoningStateAbsent, false, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -827,9 +830,20 @@ func TestEnabledThinkingToolRoundWithoutProviderReasoningFailsClosed(t *testing.
 			if err != nil {
 				t.Fatalf("ReadModelHistory: %v", err)
 			}
-			if len(history.Rounds) != 1 || history.Rounds[0].ReasoningState != ReasoningStateAbsent ||
-				history.Rounds[0].ReasoningPresent {
-				t.Fatalf("history round = %+v; want absent reasoning, no fabricated empty string", history.Rounds)
+			if len(history.Rounds) != 1 || history.Rounds[0].ReasoningState != tc.wantState ||
+				history.Rounds[0].ReasoningPresent != tc.wantPresent || history.Rounds[0].ReasoningContent != tc.wantContent {
+				t.Fatalf("history round = %+v; want state=%q present=%v content=%q", history.Rounds, tc.wantState, tc.wantPresent, tc.wantContent)
+			}
+			expectedBinding := ModelBinding{
+				RequestedModel: "scripted-test-model", Protocol: ModelProtocolOpenAIChat,
+				ThinkingMode: ThinkingEnabled, ReasoningEffort: ReasoningEffortLow,
+				ToolDefinitionsDigest: ToolDefinitionsDigest(h.definitions), PromptVersion: ModelPromptVersionV1,
+			}
+			if err := history.VerifyBinding(expectedBinding); !errors.Is(err, ErrModelHistoryUnavailable) {
+				t.Fatalf("VerifyBinding(failed enabled tool round) = %v; want ErrModelHistoryUnavailable", err)
+			}
+			if _, err := history.ToolBatches(); !errors.Is(err, ErrModelHistoryUnavailable) {
+				t.Fatalf("ToolBatches(failed enabled tool round) = %v; want ErrModelHistoryUnavailable", err)
 			}
 		})
 	}
@@ -1404,5 +1418,151 @@ func TestModelHistoryBoundsFailClosed(t *testing.T) {
 	}
 	if _, err := BuildModelHistory(stream, tooManyRounds); !errors.Is(err, ErrModelHistoryUnavailable) {
 		t.Fatalf("BuildModelHistory(too many rounds) = %v; want ErrModelHistoryUnavailable", err)
+	}
+}
+
+func TestPresentEmptyReasoningPersistedAndRoundTrips(t *testing.T) {
+	snapshot := ThinkingSnapshot{Mode: ThinkingEnabled, Effort: ReasoningEffortLow}
+	model := newScriptedModel(func(_ GenerateRequest, emit func(string) error) (GenerateResult, error) {
+		if err := emit("answer"); err != nil {
+			return GenerateResult{}, err
+		}
+		// Exactly what the adapter returns for a v2 completed event with an
+		// explicitly present empty reasoning_content.
+		return GenerateResult{
+			Text: "answer", FinishReason: "stop",
+			ReasoningPresent: true, ReasoningContent: "", ReasoningProvenance: ReasoningProvenanceProvider,
+		}, nil
+	})
+	h := newJournalThinkingHarness(t, model, snapshot, false)
+	turn := h.harness.start(t, testSession, "request-1", "input-1")
+	view := h.harness.waitTerminal(t, turn.RunID)
+	if view.Turn.State != StateCompleted {
+		t.Fatalf("state = %s; want completed", view.Turn.State)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	history, err := h.svc.ReadModelHistory(ctx, testScope, turn.RunID)
+	if err != nil {
+		t.Fatalf("ReadModelHistory: %v", err)
+	}
+	if len(history.Rounds) != 1 {
+		t.Fatalf("rounds = %d; want 1", len(history.Rounds))
+	}
+	round := history.Rounds[0]
+	if round.HistoryStatus != HistoryStatusComplete || round.ReasoningState != ReasoningStatePresent ||
+		!round.ReasoningPresent || round.ReasoningContent != "" || round.ReasoningProvenance != ReasoningProvenanceProvider {
+		t.Fatalf("present-empty round did not round-trip faithfully: %+v", round)
+	}
+	expected := ModelBinding{
+		RequestedModel: "scripted-test-model", Protocol: ModelProtocolOpenAIChat,
+		ThinkingMode: ThinkingEnabled, ReasoningEffort: ReasoningEffortLow,
+		ToolDefinitionsDigest: ToolDefinitionsDigest(nil), PromptVersion: ModelPromptVersionV1,
+	}
+	if err := history.VerifyBinding(expected); err != nil {
+		t.Fatalf("VerifyBinding(present-empty final round) = %v; want success", err)
+	}
+	batches, err := history.ToolBatches()
+	if err != nil || len(batches) != 0 {
+		t.Fatalf("ToolBatches(present-empty final round) = %+v, %v; want empty success", batches, err)
+	}
+	for _, fact := range h.journal.factsForRun(t, turn.RunID) {
+		if fact.Kind != journal.FactModelReplied {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(fact.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		value, present := payload["reasoning_content"]
+		if !present || value != "" {
+			t.Fatalf("persisted reasoning_content = %v (present=%v); want explicit empty string", value, present)
+		}
+		if payload["reasoning_state"] != ReasoningStatePresent || payload["history_status"] != HistoryStatusComplete {
+			t.Fatalf("persisted present-empty metadata = %v", payload)
+		}
+	}
+}
+
+func TestPresentEmptyToolRoundIsIncompleteAndNotReplayable(t *testing.T) {
+	snapshot := ThinkingSnapshot{Mode: ThinkingEnabled, Effort: ReasoningEffortLow}
+	model := newScriptedModel(func(GenerateRequest, func(string) error) (GenerateResult, error) {
+		return GenerateResult{
+			Text: "call", ToolCalls: []ToolCall{readFileCall("call-1", "a.txt")}, FinishReason: "tool_calls",
+			ReasoningPresent: true, ReasoningContent: "", ReasoningProvenance: ReasoningProvenanceProvider,
+		}, nil
+	}, textStep("must never be reached"))
+	h := newJournalThinkingHarness(t, model, snapshot, true)
+	turn := h.harness.start(t, testSession, "request-1", "input-1")
+	view := h.harness.waitTerminal(t, turn.RunID)
+	if view.Turn.State != StateFailed {
+		t.Fatalf("state = %s; want failed", view.Turn.State)
+	}
+	if model.callCount() != 1 || h.toolCalls.Load() != 0 {
+		t.Fatalf("model/tool calls = %d/%d; want 1/0 (no tool/replay without non-empty reasoning)", model.callCount(), h.toolCalls.Load())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	history, err := h.svc.ReadModelHistory(ctx, testScope, turn.RunID)
+	if err != nil {
+		t.Fatalf("ReadModelHistory: %v", err)
+	}
+	if len(history.Rounds) != 1 {
+		t.Fatalf("rounds = %d; want 1", len(history.Rounds))
+	}
+	round := history.Rounds[0]
+	if round.HistoryStatus != HistoryStatusIncomplete || round.ReasoningState != ReasoningStatePresent ||
+		!round.ReasoningPresent || round.ReasoningContent != "" || round.FinishReason != "tool_calls" {
+		t.Fatalf("present-empty tool round = %+v; want incomplete present-empty record retained", round)
+	}
+	expected := ModelBinding{
+		RequestedModel: "scripted-test-model", Protocol: ModelProtocolOpenAIChat,
+		ThinkingMode: ThinkingEnabled, ReasoningEffort: ReasoningEffortLow,
+		ToolDefinitionsDigest: ToolDefinitionsDigest(h.definitions), PromptVersion: ModelPromptVersionV1,
+	}
+	if err := history.VerifyBinding(expected); !errors.Is(err, ErrModelHistoryUnavailable) {
+		t.Fatalf("VerifyBinding(present-empty tool round) = %v; want ErrModelHistoryUnavailable", err)
+	}
+	if _, err := history.ToolBatches(); !errors.Is(err, ErrModelHistoryUnavailable) {
+		t.Fatalf("ToolBatches(present-empty tool round) = %v; want ErrModelHistoryUnavailable", err)
+	}
+}
+
+func TestPresentEmptyCompleteToolRoundDecodesButRejectsReplay(t *testing.T) {
+	stream, facts, binding := controlledHistoryFixture(
+		[]modelHistoryToolCall{{ToolCallID: "call-1", Tool: "read_file", Arguments: `{"path":"a.txt"}`}},
+		[]ToolCallResult{{
+			ToolCallID: "call-1", Tool: "read_file", ToolDisposition: ToolExecuted,
+			Output: json.RawMessage(`{"content":"alpha hello"}`),
+		}},
+	)
+	replaced := false
+	for i := range facts {
+		if facts[i].Kind != journal.FactModelReplied {
+			continue
+		}
+		raw := strings.Replace(string(facts[i].Payload), `"reasoning_content":"reasoning"`, `"reasoning_content":""`, 1)
+		if raw == string(facts[i].Payload) {
+			t.Fatal("fixture did not carry the expected reasoning_content field")
+		}
+		facts[i].Payload = json.RawMessage(raw)
+		replaced = true
+	}
+	if !replaced {
+		t.Fatal("fixture has no model.replied fact")
+	}
+	history, err := BuildModelHistory(stream, facts)
+	if err != nil {
+		t.Fatalf("BuildModelHistory(present-empty complete tool round) = %v; want decode success preserving presence", err)
+	}
+	round := history.Rounds[0]
+	if round.ReasoningState != ReasoningStatePresent || !round.ReasoningPresent || round.ReasoningContent != "" {
+		t.Fatalf("decoded present-empty reasoning = %+v; want present with empty content", round)
+	}
+	if err := history.VerifyBinding(binding); !errors.Is(err, ErrModelHistoryUnavailable) {
+		t.Fatalf("VerifyBinding(present-empty complete tool round) = %v; want ErrModelHistoryUnavailable", err)
+	}
+	if _, err := history.ToolBatches(); !errors.Is(err, ErrModelHistoryUnavailable) {
+		t.Fatalf("ToolBatches(present-empty complete tool round) = %v; want ErrModelHistoryUnavailable", err)
 	}
 }
