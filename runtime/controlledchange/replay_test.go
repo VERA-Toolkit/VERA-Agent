@@ -22,7 +22,7 @@ func probeTask() Task {
 		TaskID:         "task-1",
 		Generation:     1,
 		Scope:          testScope,
-		TargetRepo:     `C:\work\target-repo`,
+		TargetRepo:     testTargetRepo(),
 		RepoRef:        "target-repo",
 		BaselineCommit: "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
 		WriteSet:       writeSet,

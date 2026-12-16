@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -388,11 +390,18 @@ func openRequest(taskID, baseline string) OpenRequest {
 	return OpenRequest{
 		TaskID:         taskID,
 		Scope:          testScope,
-		TargetRepo:     `C:\work\target-repo`,
+		TargetRepo:     testTargetRepo(),
 		BaselineCommit: baseline,
 		WriteSet:       m3workspace.WriteSet{Allow: []string{"readme.txt"}},
 		Tiers:          "read-only,none,shared-host",
 	}
+}
+
+// testTargetRepo returns a stable absolute path whose basename is target-repo
+// on every platform (Linux /tmp/... and Windows <temp>\...), so the same tests
+// validate the module's filepath.IsAbs check cross-platform.
+func testTargetRepo() string {
+	return filepath.Join(os.TempDir(), "vera-controlled-change-tests", "target-repo")
 }
 
 func openTestTask(t *testing.T, service *Service) Task {
