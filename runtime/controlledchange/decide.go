@@ -15,6 +15,7 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 )
 
 // reviewClassPacket is the bounded server-produced content of one review
@@ -49,6 +50,12 @@ func (s *Service) Decide(ctx context.Context, request DecideRequest) (DecideResu
 	}
 	if task.Scope != "" && request.Scope != task.Scope {
 		return DecideResult{}, ErrScopeMismatch
+	}
+	// An already bound decision is idempotent even if evidence moved on: replay
+	// it from the durable binding without requiring the current packet to equal
+	// the stored one, and without writing another review.prepared intent.
+	if result, handled, replayErr := s.replayBoundOperation(ctx, task, request, key); handled || replayErr != nil {
+		return result, replayErr
 	}
 	view, viewErr := s.evidenceForTask(ctx, task)
 	if viewErr != nil {
@@ -105,6 +112,13 @@ func (s *Service) Decide(ctx context.Context, request DecideRequest) (DecideResu
 // store, verifies the resulting record is proven module-produced for this exact
 // generation/packet, and journals the binding.
 func (s *Service) commitReviewDecisionLocked(ctx context.Context, current Task, request DecideRequest, record m3review.Record, key CandidateKey, evidenceDigest string, expectedPacket []m3review.EvidenceRef, needPacket bool, evidenceSource string) (DecideResult, error) {
+	existing, found, err := s.existingDecisionForOperation(ctx, request.Scope, current.TaskID, key, request.OperationID)
+	if err != nil {
+		return DecideResult{}, err
+	}
+	if found {
+		return s.replayOrRepairExistingLocked(ctx, current, request, existing, key, evidenceDigest, expectedPacket, needPacket, evidenceSource)
+	}
 	intent := reviewIntent{
 		SchemaVersion: SchemaVersion, TaskID: current.TaskID, Generation: current.Generation,
 		OperationID: record.OperationID, DecisionID: record.DecisionID, RecordSHA256: record.RecordSHA256,
@@ -128,6 +142,126 @@ func (s *Service) commitReviewDecisionLocked(ctx context.Context, current Task, 
 		return DecideResult{}, err
 	}
 	return DecideResult{Record: stored, Replayed: replayed, Bound: true, EvidenceSource: evidenceSource}, nil
+}
+
+func sourceFromBinding(binding ReviewBinding) string {
+	if binding.EvidenceSHA256 != "" {
+		return "module"
+	}
+	return "none"
+}
+
+// boundDecisionForOperation finds a durable binding for this exact task
+// generation, candidate and operation id.
+func (s *Service) boundDecisionForOperation(task Task, request DecideRequest, key CandidateKey) (ReviewBinding, bool) {
+	operationID := strings.TrimSpace(request.OperationID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.tasks[task.TaskID]
+	if state == nil || state.workspaceClosed || state.task.Generation != task.Generation {
+		return ReviewBinding{}, false
+	}
+	for _, binding := range s.bindingsByID {
+		if binding.Bound && binding.OperationID == operationID && binding.TaskID == task.TaskID &&
+			binding.Generation == task.Generation && binding.Candidate == key {
+			return binding, true
+		}
+	}
+	return ReviewBinding{}, false
+}
+
+// fetchDecisionByID loads the stored review record named by a durable binding.
+func (s *Service) fetchDecisionByID(ctx context.Context, scope sessioninput.Scope, taskID string, key CandidateKey, decisionID string) (m3review.Record, bool, error) {
+	if record, found, err := s.cfg.Reviews.LatestDecisionByCandidate(ctx, scope, taskID, key.ManifestSHA256); err != nil {
+		return m3review.Record{}, false, err
+	} else if found && record.DecisionID == decisionID {
+		return record, true, nil
+	}
+	records, err := s.cfg.Reviews.ListDecisionsByTask(ctx, scope, taskID, m3review.MaxDecisionListLimit)
+	if err != nil {
+		return m3review.Record{}, false, err
+	}
+	for _, record := range records {
+		if record.DecisionID == decisionID {
+			return record, true, nil
+		}
+	}
+	return m3review.Record{}, false, nil
+}
+
+// replayBoundOperation returns the already bound decision for this operation
+// without consulting current evidence or appending any journal event.
+func (s *Service) replayBoundOperation(ctx context.Context, task Task, request DecideRequest, key CandidateKey) (DecideResult, bool, error) {
+	binding, ok := s.boundDecisionForOperation(task, request, key)
+	if !ok {
+		return DecideResult{}, false, nil
+	}
+	existing, found, err := s.fetchDecisionByID(ctx, request.Scope, task.TaskID, key, binding.DecisionID)
+	if err != nil {
+		return DecideResult{}, true, err
+	}
+	if !found || existing.RecordSHA256 != binding.RecordSHA256 || !sameStoredDecision(existing, request, key) {
+		return DecideResult{}, true, m3review.ErrConflict
+	}
+	if len(request.Evidence) > 0 && !sameEvidencePacket(request.Evidence, existing.Evidence) {
+		return DecideResult{}, true, ErrEvidenceNotCurrent
+	}
+	return DecideResult{Record: existing, Replayed: true, Bound: true, EvidenceSource: sourceFromBinding(binding)}, true, nil
+}
+
+// existingDecisionForOperation finds any already stored decision of this
+// operation id under the task scope, so unbound replay/repair/refusal never
+// appends a useless review.prepared intent.
+func (s *Service) existingDecisionForOperation(ctx context.Context, scope sessioninput.Scope, taskID string, key CandidateKey, operationID string) (m3review.Record, bool, error) {
+	op := strings.TrimSpace(operationID)
+	if record, found, err := s.cfg.Reviews.LatestDecisionByCandidate(ctx, scope, taskID, key.ManifestSHA256); err != nil {
+		return m3review.Record{}, false, err
+	} else if found && record.OperationID == op {
+		return record, true, nil
+	}
+	records, err := s.cfg.Reviews.ListDecisionsByTask(ctx, scope, taskID, m3review.MaxDecisionListLimit)
+	if err != nil {
+		return m3review.Record{}, false, err
+	}
+	for _, record := range records {
+		if record.OperationID == op {
+			return record, true, nil
+		}
+	}
+	return m3review.Record{}, false, nil
+}
+
+// replayOrRepairExistingLocked handles an already stored record for this
+// operation while holding s.mu. An already bound matching decision replays
+// without comparing the current packet; an unbound record is bound only when
+// its packet equals the current module packet and durable intent/binding proves
+// module provenance for this generation.
+func (s *Service) replayOrRepairExistingLocked(ctx context.Context, current Task, request DecideRequest, existing m3review.Record, key CandidateKey, evidenceDigest string, expectedPacket []m3review.EvidenceRef, needPacket bool, evidenceSource string) (DecideResult, error) {
+	if !sameStoredDecision(existing, request, key) {
+		return DecideResult{}, m3review.ErrConflict
+	}
+	if binding, ok := s.bindingsByID[existing.DecisionID]; ok &&
+		binding.RecordSHA256 == existing.RecordSHA256 && binding.TaskID == current.TaskID &&
+		binding.Generation == current.Generation && binding.Candidate == existing.Candidate {
+		if len(request.Evidence) > 0 && !sameEvidencePacket(request.Evidence, existing.Evidence) {
+			return DecideResult{}, ErrEvidenceNotCurrent
+		}
+		return DecideResult{Record: existing, Replayed: true, Bound: true, EvidenceSource: sourceFromBinding(binding)}, nil
+	}
+	if needPacket {
+		if len(expectedPacket) == 0 || !sameEvidencePacket(existing.Evidence, expectedPacket) {
+			return DecideResult{}, ErrReviewOriginUnproven
+		}
+	} else if len(existing.Evidence) != 0 {
+		return DecideResult{}, ErrReviewOriginUnproven
+	}
+	if !s.reviewDecisionProvenLocked(existing, current.TaskID, current.Generation, key, evidenceDigest, expectedPacket, needPacket) {
+		return DecideResult{}, ErrReviewOriginUnproven
+	}
+	if err := s.bindReviewDecisionLocked(ctx, current.TaskID, current.Generation, existing, evidenceDigest); err != nil {
+		return DecideResult{}, err
+	}
+	return DecideResult{Record: existing, Replayed: true, Bound: true, EvidenceSource: evidenceSource}, nil
 }
 
 // decideFreeStanding keeps the legacy review-decision seam for a task id that

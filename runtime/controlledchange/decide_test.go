@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 )
 
@@ -236,16 +237,22 @@ func TestLegacyCallerAcceptCannotBeLaunderedIntoModuleBinding(t *testing.T) {
 	if _, err := f.service.Verify(ctx, "task-1", "attempt-1", "agent-host"); err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
+	beforeIntents := countJournalEvents(t, f.store, EventReviewPrepared)
 	retry := legacy
 	retry.Evidence = nil // module-built packet differs from the legacy caller packet
-	if _, err := f.service.Decide(ctx, retry); !errors.Is(err, ErrReviewOriginUnproven) {
-		t.Fatalf("laundering retry = %v; want ErrReviewOriginUnproven", err)
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := f.service.Decide(ctx, retry); !errors.Is(err, ErrReviewOriginUnproven) {
+			t.Fatalf("laundering retry %d = %v; want ErrReviewOriginUnproven", attempt, err)
+		}
 	}
 	if bindings := f.service.ReviewBindings("task-1"); len(bindings) != 0 {
 		t.Fatalf("legacy caller decision was bound: %+v", bindings)
 	}
 	if _, ok := f.service.ReviewBindingFor(first.Record.DecisionID); ok {
 		t.Fatal("ReviewBindingFor reports a binding for the legacy decision")
+	}
+	if got := countJournalEvents(t, f.store, EventReviewPrepared); got != beforeIntents {
+		t.Fatalf("refused legacy retries appended review.prepared intents: %d -> %d", beforeIntents, got)
 	}
 }
 
@@ -264,8 +271,11 @@ func TestLegacyNoEvidenceRejectCannotBeLaunderedIntoModuleBinding(t *testing.T) 
 		t.Fatalf("legacy reject = %+v, %v; want unbound caller decision", first, err)
 	}
 	openTestTask(t, f.service)
-	if _, err := f.service.Decide(ctx, reject); !errors.Is(err, ErrReviewOriginUnproven) {
-		t.Fatalf("legacy reject replay after open = %v; want ErrReviewOriginUnproven", err)
+	beforeIntents := countJournalEvents(t, f.store, EventReviewPrepared)
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := f.service.Decide(ctx, reject); !errors.Is(err, ErrReviewOriginUnproven) {
+			t.Fatalf("legacy reject replay %d after open = %v; want ErrReviewOriginUnproven", attempt, err)
+		}
 	}
 	if bindings := f.service.ReviewBindings("task-1"); len(bindings) != 0 {
 		t.Fatalf("legacy no-evidence reject was bound: %+v", bindings)
@@ -273,4 +283,57 @@ func TestLegacyNoEvidenceRejectCannotBeLaunderedIntoModuleBinding(t *testing.T) 
 	if _, ok := f.service.ReviewBindingFor(first.Record.DecisionID); ok {
 		t.Fatal("legacy reject acquired a module binding")
 	}
+	if got := countJournalEvents(t, f.store, EventReviewPrepared); got != beforeIntents {
+		t.Fatalf("refused legacy reject replays appended review.prepared intents: %d -> %d", beforeIntents, got)
+	}
+}
+
+// Required: an already bound accept replays the same decision after evidence
+// advances, with no packet equality requirement and no new intent/binding.
+func TestBoundAcceptReplaysAfterEvidenceAdvances(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, nil)
+	openTestTask(t, f.service)
+	if _, err := f.service.Precheck(ctx, "task-1"); err != nil {
+		t.Fatalf("Precheck: %v", err)
+	}
+	if _, err := f.service.Verify(ctx, "task-1", "attempt-1", "agent-host"); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	request := DecideRequest{
+		Scope: testScope, OperationID: "op-bound-replay", CandidateManifest: f.workspace.candidate.ManifestJSON,
+		Decision: m3review.DecisionAccept, Reason: "reviewed", Actor: "dev:local",
+	}
+	first, err := f.service.Decide(ctx, request)
+	if err != nil || first.Replayed || !first.Bound || first.EvidenceSource != "module" {
+		t.Fatalf("first Decide = %+v, %v", first, err)
+	}
+	if got := countJournalEvents(t, f.store, EventReviewPrepared); got != 1 {
+		t.Fatalf("review.prepared intents after first Decide = %d; want 1", got)
+	}
+	// Evidence advances after the decision was bound.
+	f.prechecker.result = &m3precheck.Result{
+		Outcome: m3precheck.OutcomePassed, ResultSHA256: "sha256:" + strings.Repeat("33", 32),
+	}
+	if _, err := f.service.Precheck(ctx, "task-1"); err != nil {
+		t.Fatalf("second Precheck: %v", err)
+	}
+	if _, err := f.service.Verify(ctx, "task-1", "attempt-2", "agent-host"); err != nil {
+		t.Fatalf("second Verify: %v", err)
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		replay, err := f.service.Decide(ctx, request)
+		if err != nil || !replay.Replayed || !replay.Bound || replay.EvidenceSource != "module" ||
+			replay.Record.DecisionID != first.Record.DecisionID {
+			t.Fatalf("advanced-evidence replay %d = %+v, %v", attempt, replay, err)
+		}
+	}
+	if bindings := f.service.ReviewBindings("task-1"); len(bindings) != 1 ||
+		bindings[0].DecisionID != first.Record.DecisionID {
+		t.Fatalf("bindings after replay = %+v; want the original single binding", bindings)
+	}
+	if got := countJournalEvents(t, f.store, EventReviewPrepared); got != 1 {
+		t.Fatalf("replays appended review.prepared intents: got %d; want 1", got)
+	}
+	_ = f.newService(t)
 }

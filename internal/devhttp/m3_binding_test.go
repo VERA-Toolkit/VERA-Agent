@@ -127,6 +127,25 @@ func TestM3ReviewDecisionBindsModuleEvidence(t *testing.T) {
 	if row["bound"] != true || row["evidence_source"] != "module" {
 		t.Fatalf("GET history provenance = bound %v source %v; want true/module", row["bound"], row["evidence_source"])
 	}
+	// Advance evidence after the decision is bound: the same operation id retry
+	// (evidence omitted) must replay the original bound decision, not refuse.
+	if rec := do(t, handler, http.MethodPost, "/m3/tasks/task-bind/precheck", "{}"); rec.Code != http.StatusOK {
+		t.Fatalf("second precheck status = %d; body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := do(t, handler, http.MethodPost, "/m3/tasks/task-bind/verify", m3HostVerifyBody(t, "attempt-2", "agent-host")); rec.Code != http.StatusOK {
+		t.Fatalf("second verify status = %d; body=%s", rec.Code, rec.Body.String())
+	}
+	advancedReplay := do(t, handler, http.MethodPost, "/review-decisions", reviewCreateBody(t, payload))
+	assertStatus(t, advancedReplay, http.StatusOK)
+	advancedBody := decodeBody(t, advancedReplay)
+	advancedDecision := object(t, advancedBody, "decision")
+	if advancedBody["outcome"] != "replayed" || advancedBody["bound"] != true ||
+		advancedBody["evidence_source"] != "module" ||
+		advancedDecision["decision_id"] != decision["decision_id"] {
+		t.Fatalf("advanced-evidence replay = outcome %v bound %v source %v decision_id %v; want replayed/true/module/%v",
+			advancedBody["outcome"], advancedBody["bound"], advancedBody["evidence_source"],
+			advancedDecision["decision_id"], decision["decision_id"])
+	}
 	forged := map[string]any{
 		"operation_id":       "op-bind-forged",
 		"candidate_manifest": json.RawMessage(manifest),

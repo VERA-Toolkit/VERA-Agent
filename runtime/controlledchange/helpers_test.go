@@ -412,6 +412,21 @@ func fiveReviewEvidence() []m3review.EvidenceRef {
 	return refs
 }
 
+func countJournalEvents(t *testing.T, store Store, kind EventKind) int {
+	t.Helper()
+	records, err := store.Replay(context.Background())
+	if err != nil {
+		t.Fatalf("Replay journal: %v", err)
+	}
+	count := 0
+	for _, record := range records {
+		if record.Kind == kind {
+			count++
+		}
+	}
+	return count
+}
+
 // failKindStore wraps a Store and fails the next remaining Append calls for one
 // event kind, so tests can inject a durable-write failure at an exact step.
 type failKindStore struct {

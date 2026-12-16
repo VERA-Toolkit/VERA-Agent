@@ -249,6 +249,7 @@ func (s *Service) Close(ctx context.Context, taskID string) error {
 	if _, err := s.appendEventLocked(ctx, EventTaskClosed, event); err != nil {
 		return fmt.Errorf("controlledchange: record task.closed after workspace cleanup (close is retryable): %w", err)
 	}
+	s.forgetPreparedGatesLocked(taskID, generation)
 	delete(s.tasks, taskID)
 	return nil
 }
@@ -270,8 +271,19 @@ func (s *Service) Abandon(ctx context.Context, taskID string) error {
 	if _, err := s.appendEventLocked(ctx, EventTaskClosed, event); err != nil {
 		return err
 	}
+	s.forgetPreparedGatesLocked(taskID, state.task.Generation)
 	delete(s.tasks, taskID)
 	return nil
+}
+
+// forgetPreparedGatesLocked drops process-local prepared gate retry entries of
+// a closing task generation.
+func (s *Service) forgetPreparedGatesLocked(taskID string, generation int64) {
+	for key := range s.pendingGates {
+		if key.taskID == taskID && key.generation == generation {
+			delete(s.pendingGates, key)
+		}
+	}
 }
 
 // classifyCandidateError maps a failed live candidate read onto the module's

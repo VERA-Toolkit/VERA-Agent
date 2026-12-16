@@ -95,6 +95,11 @@ func (s *Service) EndRun(ctx context.Context, taskID, runID string, end RunEnd) 
 		return gate, nil
 	}
 	key := runKey{taskID: taskID, generation: state.task.Generation, runID: runID}
+	prepared, hasPrepared := s.pendingGates[key]
+	if hasPrepared && prepared.kind != end.Kind {
+		s.mu.Unlock()
+		return Gate{}, fmt.Errorf("%w: run end retry kind %q does not match prepared %q", ErrInvalid, end.Kind, prepared.kind)
+	}
 	if claim := s.ending[key]; claim != nil {
 		s.mu.Unlock()
 		select {
@@ -107,14 +112,13 @@ func (s *Service) EndRun(ctx context.Context, taskID, runID string, end RunEnd) 
 	claim := &runCompletion{done: make(chan struct{})}
 	s.ending[key] = claim
 	task := cloneTask(state.task)
-	prepared, hasPrepared := s.pendingGates[key]
 	s.mu.Unlock()
 
 	var gate Gate
 	if hasPrepared {
 		// A previous sequential attempt already ran precheck/verify and only the
 		// gate commit failed; retry the commit without re-running the pipeline.
-		gate = prepared
+		gate = prepared.gate
 	} else {
 		if end.Kind == RunEndCompleted {
 			gate = s.completeRunGate(ctx, task)
@@ -123,7 +127,7 @@ func (s *Service) EndRun(ctx context.Context, taskID, runID string, end RunEnd) 
 		}
 		s.mu.Lock()
 		if _, still := s.tasks[taskID]; still {
-			s.pendingGates[key] = gate
+			s.pendingGates[key] = preparedGate{gate: gate, kind: end.Kind}
 		}
 		s.mu.Unlock()
 	}

@@ -296,10 +296,12 @@ func parseJournal(data []byte) ([]JournalRecord, error) {
 
 // Append writes one complete JSON line and fsyncs it before returning. The file
 // is opened for the append and closed again, so a store never holds an open
-// handle that would block a Windows temp-directory cleanup. Any append failure
-// poisons the store: a partially written or unconfirmed line leaves the on-disk
-// sequence uncertain, so the caller must Close and reopen instead of writing
-// another record with the same in-memory sequence.
+// handle that would block a Windows temp-directory cleanup. Pure local
+// validation/encoding refusals happen before any write and do not poison the
+// store. Any I/O failure after attempting the append (open/write/sync/close)
+// leaves the on-disk sequence uncertain and poisons the store, so the caller
+// must Close and reopen instead of writing another record with the same
+// in-memory sequence.
 func (s *FileStore) Append(_ context.Context, record JournalRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

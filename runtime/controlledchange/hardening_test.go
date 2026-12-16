@@ -217,6 +217,9 @@ func TestReviewBindingRepairAfterJournalFailure(t *testing.T) {
 	if len(f.service.ReviewBindings("task-1")) != 0 {
 		t.Fatal("review binding exists despite injected failure")
 	}
+	if got := countJournalEvents(t, f.store, EventReviewPrepared); got != 1 {
+		t.Fatalf("review.prepared intents after first failed binding = %d; want 1", got)
+	}
 	existing, found, err := f.reviews.LatestDecisionByCandidate(ctx, testScope, "task-1", f.workspace.candidate.Key().ManifestSHA256)
 	if err != nil || !found {
 		t.Fatalf("review store existing decision = found=%t, %v", found, err)
@@ -245,6 +248,9 @@ func TestReviewBindingRepairAfterJournalFailure(t *testing.T) {
 	again, err := f.service.Decide(ctx, request)
 	if err != nil || !again.Replayed || len(f.service.ReviewBindings("task-1")) != 1 {
 		t.Fatalf("third Decide not idempotent: %+v, %v, bindings=%d", again, err, len(f.service.ReviewBindings("task-1")))
+	}
+	if got := countJournalEvents(t, f.store, EventReviewPrepared); got != 1 {
+		t.Fatalf("binding repair/retries grew review.prepared intents to %d; want 1", got)
 	}
 	_ = f.newService(t)
 }
@@ -340,6 +346,46 @@ func TestEndRunCommitRetryReusesPreparedGate(t *testing.T) {
 	records, err := f.service.EvidenceRecords(ctx, "task-1")
 	if err != nil || len(records) != 2 {
 		t.Fatalf("evidence records after retry = %d, %v; want 2 (no duplicates)", len(records), err)
+	}
+}
+
+// S6: the prepared gate retry must use the same run end kind and is dropped
+// when the task closes.
+func TestPreparedGateRejectsKindMismatchAndClearsOnClose(t *testing.T) {
+	ctx := context.Background()
+	store := &failKindStore{Store: NewMemoryStore()}
+	f := newFixture(t, store)
+	openTestTask(t, f.service)
+	if _, err := f.service.BeginTurn(ctx, "task-1", "run-1", "op-1"); err != nil {
+		t.Fatalf("BeginTurn: %v", err)
+	}
+	store.mu.Lock()
+	store.failKind = EventGateChanged
+	store.remaining = 1
+	store.mu.Unlock()
+	if _, err := f.service.EndRun(ctx, "task-1", "run-1", RunEnd{Kind: RunEndCompleted}); err == nil {
+		t.Fatal("first EndRun succeeded despite injected terminal gate append failure")
+	}
+	if _, err := f.service.EndRun(ctx, "task-1", "run-1", RunEnd{Kind: RunEndFailed}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("mismatched prepared gate retry = %v; want ErrInvalid", err)
+	}
+	if f.prechecker.calls != 1 || f.verifier.calls != 1 {
+		t.Fatalf("mismatched retry ran pipeline: precheck %d verify %d", f.prechecker.calls, f.verifier.calls)
+	}
+	f.service.mu.Lock()
+	pending := len(f.service.pendingGates)
+	f.service.mu.Unlock()
+	if pending != 1 {
+		t.Fatalf("pendingGates = %d; want 1 prepared entry", pending)
+	}
+	if err := f.service.Close(ctx, "task-1"); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	f.service.mu.Lock()
+	pending = len(f.service.pendingGates)
+	f.service.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pendingGates after Close = %d; want 0", pending)
 	}
 }
 

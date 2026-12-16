@@ -59,6 +59,13 @@ type runKey struct {
 	runID      string
 }
 
+// preparedGate caches the evaluated terminal gate together with the run end
+// kind that produced it, so a commit retry must be for the same kind.
+type preparedGate struct {
+	gate Gate
+	kind RunEndKind
+}
+
 // Service is the ControlledChange deep module. All mutable state is guarded by
 // mu; adapter calls always happen outside the lock. The durable Store is the
 // append-only journal the state is rebuilt from.
@@ -77,7 +84,7 @@ type Service struct {
 	bindingsByID   map[string]ReviewBinding
 	reviewIntents  map[string]reviewIntent
 	ending         map[runKey]*runCompletion
-	pendingGates   map[runKey]Gate
+	pendingGates   map[runKey]preparedGate
 	rollbacks      map[string]WorkspaceHandle
 }
 
@@ -126,7 +133,7 @@ func NewService(cfg Config) (*Service, error) {
 		bindingsByID:   make(map[string]ReviewBinding),
 		reviewIntents:  make(map[string]reviewIntent),
 		ending:         make(map[runKey]*runCompletion),
-		pendingGates:   make(map[runKey]Gate),
+		pendingGates:   make(map[runKey]preparedGate),
 		rollbacks:      make(map[string]WorkspaceHandle),
 	}
 	records, err := cfg.Store.Replay(context.Background())
