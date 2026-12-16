@@ -33,7 +33,7 @@ func (s *JournalStore) Start(ctx context.Context, spec journal.StartSpec) (journ
 	}
 	tx, err := s.pool.pool.Begin(ctx)
 	if err != nil {
-		return journal.StartResult{}, fmt.Errorf("%w: begin start: %v", journal.ErrStore, err)
+		return journal.StartResult{}, fmt.Errorf("%w: begin start: %w", journal.ErrStore, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := lockOwnerFence(ctx, tx, spec.Fence); err != nil {
@@ -56,7 +56,7 @@ func (s *JournalStore) Start(ctx context.Context, spec journal.StartSpec) (journ
 		return s.replayStart(ctx, tx, spec, digest)
 	}
 	if err != nil {
-		return journal.StartResult{}, fmt.Errorf("%w: insert run stream: %v", journal.ErrStore, err)
+		return journal.StartResult{}, fmt.Errorf("%w: insert run stream: %w", journal.ErrStore, err)
 	}
 	plan, err := s.planAfterStream(ctx, tx, streamID, traceID, 1, spec.Trace.ParentSignalID, validated)
 	if err != nil {
@@ -69,10 +69,10 @@ func (s *JournalStore) Start(ctx context.Context, spec journal.StartSpec) (journ
 		return journal.StartResult{}, err
 	}
 	if _, err := tx.Exec(ctx, updateStreamSeqSQL, streamID, plan.NextSeq-1, string(journal.StateTurnStarted)); err != nil {
-		return journal.StartResult{}, fmt.Errorf("%w: update run stream: %v", journal.ErrStore, err)
+		return journal.StartResult{}, fmt.Errorf("%w: update run stream: %w", journal.ErrStore, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return journal.StartResult{}, fmt.Errorf("%w: commit start: %v", journal.ErrStore, err)
+		return journal.StartResult{}, fmt.Errorf("%w: commit start: %w", journal.ErrStore, err)
 	}
 	return journal.StartResult{Stream: journal.StreamView{
 		ID: streamID, Kind: journal.KindRun, Scope: spec.Scope, SessionID: spec.SessionID,
@@ -112,7 +112,7 @@ func (s *JournalStore) replayStart(ctx context.Context, tx pgx.Tx, spec journal.
 		    OR (scope = $3 AND request_operation_id = $4))`,
 		spec.SessionID, spec.InputOperationID, spec.Scope, spec.RequestOperationID)
 	if err != nil {
-		return journal.StartResult{}, fmt.Errorf("%w: read conflicting run: %v", journal.ErrStore, err)
+		return journal.StartResult{}, fmt.Errorf("%w: read conflicting run: %w", journal.ErrStore, err)
 	}
 	type candidate struct {
 		id, scope, sha string
@@ -122,13 +122,13 @@ func (s *JournalStore) replayStart(ctx context.Context, tx pgx.Tx, spec journal.
 		var c candidate
 		if err := rows.Scan(&c.id, &c.scope, &c.sha); err != nil {
 			rows.Close()
-			return journal.StartResult{}, fmt.Errorf("%w: scan run candidate: %v", journal.ErrStore, err)
+			return journal.StartResult{}, fmt.Errorf("%w: scan run candidate: %w", journal.ErrStore, err)
 		}
 		found = append(found, c)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return journal.StartResult{}, fmt.Errorf("%w: read conflicting run: %v", journal.ErrStore, err)
+		return journal.StartResult{}, fmt.Errorf("%w: read conflicting run: %w", journal.ErrStore, err)
 	}
 	rows.Close()
 	if len(found) != 1 || found[0].scope != spec.Scope || found[0].sha != digest {
@@ -164,7 +164,7 @@ func (s *JournalStore) OpenCase(ctx context.Context, spec journal.CaseSpec) (jou
 	}
 	tx, err := s.pool.pool.Begin(ctx)
 	if err != nil {
-		return journal.OpenResult{}, fmt.Errorf("%w: begin open case: %v", journal.ErrStore, err)
+		return journal.OpenResult{}, fmt.Errorf("%w: begin open case: %w", journal.ErrStore, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := lockOwnerFence(ctx, tx, spec.Fence); err != nil {
@@ -186,7 +186,7 @@ func (s *JournalStore) OpenCase(ctx context.Context, spec journal.CaseSpec) (jou
 		return s.replayOpenCase(ctx, tx, spec, digest)
 	}
 	if err != nil {
-		return journal.OpenResult{}, fmt.Errorf("%w: insert case stream: %v", journal.ErrStore, err)
+		return journal.OpenResult{}, fmt.Errorf("%w: insert case stream: %w", journal.ErrStore, err)
 	}
 	lastSeq := int64(0)
 	if len(validated) > 0 {
@@ -203,7 +203,7 @@ func (s *JournalStore) OpenCase(ctx context.Context, spec journal.CaseSpec) (jou
 		lastSeq = plan.NextSeq - 1
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return journal.OpenResult{}, fmt.Errorf("%w: commit open case: %v", journal.ErrStore, err)
+		return journal.OpenResult{}, fmt.Errorf("%w: commit open case: %w", journal.ErrStore, err)
 	}
 	return journal.OpenResult{Stream: journal.StreamView{
 		ID: streamID, Kind: journal.KindCase, Scope: spec.Scope, ExternalKey: spec.ExternalKey,
@@ -222,7 +222,7 @@ func (s *JournalStore) replayOpenCase(ctx context.Context, tx pgx.Tx, spec journ
 		return journal.OpenResult{}, journal.ErrConflict
 	}
 	if err != nil {
-		return journal.OpenResult{}, fmt.Errorf("%w: read existing case: %v", journal.ErrStore, err)
+		return journal.OpenResult{}, fmt.Errorf("%w: read existing case: %w", journal.ErrStore, err)
 	}
 	if sha != digest {
 		return journal.OpenResult{}, journal.ErrConflict
@@ -260,7 +260,7 @@ func (s *JournalStore) Record(ctx context.Context, fence journal.OwnerFence, str
 	}
 	tx, err := s.pool.pool.Begin(ctx)
 	if err != nil {
-		return journal.CommitResult{}, fmt.Errorf("%w: begin record: %v", journal.ErrStore, err)
+		return journal.CommitResult{}, fmt.Errorf("%w: begin record: %w", journal.ErrStore, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	result, err := s.recordInTx(ctx, tx, fence, stream, string(op), digest, validated)
@@ -268,7 +268,7 @@ func (s *JournalStore) Record(ctx context.Context, fence journal.OwnerFence, str
 		return journal.CommitResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return journal.CommitResult{}, fmt.Errorf("%w: commit record: %v", journal.ErrStore, err)
+		return journal.CommitResult{}, fmt.Errorf("%w: commit record: %w", journal.ErrStore, err)
 	}
 	return result, nil
 }
@@ -294,7 +294,7 @@ func (s *JournalStore) recordInTx(ctx context.Context, tx pgx.Tx, fence journal.
 			}
 			var stored recordOpResult
 			if err := json.Unmarshal(rec.Result, &stored); err != nil {
-				return journal.CommitResult{}, fmt.Errorf("%w: decode record receipt: %v", journal.ErrStore, err)
+				return journal.CommitResult{}, fmt.Errorf("%w: decode record receipt: %w", journal.ErrStore, err)
 			}
 			return journal.CommitResult{Seq: stored.Seq, FactID: stored.FactID,
 				AuditEventID: stored.AuditEventID, Replayed: true}, nil
@@ -334,7 +334,7 @@ func (s *JournalStore) recordInTx(ctx context.Context, tx pgx.Tx, fence journal.
 	last := plan.Facts[len(plan.Facts)-1]
 	lastSeq := last.Seq
 	if _, err := tx.Exec(ctx, updateStreamSeqSQL, stream.ID, lastSeq, string(state)); err != nil {
-		return journal.CommitResult{}, fmt.Errorf("%w: update stream seq: %v", journal.ErrStore, err)
+		return journal.CommitResult{}, fmt.Errorf("%w: update stream seq: %w", journal.ErrStore, err)
 	}
 	result := recordOpResult{Seq: lastSeq, FactID: last.FactID, AuditEventID: plan.AuditEventID}
 	if op != "" {
@@ -399,7 +399,7 @@ func (s *JournalStore) Finish(ctx context.Context, fence journal.OwnerFence, str
 	}
 	tx, err := s.pool.pool.Begin(ctx)
 	if err != nil {
-		return journal.FinishResult{}, fmt.Errorf("%w: begin finish: %v", journal.ErrStore, err)
+		return journal.FinishResult{}, fmt.Errorf("%w: begin finish: %w", journal.ErrStore, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := lockOwnerFence(ctx, tx, fence); err != nil {
@@ -451,7 +451,7 @@ func (s *JournalStore) writeTerminalAndCommit(ctx context.Context, tx pgx.Tx, st
 	terminalState := fact.Spec.ToState
 	if _, err := tx.Exec(ctx, updateStreamTerminalSQL, streamID, string(terminalState),
 		seq, summary, fact.At); err != nil {
-		return journal.FinishResult{}, fmt.Errorf("%w: update terminal stream: %v", journal.ErrStore, err)
+		return journal.FinishResult{}, fmt.Errorf("%w: update terminal stream: %w", journal.ErrStore, err)
 	}
 	last := plan.Facts[0]
 	result := finishOpResult{Seq: seq, FactID: last.FactID, State: string(terminalState)}
@@ -459,7 +459,7 @@ func (s *JournalStore) writeTerminalAndCommit(ctx context.Context, tx pgx.Tx, st
 		return journal.FinishResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return journal.FinishResult{}, fmt.Errorf("%w: commit finish: %v", journal.ErrStore, err)
+		return journal.FinishResult{}, fmt.Errorf("%w: commit finish: %w", journal.ErrStore, err)
 	}
 	return journal.FinishResult{CommitResult: journal.CommitResult{Seq: seq, FactID: last.FactID},
 		State: terminalState}, nil
@@ -475,7 +475,7 @@ func replayFinishOp(ctx context.Context, tx pgx.Tx, streamID, opKey, digest stri
 	}
 	var stored finishOpResult
 	if err := json.Unmarshal(rec.Result, &stored); err != nil {
-		return journal.FinishResult{}, true, fmt.Errorf("%w: decode finish receipt: %v", journal.ErrStore, err)
+		return journal.FinishResult{}, true, fmt.Errorf("%w: decode finish receipt: %w", journal.ErrStore, err)
 	}
 	return journal.FinishResult{CommitResult: journal.CommitResult{Seq: stored.Seq,
 		FactID: stored.FactID, AuditEventID: stored.AuditEventID, Replayed: true},

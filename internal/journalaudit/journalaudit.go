@@ -35,23 +35,23 @@ func New(writer *signallog.Writer) *Projector { return &Projector{writer: writer
 func (p *Projector) Project(ctx context.Context, row journal.OutboxRow) error {
 	signalID, err := signallog.ParseUUID(row.SignalID)
 	if err != nil {
-		return fmt.Errorf("%w: signal id: %v", journal.ErrProjectorRejected, err)
+		return fmt.Errorf("%w: signal id: %w", journal.ErrProjectorRejected, err)
 	}
 	traceID, err := signallog.ParseUUID(row.TraceID)
 	if err != nil {
-		return fmt.Errorf("%w: trace id: %v", journal.ErrProjectorRejected, err)
+		return fmt.Errorf("%w: trace id: %w", journal.ErrProjectorRejected, err)
 	}
 	var parent *signallog.UUID
 	if row.ParentSignalID != "" {
 		parsed, err := signallog.ParseUUID(row.ParentSignalID)
 		if err != nil {
-			return fmt.Errorf("%w: parent signal id: %v", journal.ErrProjectorRejected, err)
+			return fmt.Errorf("%w: parent signal id: %w", journal.ErrProjectorRejected, err)
 		}
 		parent = &parsed
 	}
 	payload, err := journal.CanonicalPayload(row.Payload)
 	if err != nil {
-		return fmt.Errorf("%w: canonical audit payload: %v", journal.ErrProjectorRejected, err)
+		return fmt.Errorf("%w: canonical audit payload: %w", journal.ErrProjectorRejected, err)
 	}
 	if p == nil {
 		return journal.ErrNotConnected

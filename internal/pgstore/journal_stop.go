@@ -36,7 +36,7 @@ func (s *JournalStore) RequestStop(ctx context.Context, fence journal.OwnerFence
 	}
 	tx, err := s.pool.pool.Begin(ctx)
 	if err != nil {
-		return journal.StopReceipt{}, fmt.Errorf("%w: begin stop: %v", journal.ErrStore, err)
+		return journal.StopReceipt{}, fmt.Errorf("%w: begin stop: %w", journal.ErrStore, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := lockOwnerFence(ctx, tx, fence); err != nil {
@@ -54,7 +54,7 @@ func (s *JournalStore) RequestStop(ctx context.Context, fence journal.OwnerFence
 		}
 		var receipt journal.StopReceipt
 		if err := json.Unmarshal(rec.Result, &receipt); err != nil {
-			return journal.StopReceipt{}, fmt.Errorf("%w: decode stop receipt: %v", journal.ErrStore, err)
+			return journal.StopReceipt{}, fmt.Errorf("%w: decode stop receipt: %w", journal.ErrStore, err)
 		}
 		return receipt, nil
 	}
@@ -76,7 +76,7 @@ func (s *JournalStore) RequestStop(ctx context.Context, fence journal.OwnerFence
 		return journal.StopReceipt{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return journal.StopReceipt{}, fmt.Errorf("%w: commit stop: %v", journal.ErrStore, err)
+		return journal.StopReceipt{}, fmt.Errorf("%w: commit stop: %w", journal.ErrStore, err)
 	}
 	return receipt, nil
 }
@@ -90,7 +90,7 @@ func (s *JournalStore) storeTerminalStop(ctx context.Context, tx pgx.Tx, streamI
 		return journal.StopReceipt{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return journal.StopReceipt{}, fmt.Errorf("%w: commit stop receipt: %v", journal.ErrStore, err)
+		return journal.StopReceipt{}, fmt.Errorf("%w: commit stop receipt: %w", journal.ErrStore, err)
 	}
 	return receipt, nil
 }
@@ -128,7 +128,7 @@ func (s *JournalStore) appendStoppingFact(ctx context.Context, tx pgx.Tx, stream
 	}
 	seq := plan.Facts[0].Seq
 	if _, err := tx.Exec(ctx, updateStreamSeqSQL, streamID, seq, string(journal.StateStopping)); err != nil {
-		return 0, fmt.Errorf("%w: update stopping stream: %v", journal.ErrStore, err)
+		return 0, fmt.Errorf("%w: update stopping stream: %w", journal.ErrStore, err)
 	}
 	return seq, nil
 }
@@ -166,27 +166,27 @@ func (s *JournalStore) RecoverOpen(ctx context.Context, fence journal.OwnerFence
 		return 0, journal.ErrFenced
 	}
 	if err != nil {
-		return 0, fmt.Errorf("%w: read current owner epoch: %v", journal.ErrStore, err)
+		return 0, fmt.Errorf("%w: read current owner epoch: %w", journal.ErrStore, err)
 	}
 	rows, err := s.pool.pool.Query(ctx, `SELECT stream_id::text FROM agent.journal_streams
 		WHERE kind = 'run' AND scope = $1 AND owner_epoch < $2
 		  AND state IN ('turn-started','streaming','stopping')
 		ORDER BY stream_id ASC`, fence.Scope, fence.Epoch)
 	if err != nil {
-		return 0, fmt.Errorf("%w: list fenced open runs: %v", journal.ErrStore, err)
+		return 0, fmt.Errorf("%w: list fenced open runs: %w", journal.ErrStore, err)
 	}
 	var ids []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			rows.Close()
-			return 0, fmt.Errorf("%w: scan fenced stream: %v", journal.ErrStore, err)
+			return 0, fmt.Errorf("%w: scan fenced stream: %w", journal.ErrStore, err)
 		}
 		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return 0, fmt.Errorf("%w: list fenced open runs: %v", journal.ErrStore, err)
+		return 0, fmt.Errorf("%w: list fenced open runs: %w", journal.ErrStore, err)
 	}
 	rows.Close()
 	fact, err := journal.PrepareUnknown(at)
@@ -211,7 +211,7 @@ func (s *JournalStore) recoverOne(ctx context.Context, fence journal.OwnerFence,
 ) (bool, error) {
 	tx, err := s.pool.pool.Begin(ctx)
 	if err != nil {
-		return false, fmt.Errorf("%w: begin recover: %v", journal.ErrStore, err)
+		return false, fmt.Errorf("%w: begin recover: %w", journal.ErrStore, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := lockOwnerFence(ctx, tx, fence); err != nil {
@@ -230,7 +230,7 @@ func (s *JournalStore) recoverOne(ctx context.Context, fence journal.OwnerFence,
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("%w: lock recover stream: %v", journal.ErrStore, err)
+		return false, fmt.Errorf("%w: lock recover stream: %w", journal.ErrStore, err)
 	}
 	if kind != string(journal.KindRun) || scope != fence.Scope || terminalSeq != 0 ||
 		ownerEpoch >= fence.Epoch {
@@ -265,10 +265,10 @@ func (s *JournalStore) recoverOne(ctx context.Context, fence journal.OwnerFence,
 	}
 	if _, err := tx.Exec(ctx, updateStreamTerminalSQL, streamID, string(journal.StateUnknown),
 		seq, "", fact.At); err != nil {
-		return false, fmt.Errorf("%w: mark recovered stream unknown: %v", journal.ErrStore, err)
+		return false, fmt.Errorf("%w: mark recovered stream unknown: %w", journal.ErrStore, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return false, fmt.Errorf("%w: commit recover: %v", journal.ErrStore, err)
+		return false, fmt.Errorf("%w: commit recover: %w", journal.ErrStore, err)
 	}
 	return true, nil
 }

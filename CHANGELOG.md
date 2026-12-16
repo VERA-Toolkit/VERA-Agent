@@ -17,7 +17,9 @@
   timestamp and payload. Real PostgreSQL tests cover atomic commit, terminal
   uniqueness, Stop/Cancel, fenced unknown recovery, stale fences and lock loss,
   audit gap/retry, projection crash/ambiguous commit, policy decision audit
-  ids, idempotency conflicts, concurrent lock order and delta non-projection.
+  ids, idempotency conflicts, concurrent lock order and delta non-projection;
+  `TestJournalPGAppRoleGrants` additionally exercises the restricted app-role
+  journal write/read grants and proves facts/ops UPDATE/DELETE are denied.
 
 - Add an opt-in LLM session title and a compaction refresh seam. With the new
   `--title-llm` host flag (default off), a session created together with its

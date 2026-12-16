@@ -128,15 +128,15 @@ func resolveTrace(ctx context.Context, tx pgx.Tx, spec journal.TraceSpec, now ti
 		}
 		traceID = generated
 	} else if err := validateUUID(traceID); err != nil {
-		return "", fmt.Errorf("%w: trace id: %v", journal.ErrInvalid, err)
+		return "", fmt.Errorf("%w: trace id: %w", journal.ErrInvalid, err)
 	}
 	if spec.ParentSignalID != "" {
 		if err := validateUUID(spec.ParentSignalID); err != nil {
-			return "", fmt.Errorf("%w: parent signal id: %v", journal.ErrInvalid, err)
+			return "", fmt.Errorf("%w: parent signal id: %w", journal.ErrInvalid, err)
 		}
 	}
 	if _, err := tx.Exec(ctx, insertTraceSQL, traceID, now); err != nil {
-		return "", fmt.Errorf("%w: insert trace: %v", journal.ErrStore, err)
+		return "", fmt.Errorf("%w: insert trace: %w", journal.ErrStore, err)
 	}
 	return traceID, nil
 }
@@ -148,7 +148,7 @@ func lockTraceForUpdate(ctx context.Context, tx pgx.Tx, traceID string) (int64, 
 		return 0, fmt.Errorf("%w: trace %s does not exist", journal.ErrStore, traceID)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("%w: lock trace: %v", journal.ErrStore, err)
+		return 0, fmt.Errorf("%w: lock trace: %w", journal.ErrStore, err)
 	}
 	if next < 1 {
 		return 0, fmt.Errorf("%w: trace %s next_ordinal is invalid", journal.ErrStore, traceID)
@@ -159,14 +159,14 @@ func lockTraceForUpdate(ctx context.Context, tx pgx.Tx, traceID string) (int64, 
 func lastOutboxSignal(ctx context.Context, tx pgx.Tx, traceID string) (string, error) {
 	var id string
 	if err := tx.QueryRow(ctx, lastOutboxSignalSQL, traceID).Scan(&id); err != nil {
-		return "", fmt.Errorf("%w: read last outbox signal: %v", journal.ErrStore, err)
+		return "", fmt.Errorf("%w: read last outbox signal: %w", journal.ErrStore, err)
 	}
 	return id, nil
 }
 
 func updateTraceOrdinal(ctx context.Context, tx pgx.Tx, traceID string, next int64) error {
 	if _, err := tx.Exec(ctx, updateTraceOrdinalSQL, traceID, next); err != nil {
-		return fmt.Errorf("%w: update trace ordinal: %v", journal.ErrStore, err)
+		return fmt.Errorf("%w: update trace ordinal: %w", journal.ErrStore, err)
 	}
 	return nil
 }
@@ -176,7 +176,7 @@ func partitionCovered(ctx context.Context, tx pgx.Tx, at time.Time) (bool, error
 	name := fmt.Sprintf("signal_log_%04d_%02d", utc.Year(), int(utc.Month()))
 	var exists bool
 	if err := tx.QueryRow(ctx, partitionExistsSQL, name).Scan(&exists); err != nil {
-		return false, fmt.Errorf("%w: check signal partition %s: %v", journal.ErrStore, name, err)
+		return false, fmt.Errorf("%w: check signal partition %s: %w", journal.ErrStore, name, err)
 	}
 	return exists, nil
 }
@@ -194,7 +194,7 @@ func planFactWrites(ctx context.Context, tx pgx.Tx, streamID, traceID string, se
 	}
 	if parentStart != "" {
 		if err := validateUUID(parentStart); err != nil {
-			return plan, fmt.Errorf("%w: parent signal id: %v", journal.ErrInvalid, err)
+			return plan, fmt.Errorf("%w: parent signal id: %w", journal.ErrInvalid, err)
 		}
 	}
 	parent := parentStart
@@ -202,7 +202,7 @@ func planFactWrites(ctx context.Context, tx pgx.Tx, streamID, traceID string, se
 		seq := seqStart + int64(i)
 		evidenceJSON, err := json.Marshal(evidenceOrEmpty(fact.Evidence))
 		if err != nil {
-			return plan, fmt.Errorf("%w: encode evidence: %v", journal.ErrInvalid, err)
+			return plan, fmt.Errorf("%w: encode evidence: %w", journal.ErrInvalid, err)
 		}
 		write := factWrite{
 			Seq: seq, FactID: factIDFor(streamID, seq), Kind: fact.Kind, At: fact.At,
@@ -238,7 +238,7 @@ func planFactWrites(ctx context.Context, tx pgx.Tx, streamID, traceID string, se
 			plan.NextOrdinal++
 			outboxPayload, err := journal.CanonicalPayload(auditPayload)
 			if err != nil {
-				return plan, fmt.Errorf("%w: canonicalize audit payload: %v", journal.ErrInvalid, err)
+				return plan, fmt.Errorf("%w: canonicalize audit payload: %w", journal.ErrInvalid, err)
 			}
 			write.Outbox = &outboxWrite{
 				OutboxID: outboxID, TraceID: traceID, Ordinal: ordinal, SignalID: signalID,
@@ -279,7 +279,7 @@ func insertWritePlan(ctx context.Context, tx pgx.Tx, streamID string, plan write
 	for _, fact := range plan.Facts {
 		if _, err := tx.Exec(ctx, insertFactSQL, streamID, fact.Seq, fact.FactID,
 			string(fact.Kind), fact.At, fact.PayloadJSON, fact.EvidenceJSON); err != nil {
-			return fmt.Errorf("%w: insert fact %d: %v", journal.ErrStore, fact.Seq, err)
+			return fmt.Errorf("%w: insert fact %d: %w", journal.ErrStore, fact.Seq, err)
 		}
 		if fact.Outbox == nil {
 			continue
@@ -289,7 +289,7 @@ func insertWritePlan(ctx context.Context, tx pgx.Tx, streamID string, plan write
 			journalProjection(), o.SignalID, o.SignalTS, nullableUUID(o.ParentSignalID),
 			o.StreamID, o.FactSeq, o.ChannelType, o.Source, o.Destination, o.Topic,
 			o.Priority, o.PayloadJSON, now, now); err != nil {
-			return fmt.Errorf("%w: insert outbox for seq %d: %v", journal.ErrStore, fact.Seq, err)
+			return fmt.Errorf("%w: insert outbox for seq %d: %w", journal.ErrStore, fact.Seq, err)
 		}
 	}
 	return nil
@@ -303,7 +303,7 @@ func lockStreamForWrite(ctx context.Context, tx pgx.Tx, fence journal.OwnerFence
 		return locked, fmt.Errorf("%w: stream kind/id is invalid", journal.ErrInvalid)
 	}
 	if err := validateUUID(ref.ID); err != nil {
-		return locked, fmt.Errorf("%w: stream id: %v", journal.ErrInvalid, err)
+		return locked, fmt.Errorf("%w: stream id: %w", journal.ErrInvalid, err)
 	}
 	var kind, state string
 	err := tx.QueryRow(ctx, `SELECT kind, scope, state, last_seq, COALESCE(terminal_seq, 0),
@@ -315,7 +315,7 @@ func lockStreamForWrite(ctx context.Context, tx pgx.Tx, fence journal.OwnerFence
 		return locked, journal.ErrNotFound
 	}
 	if err != nil {
-		return locked, fmt.Errorf("%w: lock stream: %v", journal.ErrStore, err)
+		return locked, fmt.Errorf("%w: lock stream: %w", journal.ErrStore, err)
 	}
 	locked.Kind = journal.StreamKind(kind)
 	locked.State = journal.State(state)
@@ -342,7 +342,7 @@ func lookupOp(ctx context.Context, tx pgx.Tx, streamID, opKind, opKey string) (o
 		return rec, false, nil
 	}
 	if err != nil {
-		return rec, false, fmt.Errorf("%w: read journal op: %v", journal.ErrStore, err)
+		return rec, false, fmt.Errorf("%w: read journal op: %w", journal.ErrStore, err)
 	}
 	rec.Result = []byte(resultText)
 	return rec, true, nil
@@ -351,10 +351,10 @@ func lookupOp(ctx context.Context, tx pgx.Tx, streamID, opKind, opKey string) (o
 func insertOp(ctx context.Context, tx pgx.Tx, streamID, opKind, opKey, sha string, result any, factSeq any, at time.Time) error {
 	raw, err := json.Marshal(result)
 	if err != nil {
-		return fmt.Errorf("%w: encode journal op result: %v", journal.ErrInvalid, err)
+		return fmt.Errorf("%w: encode journal op result: %w", journal.ErrInvalid, err)
 	}
 	if _, err := tx.Exec(ctx, insertOpSQL, streamID, opKind, opKey, sha, string(raw), factSeq, at); err != nil {
-		return fmt.Errorf("%w: insert journal op: %v", journal.ErrStore, err)
+		return fmt.Errorf("%w: insert journal op: %w", journal.ErrStore, err)
 	}
 	return nil
 }
@@ -387,7 +387,7 @@ func validateStartSpec(spec journal.StartSpec) error {
 	}
 	for _, id := range []string{spec.SessionID, spec.TurnID, spec.RunID, spec.MessageID} {
 		if err := validateUUID(id); err != nil {
-			return fmt.Errorf("%w: %v", journal.ErrInvalid, err)
+			return fmt.Errorf("%w: %w", journal.ErrInvalid, err)
 		}
 	}
 	return nil

@@ -16,6 +16,7 @@ type fakeQueue struct {
 	delivered   map[string]bool
 	failed      map[string]string
 	nextAttempt map[string]time.Time
+	lockCalls   []string
 	busyTrace   string
 }
 
@@ -25,10 +26,15 @@ func (q *fakeQueue) DueHeads(_ context.Context, limit int, now time.Time) ([]Out
 	seen := map[string]bool{}
 	out := make([]OutboxRow, 0)
 	for _, row := range q.rows {
-		if q.delivered[row.OutboxID] || seen[row.TraceID] || row.NextAttemptAt.After(now) {
+		if q.delivered[row.OutboxID] || seen[row.TraceID] {
 			continue
 		}
+		// Only the smallest pending ordinal of a trace is its head; if that
+		// head is in backoff, later ordinals of the trace stay blocked.
 		seen[row.TraceID] = true
+		if row.NextAttemptAt.After(now) {
+			continue
+		}
 		out = append(out, row)
 		if len(out) == limit {
 			break
@@ -38,7 +44,11 @@ func (q *fakeQueue) DueHeads(_ context.Context, limit int, now time.Time) ([]Out
 }
 
 func (q *fakeQueue) WithTraceLock(_ context.Context, trace string, fn func() error) (bool, error) {
-	if trace == q.busyTrace {
+	q.mu.Lock()
+	q.lockCalls = append(q.lockCalls, trace)
+	busy := q.busyTrace
+	q.mu.Unlock()
+	if trace == busy {
 		return false, nil
 	}
 	return true, fn()
@@ -56,6 +66,13 @@ func (q *fakeQueue) MarkFailed(_ context.Context, id, class string, next time.Ti
 	defer q.mu.Unlock()
 	q.failed[id] = class
 	q.nextAttempt[id] = next
+	for i := range q.rows {
+		if q.rows[i].OutboxID == id {
+			q.rows[i].Attempts++
+			q.rows[i].NextAttemptAt = next
+			q.rows[i].LastErrorClass = class
+		}
+	}
 	return nil
 }
 
@@ -104,6 +121,11 @@ func TestDispatcherSuccessFailureAndDuplicate(t *testing.T) {
 	if want := now.Add(time.Second); !q.nextAttempt["a1"].Equal(want) {
 		t.Fatalf("a1 next attempt = %s; want %s", q.nextAttempt["a1"], want)
 	}
+	for _, row := range q.rows {
+		if row.OutboxID == "a1" && !row.NextAttemptAt.Equal(now.Add(time.Second)) {
+			t.Fatalf("a1 row next_attempt = %s; want synchronized backoff", row.NextAttemptAt)
+		}
+	}
 	if !q.delivered["b1"] || !q.delivered["c1"] || q.delivered["a1"] {
 		t.Fatalf("delivered = %v", q.delivered)
 	}
@@ -115,16 +137,94 @@ func TestDispatcherSuccessFailureAndDuplicate(t *testing.T) {
 			t.Fatal("later ordinal of a failed trace was projected")
 		}
 	}
-	// Busy trace is skipped without counting.
+	// Busy trace is skipped without counting or projecting; because the failed
+	// trace head a1 is in backoff, ta's later ordinal a2 is not a head yet.
 	q.busyTrace = "tb"
-	q.delivered["tb"] = false
+	q.lockCalls = nil
+	q.delivered["b1"] = false
+	callsBefore := len(proj.rows)
 	report, err = d.Drain(context.Background(), 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.Attempted != 1 {
+	if report.Attempted != 0 || report.Delivered != 0 || report.Failed != 0 || report.Duplicates != 0 {
 		t.Fatalf("busy trace counted: %+v", report)
 	}
+	if len(proj.rows) != callsBefore {
+		t.Fatalf("busy trace invoked projector: calls %d -> %d", callsBefore, len(proj.rows))
+	}
+	if q.delivered["b1"] {
+		t.Fatal("busy trace row was marked delivered")
+	}
+	if len(q.lockCalls) != 1 || q.lockCalls[0] != "tb" {
+		t.Fatalf("trace locks tried = %v; want only [tb]", q.lockCalls)
+	}
+}
+
+func TestDispatcherBackoffBlocksTraceHead(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	clock := &fakeClock{current: now}
+	q := &fakeQueue{
+		delivered: map[string]bool{}, failed: map[string]string{},
+		nextAttempt: map[string]time.Time{},
+		rows: []OutboxRow{
+			{OutboxID: "a1", TraceID: "ta", Ordinal: 1},
+			{OutboxID: "a2", TraceID: "ta", Ordinal: 2},
+		},
+	}
+	proj := &fakeProjector{byID: map[string]error{"a1": errors.New("audit down")}}
+	d := NewDispatcher(q, proj, WithDispatcherClock(clock.Now))
+	report, err := d.Drain(context.Background(), 10)
+	if err != nil || report.Attempted != 1 || report.Failed != 1 {
+		t.Fatalf("failing Drain = %+v, %v", report, err)
+	}
+	if len(proj.rows) != 1 || proj.rows[0].OutboxID != "a1" {
+		t.Fatalf("projected rows = %+v; want only a1", proj.rows)
+	}
+	// During backoff the failed head is not due and blocks a2 behind it.
+	clock.Advance(999 * time.Millisecond)
+	report, err = d.Drain(context.Background(), 10)
+	if err != nil || report.Attempted != 0 {
+		t.Fatalf("Drain during backoff = %+v, %v; want 0 attempts", report, err)
+	}
+	if len(proj.rows) != 1 {
+		t.Fatalf("backoff did not block later ordinal: %+v", proj.rows)
+	}
+	// Once the backoff expires the same head is retried; only after its
+	// delivery does a2 become eligible.
+	clock.Advance(time.Millisecond)
+	delete(proj.byID, "a1")
+	report, err = d.Drain(context.Background(), 10)
+	if err != nil || report.Attempted != 1 || report.Delivered != 1 {
+		t.Fatalf("Drain after backoff = %+v, %v", report, err)
+	}
+	if len(proj.rows) != 2 || proj.rows[1].OutboxID != "a1" {
+		t.Fatalf("head retry rows = %+v; want a1 only", proj.rows)
+	}
+	report, err = d.Drain(context.Background(), 10)
+	if err != nil || report.Attempted != 1 || report.Delivered != 1 {
+		t.Fatalf("Drain for a2 = %+v, %v", report, err)
+	}
+	if len(proj.rows) != 3 || proj.rows[2].OutboxID != "a2" {
+		t.Fatalf("second ordinal rows = %+v; want a2 after a1", proj.rows)
+	}
+}
+
+type fakeClock struct {
+	mu      sync.Mutex
+	current time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.current
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.current = c.current.Add(d)
+	c.mu.Unlock()
 }
 
 func TestDispatcherNotConfiguredAndErrorClass(t *testing.T) {

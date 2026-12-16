@@ -177,7 +177,7 @@ CI（`.github/workflows/go.yml`）有两个 job：`go` 保持无 DSN（因此上
 | 变量 | 用途 |
 |---|---|
 | `VERA_TEST_PG_DSN` | admin/owner DSN：迁移、建表与维护写（如 expire）；CI 中为 service 超级用户 |
-| `VERA_TEST_PG_APP_DSN` | 受限 app role DSN（非超级用户，HTTP 面 `TestDevHTTPAgainstPostgres` 使用）：准入事实只 `SELECT/INSERT`（expire 的 `UPDATE agent.inputs` 会 permission denied，仍是 admin 动作）；M1 运行期只对 `agent.turns`/`agent.messages` 有 `UPDATE`；signal 只追加；exec plan 可更新、step 只追加 |
+| `VERA_TEST_PG_APP_DSN` | 受限 app role DSN（非超级用户，HTTP 面 `TestDevHTTPAgainstPostgres` 与 journal 授权探针 `TestJournalPGAppRoleGrants` 使用）：准入事实只 `SELECT/INSERT`（expire 的 `UPDATE agent.inputs` 会 permission denied，仍是 admin 动作）；M1 运行期只对 `agent.turns`/`agent.messages` 有 `UPDATE`；ExecutionJournal 的 `journal_facts`/`journal_ops` 只 `SELECT/INSERT`（无 `UPDATE`/`DELETE`），`journal_streams`/`journal_traces`/`journal_outbox`/`journal_owners` 允许受控 `INSERT/UPDATE`；signal 只追加；exec plan 可更新、step 只追加 |
 
 本地复现（先以 admin 迁移，再建与 CI 同款的受限 app role；密码只用于本地一次性库）：
 
@@ -195,6 +195,10 @@ GRANT SELECT, INSERT ON
 GRANT UPDATE (title, title_source, title_version, title_updated_at)
   ON agent.sessions TO vera_agent_app;
 GRANT SELECT, INSERT, UPDATE ON agent.turns, agent.messages TO vera_agent_app;
+GRANT SELECT, INSERT ON agent.journal_facts, agent.journal_ops TO vera_agent_app;
+GRANT SELECT, INSERT, UPDATE ON
+  agent.journal_streams, agent.journal_traces, agent.journal_outbox,
+  agent.journal_owners TO vera_agent_app;
 GRANT SELECT ON agent.schema_migrations TO vera_agent_app;
 GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA signal TO vera_agent_app;
 GRANT SELECT, INSERT, UPDATE ON exec.task_plans TO vera_agent_app;
@@ -209,6 +213,7 @@ go test ./internal/devhttp -run 'TestDevHTTPAgainstPostgres' -v -count=1 -timeou
 - 覆盖：pgstore 腿（admin DSN）`TestRunFlowPostgresDurability`、`TestRunFlowPostgresStopAndRecovery`、`TestRunFlowPostgresConflictRecovery`、`TestStoreContractPostgres`（与 SQLite 同一份方言契约：自动标题、重命名/CAS、int32 越界前置条件的一致性）与 `TestSessionInputReadPostgres`（会话输入读取：排序/上限/8 KiB 截断/reference/expired/scope，以及自动标题回读、重命名版本递增与 CAS 冲突）；dev HTTP 腿（admin + 受限 app DSN）`TestDevHTTPAgainstPostgres` 实际执行 app role 的 INSERT/SELECT 面（含 `GET /sessions/{id}/inputs` 回读、`PATCH /sessions/{id}` 的列级 UPDATE 授权与越界 `expected_version` 的 400 一致性）；执行期权限审计腿（admin DSN）`TestSignalPolicyAuditPostgres` 用真实 signal_log writer 写 suspend/deny/allow 三行并回读（含同一 canonical `tiers` token）；权限档位声明腿 `TestM3TierDeclarationsPostgres` 回读 host 启动声明行、任务绑定行（同 task trace、trace_seq 先于首条 decision）、decision 行 `tiers` 与任务视图快照一致，`TestM3TierDeclarationFailClosedPostgres` 用真实 PG 连接失败证明启动/任务 open fail-closed；`cmd/vera-agent-dev` 的 `TestM3TierStartupDeclarationsFromDifferentFlagsPostgres` 用两次不同 `fileTier` 配置的 host 装配/启动（一次 `read-only`，一次空值派生 `workspace-write`；经 `selectM3SurfaceForHost` 与 `devhttp.NewHandler`，不经过 CLI flag 解析）并回读两条不同 `tiers` 的 host 声明行（`created_at` 追加序可辨）。
 - CI 的 PG 腿都做显式断言防止假绿：`go` job 无 DSN 时 PG 用例的 SKIP 是常态；`pg` job 的每个 PG 步骤在出现 `--- SKIP`、或缺少该步骤要求的任一 `--- PASS` 时判红（`-run` 模式选不中也会被断言抓到）。执行策略与档位声明步骤以 `-p 1` 依次运行 `./internal/devhttp` 与 `./cmd/vera-agent-dev`，显式要求 `TestSignalPolicyAuditPostgres`、`TestM3TierDeclarationsPostgres`、`TestM3TierDeclarationFailClosedPostgres`、`TestM3TierStartupDeclarationsFromDifferentFlagsPostgres` 全部 PASS。
 - app role 的 `UPDATE agent.turns`/`agent.messages` 属 M1 运行期写面：其**语义**由 admin DSN 的 pgstore 腿验证，但 app-role 下的 UPDATE **授权**本 job 尚未执行；若后续把 M1 HTTP 面纳入 app-DSN 测试，需先验证该授权。
+- ExecutionJournal EJ-1 的 11 个主 PG 腿使用 admin DSN（`TestJournalPG*`）；受限 app DSN 的 grant 探针 `TestJournalPGAppRoleGrants` 在设置 `VERA_TEST_PG_APP_DSN` 时实际用 app role 执行 journal 的 owner/开流/Record/Finish/读回/Drain，并断言 `agent.journal_facts` 与 `agent.journal_ops` 的 `UPDATE`/`DELETE` 均被 permission denied（append-only 授权面）；CI `pg` job 同时注入两个 DSN。
 - 失败排查：先读 `-v` 输出里的**首个失败断言**；再核对 `agent.schema_migrations` 的最大版本与二进制要求的 schema 版本（失败步会跑 `vera-agent-maintain -check` 给出精确差异）。job 失败时还会打印 `agent.schema_migrations`、`agent` 表清单与 PostgreSQL service 日志尾部。版本不符先重跑 `-migrate`，不要改测试。
 
 ## Run with PostgreSQL and a real Router (advanced)

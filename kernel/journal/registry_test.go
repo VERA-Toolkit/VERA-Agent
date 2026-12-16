@@ -32,6 +32,9 @@ func TestRegistryConsistency(t *testing.T) {
 		if contains(spec.FactKeys, "audit_event_id") {
 			t.Fatalf("%s: truth-plane keys must not include audit_event_id", kind)
 		}
+		if spec.StartOnly && (spec.CountsAs != KindRun || spec.ToState != "") {
+			t.Fatalf("%s: StartOnly facts must be non-transition run facts", kind)
+		}
 		if IsTerminalFact(kind) != (spec.ToState != "" && spec.ToState.Terminal()) {
 			t.Fatalf("%s: terminal fact mapping and ToState disagree", kind)
 		}
@@ -200,6 +203,65 @@ func TestPrepareStartRequiresOpeningFacts(t *testing.T) {
 		{Kind: FactMessageStarted, At: testAt, Payload: map[string]any{"message_id": "m"}},
 	}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("state-changing Start fact err = %v", err)
+	}
+	// Both opening facts appear exactly once and in causal order.
+	for _, tc := range []struct {
+		name  string
+		facts []FactDraft
+	}{
+		{"duplicate run.started", []FactDraft{
+			{Kind: FactInputAccepted, At: testAt}, {Kind: FactRunStarted, At: testAt}, {Kind: FactRunStarted, At: testAt},
+		}},
+		{"duplicate input.accepted", []FactDraft{
+			{Kind: FactInputAccepted, At: testAt}, {Kind: FactRunStarted, At: testAt}, {Kind: FactInputAccepted, At: testAt},
+		}},
+		{"run.started before input.accepted", []FactDraft{
+			{Kind: FactRunStarted, At: testAt}, {Kind: FactInputAccepted, At: testAt},
+		}},
+		{"missing run.started", []FactDraft{{Kind: FactInputAccepted, At: testAt}}},
+		{"missing input.accepted", []FactDraft{{Kind: FactRunStarted, At: testAt}}},
+	} {
+		if _, err := PrepareStart(tc.facts); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: err = %v; want ErrInvalid", tc.name, err)
+		}
+	}
+	// Record/OpenCase/AppendCaseTx can never append either opener.
+	for _, kind := range []FactKind{FactInputAccepted, FactRunStarted} {
+		if _, err := PrepareFacts(KindRun, []FactDraft{{Kind: kind, At: testAt}}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("Record %s err = %v; want ErrInvalid", kind, err)
+		}
+	}
+	if _, err := PrepareFacts(KindRun, []FactDraft{
+		{Kind: FactInputAccepted, At: testAt}, {Kind: FactRunStarted, At: testAt},
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Record opener pair err = %v; want ErrInvalid", err)
+	}
+}
+
+func TestNestedForbiddenFactKeys(t *testing.T) {
+	decision := policyDecisionPayloadForTest()
+	ref, _ := decision["capability_ref"].(map[string]any)
+	ref["password"] = "nested"
+	if _, err := PrepareFacts(KindCase, []FactDraft{{Kind: FactPolicyDecision, At: testAt, Payload: decision}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("nested password key err = %v; want ErrInvalid", err)
+	}
+	decision = policyDecisionPayloadForTest()
+	ref, _ = decision["capability_ref"].(map[string]any)
+	ref["nested"] = []any{map[string]any{"api_secret": "x"}}
+	if _, err := PrepareFacts(KindCase, []FactDraft{{Kind: FactPolicyDecision, At: testAt, Payload: decision}}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("deep nested secret key err = %v; want ErrInvalid", err)
+	}
+}
+
+func policyDecisionPayloadForTest() map[string]any {
+	return map[string]any{
+		"decision_id": "d1",
+		"capability_ref": map[string]any{
+			"server_id": "s", "version": "1", "tool_name": "read", "digest": "dig",
+		},
+		"capability_digest": "dig", "tool": "read", "decision": "deny", "code": "policy_denied",
+		"axis": "file", "target": "x", "scope": "sc", "escalation": false, "enforcement": "full",
+		"tiers": "file=read-only network=none process=shared-host",
 	}
 }
 

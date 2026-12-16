@@ -64,7 +64,7 @@ func (f ValidatedFact) AuditProjection(auditEventID string) (AuditMeta, []byte, 
 	}
 	encoded, err := canonicalJSON(payload)
 	if err != nil {
-		return AuditMeta{}, nil, fmt.Errorf("%w: encode audit payload for %s: %v", ErrInvalid, f.Kind, err)
+		return AuditMeta{}, nil, fmt.Errorf("%w: encode audit payload for %s: %w", ErrInvalid, f.Kind, err)
 	}
 	return meta, encoded, nil
 }
@@ -72,17 +72,17 @@ func (f ValidatedFact) AuditProjection(auditEventID string) (AuditMeta, []byte, 
 // PrepareFacts validates a Record/OpenCase/AppendCaseTx fact list. Terminal
 // facts and more than one InjectAuditEventID fact are refused.
 func PrepareFacts(streamKind StreamKind, facts []FactDraft) ([]ValidatedFact, error) {
-	return prepareFacts(streamKind, facts, false)
+	return prepareFacts(streamKind, facts, false, false)
 }
 
-func prepareFacts(streamKind StreamKind, facts []FactDraft, allowTerminal bool) ([]ValidatedFact, error) {
+func prepareFacts(streamKind StreamKind, facts []FactDraft, allowTerminal, allowStartOnly bool) ([]ValidatedFact, error) {
 	if len(facts) == 0 {
 		return nil, fmt.Errorf("%w: at least one fact is required", ErrInvalid)
 	}
 	out := make([]ValidatedFact, 0, len(facts))
 	injected := 0
 	for i, draft := range facts {
-		fact, err := prepareOne(streamKind, draft, allowTerminal)
+		fact, err := prepareOne(streamKind, draft, allowTerminal, allowStartOnly)
 		if err != nil {
 			return nil, fmt.Errorf("%w (fact %d)", err, i)
 		}
@@ -97,7 +97,7 @@ func prepareFacts(streamKind StreamKind, facts []FactDraft, allowTerminal bool) 
 	return out, nil
 }
 
-func prepareOne(streamKind StreamKind, draft FactDraft, allowTerminal bool) (ValidatedFact, error) {
+func prepareOne(streamKind StreamKind, draft FactDraft, allowTerminal, allowStartOnly bool) (ValidatedFact, error) {
 	spec, ok := factRegistry[draft.Kind]
 	if !ok {
 		return ValidatedFact{}, fmt.Errorf("%w: unknown fact kind %q", ErrInvalid, draft.Kind)
@@ -107,6 +107,9 @@ func prepareOne(streamKind StreamKind, draft FactDraft, allowTerminal bool) (Val
 	}
 	if IsTerminalFact(draft.Kind) && !allowTerminal {
 		return ValidatedFact{}, fmt.Errorf("%w: terminal fact %s is only allowed through Finish", ErrInvalid, draft.Kind)
+	}
+	if spec.StartOnly && !allowStartOnly {
+		return ValidatedFact{}, fmt.Errorf("%w: fact %s is only allowed in StartSpec.First", ErrInvalid, draft.Kind)
 	}
 	if draft.At.IsZero() {
 		return ValidatedFact{}, fmt.Errorf("%w: fact %s requires a non-zero at timestamp", ErrInvalid, draft.Kind)
@@ -127,17 +130,23 @@ func prepareOne(streamKind StreamKind, draft FactDraft, allowTerminal bool) (Val
 // PrepareStart validates the first facts of a run Start. input.accepted and
 // run.started are both required and no state-changing fact may open a stream.
 func PrepareStart(facts []FactDraft) ([]ValidatedFact, error) {
-	validated, err := PrepareFacts(KindRun, facts)
+	validated, err := prepareFacts(KindRun, facts, false, true)
 	if err != nil {
 		return nil, err
 	}
-	seenInput, seenStarted := false, false
-	for _, fact := range validated {
+	inputIndex, startedIndex, inputCount, startedCount := -1, -1, 0, 0
+	for i, fact := range validated {
 		switch fact.Kind {
 		case FactInputAccepted:
-			seenInput = true
+			inputCount++
+			if inputIndex < 0 {
+				inputIndex = i
+			}
 		case FactRunStarted:
-			seenStarted = true
+			startedCount++
+			if startedIndex < 0 {
+				startedIndex = i
+			}
 		}
 		if fact.Spec.ToState != "" {
 			return nil, fmt.Errorf("%w: fact %s cannot be a Start fact", ErrInvalid, fact.Kind)
@@ -146,8 +155,11 @@ func PrepareStart(facts []FactDraft) ([]ValidatedFact, error) {
 			return nil, err
 		}
 	}
-	if !seenInput || !seenStarted {
-		return nil, fmt.Errorf("%w: Start requires input.accepted and run.started", ErrInvalid)
+	if inputCount != 1 || startedCount != 1 {
+		return nil, fmt.Errorf("%w: Start requires exactly one input.accepted and one run.started", ErrInvalid)
+	}
+	if inputIndex > startedIndex {
+		return nil, fmt.Errorf("%w: Start requires input.accepted before run.started", ErrInvalid)
 	}
 	return validated, nil
 }
@@ -173,7 +185,7 @@ func PrepareOutcome(out Outcome, at time.Time, allowUnknown bool) (ValidatedFact
 	payload := map[string]any{"reason": out.Reason, "summary": out.Summary}
 	facts, err := prepareFacts(KindRun, []FactDraft{{
 		Kind: kind, At: at, Payload: payload, Evidence: out.Evidence,
-	}}, true)
+	}}, true, false)
 	if err != nil {
 		return ValidatedFact{}, err
 	}

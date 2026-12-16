@@ -14,8 +14,12 @@ import (
 // not a transition), its fact-plane payload keys, evidence requirement and the
 // audit projection mapping.
 type FactSpec struct {
-	CountsAs           StreamKind
-	WireVisible        bool
+	CountsAs    StreamKind
+	WireVisible bool
+	// StartOnly facts may only be submitted in StartSpec.First. Record,
+	// OpenCase and AppendCaseTx refuse them, so the two opening facts can
+	// never be replayed into an already-open stream.
+	StartOnly          bool
 	FromStates         []State
 	ToState            State
 	RequiresEvidence   bool
@@ -53,7 +57,7 @@ var runTransitions = map[State][]State{
 
 var factRegistry = map[FactKind]FactSpec{
 	FactInputAccepted: {
-		CountsAs: KindRun, WireVisible: false,
+		CountsAs: KindRun, WireVisible: false, StartOnly: true,
 		FactKeys: []string{"kind", "content_length", "content_sha256"},
 		Audit: &AuditSpec{
 			Event: "client_input_accepted", Status: "accepted", Topic: "input",
@@ -62,7 +66,7 @@ var factRegistry = map[FactKind]FactSpec{
 		},
 	},
 	FactRunStarted: {
-		CountsAs: KindRun, WireVisible: true,
+		CountsAs: KindRun, WireVisible: true, StartOnly: true,
 		Audit: &AuditSpec{
 			Event: "turn_started", Status: "started", Topic: "turn",
 			Source: "vera-agent", Destination: "vera-agent",
@@ -391,11 +395,11 @@ func normalizePayload(kind FactKind, spec FactSpec, raw any) (map[string]any, er
 	}
 	encoded, err := json.Marshal(raw)
 	if err != nil {
-		return nil, fmt.Errorf("%w: fact %s payload is not JSON encodable: %v", ErrInvalid, kind, err)
+		return nil, fmt.Errorf("%w: fact %s payload is not JSON encodable: %w", ErrInvalid, kind, err)
 	}
 	decoded, err := decodeJSONValue(encoded)
 	if err != nil {
-		return nil, fmt.Errorf("%w: fact %s payload is not valid JSON: %v", ErrInvalid, kind, err)
+		return nil, fmt.Errorf("%w: fact %s payload is not valid JSON: %w", ErrInvalid, kind, err)
 	}
 	object, ok := decoded.(map[string]any)
 	if !ok {
@@ -420,7 +424,33 @@ func normalizePayload(kind FactKind, spec FactSpec, raw any) (map[string]any, er
 			return nil, fmt.Errorf("%w: fact %s payload key %q is not in the fact-plane key set", ErrInvalid, kind, key)
 		}
 	}
+	if err := scanForbiddenKeys(object); err != nil {
+		return nil, fmt.Errorf("%w: fact %s payload: %w", ErrInvalid, kind, err)
+	}
 	return object, nil
+}
+
+// scanForbiddenKeys recursively refuses credential-shaped keys in nested
+// fact-plane values (for example capability_ref or tool result metadata).
+func scanForbiddenKeys(value any) error {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, nested := range typed {
+			if isForbiddenFactKey(key) {
+				return fmt.Errorf("forbidden credential-shaped key %q", key)
+			}
+			if err := scanForbiddenKeys(nested); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, nested := range typed {
+			if err := scanForbiddenKeys(nested); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // validateEvidence requires opaque non-empty kind/ref pairs for every supplied

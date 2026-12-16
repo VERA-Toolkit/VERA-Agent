@@ -187,12 +187,12 @@ func (s *JournalStore) AcquireOwner(ctx context.Context, scope string) (journal.
 
 	conn, err := pgx.Connect(ctx, s.pool.config.ConnString())
 	if err != nil {
-		return journal.OwnerFence{}, fmt.Errorf("%w: connect owner session: %v", journal.ErrStore, err)
+		return journal.OwnerFence{}, fmt.Errorf("%w: connect owner session: %w", journal.ErrStore, err)
 	}
 	var locked bool
 	if err := conn.QueryRow(ctx, ownerLockSQL, journalOwnerLockNS, ownerLockKey(scope)).Scan(&locked); err != nil {
 		_ = conn.Close(ctx)
-		return journal.OwnerFence{}, fmt.Errorf("%w: acquire owner lock: %v", journal.ErrStore, err)
+		return journal.OwnerFence{}, fmt.Errorf("%w: acquire owner lock: %w", journal.ErrStore, err)
 	}
 	if !locked {
 		_ = conn.Close(ctx)
@@ -223,15 +223,15 @@ func (s *JournalStore) AcquireOwner(ctx context.Context, scope string) (journal.
 func (s *JournalStore) advanceOwnerEpoch(ctx context.Context, conn *pgx.Conn, scope string) (journal.OwnerFence, error) {
 	tx, err := conn.Begin(ctx)
 	if err != nil {
-		return journal.OwnerFence{}, fmt.Errorf("%w: begin owner epoch: %v", journal.ErrStore, err)
+		return journal.OwnerFence{}, fmt.Errorf("%w: begin owner epoch: %w", journal.ErrStore, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var epoch int64
 	if err := tx.QueryRow(ctx, upsertOwnerSQL, scope, s.holder, s.clock().UTC()).Scan(&epoch); err != nil {
-		return journal.OwnerFence{}, fmt.Errorf("%w: advance owner epoch: %v", journal.ErrStore, err)
+		return journal.OwnerFence{}, fmt.Errorf("%w: advance owner epoch: %w", journal.ErrStore, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return journal.OwnerFence{}, fmt.Errorf("%w: commit owner epoch: %v", journal.ErrStore, err)
+		return journal.OwnerFence{}, fmt.Errorf("%w: commit owner epoch: %w", journal.ErrStore, err)
 	}
 	return journal.OwnerFence{Scope: scope, Epoch: epoch, Holder: s.holder}, nil
 }
@@ -373,7 +373,7 @@ func lockOwnerFence(ctx context.Context, tx pgx.Tx, fence journal.OwnerFence) er
 		return journal.ErrFenced
 	}
 	if err != nil {
-		return fmt.Errorf("%w: read owner fence: %v", journal.ErrStore, err)
+		return fmt.Errorf("%w: read owner fence: %w", journal.ErrStore, err)
 	}
 	if epoch != fence.Epoch {
 		return journal.ErrFenced
@@ -402,7 +402,7 @@ func scanStreamRow(row pgx.Row) (journal.StreamView, bool, error) {
 		return journal.StreamView{}, false, nil
 	}
 	if err != nil {
-		return journal.StreamView{}, false, fmt.Errorf("%w: scan stream: %v", journal.ErrStore, err)
+		return journal.StreamView{}, false, fmt.Errorf("%w: scan stream: %w", journal.ErrStore, err)
 	}
 	view.Kind = journal.StreamKind(kind)
 	view.State = journal.State(state)
@@ -422,7 +422,7 @@ func (s *JournalStore) Get(ctx context.Context, stream journal.StreamRef) (journ
 		return journal.StreamView{}, fmt.Errorf("%w: stream id/kind is invalid", journal.ErrInvalid)
 	}
 	if err := validateUUID(stream.ID); err != nil {
-		return journal.StreamView{}, fmt.Errorf("%w: stream id: %v", journal.ErrInvalid, err)
+		return journal.StreamView{}, fmt.Errorf("%w: stream id: %w", journal.ErrInvalid, err)
 	}
 	row := s.pool.pool.QueryRow(ctx,
 		`SELECT `+streamColumns+` FROM agent.journal_streams WHERE stream_id = $1::uuid`, stream.ID)
@@ -453,7 +453,7 @@ func (s *JournalStore) List(ctx context.Context, scope, session string, after jo
 	filter := ` WHERE scope = $1`
 	if session != "" {
 		if err := validateUUID(session); err != nil {
-			return nil, fmt.Errorf("%w: session id: %v", journal.ErrInvalid, err)
+			return nil, fmt.Errorf("%w: session id: %w", journal.ErrInvalid, err)
 		}
 		args = append(args, session)
 		filter += ` AND session_id = $2::uuid`
@@ -463,7 +463,7 @@ func (s *JournalStore) List(ctx context.Context, scope, session string, after jo
 	}
 	if after.StreamID != "" {
 		if err := validateUUID(after.StreamID); err != nil {
-			return nil, fmt.Errorf("%w: cursor stream id: %v", journal.ErrInvalid, err)
+			return nil, fmt.Errorf("%w: cursor stream id: %w", journal.ErrInvalid, err)
 		}
 		args = append(args, after.CreatedAt, after.StreamID)
 		filter += fmt.Sprintf(` AND (created_at, stream_id) > ($%d, $%d::uuid)`, len(args)-1, len(args))
@@ -473,7 +473,7 @@ func (s *JournalStore) List(ctx context.Context, scope, session string, after jo
 		fmt.Sprintf(` ORDER BY created_at ASC, stream_id ASC LIMIT $%d`, len(args))
 	rows, err := s.pool.pool.Query(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("%w: list streams: %v", journal.ErrStore, err)
+		return nil, fmt.Errorf("%w: list streams: %w", journal.ErrStore, err)
 	}
 	defer rows.Close()
 	out := make([]journal.StreamView, 0)
@@ -485,7 +485,7 @@ func (s *JournalStore) List(ctx context.Context, scope, session string, after jo
 		out = append(out, view)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("%w: list streams: %v", journal.ErrStore, err)
+		return nil, fmt.Errorf("%w: list streams: %w", journal.ErrStore, err)
 	}
 	return out, nil
 }
@@ -496,7 +496,7 @@ func (s *JournalStore) requireStream(ctx context.Context, stream journal.StreamR
 		return fmt.Errorf("%w: stream id/kind is invalid", journal.ErrInvalid)
 	}
 	if err := validateUUID(stream.ID); err != nil {
-		return fmt.Errorf("%w: stream id: %v", journal.ErrInvalid, err)
+		return fmt.Errorf("%w: stream id: %w", journal.ErrInvalid, err)
 	}
 	var kind string
 	err := s.pool.pool.QueryRow(ctx,
@@ -505,7 +505,7 @@ func (s *JournalStore) requireStream(ctx context.Context, stream journal.StreamR
 		return journal.ErrNotFound
 	}
 	if err != nil {
-		return fmt.Errorf("%w: read stream: %v", journal.ErrStore, err)
+		return fmt.Errorf("%w: read stream: %w", journal.ErrStore, err)
 	}
 	return nil
 }
@@ -526,7 +526,7 @@ func (s *JournalStore) Facts(ctx context.Context, stream journal.StreamRef, afte
 		 FROM agent.journal_facts WHERE stream_id = $1::uuid AND seq > $2 ORDER BY seq ASC`,
 		stream.ID, after)
 	if err != nil {
-		return nil, fmt.Errorf("%w: read facts: %v", journal.ErrStore, err)
+		return nil, fmt.Errorf("%w: read facts: %w", journal.ErrStore, err)
 	}
 	defer rows.Close()
 	out := make([]journal.Fact, 0)
@@ -537,19 +537,19 @@ func (s *JournalStore) Facts(ctx context.Context, stream journal.StreamRef, afte
 			evidenceText      string
 		)
 		if err := rows.Scan(&fact.Seq, &fact.FactID, &kind, &fact.At, &payloadText, &evidenceText); err != nil {
-			return nil, fmt.Errorf("%w: scan fact: %v", journal.ErrStore, err)
+			return nil, fmt.Errorf("%w: scan fact: %w", journal.ErrStore, err)
 		}
 		fact.Kind = journal.FactKind(kind)
 		fact.Payload = json.RawMessage(payloadText)
 		if evidenceText != "" {
 			if err := json.Unmarshal([]byte(evidenceText), &fact.Evidence); err != nil {
-				return nil, fmt.Errorf("%w: decode evidence: %v", journal.ErrStore, err)
+				return nil, fmt.Errorf("%w: decode evidence: %w", journal.ErrStore, err)
 			}
 		}
 		out = append(out, fact)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("%w: read facts: %v", journal.ErrStore, err)
+		return nil, fmt.Errorf("%w: read facts: %w", journal.ErrStore, err)
 	}
 	return out, nil
 }
@@ -566,23 +566,23 @@ func (s *JournalStore) Evidence(ctx context.Context, stream journal.StreamRef) (
 		`SELECT evidence::text FROM agent.journal_facts
 		 WHERE stream_id = $1::uuid ORDER BY seq ASC`, stream.ID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: read evidence: %v", journal.ErrStore, err)
+		return nil, fmt.Errorf("%w: read evidence: %w", journal.ErrStore, err)
 	}
 	defer rows.Close()
 	out := make([]journal.EvidenceRef, 0)
 	for rows.Next() {
 		var text string
 		if err := rows.Scan(&text); err != nil {
-			return nil, fmt.Errorf("%w: scan evidence: %v", journal.ErrStore, err)
+			return nil, fmt.Errorf("%w: scan evidence: %w", journal.ErrStore, err)
 		}
 		var refs []journal.EvidenceRef
 		if err := json.Unmarshal([]byte(text), &refs); err != nil {
-			return nil, fmt.Errorf("%w: decode evidence: %v", journal.ErrStore, err)
+			return nil, fmt.Errorf("%w: decode evidence: %w", journal.ErrStore, err)
 		}
 		out = append(out, refs...)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("%w: read evidence: %v", journal.ErrStore, err)
+		return nil, fmt.Errorf("%w: read evidence: %w", journal.ErrStore, err)
 	}
 	return out, nil
 }
@@ -602,7 +602,7 @@ func validateUUID(id string) error {
 func newJournalUUID() (string, error) {
 	raw, err := newUUIDv4()
 	if err != nil {
-		return "", fmt.Errorf("%w: generate uuid: %v", journal.ErrStore, err)
+		return "", fmt.Errorf("%w: generate uuid: %w", journal.ErrStore, err)
 	}
 	return formatUUID(raw), nil
 }

@@ -55,7 +55,7 @@ func (s *JournalStore) DueHeads(ctx context.Context, limit int, now time.Time) (
 	}
 	rows, err := s.pool.pool.Query(ctx, dueHeadsSQL, limit, now)
 	if err != nil {
-		return nil, fmt.Errorf("%w: read due outbox rows: %v", journal.ErrStore, err)
+		return nil, fmt.Errorf("%w: read due outbox rows: %w", journal.ErrStore, err)
 	}
 	defer rows.Close()
 	out := make([]journal.OutboxRow, 0)
@@ -68,13 +68,13 @@ func (s *JournalStore) DueHeads(ctx context.Context, limit int, now time.Time) (
 			&row.SignalID, &row.SignalTS, &row.ParentSignalID, &row.StreamID, &row.FactSeq,
 			&row.ChannelType, &row.Source, &row.Destination, &row.Topic, &row.Priority,
 			&payloadText, &row.Attempts, &row.NextAttemptAt, &row.LastErrorClass); err != nil {
-			return nil, fmt.Errorf("%w: scan outbox row: %v", journal.ErrStore, err)
+			return nil, fmt.Errorf("%w: scan outbox row: %w", journal.ErrStore, err)
 		}
 		row.Payload = []byte(payloadText)
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("%w: read due outbox rows: %v", journal.ErrStore, err)
+		return nil, fmt.Errorf("%w: read due outbox rows: %w", journal.ErrStore, err)
 	}
 	return out, nil
 }
@@ -82,22 +82,29 @@ func (s *JournalStore) DueHeads(ctx context.Context, limit int, now time.Time) (
 // WithTraceLock takes a non-blocking session advisory lock bound to a single
 // acquired pool connection for the duration of fn, so the same trace is never
 // dispatched concurrently while other traces proceed independently.
+//
+// The lock connection stays checked out while fn runs; fn (or the configured
+// projector) therefore needs a second connection from the same pool. A pool
+// configured with MaxConns < 2 is refused instead of self-deadlocking.
 func (s *JournalStore) WithTraceLock(ctx context.Context, trace string, fn func() error) (bool, error) {
 	if err := s.requireConnected(); err != nil {
 		return false, err
+	}
+	if s.pool.pool.Config().MaxConns < 2 {
+		return false, fmt.Errorf("%w: outbox trace lock requires pool MaxConns >= 2", journal.ErrInvalid)
 	}
 	if trace == "" {
 		return false, fmt.Errorf("%w: trace id is required", journal.ErrInvalid)
 	}
 	conn, err := s.pool.pool.Acquire(ctx)
 	if err != nil {
-		return false, fmt.Errorf("%w: acquire dispatch connection: %v", journal.ErrStore, err)
+		return false, fmt.Errorf("%w: acquire dispatch connection: %w", journal.ErrStore, err)
 	}
 	defer conn.Release()
 	var locked bool
 	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1, hashtext($2))`,
 		journalOutboxLockNS, outboxLockKey(trace)).Scan(&locked); err != nil {
-		return false, fmt.Errorf("%w: acquire trace dispatch lock: %v", journal.ErrStore, err)
+		return false, fmt.Errorf("%w: acquire trace dispatch lock: %w", journal.ErrStore, err)
 	}
 	if !locked {
 		return false, nil
@@ -122,11 +129,14 @@ func (s *JournalStore) WithTraceLock(ctx context.Context, trace string, fn func(
 
 // MarkDelivered marks one outbox row delivered.
 func (s *JournalStore) MarkDelivered(ctx context.Context, outboxID string) error {
+	if err := s.requireConnected(); err != nil {
+		return err
+	}
 	if outboxID == "" {
 		return fmt.Errorf("%w: outbox id is required", journal.ErrInvalid)
 	}
 	if _, err := s.pool.pool.Exec(ctx, markDeliveredSQL, outboxID, s.clock().UTC()); err != nil {
-		return fmt.Errorf("%w: mark outbox delivered: %v", journal.ErrStore, err)
+		return fmt.Errorf("%w: mark outbox delivered: %w", journal.ErrStore, err)
 	}
 	return nil
 }
@@ -134,11 +144,14 @@ func (s *JournalStore) MarkDelivered(ctx context.Context, outboxID string) error
 // MarkFailed increments attempts, records the bounded error class and sets the
 // next retry time.
 func (s *JournalStore) MarkFailed(ctx context.Context, outboxID, class string, nextAttemptAt time.Time) error {
+	if err := s.requireConnected(); err != nil {
+		return err
+	}
 	if outboxID == "" {
 		return fmt.Errorf("%w: outbox id is required", journal.ErrInvalid)
 	}
 	if _, err := s.pool.pool.Exec(ctx, markFailedSQL, outboxID, class, nextAttemptAt); err != nil {
-		return fmt.Errorf("%w: mark outbox failed: %v", journal.ErrStore, err)
+		return fmt.Errorf("%w: mark outbox failed: %w", journal.ErrStore, err)
 	}
 	return nil
 }
@@ -168,7 +181,7 @@ func (s *JournalStore) Gap(ctx context.Context, trace journal.TraceID) (journal.
 	err := s.pool.pool.QueryRow(ctx, gapSQL, string(trace)).Scan(&pendingCount, &ageSeconds,
 		&view.MaxAttempts, &view.LastErrorClass, &oldestFactSeq)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return journal.GapView{}, fmt.Errorf("%w: read outbox gap: %v", journal.ErrStore, err)
+		return journal.GapView{}, fmt.Errorf("%w: read outbox gap: %w", journal.ErrStore, err)
 	}
 	view.PendingCount = int(pendingCount)
 	view.OldestPendingAge = time.Duration(ageSeconds * float64(time.Second))

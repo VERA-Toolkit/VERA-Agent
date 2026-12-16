@@ -443,6 +443,51 @@ func TestJournalPGFencing(t *testing.T) {
 	if runD2.OwnerEpoch != fenceD2.Epoch {
 		t.Fatalf("stream after re-acquire owner_epoch=%d; want %d", runD2.OwnerEpoch, fenceD2.Epoch)
 	}
+
+	// DB-level fencing branch: the local owner still believes it is live, but
+	// journal_owners.epoch was advanced externally. lockOwnerFence (FOR SHARE)
+	// must refuse every write with ErrFenced and zero rows.
+	scope3 := ej1Scope(t)
+	jsE := NewJournal(p, WithJournalClock(clock.Now), WithOwnerHealthInterval(20*time.Millisecond))
+	t.Cleanup(func() { _ = jsE.Close() })
+	fenceE := mustAcquire(t, jsE, scope3)
+	runE := mustStart(t, jsE, newStartSpec(scope3, fenceE, at))
+	refE := journal.StreamRef{Kind: journal.KindRun, ID: runE.ID}
+	beforeE := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, runE.ID)
+	if _, err := p.pool.Exec(ctx, `UPDATE agent.journal_owners SET epoch = epoch + 1 WHERE scope = $1`, scope3); err != nil {
+		t.Fatalf("simulate DB-level epoch advance: %v", err)
+	}
+	if _, err := jsE.Record(ctx, fenceE, refE, "", journal.FactDraft{Kind: journal.FactModelDispatched, At: at, Payload: map[string]any{"attempt": 1}}); !errors.Is(err, journal.ErrFenced) {
+		t.Fatalf("Record with DB-stale fence = %v; want ErrFenced", err)
+	}
+	if _, err := jsE.Start(ctx, newStartSpec(scope3, fenceE, at)); !errors.Is(err, journal.ErrFenced) {
+		t.Fatalf("Start with DB-stale fence = %v; want ErrFenced", err)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, runE.ID); got != beforeE {
+		t.Fatalf("DB-stale fence wrote facts: %d -> %d", beforeE, got)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_streams WHERE scope=$1`, scope3); got != 1 {
+		t.Fatalf("DB-stale fence Start created streams: %d; want 1", got)
+	}
+
+	// Stream owner_epoch mismatch branch: owners.epoch equals the fence, but
+	// the existing stream was stamped with a different epoch.
+	scope4 := ej1Scope(t)
+	jsF := NewJournal(p, WithJournalClock(clock.Now), WithOwnerHealthInterval(20*time.Millisecond))
+	t.Cleanup(func() { _ = jsF.Close() })
+	fenceF := mustAcquire(t, jsF, scope4)
+	runF := mustStart(t, jsF, newStartSpec(scope4, fenceF, at))
+	refF := journal.StreamRef{Kind: journal.KindRun, ID: runF.ID}
+	beforeF := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, runF.ID)
+	if _, err := p.pool.Exec(ctx, `UPDATE agent.journal_streams SET owner_epoch = owner_epoch + 1 WHERE stream_id = $1::uuid`, runF.ID); err != nil {
+		t.Fatalf("simulate stream epoch mismatch: %v", err)
+	}
+	if _, err := jsF.Record(ctx, fenceF, refF, "", journal.FactDraft{Kind: journal.FactModelDispatched, At: at, Payload: map[string]any{"attempt": 1}}); !errors.Is(err, journal.ErrFenced) {
+		t.Fatalf("Record with stream owner_epoch mismatch = %v; want ErrFenced", err)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, runF.ID); got != beforeF {
+		t.Fatalf("stream owner_epoch mismatch wrote facts: %d -> %d", beforeF, got)
+	}
 }
 
 type flakyProjector struct {

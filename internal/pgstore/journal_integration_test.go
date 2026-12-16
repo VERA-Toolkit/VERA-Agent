@@ -327,6 +327,28 @@ func TestJournalPGAtomicCommit(t *testing.T) {
 	}
 
 	mustStreaming(t, js, fence, run, at)
+	// M1: opening facts are Start-only. Recording either opener after the
+	// stream is open (even in streaming state) is refused with zero writes.
+	beforeOpenerFacts := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, stream.ID)
+	beforeOpenerOutbox := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_outbox WHERE stream_id=$1::uuid`, stream.ID)
+	beforeOpenerOrdinal := traceNextOrdinal(t, p, stream.TraceID)
+	for _, kind := range []journal.FactKind{journal.FactInputAccepted, journal.FactRunStarted} {
+		if _, err := js.Record(ctx, fence, run, "", journal.FactDraft{Kind: kind, At: at, Payload: map[string]any{}}); !errors.Is(err, journal.ErrInvalid) {
+			t.Fatalf("Record(%s) after open = %v; want ErrInvalid", kind, err)
+		}
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, stream.ID); got != beforeOpenerFacts {
+		t.Fatalf("rejected opener appended facts: %d -> %d", beforeOpenerFacts, got)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_outbox WHERE stream_id=$1::uuid`, stream.ID); got != beforeOpenerOutbox {
+		t.Fatalf("rejected opener appended outbox: %d -> %d", beforeOpenerOutbox, got)
+	}
+	if got := traceNextOrdinal(t, p, stream.TraceID); got != beforeOpenerOrdinal {
+		t.Fatalf("rejected opener consumed ordinal: %d -> %d", beforeOpenerOrdinal, got)
+	}
+	if got, _ := js.Get(ctx, run); got.State != journal.StateStreaming {
+		t.Fatalf("rejected opener changed state: %s", got.State)
+	}
 	fin, err := js.Finish(ctx, fence, run, journal.Outcome{
 		Terminal: journal.TerminalCompleted, Reason: "done", Summary: "summary", OpKey: "fin-1",
 		Evidence: []journal.EvidenceRef{{Kind: "verification", Ref: "v-1"}},

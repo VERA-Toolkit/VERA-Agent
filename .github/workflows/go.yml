@@ -178,7 +178,8 @@ jobs:
             TestJournalPGPolicyDecisionAuditID \
             TestJournalPGIdempotencyConflict \
             TestJournalPGConcurrentLockOrder \
-            TestJournalPGMessageDeltaNoAudit; do
+            TestJournalPGMessageDeltaNoAudit \
+            TestJournalPGAppRoleGrants; do
             case "$out" in
               *"--- PASS: $name"*) ;;
               *)
