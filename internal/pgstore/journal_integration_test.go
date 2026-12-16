@@ -65,10 +65,15 @@ func ej1Setup(t *testing.T) (*Pool, *JournalStore, *ej1Clock) {
 	}
 	// Journal tests are not parallel and share the PG database with the rest
 	// of the pgstore legs; start each journal leg from an empty journal so the
-	// global outbox dispatcher/gap reads are deterministic.
-	if _, err := p.pool.Exec(context.Background(), `TRUNCATE agent.journal_outbox,
-		agent.journal_ops, agent.journal_facts, agent.journal_streams,
-		agent.journal_traces, agent.journal_owners CASCADE`); err != nil {
+	// global outbox dispatcher/gap reads are deterministic. Truncate the
+	// ControlledChange domain rows EXPLICITLY as well: cc_evidence and
+	// cc_review_bindings have no FK to cc_tasks/journal tables, so relying on
+	// journal_traces CASCADE alone left orphan domain rows behind (which is
+	// exactly what v12's legacy-orphan backfill/quarantine has to tolerate).
+	if _, err := p.pool.Exec(context.Background(), `TRUNCATE agent.cc_review_bindings,
+		agent.cc_evidence, agent.cc_tasks,
+		agent.journal_outbox, agent.journal_ops, agent.journal_facts,
+		agent.journal_streams, agent.journal_traces, agent.journal_owners CASCADE`); err != nil {
 		t.Fatalf("truncate journal tables: %v", err)
 	}
 	clock := &ej1Clock{now: time.Now().UTC().Truncate(time.Second)}

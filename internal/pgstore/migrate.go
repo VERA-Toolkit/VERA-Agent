@@ -545,6 +545,22 @@ var migrations = []migration{
 			`ALTER TABLE agent.cc_evidence ADD COLUMN IF NOT EXISTS scope text`,
 			`UPDATE agent.cc_evidence e SET scope = t.scope FROM agent.cc_tasks t
 				WHERE e.scope IS NULL AND t.task_id = e.task_id AND t.generation = e.generation`,
+			// Old v11 had no FK from cc_evidence to cc_tasks: rows orphaned by a
+			// test/maintenance truncation of journal_traces CASCADE (or a direct
+			// cc_tasks cleanup) remain. Recover their scope from the surviving
+			// evidence.recorded case fact when possible (the fact's case stream
+			// carries the trusted scope; task_id/generation/sequence/record_sha
+			// identify the row). Rows that cannot be attributed are preserved in a
+			// non-empty per-task quarantine scope instead of failing the upgrade.
+			`UPDATE agent.cc_evidence e SET scope = s.scope
+				FROM agent.journal_facts f
+				JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+				WHERE e.scope IS NULL AND s.kind = 'case' AND f.kind = 'evidence.recorded'
+				  AND f.payload->>'task_id' = e.task_id
+				  AND f.payload->>'generation' = e.generation::text
+				  AND f.payload->>'sequence' = e.sequence::text
+				  AND f.payload->>'record_sha256' = e.record_sha256`,
+			`UPDATE agent.cc_evidence SET scope = 'legacy-orphan:' || task_id WHERE scope IS NULL`,
 			`ALTER TABLE agent.cc_evidence ALTER COLUMN scope SET NOT NULL`,
 			`DO $$ BEGIN
 				IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'agent.cc_evidence'::regclass AND conname = 'cc_evidence_scope_chk') THEN
@@ -559,6 +575,18 @@ var migrations = []migration{
 			`ALTER TABLE agent.cc_review_bindings ADD COLUMN IF NOT EXISTS scope text`,
 			`UPDATE agent.cc_review_bindings b SET scope = t.scope FROM agent.cc_tasks t
 				WHERE b.scope IS NULL AND t.task_id = b.task_id AND t.generation = b.generation`,
+			// Same orphan handling for review bindings: recover from the
+			// review.decided case fact when its stream survived, else quarantine
+			// per task_id. No row is deleted and the NOT NULL/CHECK always holds.
+			`UPDATE agent.cc_review_bindings b SET scope = s.scope
+				FROM agent.journal_facts f
+				JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+				WHERE b.scope IS NULL AND s.kind = 'case' AND f.kind = 'review.decided'
+				  AND f.payload->>'task_id' = b.task_id
+				  AND f.payload->>'generation' = b.generation::text
+				  AND f.payload->>'operation_id' = b.operation_id
+				  AND f.payload->>'decision_id' = b.decision_id::text`,
+			`UPDATE agent.cc_review_bindings SET scope = 'legacy-orphan:' || task_id WHERE scope IS NULL`,
 			`ALTER TABLE agent.cc_review_bindings ALTER COLUMN scope SET NOT NULL`,
 			`DO $$ BEGIN
 				IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'agent.cc_review_bindings'::regclass AND conname = 'cc_review_bindings_scope_chk') THEN
