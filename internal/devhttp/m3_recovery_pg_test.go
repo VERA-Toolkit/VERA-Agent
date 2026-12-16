@@ -138,6 +138,27 @@ func finalReasoningModel() *recoveryStubModel {
 	}}
 }
 
+// blockingAfterToolModel returns one controlled reasoning tool-call round and
+// then blocks inside the second model call, so model.dispatched(attempt=2) is
+// already committed without a reply: the unclean in-flight-dispatch checkpoint.
+func blockingAfterToolModel(block <-chan struct{}) *recoveryStubModel {
+	return &recoveryStubModel{generate: func(call int, _ runflow.GenerateRequest, emit func(string) error) (runflow.GenerateResult, error) {
+		if call == 0 {
+			return runflow.GenerateResult{
+				Text: "checking the readme", FinishReason: "tool_calls",
+				ToolCalls: []runflow.ToolCall{{
+					ToolCallID: "call-rec-1", Tool: "read_file",
+					Arguments: json.RawMessage(`{"path":"readme.txt"}`),
+				}},
+				ReasoningContent: "recovery reasoning one", ReasoningPresent: true,
+				ReasoningProvenance: runflow.ReasoningProvenanceProvider,
+			}, nil
+		}
+		<-block
+		return runflow.GenerateResult{}, errors.New("blocked model released")
+	}}
+}
+
 // newM3RecoveryPGEnv builds one enabled M3 host over the shared real PostgreSQL
 // authority and an existing real repository/worktree base, mimicking a new
 // process of the same scope: it acquires the next owner epoch, runs the same
@@ -462,5 +483,85 @@ func TestJournalPGM3RecoveryUnavailableWithoutAbandon(t *testing.T) {
 	}
 	if n := m3PGCount(t, pgB.raw, `SELECT count(*) FROM agent.cc_tasks WHERE scope=$1 AND task_id=$2 AND state='open'`, string(scope), taskID); n != 1 {
 		t.Fatalf("unrecoverable task open rows = %d; want 1 (durable facts untouched)", n)
+	}
+}
+
+// TestJournalPGM3ContinueRejectsUncleanCheckpoint proves a predecessor whose
+// clean boundary has an in-flight model dispatch (dispatched without a reply)
+// is refused with the closed unclean_checkpoint class: no successor stream is
+// created and the successor model is never called.
+func TestJournalPGM3ContinueRejectsUncleanCheckpoint(t *testing.T) {
+	m3JournalPGSkip(t)
+	ctx := context.Background()
+	scope := sessioninput.Scope(fmt.Sprintf("ej3-unclean-%d", time.Now().UnixNano()))
+	repo, baseline := m3TestRepo(t)
+	base := t.TempDir()
+	thinking := runflow.ThinkingSnapshot{Mode: runflow.ThinkingEnabled, Effort: runflow.ReasoningEffortHigh}
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	pgA := newM3RecoveryPGEnv(t, blockingAfterToolModel(block), scope, repo, baseline, base, thinking, nil, false)
+	taskID := fmt.Sprintf("unclean-task-%x", time.Now().UnixNano())
+	m3HostOpen(t, pgA.env.handler, "", taskID, baseline, []string{"readme.txt"})
+	oldRunID := runIDOf(t, m3RunStart(t, pgA.env.handler, taskID, "turn-op-1", "inspect the readme"))
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var n int
+		if err := pgA.raw.QueryRow(ctx, `SELECT count(*) FROM agent.journal_facts f
+			JOIN agent.journal_streams s ON s.stream_id=f.stream_id
+			WHERE s.kind='run' AND s.scope=$1 AND f.kind=$2`, string(scope), string(journal.FactModelDispatched)).Scan(&n); err == nil && n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("second model.dispatched fact was not committed in time")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	pgA.close()
+	modelB := finalReasoningModel()
+	pgB := newM3RecoveryPGEnv(t, modelB, scope, repo, baseline, base, thinking, nil, false)
+	runsBefore := m3PGCount(t, pgB.raw, `SELECT count(*) FROM agent.journal_streams WHERE kind='run' AND scope=$1`, string(scope))
+	rec := do(t, pgB.env.handler, http.MethodPost, "/m3/tasks/"+taskID+"/runs/"+oldRunID+"/continue", `{"operation_id":"continue-op-unclean"}`)
+	assertStatus(t, rec, http.StatusConflict)
+	if refusal := object(t, decodeBody(t, rec), "refusal"); refusal["reason"] != "unclean_checkpoint" {
+		t.Fatalf("unclean continue refusal = %v; want reason unclean_checkpoint", refusal)
+	}
+	if runsAfter := m3PGCount(t, pgB.raw, `SELECT count(*) FROM agent.journal_streams WHERE kind='run' AND scope=$1`, string(scope)); runsAfter != runsBefore {
+		t.Fatalf("unclean continue created run streams: %d -> %d", runsBefore, runsAfter)
+	}
+	if calls, _ := modelB.snapshot(); calls != 0 {
+		t.Fatalf("unclean continue called the successor model %d times; want 0", calls)
+	}
+}
+
+// TestJournalPGM3ContinueRejectsBindingMismatch proves a successor host whose
+// model/thinking binding differs from the persisted history is refused with
+// binding_mismatch: the old reasoning is never replayed under a disabled or
+// otherwise changed configuration and no successor stream is created.
+func TestJournalPGM3ContinueRejectsBindingMismatch(t *testing.T) {
+	m3JournalPGSkip(t)
+	scope := sessioninput.Scope(fmt.Sprintf("ej3-bind-%d", time.Now().UnixNano()))
+	repo, baseline := m3TestRepo(t)
+	base := t.TempDir()
+	enabled := runflow.ThinkingSnapshot{Mode: runflow.ThinkingEnabled, Effort: runflow.ReasoningEffortHigh}
+	pgA := newM3RecoveryPGEnv(t, thinkingToolCallModel(t), scope, repo, baseline, base, enabled, nil, true)
+	taskID := fmt.Sprintf("binding-task-%x", time.Now().UnixNano())
+	m3HostOpen(t, pgA.env.handler, "", taskID, baseline, []string{"readme.txt"})
+	oldRunID := runIDOf(t, m3RunStart(t, pgA.env.handler, taskID, "turn-op-1", "inspect the readme"))
+	waitRecoveryRunFact(t, pgA.raw, string(scope), string(journal.FactToolBatchSettled))
+	pgA.close()
+	disabled := runflow.ThinkingSnapshot{Mode: runflow.ThinkingDisabled}
+	modelB := finalReasoningModel()
+	pgB := newM3RecoveryPGEnv(t, modelB, scope, repo, baseline, base, disabled, nil, false)
+	runsBefore := m3PGCount(t, pgB.raw, `SELECT count(*) FROM agent.journal_streams WHERE kind='run' AND scope=$1`, string(scope))
+	rec := do(t, pgB.env.handler, http.MethodPost, "/m3/tasks/"+taskID+"/runs/"+oldRunID+"/continue", `{"operation_id":"continue-op-bind"}`)
+	assertStatus(t, rec, http.StatusConflict)
+	if refusal := object(t, decodeBody(t, rec), "refusal"); refusal["reason"] != "binding_mismatch" {
+		t.Fatalf("binding mismatch refusal = %v; want reason binding_mismatch", refusal)
+	}
+	if runsAfter := m3PGCount(t, pgB.raw, `SELECT count(*) FROM agent.journal_streams WHERE kind='run' AND scope=$1`, string(scope)); runsAfter != runsBefore {
+		t.Fatalf("binding mismatch continue created run streams: %d -> %d", runsBefore, runsAfter)
+	}
+	if calls, _ := modelB.snapshot(); calls != 0 {
+		t.Fatalf("binding mismatch continue called the successor model %d times; want 0", calls)
 	}
 }

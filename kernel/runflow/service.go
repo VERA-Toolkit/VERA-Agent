@@ -202,47 +202,25 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 		}
 		cfg.CapabilityCaller.Roles = append([]string(nil), cfg.CapabilityCaller.Roles...)
 	}
-	var journalBackend journalRunBackend
-	if cfg.Journal != nil {
-		if cfg.Signals != nil {
-			return nil, fmt.Errorf("%w: a journal-backed service must not inject a legacy signal sink", ErrInvalid)
-		}
-		backend, ok := cfg.Journal.(journalRunBackend)
-		if !ok {
-			return nil, fmt.Errorf("%w: the journal adapter does not support runflow operations", ErrInvalid)
-		}
-		if cfg.Reader == nil {
-			return nil, fmt.Errorf("%w: a journal-backed service requires a turn reader", ErrInvalid)
-		}
-		if cfg.Fence.Scope == "" || cfg.Fence.Holder == "" || cfg.Fence.Epoch <= 0 {
-			return nil, fmt.Errorf("%w: a journal-backed service requires a valid owner fence", ErrInvalid)
-		}
-		journalBackend = backend
+	journalBackend, err := journalRunBackendOf(cfg)
+	if err != nil {
+		return nil, err
 	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
 	}
-	replayLimit := cfg.ReplayLimit
-	if replayLimit == 0 {
-		replayLimit = DefaultReplayLimit
+	replayLimit, err := positiveLimitOrDefault(cfg.ReplayLimit, DefaultReplayLimit, "replay limit")
+	if err != nil {
+		return nil, err
 	}
-	if replayLimit < 1 {
-		return nil, fmt.Errorf("%w: replay limit must be positive", ErrInvalid)
+	maxToolRounds, err := positiveLimitOrDefault(cfg.MaxToolRounds, DefaultMaxToolRounds, "max tool rounds")
+	if err != nil {
+		return nil, err
 	}
-	maxToolRounds := cfg.MaxToolRounds
-	if maxToolRounds == 0 {
-		maxToolRounds = DefaultMaxToolRounds
-	}
-	if maxToolRounds < 1 {
-		return nil, fmt.Errorf("%w: max tool rounds must be positive", ErrInvalid)
-	}
-	maxRefusedToolRounds := cfg.MaxRefusedToolRounds
-	if maxRefusedToolRounds == 0 {
-		maxRefusedToolRounds = DefaultMaxRefusedToolRounds
-	}
-	if maxRefusedToolRounds < 1 {
-		return nil, fmt.Errorf("%w: max refused tool rounds must be positive", ErrInvalid)
+	maxRefusedToolRounds, err := positiveLimitOrDefault(cfg.MaxRefusedToolRounds, DefaultMaxRefusedToolRounds, "max refused tool rounds")
+	if err != nil {
+		return nil, err
 	}
 	permit := cfg.ToolPermit.clone()
 	if permit != nil {
@@ -261,18 +239,7 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 	if thinking.Enabled() && cfg.Journal == nil {
 		return nil, fmt.Errorf("%w: enabled thinking requires the journal-backed controlled model history", ErrInvalid)
 	}
-	identity := ModelIdentity{}
-	if source, ok := cfg.Model.(ModelIdentitySource); ok {
-		identity = source.ModelIdentity()
-	}
-	binding := ModelBinding{
-		RequestedModel:        identity.RequestedModel,
-		Protocol:              identity.Protocol,
-		ThinkingMode:          thinking.Mode,
-		ReasoningEffort:       thinking.Effort,
-		ToolDefinitionsDigest: ToolDefinitionsDigest(cfg.ToolDefinitions),
-		PromptVersion:         ModelPromptVersionV1,
-	}
+	binding := modelBindingOf(cfg, thinking)
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
 		cfg:                  cfg,
@@ -289,6 +256,56 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 		cancel:               cancel,
 		live:                 make(map[RunID]*liveRun),
 	}, nil
+}
+
+// journalRunBackendOf returns the journal adapter view of a journal-backed
+// config and validates the reader/fence/signals invariants in one place.
+func journalRunBackendOf(cfg Config) (journalRunBackend, error) {
+	if cfg.Journal == nil {
+		return nil, nil
+	}
+	if cfg.Signals != nil {
+		return nil, fmt.Errorf("%w: a journal-backed service must not inject a legacy signal sink", ErrInvalid)
+	}
+	backend, ok := cfg.Journal.(journalRunBackend)
+	if !ok {
+		return nil, fmt.Errorf("%w: the journal adapter does not support runflow operations", ErrInvalid)
+	}
+	if cfg.Reader == nil {
+		return nil, fmt.Errorf("%w: a journal-backed service requires a turn reader", ErrInvalid)
+	}
+	if cfg.Fence.Scope == "" || cfg.Fence.Holder == "" || cfg.Fence.Epoch <= 0 {
+		return nil, fmt.Errorf("%w: a journal-backed service requires a valid owner fence", ErrInvalid)
+	}
+	return backend, nil
+}
+
+// positiveLimitOrDefault applies the zero-value default of a positive bound.
+func positiveLimitOrDefault(value, fallback int, name string) (int, error) {
+	if value == 0 {
+		value = fallback
+	}
+	if value < 1 {
+		return 0, fmt.Errorf("%w: %s must be positive", ErrInvalid, name)
+	}
+	return value, nil
+}
+
+// modelBindingOf builds the immutable run binding from the host model identity,
+// the validated thinking snapshot and the projected tool declarations.
+func modelBindingOf(cfg Config, thinking ThinkingSnapshot) ModelBinding {
+	identity := ModelIdentity{}
+	if source, ok := cfg.Model.(ModelIdentitySource); ok {
+		identity = source.ModelIdentity()
+	}
+	return ModelBinding{
+		RequestedModel:        identity.RequestedModel,
+		Protocol:              identity.Protocol,
+		ThinkingMode:          thinking.Mode,
+		ReasoningEffort:       thinking.Effort,
+		ToolDefinitionsDigest: ToolDefinitionsDigest(cfg.ToolDefinitions),
+		PromptVersion:         ModelPromptVersionV1,
+	}
 }
 
 // validateCapabilityGate rejects a tool-enabled configuration with a missing
