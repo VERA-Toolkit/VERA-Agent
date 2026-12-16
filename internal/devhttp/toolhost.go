@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/capabilitybuiltin"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // DefaultToolRootRef is the opaque, non-secret root reference used when the
@@ -37,6 +39,14 @@ type ToolHostConfig struct {
 	// is part of the proposal fingerprint, so an injected root change invalidates
 	// old approvals. Empty means DefaultToolRootRef.
 	RootRef string
+	// Capability is the host-injected read-only capability authority of the
+	// tool surface. A configured tool seam requires it (and the trusted caller
+	// identity) at construction: there is no ungoverned default.
+	Capability contracts.CapabilityAuthorizer
+	// CapabilityCaller is the host-trusted caller identity (Subject/Roles); the
+	// per-run scope comes from the trusted access scope. Required when the seam
+	// is enabled.
+	CapabilityCaller contracts.TrustedCaller
 }
 
 // Enabled reports whether the config asks for the tool seam at all. A config
@@ -60,6 +70,11 @@ type ToolSeam struct {
 	// can replay the Chat tool declarations with the paired tool results. They
 	// are built from the table, never from request input.
 	Definitions []runflow.ToolDefinition
+	// Capability and CapabilityCaller are the same host-injected gate the
+	// executor is authorized under, carried so the composition root injects one
+	// gate into runflow.Config.
+	Capability       contracts.CapabilityAuthorizer
+	CapabilityCaller contracts.TrustedCaller
 }
 
 // Enabled reports whether the seam is fully assembled.
@@ -130,5 +145,18 @@ func BuildToolSeam(cfg ToolHostConfig, scope sessioninput.Scope) (ToolSeam, erro
 	if err != nil {
 		return ToolSeam{}, fmt.Errorf("devhttp: project the read-only tool declarations: %w", err)
 	}
-	return ToolSeam{Executor: runflow.NewToolsExecutor(table), Permit: permit, Definitions: definitions}, nil
+	if cfg.Capability == nil {
+		return ToolSeam{}, fmt.Errorf("devhttp: tool seam requires a capability authorizer: %w", runflow.ErrCapabilityRequired)
+	}
+	if strings.TrimSpace(cfg.CapabilityCaller.Subject) == "" || len(cfg.CapabilityCaller.Roles) == 0 {
+		return ToolSeam{}, fmt.Errorf("devhttp: tool seam requires a trusted capability caller: %w", runflow.ErrCapabilityRequired)
+	}
+	resolver := capabilitybuiltin.Compiled()
+	return ToolSeam{
+		Executor:         runflow.NewToolsExecutorWithResolver(table, resolver),
+		Permit:           permit,
+		Definitions:      definitions,
+		Capability:       cfg.Capability,
+		CapabilityCaller: cfg.CapabilityCaller,
+	}, nil
 }

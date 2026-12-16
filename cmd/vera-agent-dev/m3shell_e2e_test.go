@@ -194,6 +194,8 @@ func newM3ShellE2EEnv(t *testing.T, writeDomain, backend, fileTier, networkTier 
 		t.Fatalf("selectM3Surface(write domain %q, backend %q, file tier %q, network tier %q) = %v",
 			writeDomain, backend, fileTier, networkTier, err)
 	}
+	config.Capability = cmdFixtureAuthorizerInstance
+	config.CapabilityCaller = cmdFixtureCaller
 	cfg := devhttp.Config{
 		Enabled:       true,
 		Gate:          sessioninput.NewGate(nil, nil, devhttp.AccessBasisVerifier),

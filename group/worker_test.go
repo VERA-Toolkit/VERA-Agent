@@ -7,12 +7,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/execstore"
 
 	"github.com/VERA-Toolkit/VERA-Agent/group"
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // The worker tests run the production runflow-backed worker against the real
@@ -28,7 +30,7 @@ func TestRunflowWorkerReadsWorkspaceFile(t *testing.T) {
 	writeFile(t, dir, "a.txt", "alpha group file\n")
 	execStore, planID := newWorkerExec(t)
 	model := newReadFileModel("a.txt")
-	worker, err := group.NewRunflowWorker(model, testScope, dir, execStore)
+	worker, err := group.NewRunflowWorker(model, testScope, dir, execStore, groupFixtureAuthorizerInstance, groupFixtureCaller)
 	if err != nil {
 		t.Fatalf("NewRunflowWorker: %v", err)
 	}
@@ -63,7 +65,7 @@ func TestRunflowWorkerRejectsOutsideRoot(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, "a.txt", "alpha group file\n")
 	execStore, planID := newWorkerExec(t)
-	worker, err := group.NewRunflowWorker(newReadFileModel("../escape.txt"), testScope, dir, execStore)
+	worker, err := group.NewRunflowWorker(newReadFileModel("../escape.txt"), testScope, dir, execStore, groupFixtureAuthorizerInstance, groupFixtureCaller)
 	if err != nil {
 		t.Fatalf("NewRunflowWorker: %v", err)
 	}
@@ -86,7 +88,7 @@ func TestRunflowWorkerReportsModelFailure(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, dir, "a.txt", "alpha group file\n")
 	execStore, planID := newWorkerExec(t)
-	worker, err := group.NewRunflowWorker(failingModel{}, testScope, dir, execStore)
+	worker, err := group.NewRunflowWorker(failingModel{}, testScope, dir, execStore, groupFixtureAuthorizerInstance, groupFixtureCaller)
 	if err != nil {
 		t.Fatalf("NewRunflowWorker: %v", err)
 	}
@@ -124,15 +126,56 @@ func assertWorkerStep(t *testing.T, execStore *fakeExecStore, planID string, wan
 // TestNewRunflowWorkerRejectsBadWorkspace proves the worker refuses a workspace
 // root that is not a readable absolute directory or a missing exec store.
 func TestNewRunflowWorkerRejectsBadWorkspace(t *testing.T) {
-	if _, err := group.NewRunflowWorker(newReadFileModel("a.txt"), testScope, "relative/dir", newFakeExecStore()); !errors.Is(err, group.ErrInvalid) {
+	if _, err := group.NewRunflowWorker(newReadFileModel("a.txt"), testScope, "relative/dir", newFakeExecStore(), groupFixtureAuthorizerInstance, groupFixtureCaller); !errors.Is(err, group.ErrInvalid) {
 		t.Fatalf("relative workspace error = %v; want ErrInvalid", err)
 	}
-	if _, err := group.NewRunflowWorker(nil, testScope, t.TempDir(), newFakeExecStore()); !errors.Is(err, group.ErrInvalid) {
+	if _, err := group.NewRunflowWorker(nil, testScope, t.TempDir(), newFakeExecStore(), groupFixtureAuthorizerInstance, groupFixtureCaller); !errors.Is(err, group.ErrInvalid) {
 		t.Fatalf("nil model error = %v; want ErrInvalid", err)
 	}
-	if _, err := group.NewRunflowWorker(newReadFileModel("a.txt"), testScope, t.TempDir(), nil); !errors.Is(err, group.ErrInvalid) {
+	if _, err := group.NewRunflowWorker(newReadFileModel("a.txt"), testScope, t.TempDir(), nil, groupFixtureAuthorizerInstance, groupFixtureCaller); !errors.Is(err, group.ErrInvalid) {
 		t.Fatalf("nil exec store error = %v; want ErrInvalid", err)
 	}
+}
+
+// groupDenyAuthorizer is a closed denial fixture for the group worker gate.
+type groupDenyAuthorizer struct{}
+
+func (groupDenyAuthorizer) Authorize(_ context.Context, _ contracts.TrustedCaller, ref contracts.CapabilityToolRef, subKey string) (contracts.AuthorizationDecision, error) {
+	return contracts.AuthorizationDecision{
+		Allowed: false, Reason: contracts.AuthorizationReasonGrantMissing,
+		ObservedAt: time.Now().UTC(), Ref: ref, SubKey: subKey,
+	}, nil
+}
+
+// TestRunflowWorkerRequiresCapabilityGateAndRefusesDeniedRead pins the group
+// worker tool-surface gate: construction without an authorizer/caller is an
+// error (no ungoverned worker), and a denying authority refuses the read with
+// zero content returned (the worker step fails honestly).
+func TestRunflowWorkerRequiresCapabilityGateAndRefusesDeniedRead(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "a.txt", "alpha group file\n")
+	execStore, _ := newWorkerExec(t)
+	if _, err := group.NewRunflowWorker(newReadFileModel("a.txt"), testScope, dir, execStore, nil, groupFixtureCaller); !errors.Is(err, group.ErrInvalid) {
+		t.Fatalf("NewRunflowWorker(nil authorizer) = %v; want ErrInvalid", err)
+	}
+	if _, err := group.NewRunflowWorker(newReadFileModel("a.txt"), testScope, dir, execStore, groupFixtureAuthorizerInstance, contracts.TrustedCaller{}); !errors.Is(err, group.ErrInvalid) {
+		t.Fatalf("NewRunflowWorker(empty caller) = %v; want ErrInvalid", err)
+	}
+	execStore, planID := newWorkerExec(t)
+	worker, err := group.NewRunflowWorker(newReadFileModel("a.txt"), testScope, dir, execStore, groupDenyAuthorizer{}, groupFixtureCaller)
+	if err != nil {
+		t.Fatalf("NewRunflowWorker(deny authorizer): %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	result, err := worker.Run(ctx, group.Task{ID: "worker-1", PlanID: planID, Goal: "denied read", File: "a.txt"})
+	if err == nil {
+		t.Fatal("a capability-denied worker read produced a successful result")
+	}
+	if strings.Contains(result.Text, "alpha group file") {
+		t.Fatalf("capability-denied worker returned workspace content: %q", result.Text)
+	}
+	assertWorkerStep(t, execStore, planID, execstore.StepFailed)
 }
 
 // TestMemoryCommRefusesUnknownTaskAndUseAfterClose proves the in-process transport
@@ -144,7 +187,7 @@ func TestMemoryCommRefusesUnknownTaskAndUseAfterClose(t *testing.T) {
 	execStore, _ := newWorkerExec(t)
 	roster := []group.Member{{ID: "worker-1", File: "a.txt"}, {ID: "worker-2", File: "b.txt"}}
 	factory := func(member group.Member) (group.Worker, error) {
-		return group.NewRunflowWorker(newReadFileModel(member.File), testScope, dir, execStore)
+		return group.NewRunflowWorker(newReadFileModel(member.File), testScope, dir, execStore, groupFixtureAuthorizerInstance, groupFixtureCaller)
 	}
 	comm, err := group.NewMemoryComm(roster, factory)
 	if err != nil {

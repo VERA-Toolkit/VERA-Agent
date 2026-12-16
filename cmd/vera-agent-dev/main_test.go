@@ -651,7 +651,7 @@ func TestSelectGroupHostStaysNotConfigured(t *testing.T) {
 	scope := sessioninput.Scope("dev:local")
 	model := stubGroupModel{}
 
-	config, line, writeLine := selectGroupHost("", "", "", fakeGroupExecBackend{execLayer: true}, stubGroupSignalSink{}, model, scope)
+	config, line, writeLine := selectGroupHost("", "", "", fakeGroupExecBackend{execLayer: true}, stubGroupSignalSink{}, model, scope, cmdFixtureAuthorizerInstance, cmdFixtureCaller)
 	if config != nil {
 		t.Fatalf("selectGroupHost with no flags = %T; want nil", config)
 	}
@@ -665,7 +665,7 @@ func TestSelectGroupHostStaysNotConfigured(t *testing.T) {
 	}
 
 	dir := groupWorkspaceFixture(t)
-	config, line, writeLine = selectGroupHost(dir, "alpha.txt", "beta.txt", fakeGroupExecBackend{execLayer: true}, nil, model, scope)
+	config, line, writeLine = selectGroupHost(dir, "alpha.txt", "beta.txt", fakeGroupExecBackend{execLayer: true}, nil, model, scope, cmdFixtureAuthorizerInstance, cmdFixtureCaller)
 	if config != nil || !strings.Contains(line, "signal_log") {
 		t.Fatalf("nil sink config = %T, line = %q; want not configured naming the signal writer", config, line)
 	}
@@ -678,7 +678,7 @@ func TestSelectGroupHostStaysNotConfigured(t *testing.T) {
 		t.Fatalf("sqlitestore.Open: %v", err)
 	}
 	defer func() { _ = backend.Close() }()
-	config, line, writeLine = selectGroupHost(dir, "alpha.txt", "beta.txt", backend, stubGroupSignalSink{}, model, scope)
+	config, line, writeLine = selectGroupHost(dir, "alpha.txt", "beta.txt", backend, stubGroupSignalSink{}, model, scope, cmdFixtureAuthorizerInstance, cmdFixtureCaller)
 	if config != nil || !strings.Contains(line, "exec layer requires PostgreSQL") {
 		t.Fatalf("SQLite config = %T, line = %q; want not configured naming the exec layer", config, line)
 	}
@@ -694,7 +694,7 @@ func TestSelectGroupHostBuildsSurface(t *testing.T) {
 	dir := groupWorkspaceFixture(t)
 	config, line, writeLine := selectGroupHost(dir, "alpha.txt", "beta.txt",
 		fakeGroupExecBackend{execLayer: true}, stubGroupSignalSink{}, stubGroupModel{},
-		sessioninput.Scope("dev:local"))
+		sessioninput.Scope("dev:local"), cmdFixtureAuthorizerInstance, cmdFixtureCaller)
 	if config == nil {
 		t.Fatalf("selectGroupHost returned nil; line = %q", line)
 	}
@@ -742,7 +742,7 @@ func TestDevServerWriteTimeoutOutlivesGroupWorker(t *testing.T) {
 	dir := groupWorkspaceFixture(t)
 	cfg, line, writeLine := selectGroupHost(dir, "alpha.txt", "beta.txt",
 		fakeGroupExecBackend{execLayer: true}, stubGroupSignalSink{}, stubGroupModel{},
-		sessioninput.Scope("dev:local"))
+		sessioninput.Scope("dev:local"), cmdFixtureAuthorizerInstance, cmdFixtureCaller)
 	if cfg == nil {
 		t.Fatalf("selectGroupHost returned nil; line = %q", line)
 	}

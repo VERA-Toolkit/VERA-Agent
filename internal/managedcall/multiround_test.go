@@ -13,6 +13,7 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/managedcall/managedtest"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // roundTestExecutor is the deterministic M2 read-only executor for the
@@ -52,6 +53,30 @@ func (e *roundTestExecutor) Execute(tool string, _ json.RawMessage) runflow.Tool
 	}
 }
 
+// ResolveCapability supplies the explicit fixture identity for the deterministic
+// fake executor so the managed-call tests exercise the real capability gate.
+func (e *roundTestExecutor) ResolveCapability(tool string) (contracts.CapabilityToolRef, string, bool) {
+	if tool != "read_file" {
+		return contracts.CapabilityToolRef{}, "", false
+	}
+	return contracts.CapabilityToolRef{ServerID: "builtin", Version: "fixture", ToolName: "read_file", Digest: "sha256:fixture"},
+		"tool:read_file", true
+}
+
+// managedTestAuthorizer is the explicit cross-package test fake of the read-side
+// authority. It is used only by these tests and never by production code.
+type managedTestAuthorizer struct{}
+
+func (managedTestAuthorizer) Authorize(_ context.Context, _ contracts.TrustedCaller, ref contracts.CapabilityToolRef, subKey string) (contracts.AuthorizationDecision, error) {
+	return contracts.AuthorizationDecision{
+		Allowed: true, Reason: contracts.AuthorizationReasonAllowed,
+		GrantID: "managed-fixture-grant", ReleaseID: "managed-fixture-release", ReviewID: "managed-fixture-review",
+		ObservedAt: time.Now().UTC(), Ref: ref, SubKey: subKey,
+	}, nil
+}
+
+var managedTestCaller = contracts.TrustedCaller{Subject: "service:managedcall-test", Roles: []string{"agent-runtime"}}
+
 func (e *roundTestExecutor) callCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -77,11 +102,13 @@ func newMultiRoundEnv(t *testing.T, sequence []managedtest.Scenario, executor ru
 	t.Cleanup(router.Close)
 	adapter := newTestAdapter(t, router.URL, 5*time.Second)
 	svc, err := runflow.NewService(runflow.Config{
-		Store:           runflow.NewMemoryStore(),
-		Model:           adapter,
-		ToolExecutor:    executor,
-		ToolPermit:      &runflow.ToolPermit{Scope: testScope, Version: 1, RootRef: "test-root", Tools: []string{"read_file"}},
-		ToolDefinitions: roundTestDefinitions(),
+		Store:            runflow.NewMemoryStore(),
+		Model:            adapter,
+		ToolExecutor:     executor,
+		ToolPermit:       &runflow.ToolPermit{Scope: testScope, Version: 1, RootRef: "test-root", Tools: []string{"read_file"}},
+		ToolDefinitions:  roundTestDefinitions(),
+		Capability:       managedTestAuthorizer{},
+		CapabilityCaller: managedTestCaller,
 	})
 	if err != nil {
 		t.Fatalf("runflow.NewService: %v", err)

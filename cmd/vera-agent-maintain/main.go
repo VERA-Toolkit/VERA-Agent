@@ -42,6 +42,9 @@ func run(args []string) int {
 	if len(args) > 0 && args[0] == "expire" {
 		return runExpire(args[1:])
 	}
+	if len(args) > 0 && args[0] == "capability" {
+		return runCapability(args[1:])
+	}
 
 	fs := flag.NewFlagSet("vera-agent-maintain", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -54,7 +57,7 @@ func run(args []string) int {
 		return 2
 	}
 	if !*migrate && !*check && !*signalPartitions && !*backfillJournal {
-		fmt.Fprintln(os.Stderr, "usage: vera-agent-maintain (-migrate|-check|-signal-partitions|-backfill-journal|expire --older-than <duration>)")
+		fmt.Fprintln(os.Stderr, "usage: vera-agent-maintain (-migrate|-check|-signal-partitions|-backfill-journal|expire --older-than <duration>|capability <migrate|seed|review|grant|revoke-grant|revoke-release> [flags])")
 		fmt.Fprintf(os.Stderr, "the PostgreSQL DSN is read from %s; without it the SQLite bootstrap store is used\n", dsnEnv)
 		return 2
 	}

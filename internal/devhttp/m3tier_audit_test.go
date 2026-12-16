@@ -101,12 +101,14 @@ func newM3TierTestConfigWithBase(t *testing.T, tiers *execpolicy.Tiers, audit ex
 	}
 	cfg := validConfig(t, &fakeGate{}, writeAccessFile(t, testScope, time.Now().Add(time.Hour)))
 	cfg.M3 = &M3HostConfig{
-		Host:           host,
-		TargetRepo:     repo,
-		Verifier:       m3verify.New(nil),
-		VerifyManifest: m3verify.Manifest{Entries: []m3verify.Entry{m3HostHelperEntry(t)}},
-		Tiers:          tiers,
-		Audit:          audit,
+		Host:             host,
+		TargetRepo:       repo,
+		Verifier:         m3verify.New(nil),
+		VerifyManifest:   m3verify.Manifest{Entries: []m3verify.Entry{m3HostHelperEntry(t)}},
+		Tiers:            tiers,
+		Audit:            audit,
+		Capability:       &fixtureCapabilityAuthorizer{},
+		CapabilityCaller: testTrustedCaller(),
 	}
 	return cfg, base
 }

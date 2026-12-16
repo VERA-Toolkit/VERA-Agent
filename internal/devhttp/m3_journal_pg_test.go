@@ -33,6 +33,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/runtime/controlledchange"
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // switchableJournalProjector lets a test keep the real signal_log projector
@@ -115,7 +116,18 @@ func ensureM3JournalPartition(t *testing.T, raw *pgxpool.Pool, at time.Time) {
 // face and tier declarations.
 func newM3JournalPGEnv(t *testing.T, model runflow.Model, tiers *execpolicy.Tiers, verdict m3precheck.Verdict) *m3JournalPGContext {
 	t.Helper()
-	dsn := m3JournalPGSkip(t)
+	return newM3JournalPGEnvWith(t, model, tiers, verdict, m3JournalPGSkip(t),
+		&fixtureCapabilityAuthorizer{}, testTrustedCaller(),
+		sessioninput.Scope(fmt.Sprintf("ej3-%d", time.Now().UnixNano())))
+}
+
+// newM3JournalPGEnvWith is newM3JournalPGEnv with an explicit DSN, trusted
+// capability authority/caller and scope. The CA-4 journal-backed combination
+// test uses it to pin real capability authority on the same PostgreSQL database
+// as the ExecutionJournal.
+func newM3JournalPGEnvWith(t *testing.T, model runflow.Model, tiers *execpolicy.Tiers, verdict m3precheck.Verdict, dsn string,
+	capability contracts.CapabilityAuthorizer, caller contracts.TrustedCaller, scope sessioninput.Scope) *m3JournalPGContext {
+	t.Helper()
 	ctx := context.Background()
 	pool, err := pgstore.NewPool(dsn)
 	if err != nil {
@@ -135,7 +147,6 @@ func newM3JournalPGEnv(t *testing.T, model runflow.Model, tiers *execpolicy.Tier
 	t.Cleanup(raw.Close)
 	ensureM3JournalPartition(t, raw, time.Now().UTC())
 
-	scope := sessioninput.Scope(fmt.Sprintf("ej3-%d", time.Now().UnixNano()))
 	projector := &switchableJournalProjector{inner: journalaudit.New(signallog.NewWriter(pool))}
 	js := pgstore.NewJournal(pool,
 		pgstore.WithProjector(projector),
@@ -169,13 +180,15 @@ func newM3JournalPGEnv(t *testing.T, model runflow.Model, tiers *execpolicy.Tier
 	cfg := validConfig(t, &fakeGate{}, writeAccessFile(t, scope, time.Now().Add(time.Hour)))
 	cfg.Reviews = reader
 	cfg.M3 = &M3HostConfig{
-		Host:           host,
-		TargetRepo:     repo,
-		Verifier:       verifier,
-		VerifyManifest: m3verify.Manifest{Entries: []m3verify.Entry{m3HostHelperEntry(t)}},
-		Reviewer:       reviewer,
-		RunModel:       model,
-		Tiers:          tiers,
+		Host:             host,
+		TargetRepo:       repo,
+		Verifier:         verifier,
+		VerifyManifest:   m3verify.Manifest{Entries: []m3verify.Entry{m3HostHelperEntry(t)}},
+		Reviewer:         reviewer,
+		RunModel:         model,
+		Capability:       capability,
+		CapabilityCaller: caller,
+		Tiers:            tiers,
 		Journal: &M3JournalConfig{
 			Journal: js, Store: changeStore,
 			RunReader: reader, CaseStreams: js,

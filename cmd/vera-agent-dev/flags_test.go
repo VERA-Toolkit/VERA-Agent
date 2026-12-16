@@ -141,6 +141,7 @@ type startupLogCase struct {
 }
 
 const disabledToolsStartupLine = "M2 tools: disabled; tool proposals are closed as unavailable and the M1 text path is unchanged"
+const notGovernedCapabilityStartupLine = "capability: NOT GOVERNED (tool surfaces disabled; reason=capability not initialized)"
 
 func postgresStartupLogCase(listener net.Listener, addr string) startupLogCase {
 	return startupLogCase{
@@ -176,6 +177,7 @@ func postgresStartupLogCase(listener net.Listener, addr string) startupLogCase {
 			"compaction-line",
 			"signal-line",
 			disabledToolsStartupLine,
+			notGovernedCapabilityStartupLine,
 			"m3-line",
 			"group-line",
 			"group write timeout: 2m0s (derived from worker_timeout=1m30s)",
@@ -219,6 +221,7 @@ func sqliteStartupLogCase(listener net.Listener, addr string) startupLogCase {
 			"compaction-line",
 			"signal-line",
 			disabledToolsStartupLine,
+			notGovernedCapabilityStartupLine,
 			"m3-line",
 			"group run: not configured (missing --group-workspace-root, --group-file-a, --group-file-b)",
 			"listening on http://" + addr,
@@ -257,6 +260,7 @@ func processLocalStartupLogCase(listener net.Listener, addr string) startupLogCa
 			"compaction-line",
 			"signal-line",
 			disabledToolsStartupLine,
+			notGovernedCapabilityStartupLine,
 			"m3-line",
 			"group-line",
 			"listening on http://" + addr,

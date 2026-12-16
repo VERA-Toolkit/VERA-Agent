@@ -153,13 +153,15 @@ func newPGSignalEnv(t *testing.T, runs runflow.Store, model runflow.Model, seam 
 	modelCalls := &atomic.Int64{}
 	toolCalls := &atomic.Int64{}
 	svc, err := runflow.NewService(runflow.Config{
-		Store:           runs,
-		Model:           model,
-		Counters:        runflow.Counters{ModelCalls: modelCalls, ToolCalls: toolCalls},
-		ToolExecutor:    seam.Executor,
-		ToolPermit:      seam.Permit,
-		ToolDefinitions: seam.Definitions,
-		Signals:         sink,
+		Store:            runs,
+		Model:            model,
+		Counters:         runflow.Counters{ModelCalls: modelCalls, ToolCalls: toolCalls},
+		ToolExecutor:     seam.Executor,
+		ToolPermit:       seam.Permit,
+		ToolDefinitions:  seam.Definitions,
+		Capability:       seam.Capability,
+		CapabilityCaller: seam.CapabilityCaller,
+		Signals:          sink,
 	})
 	if err != nil {
 		t.Fatalf("runflow.NewService: %v", err)

@@ -93,7 +93,7 @@ func newToolHarnessWithStore(t *testing.T, store Store, model Model, executor To
 	t.Helper()
 	modelCalls := &atomic.Int64{}
 	toolCalls := &atomic.Int64{}
-	svc, err := NewService(Config{
+	svc, err := newLegacyServiceForTest(Config{
 		Store:         store,
 		Model:         model,
 		Counters:      Counters{ModelCalls: modelCalls, ToolCalls: toolCalls},
@@ -326,7 +326,7 @@ func rawRecord(t *testing.T, h *harness, runID RunID, callID string) map[string]
 func TestApprovalBindsFingerprintAndVersion(t *testing.T) {
 	executor, _ := readOnlyExecutor(t)
 	permit := readOnlyPermit()
-	proposal, precheck := PrecheckToolCall(context.Background(), readFileCall("call-1", "a.txt"), executor, permit, testScope, 0, 1, nil)
+	proposal, precheck := legacyPrecheckToolCall(context.Background(), readFileCall("call-1", "a.txt"), executor, permit, testScope, 0, 1, nil)
 	if !precheck.Admitted {
 		t.Fatalf("precheck = %+v; want admitted", precheck)
 	}
@@ -365,12 +365,12 @@ func TestApprovalBindsFingerprintAndVersion(t *testing.T) {
 func TestFingerprintTracksArgumentsAndInputEpoch(t *testing.T) {
 	executor, _ := readOnlyExecutor(t)
 	permit := readOnlyPermit()
-	first, _ := PrecheckToolCall(context.Background(), ToolCall{ToolCallID: "call-1", Tool: "search_text", Arguments: json.RawMessage(`{"query":"hello","path":"."}`)}, executor, permit, testScope, 0, 1, nil)
-	reordered, _ := PrecheckToolCall(context.Background(), ToolCall{ToolCallID: "call-1", Tool: "search_text", Arguments: json.RawMessage(`{"path":".","query":"hello"}`)}, executor, permit, testScope, 0, 2, nil)
+	first, _ := legacyPrecheckToolCall(context.Background(), ToolCall{ToolCallID: "call-1", Tool: "search_text", Arguments: json.RawMessage(`{"query":"hello","path":"."}`)}, executor, permit, testScope, 0, 1, nil)
+	reordered, _ := legacyPrecheckToolCall(context.Background(), ToolCall{ToolCallID: "call-1", Tool: "search_text", Arguments: json.RawMessage(`{"path":".","query":"hello"}`)}, executor, permit, testScope, 0, 2, nil)
 	if first.Fingerprint != reordered.Fingerprint {
 		t.Fatalf("canonical arguments changed the fingerprint: %s vs %s", first.Fingerprint, reordered.Fingerprint)
 	}
-	changed, _ := PrecheckToolCall(context.Background(), ToolCall{ToolCallID: "call-1", Tool: "search_text", Arguments: json.RawMessage(`{"query":"other","path":"."}`)}, executor, permit, testScope, 1, 3, nil)
+	changed, _ := legacyPrecheckToolCall(context.Background(), ToolCall{ToolCallID: "call-1", Tool: "search_text", Arguments: json.RawMessage(`{"query":"other","path":"."}`)}, executor, permit, testScope, 1, 3, nil)
 	if changed.Fingerprint == first.Fingerprint {
 		t.Fatal("changed arguments or input epoch kept the fingerprint")
 	}

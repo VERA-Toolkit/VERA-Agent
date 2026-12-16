@@ -13,7 +13,8 @@ import (
 // request without a second schema.
 func TestToolSeamProjectsProviderDeclarations(t *testing.T) {
 	root := writableToolRoot(t)
-	seam, err := BuildToolSeam(ToolHostConfig{WorkspaceRoot: root}, testScope)
+	authorizer, caller := fixtureToolHostCapability()
+	seam, err := BuildToolSeam(ToolHostConfig{WorkspaceRoot: root, Capability: authorizer, CapabilityCaller: caller}, testScope)
 	if err != nil {
 		t.Fatalf("BuildToolSeam: %v", err)
 	}

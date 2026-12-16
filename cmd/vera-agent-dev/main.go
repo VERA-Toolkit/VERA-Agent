@@ -83,6 +83,8 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/titlegen"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
+	capability "github.com/VERA-Toolkit/VERA-Capability"
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 const (
@@ -285,6 +287,15 @@ type devHost struct {
 	journalFence  journal.OwnerFence
 	journalCancel context.CancelFunc
 	journalDone   chan struct{}
+	// Capability mode state. capabilityStore is non-nil only when the host is
+	// governed (mode required + PostgreSQL authority). capabilityAuthorizer is
+	// the injected read-only authority (or a construction-only deny-all while a
+	// not-governed host is still being validated before its startup refusal).
+	capabilityStore      *capability.Store
+	capabilityAuthorizer contracts.CapabilityAuthorizer
+	capabilityCaller     contracts.TrustedCaller
+	capabilityLine       string
+	capabilityRefusal    error
 }
 
 // close releases the owned resources in the same LIFO order the original
@@ -305,6 +316,10 @@ func (h *devHost) close() {
 	}
 	if h.titleService != nil {
 		h.titleService.Close()
+	}
+	if h.capabilityStore != nil {
+		h.capabilityStore.Close()
+		h.capabilityStore = nil
 	}
 	if h.backend != nil {
 		_ = h.backend.Close()
@@ -341,6 +356,10 @@ func run(args []string) int {
 	if code := h.openStore(ctx); code != 0 {
 		return code
 	}
+	if err := h.initCapability(ctx, opts); err != nil {
+		fmt.Fprintf(os.Stderr, "capability: %v\n", err)
+		return 1
+	}
 	if code := h.initRuntime(accessFile, opts); code != 0 {
 		return code
 	}
@@ -349,6 +368,13 @@ func run(args []string) int {
 	}
 	if code := h.selectSurfaces(ctx, opts); code != 0 {
 		return code
+	}
+	// A requested tool surface without required capability mode fails closed
+	// before any listener opens. Surface-specific shell/tier errors above keep
+	// their original precedence.
+	if h.capabilityRefusal != nil {
+		fmt.Fprintf(os.Stderr, "capability: %v\n", h.capabilityRefusal)
+		return 1
 	}
 	if code := h.listen(*opts.addr); code != 0 {
 		return code
@@ -401,9 +427,11 @@ func (h *devHost) initRuntime(accessFile *devhttp.AccessFile, opts *devFlags) in
 	}
 	h.startupGrant = startupGrant
 	toolSeam, err := devhttp.BuildToolSeam(devhttp.ToolHostConfig{
-		WorkspaceRoot: *opts.workspaceRoot,
-		PermitVersion: *opts.toolPermitVersion,
-		RootRef:       *opts.toolRootRef,
+		WorkspaceRoot:    *opts.workspaceRoot,
+		PermitVersion:    *opts.toolPermitVersion,
+		RootRef:          *opts.toolRootRef,
+		Capability:       h.capabilityAuthorizer,
+		CapabilityCaller: h.capabilityCaller,
 	}, startupGrant.Scope)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "tool seam: %v\n", err)
@@ -436,20 +464,9 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 		return 2
 	}
 	h.titleLine = titleLine
-	var titleScheduler devhttp.TitleScheduler
-	if titleGen != nil {
-		titleService, err := titlegen.NewService(h.backend, titleGen, titlegen.Config{
-			OnModelCall: func() { h.modelCalls.Add(1) },
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "title LLM: %v\n", err)
-			return 1
-		}
-		// Close before the backend closes: close() releases the run service
-		// first, then the title service, then the backend that was opened
-		// earlier by run.
-		h.titleService = titleService
-		titleScheduler = titleService
+	titleScheduler, code := h.assembleTitleService(titleGen)
+	if code != 0 {
+		return code
 	}
 	h.titleScheduler = titleScheduler
 	compactionConfig, compactionLine, err := selectCompaction(*opts.compaction, *opts.compactionThreshold, func() { h.modelCalls.Add(1) })
@@ -459,12 +476,14 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 	}
 	h.compactionLine = compactionLine
 	runConfig := runflow.Config{
-		Model:           h.model,
-		Counters:        h.runCounters(),
-		ToolExecutor:    h.toolSeam.Executor,
-		ToolPermit:      h.toolSeam.Permit,
-		ToolDefinitions: h.toolSeam.Definitions,
-		Compaction:      compactionConfig,
+		Model:            h.model,
+		Counters:         h.runCounters(),
+		ToolExecutor:     h.toolSeam.Executor,
+		ToolPermit:       h.toolSeam.Permit,
+		ToolDefinitions:  h.toolSeam.Definitions,
+		Capability:       h.toolSeam.Capability,
+		CapabilityCaller: h.toolSeam.CapabilityCaller,
+		Compaction:       compactionConfig,
 	}
 	if pool, ok := h.signalDB.(*pgstore.Pool); ok && pool != nil {
 		// M2/M1 PostgreSQL path: ExecutionJournal owns the run facts and the
@@ -494,6 +513,23 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 		h.startJournalDispatcher()
 	}
 	return 0
+}
+
+// assembleTitleService builds the optional automatic-title service. The close
+// order stays: run service first, then the title service, then the backend.
+func (h *devHost) assembleTitleService(titleGen titlegen.Generator) (devhttp.TitleScheduler, int) {
+	if titleGen == nil {
+		return nil, 0
+	}
+	titleService, err := titlegen.NewService(h.backend, titleGen, titlegen.Config{
+		OnModelCall: func() { h.modelCalls.Add(1) },
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "title LLM: %v\n", err)
+		return nil, 1
+	}
+	h.titleService = titleService
+	return titleService, 0
 }
 
 // buildJournalRunConfig assembles the journal-backed M2/M1 run configuration:
@@ -616,6 +652,10 @@ func (h *devHost) selectSurfaces(ctx context.Context, opts *devFlags) int {
 		fmt.Fprintf(os.Stderr, "acquire M3 host journal owner: %v\n", err)
 		return 1
 	}
+	if m3Config != nil {
+		m3Config.Capability = h.capabilityAuthorizer
+		m3Config.CapabilityCaller = h.capabilityCaller
+	}
 	h.m3Config, h.m3Line = m3Config, m3Line
 
 	// Stage-3 group run surface: the dev-only POST /group/runs entry. Everything
@@ -626,7 +666,7 @@ func (h *devHost) selectSurfaces(ctx context.Context, opts *devFlags) int {
 	// explicitly does not have. An incomplete configuration leaves the route in
 	// the explicit 503 not_configured state instead of a half-enabled surface.
 	h.groupConfig, h.groupLine, h.groupWriteLine = selectGroupHost(*opts.groupWorkspaceRoot, *opts.groupFileA, *opts.groupFileB,
-		h.backend, h.signalSink, h.model, h.startupGrant.Scope)
+		h.backend, h.signalSink, h.model, h.startupGrant.Scope, h.capabilityAuthorizer, h.capabilityCaller)
 	return 0
 }
 
@@ -784,6 +824,7 @@ func (h *devHost) logStartup() {
 	log.Printf("%s", h.compactionLine)
 	log.Printf("%s", h.signalLine)
 	log.Printf("%s", h.toolSeam.StatusLine())
+	log.Printf("%s", h.capabilityStatusLine())
 	log.Printf("%s", h.m3Line)
 	logGroupStartup(h.groupLine, h.groupWriteLine)
 	log.Printf("listening on http://%s", h.listener.Addr().String())
@@ -1036,7 +1077,8 @@ type groupExecBackend interface {
 // names the reason), never a half-enabled one: the group must never run without
 // its audit root or without durable progress state.
 func selectGroupHost(workspaceRoot, fileA, fileB string, backend groupExecBackend,
-	signals runflow.SignalSink, model runflow.Model, scope sessioninput.Scope) (*devhttp.GroupHostConfig, string, string) {
+	signals runflow.SignalSink, model runflow.Model, scope sessioninput.Scope,
+	capability contracts.CapabilityAuthorizer, caller contracts.TrustedCaller) (*devhttp.GroupHostConfig, string, string) {
 	var missing []string
 	if strings.TrimSpace(workspaceRoot) == "" {
 		missing = append(missing, "--group-workspace-root")
@@ -1067,7 +1109,7 @@ func selectGroupHost(workspaceRoot, fileA, fileB string, backend groupExecBacken
 	groupSignals := devhttp.NewGroupSignalSink(signals)
 	runner, err := group.NewRunner(group.Config{
 		Roster:         roster,
-		NewWorker:      groupWorkerFactory(model, scope, workspaceRoot, backend),
+		NewWorker:      groupWorkerFactory(model, scope, workspaceRoot, backend, capability, caller),
 		Signals:        groupSignals,
 		Exec:           backend,
 		Scope:          scope,
@@ -1098,9 +1140,10 @@ func groupWriteTimeoutLine() string {
 // model, permit scope, workspace and exec store are host-bound; a request can
 // never name or widen them. The worker deliberately runs without a signal sink so
 // its turn cannot open a second trace.
-func groupWorkerFactory(model runflow.Model, scope sessioninput.Scope, workspaceRoot string, steps execstore.Store) group.WorkerFactory {
+func groupWorkerFactory(model runflow.Model, scope sessioninput.Scope, workspaceRoot string, steps execstore.Store,
+	capability contracts.CapabilityAuthorizer, caller contracts.TrustedCaller) group.WorkerFactory {
 	return func(group.Member) (group.Worker, error) {
-		return group.NewRunflowWorker(model, scope, workspaceRoot, steps)
+		return group.NewRunflowWorker(model, scope, workspaceRoot, steps, capability, caller)
 	}
 }
 

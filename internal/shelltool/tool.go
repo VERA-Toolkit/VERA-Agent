@@ -61,6 +61,32 @@ var toolParameters = json.RawMessage(`{
   "additionalProperties": false
 }`)
 
+// Declaration is the read-only declaration projection of the one compiled
+// shell tool. It is the same declaration the tool exposes at runtime
+// (Name/Version/Description/Parameters) plus the declared error-code set, so
+// the static capability adapter can describe the tool without duplicating the
+// unexported description or schema. It is a value snapshot, not a registration
+// or execution path.
+type Declaration struct {
+	Name        string
+	Version     int
+	Description string
+	Parameters  json.RawMessage
+	Errors      []string
+}
+
+// CompiledSpec returns the compiled declaration of the shell tool. Every
+// returned slice is a copy.
+func CompiledSpec() Declaration {
+	return Declaration{
+		Name:        ToolName,
+		Version:     ToolVersion,
+		Description: toolDescription,
+		Parameters:  append(json.RawMessage(nil), toolParameters...),
+		Errors:      []string{CodeInvalidCommand, CodeForbiddenCommand, CodeSandboxUnavailable, CodeInternal},
+	}
+}
+
 // Grant is the host-injected authorization of the shell tool for one task. It
 // is host configuration: a request or a model can never supply, replace or
 // widen it. A nil/absent grant means the tool is not exposed at all.

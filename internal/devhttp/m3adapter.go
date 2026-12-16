@@ -101,7 +101,7 @@ func (a *m3Adapters) OpenTask(ctx context.Context, spec controlledchange.TaskSpe
 			}
 		}
 		runHost, runErr := buildM3RunHost(ctx, task, spec.Scope, a.h.cfg.M3.RunModel, a.h.cfg.M3.RunCounters,
-			tiers, a.h.m3Audit, a.h.cfg.M3.Shell, runJournal)
+			tiers, a.h.m3Audit, a.h.cfg.M3.Shell, runJournal, a.h.cfg.M3.Capability, a.h.cfg.M3.CapabilityCaller)
 		if runErr != nil {
 			_ = m3CleanupUnboundTask(task, ctx)
 			return nil, fmt.Errorf("%w: %v", errM3RunAssembly, runErr)

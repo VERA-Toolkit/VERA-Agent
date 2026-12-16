@@ -348,9 +348,16 @@ M3 host surface: enabled (...); execution policy: tiers file=workspace-write net
 
 ```bash
 # 在 VERA 主仓根执行；agent 仓 = modules/vera-agent，target repo = modules/vera-router。
-# 前置：podman machine 已启动，alpine digest-pinned 镜像已存在；access.json / verify-manifest.json 由 owner 注入。
+# 前置（治理）：capability schema 需显式迁移；启动会幂等 seed 7 个 Release，但不会自动 review/grant：
+#   VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability migrate
+#   VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability review -tool read_file -review-id ... -verdict approved -rule-version ... -evidence-digest ...
+#   VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability grant -tool read_file -grant-id ... -scope dev:local -subject-kind role -subject agent-runtime
+#   （create_file/patch_file/delete_file/shell 等同理；shell 还需 host grant/tier/policy）
+# 前置（设备）：podman machine 已启动，alpine digest-pinned 镜像已存在；access.json / verify-manifest.json 由 owner 注入。
+# 工具面只有在 VERA_AGENT_CAPABILITY_MODE=required + PG DSN 下才可启动；否则启动前即拒绝。
 VERA_ROOT="$PWD"
 cd "$VERA_ROOT/modules/vera-agent"
+VERA_AGENT_CAPABILITY_MODE='required' \
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
 VERA_AGENT_ROUTER_BASE_URL='http://127.0.0.1:8080' \
 VERA_AGENT_ROUTER_CREDENTIAL='<owner-injected>' \
@@ -634,6 +641,7 @@ dispatch → 执行 → collect → 聚合，并把组内每条消息写进**调
 | worker-1 读的 workspace 相对文件 | `--group-file-a` |
 | worker-2 读的 workspace 相对文件 | `--group-file-b` |
 | PostgreSQL 后端（signal_log 写入 + `exec` 层） | `VERA_AGENT_PG_DSN` + `vera-agent-maintain -migrate`（schema v8） |
+| 能力治理（worker 只读工具同样需要 grant） | `VERA_AGENT_CAPABILITY_MODE=required` + 同一 PG 的 `capability` schema 显式 `capability migrate` + 对 `read_file`（及暴露的 `list_files`/`search_text`）显式 `capability review` / `capability grant`（scope 必须等于 access file 的 scope，例如 `dev:local`） |
 | 模型调用 | 既有 Router 环境变量（`VERA_AGENT_ROUTER_*`），由 managedcall 适配 |
 
 - **SQLite bootstrap 路径显式不启用**：bootstrap 没有 `exec` 层也没有 signal schema，组无法
@@ -760,8 +768,12 @@ NULL 根（外部请求信号）且可重建闭合；宿主不会让组自开 tr
 ### S3 驱动契约（不改 Go 也能写 `scripts/acceptance/real_group.py`）
 
 1. 建一次性 Agent PG 库（不要复用共享库），`vera-agent-maintain -migrate` 到 v8 并 `-check`。
+   同时执行 `vera-agent-maintain capability migrate`，并以固定治理 actor 显式 `capability review`/`capability grant`
+   授权 `read_file` 等 worker 工具（scope 与 access file 一致）；启动只幂等注册 Release，不自动授权。
 2. 用既有 realstack 骨架起栈，Agent 追加宿主参数：`--group-workspace-root <绝对目录>
-   --group-file-a <文件名> --group-file-b <文件名>`；Agent 用 PostgreSQL 与真实 Router 环境变量。
+   --group-file-a <文件名> --group-file-b <文件名>`；Agent 环境变量必须含
+   `VERA_AGENT_CAPABILITY_MODE=required` 与 PostgreSQL DSN，并用真实 Router 环境变量；
+   否则带工具面的 host 会在监听前启动失败。
    断言 Agent 日志出现 `group run: enabled`；`--setup-only` 阶段 `exec.task_plans`/`task_steps` 计数应不变。
 3. 建临时 workspace 目录并放两个文件（例如 `a.txt`/`b.txt`），文件内容就是两个 worker 的预期终答。
 4. 调用方生成 trace UUID，`POST <agent_url>/group/runs`，body 仅 `{"trace_id","goal"}`；读响应 JSON，
@@ -778,6 +790,149 @@ NULL 根（外部请求信号）且可重建闭合；宿主不会让组自开 tr
 
 组 run 当前是**进程内同步**执行：一个 HTTP 请求跑完整个组；没有 `/runs/{id}/events` 面，读回一律
 走响应 JSON + `signal.signal_log` + `exec` 表。
+
+## CapabilityAuthority governed tool surfaces (CA-3/CA-4)
+
+All builtin tool surfaces of the dev host (M2 read-only tools, M3 task-bound
+read/write/shell tools and the group worker's read-only tools) are gated by the
+independent capability authority (`github.com/VERA-Toolkit/VERA-Capability`,
+PostgreSQL schema `capability`). Runtime code consumes only
+`contracts.CapabilityAuthorizer`; the composition root (`cmd/vera-agent-dev`)
+and the maintenance command are the only places that import the authority
+implementation. The static builtin adapter (`internal/capabilitybuiltin`)
+projects the seven compiled tools (`list_files`, `read_file`, `search_text`,
+`create_file`, `delete_file`, `patch_file`, `shell`) from the owner packages'
+exported read-only accessors and supplies the exact `CapabilityToolRef`,
+`sub_key=tool:<name>`, tool digest and Release digest. The digest covers the
+normalised compiled manifest (capability type, tool name, parameter schema,
+output schema where exported, declared error-code set, description, legacy
+compiled version and implementation binding); it is a content identity, **not**
+a binary-integrity or behavioural proof.
+
+### Required mode and startup
+
+`VERA_AGENT_CAPABILITY_MODE=required` is the only value that allows any tool
+surface to start. It also requires `VERA_AGENT_PG_DSN` (the same PostgreSQL
+instance; the capability schema is independent of the agent schema), a matching
+`capability` schema version and a constructible authority. A missing or
+different mode, missing/unreachable DSN, schema mismatch, or `required` without
+PostgreSQL fails startup before the listener opens. The SQLite bootstrap path
+never attaches the authority: a text-only host without tool surfaces may start
+and logs `capability: NOT GOVERNED (tool surfaces disabled; reason=...)`; a
+tool-flag host on SQLite fails startup. A governed host logs
+`capability: governed (mode=required, schema=2, releases=7)`.
+
+Schema migration and operator seeding (explicit, never automatic review or
+grant):
+
+```bash
+VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability migrate
+# optional: seed/idempotently register the compiled Releases outside startup
+VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability seed
+# explicit governance writes by the fixed maintenance actors:
+VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability review \
+  -tool read_file -review-id review-read-1 -verdict approved \
+  -rule-version builtin-review/v1 -evidence-digest sha256:<evidence>
+VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability grant \
+  -tool read_file -grant-id grant-read-1 -scope dev:local \
+  -subject-kind role -subject agent-runtime
+VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability revoke-grant \
+  -grant-id grant-read-1 -revocation-id revoke-grant-read-1 -reason 'operator revoke'
+VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability revoke-release \
+  -release-id builtin:read_file:builtin.v1 -revocation-id revoke-release-read-1 -reason 'operator revoke'
+```
+
+At governed startup the dev host opens the capability schema and checks it
+(missing schema, ledger/version mismatch or an unreachable DSN fails startup;
+startup never migrates or upgrades the schema) and idempotently
+`RegisterRelease`s the compiled builtin Releases with the
+trusted registrar actor (`builtin-compiler` / `capability-registrar`). It never
+writes a ReviewRecord or a Grant: with no review or grant every tool call is
+refused. The runtime caller identity is the host service identity
+`service:vera-agent` with role `agent-runtime`; the scope is the trusted
+turn/task access scope, never a model/request field. The `review`, `grant` and
+`revoke-*` maintenance subcommands use separate fixed governance actors.
+
+### Runtime enforcement order and evidence
+
+- `runflow.NewService` rejects a non-nil `ToolExecutor` without a capability
+  authorizer and a valid trusted caller with `ErrCapabilityRequired`.
+- `PrecheckToolCall` validates the compiled tool and arguments first, then (in
+  `executor.Validate` order, before `policy.Decide`) resolves the exact ref via
+  `ToolCapabilityResolver` and calls `Authorize` once. A missing/malformed
+  resolver, authority error or malformed allow decision fails closed as
+  `unavailable/capability_unavailable`; a closed `Allowed=false` decision is
+  `denied/capability_denied`. Neither calls the policy face nor the executor.
+  Only an allow reaches `ToolPolicy.Decide` and admission.
+- The permit (`ToolPermit.Tools`) stays an upper bound and is checked before the
+  authority. An authority allow never widens the permit, WriteSet, tiers or
+  sandbox policy.
+- At the action admission point (`settleToolCall`, before tool counters,
+  journal intent and `executeTool`) the same proposal ref/sub_key is authorized
+  again against current authority state. A grant/release revoked after precheck
+  refuses the dispatch with the dedicated `SettleCapabilityRefusal`
+  (`capability_denied`/`capability_unavailable`, no policy fields, no
+  output/success fields) and zero execution. An in-flight/already executed call
+  is not withdrawn.
+- `toolCallRecord` gains an optional `capability` evidence block (`ref`,
+  `sub_key`, `allowed`, `reason`, matched IDs when allowed or determined,
+  `observed_at`). Deny evidence never fabricates unmatched IDs; the
+  model-visible synthetic result never carries grant/release/review IDs.
+- `toolFingerprint` adds the canonical capability block (`server_id`, `version`,
+  `tool_name`, `digest`, `sub_key`) only when a non-empty ref was resolved.
+  Legacy/no-ref proposals keep the historical fingerprint bytes exactly.
+  Legacy nil-gate construction exists only behind a same-package
+  `kernel/runflow` `_test.go` helper; cross-package tests inject explicit fake
+  authorizers with fixture identities.
+- The legacy direct-write `POST /m3/tasks/{id}/tools/{tool}` route first checks
+  `GrantedScope == task.Scope` unconditionally (403 `scope_mismatch`, zero
+  execution, even with a valid scope-B grant) and is disabled by default in
+  capability mode (403 `direct_tool_route_disabled`, zero execution). It is not
+  closed-loop evidence.
+- M3 policy (`m3ToolPolicy` / `m3JournalPolicy`) still runs only after an
+  authority allow; authority denials produce no policy fact. Group worker
+  construction requires the same authority gate.
+
+### Tests and CI
+
+Unit/fixture legs: `TestBuiltinCatalogParityAndGolden`,
+`TestBuiltinDigestCoverageAndSensitivity`, `TestCapabilityImportDirection`,
+`TestNoDuplicatedCapabilityContractTypes`,
+`TestDirectToolRouteIsScopeCheckedAndDisabledInCapabilityMode` (package
+`internal/capabilitybuiltin`), the `TestCapability*`/`TestNewServiceRequiresCapabilityGate`
+tests in `kernel/runflow`, and `TestCapabilityMode*` in `cmd/vera-agent-dev`.
+Constructor-guard direct tests live in
+`internal/devhttp/capability_guard_test.go`; the strict-mode consumer inventory
+(README examples + cross-package fixtures) is
+`TestCapabilityStrictModeConsumers`. The fact-plane `capability` key is
+allowed only on `tool_call.settled` (`kernel/journal/registry.go`) and is not
+an `AuditSpec`/signal_log whitelist key; journal replay/backfill accept it
+without changing old records.
+
+Real PostgreSQL legs (each test creates and drops its own throwaway database
+from `VERA_TEST_PG_DSN`, so the shared agent test database is not mutated):
+`TestCapabilityM3RuntimeRealPGAllowDenyRevoke`,
+`TestCapabilityM3RuntimeRealPGReviewAndReleaseLifecycle`,
+`TestCapabilityM3RuntimeRealPGRevokeBeforeSettle`,
+`TestM3DirectRouteScopeAndDisabled`, `TestCapabilityM2RunServiceRealPG`
+(`internal/devhttp`) and `TestCapabilityModeStartupRealPGGoverned`
+(`cmd/vera-agent-dev`, together with the missing-schema / version-mismatch /
+unreachable-DSN negative legs in `TestCapabilityModeStartupRealPGNegative`),
+plus the journal-backed + real-authority combination
+`TestCapabilityJournalPGM3RealAuthority` and
+`TestCapabilityJournalPGM3SettleRevokeNoIntent` (real ExecutionJournal and
+real capability authority on the same throwaway database; the settle-revoke
+leg asserts zero `tool_call.intent` facts). Without `VERA_TEST_PG_DSN` these tests report an
+explicit `SKIP`; the CI `pg` job runs them by exact name with a real PostgreSQL
+service, rejects any `--- SKIP`, and requires every listed `--- PASS`. The CI
+`go` job still runs the full non-PG suite.
+
+Known boundaries: builtin review is a compile-time admission source, not an
+interactive approval UI; governance events are not projected into
+`signal_log`/audit chains yet; grants have no expiry/conditions; M3 task-run
+facts in the legacy test path remain process-local (durable EJ facts are
+unchanged); the compiled manifest digest is not binary attestation; `shell`
+requires both its host grant/tier/policy and a capability grant.
 
 ## Limits and non-goals
 
