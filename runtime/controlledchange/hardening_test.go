@@ -4,7 +4,9 @@ package controlledchange
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -191,9 +193,9 @@ func TestWorkspaceHandleIdentityGuardsCloseAndDuplicateOpen(t *testing.T) {
 	}
 }
 
-// D: a review decision persisted by the review store but failing to journal its
-// binding must be repairable on retry even when evidence moved on and the
-// freshly built packet yields ErrConflict from the review store.
+// D/N1: a module review decision persisted by the review store but failing to
+// journal its binding is idempotently repaired on retry when the module packet
+// is still identical and a durable review.prepared intent proves provenance.
 func TestReviewBindingRepairAfterJournalFailure(t *testing.T) {
 	ctx := context.Background()
 	store := &failKindStore{Store: NewMemoryStore(), failKind: EventReviewBound, remaining: 1}
@@ -219,17 +221,16 @@ func TestReviewBindingRepairAfterJournalFailure(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("review store existing decision = found=%t, %v", found, err)
 	}
-	originalDigest, err := evidenceDigestOfRecord(existing)
-	if err != nil || originalDigest == "" {
-		t.Fatalf("existing evidence digest = %q, %v", originalDigest, err)
+	if len(existing.Evidence) != 5 {
+		t.Fatalf("existing decision evidence classes = %d; want 5", len(existing.Evidence))
 	}
-	// Move the evidence so the retry computes a different packet and the review
-	// store reports ErrConflict for the same operation id.
-	f.prechecker.result = &m3precheck.Result{
-		Outcome: m3precheck.OutcomePassed, ResultSHA256: "sha256:" + strings.Repeat("33", 32),
+	var packet reviewClassPacket
+	if err := json.Unmarshal([]byte(existing.Evidence[0].Content), &packet); err != nil {
+		t.Fatalf("decode existing evidence packet: %v", err)
 	}
-	if _, err := f.service.Precheck(ctx, "task-1"); err != nil {
-		t.Fatalf("second Precheck: %v", err)
+	originalDigest := packet.EvidenceSHA256
+	if originalDigest == "" {
+		t.Fatal("existing module packet has no evidence digest")
 	}
 	repair, err := f.service.Decide(ctx, request)
 	if err != nil || !repair.Replayed || !repair.Bound || repair.Record.DecisionID != existing.DecisionID ||
@@ -246,6 +247,130 @@ func TestReviewBindingRepairAfterJournalFailure(t *testing.T) {
 		t.Fatalf("third Decide not idempotent: %+v, %v, bindings=%d", again, err, len(f.service.ReviewBindings("task-1")))
 	}
 	_ = f.newService(t)
+}
+
+// N1: when evidence moved on, repair must refuse to rebind the existing record;
+// restoring the exact original packet makes retry recover the original decision.
+func TestReviewRepairRefusesChangedEvidenceUntilOriginalPacketReturns(t *testing.T) {
+	ctx := context.Background()
+	store := &failKindStore{Store: NewMemoryStore(), failKind: EventReviewBound, remaining: 1}
+	f := newFixture(t, store)
+	openTestTask(t, f.service)
+	if _, err := f.service.Precheck(ctx, "task-1"); err != nil {
+		t.Fatalf("Precheck: %v", err)
+	}
+	if _, err := f.service.Verify(ctx, "task-1", "attempt-1", "agent-host"); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	request := DecideRequest{
+		Scope: testScope, OperationID: "op-repair-negative", CandidateManifest: f.workspace.candidate.ManifestJSON,
+		Decision: m3review.DecisionAccept, Reason: "reviewed", Actor: "dev:local",
+	}
+	if _, err := f.service.Decide(ctx, request); err == nil {
+		t.Fatal("first Decide succeeded despite injected review.bound failure")
+	}
+	existing, found, err := f.reviews.LatestDecisionByCandidate(ctx, testScope, "task-1", f.workspace.candidate.Key().ManifestSHA256)
+	if err != nil || !found {
+		t.Fatalf("existing decision = found=%t, %v", found, err)
+	}
+	// Move evidence on: the rebuilt packet differs from the stored one.
+	f.prechecker.result = &m3precheck.Result{
+		Outcome: m3precheck.OutcomePassed, ResultSHA256: "sha256:" + strings.Repeat("33", 32),
+	}
+	if _, err := f.service.Precheck(ctx, "task-1"); err != nil {
+		t.Fatalf("second Precheck: %v", err)
+	}
+	if _, err := f.service.Decide(ctx, request); !errors.Is(err, ErrReviewOriginUnproven) {
+		t.Fatalf("repair with changed evidence = %v; want ErrReviewOriginUnproven", err)
+	}
+	if bindings := f.service.ReviewBindings("task-1"); len(bindings) != 0 {
+		t.Fatalf("changed-evidence repair bound the decision: %+v", bindings)
+	}
+	// Restore the exact original precheck result: the current packet matches the
+	// stored packet again and the original durable intent allows recovery.
+	f.prechecker.result = &m3precheck.Result{
+		SchemaVersion: 1, Outcome: m3precheck.OutcomePassed,
+		EvaluatedAt: "2026-12-16T09:00:00Z", ResultSHA256: "sha256:" + strings.Repeat("11", 32),
+	}
+	if _, err := f.service.Precheck(ctx, "task-1"); err != nil {
+		t.Fatalf("restoring Precheck: %v", err)
+	}
+	recovered, err := f.service.Decide(ctx, request)
+	if err != nil || !recovered.Replayed || !recovered.Bound || recovered.Record.DecisionID != existing.DecisionID ||
+		recovered.EvidenceSource != "module" {
+		t.Fatalf("recovery after restoring original packet = %+v, %v", recovered, err)
+	}
+	bindings := f.service.ReviewBindings("task-1")
+	if len(bindings) != 1 || bindings[0].DecisionID != existing.DecisionID {
+		t.Fatalf("recovered bindings = %+v", bindings)
+	}
+}
+
+// S3: a failed terminal gate commit retains the already-evaluated gate; a
+// sequential retry commits it without rerunning precheck/verify or appending
+// duplicate evidence.
+func TestEndRunCommitRetryReusesPreparedGate(t *testing.T) {
+	ctx := context.Background()
+	store := &failKindStore{Store: NewMemoryStore()}
+	f := newFixture(t, store)
+	openTestTask(t, f.service)
+	if _, err := f.service.BeginTurn(ctx, "task-1", "run-1", "op-1"); err != nil {
+		t.Fatalf("BeginTurn: %v", err)
+	}
+	store.mu.Lock()
+	store.failKind = EventGateChanged
+	store.remaining = 1
+	store.mu.Unlock()
+	if _, err := f.service.EndRun(ctx, "task-1", "run-1", RunEnd{Kind: RunEndCompleted}); err == nil {
+		t.Fatal("first EndRun succeeded despite injected terminal gate append failure")
+	}
+	if f.prechecker.calls != 1 || f.verifier.calls != 1 {
+		t.Fatalf("pipeline calls after failed commit = precheck %d verify %d; want 1/1", f.prechecker.calls, f.verifier.calls)
+	}
+	if gate, err := f.service.RunGate("task-1", "run-1"); err != nil || gate.Status != GateRunning {
+		t.Fatalf("gate after failed commit = %+v, %v; want still running", gate, err)
+	}
+	retry, err := f.service.EndRun(ctx, "task-1", "run-1", RunEnd{Kind: RunEndCompleted})
+	if err != nil || retry.Status != GateAwaitingReview || retry.Verification != string(m3verify.OutcomePassed) {
+		t.Fatalf("retry EndRun = %+v, %v", retry, err)
+	}
+	if f.prechecker.calls != 1 || f.verifier.calls != 1 {
+		t.Fatalf("retry reran pipeline: precheck %d verify %d; want 1/1", f.prechecker.calls, f.verifier.calls)
+	}
+	records, err := f.service.EvidenceRecords(ctx, "task-1")
+	if err != nil || len(records) != 2 {
+		t.Fatalf("evidence records after retry = %d, %v; want 2 (no duplicates)", len(records), err)
+	}
+}
+
+// I2: NewService closes the injected FileStore when journal replay fails, so the
+// exclusive writer lock cannot leak into a later open attempt.
+func TestNewServiceReplayFailureReleasesFileStoreLock(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "journal.jsonl")
+	store, err := OpenFileStore(path)
+	if err != nil {
+		t.Fatalf("OpenFileStore: %v", err)
+	}
+	record, err := newJournalRecord(1, "", EventTaskOpened, map[string]any{}) // semantically invalid Task
+	if err != nil {
+		t.Fatalf("newJournalRecord: %v", err)
+	}
+	if err := store.Append(ctx, record); err != nil {
+		t.Fatalf("seed invalid journal: %v", err)
+	}
+	f := &fixture{
+		store: store, workspace: newFakeWorkspace("task-1"),
+		prechecker: &fakePrechecker{}, verifier: &fakeVerifier{}, reviews: newMemoryReviewStore(),
+	}
+	if _, err := NewService(f.config()); !errors.Is(err, ErrStoreCorrupt) {
+		t.Fatalf("NewService with invalid journal = %v; want ErrStoreCorrupt", err)
+	}
+	reopened, err := OpenFileStore(path)
+	if err != nil {
+		t.Fatalf("OpenFileStore after failed NewService = %v; writer lock leaked", err)
+	}
+	_ = reopened.Close()
 }
 
 // F: a cancelled request still records its not_run verification attempt through

@@ -189,6 +189,7 @@ var (
 	ErrStoreLocked            = errors.New("controlledchange: durable store is locked by another writer")
 	ErrStorePoisoned          = errors.New("controlledchange: durable store failed an append and must be reopened")
 	ErrRollbackPending        = errors.New("controlledchange: a previous open rollback is still pending")
+	ErrReviewOriginUnproven   = errors.New("controlledchange: existing review decision cannot be proven module-produced for this task generation")
 )
 
 // WorkspaceHandle is the opaque identity of one process-local live worktree

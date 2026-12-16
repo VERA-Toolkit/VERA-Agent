@@ -138,6 +138,8 @@ func (h *handler) createBoundReviewDecision(w http.ResponseWriter, r *http.Reque
 			writeRefused(w, http.StatusForbidden, "denied", "scope_mismatch")
 		case errors.Is(err, controlledchange.ErrEvidenceNotCurrent):
 			writeRefused(w, http.StatusConflict, "conflict", "evidence_not_current")
+		case errors.Is(err, controlledchange.ErrReviewOriginUnproven):
+			writeRefused(w, http.StatusConflict, "conflict", "review_origin_unproven")
 		case errors.Is(err, m3review.ErrConflict):
 			writeRefused(w, http.StatusConflict, "conflict", "operation_mismatch")
 		case errors.Is(err, m3review.ErrStoreInvalid), errors.Is(err, m3review.ErrInvalid),
@@ -197,7 +199,8 @@ func (h *handler) readReviewDecisions(w http.ResponseWriter, r *http.Request) {
 			writeReviewGap(w)
 			return
 		}
-		writeJSON(w, http.StatusOK, reviewDecisionResponse{Outcome: "found", Decision: record})
+		bound, source := h.reviewDecisionProvenance(record)
+		writeJSON(w, http.StatusOK, reviewDecisionResponse{Outcome: "found", Decision: record, Bound: bound, EvidenceSource: source})
 		return
 	}
 	records, err := decisions.ListDecisionsByTask(r.Context(), scope, taskID, limit)
@@ -207,7 +210,9 @@ func (h *handler) readReviewDecisions(w http.ResponseWriter, r *http.Request) {
 	}
 	summaries := make([]reviewDecisionSummary, 0, len(records))
 	for i := range records {
-		summaries = append(summaries, reviewDecisionSummaryOf(records[i]))
+		summary := reviewDecisionSummaryOf(records[i])
+		summary.Bound, summary.EvidenceSource = h.reviewDecisionProvenance(records[i])
+		summaries = append(summaries, summary)
 	}
 	writeJSON(w, http.StatusOK, reviewDecisionListResponse{
 		Outcome:   "listed",
@@ -233,6 +238,24 @@ func reviewDecisionSummaryOf(record m3review.Record) reviewDecisionSummary {
 		DecidedAt:     record.DecidedAt,
 		RecordSHA256:  record.RecordSHA256,
 	}
+}
+
+// reviewDecisionProvenance reports the true binding provenance of a stored
+// decision: a durable module binding whose record digest and candidate match
+// means bound=true with source "module" (evidence packet) or "none" (task-bound
+// rejection without packet); anything else is the legacy free-standing caller
+// evidence seam.
+func (h *handler) reviewDecisionProvenance(record m3review.Record) (bool, string) {
+	if h.cc != nil {
+		if binding, ok := h.cc.ReviewBindingFor(record.DecisionID); ok &&
+			binding.RecordSHA256 == record.RecordSHA256 && binding.Candidate == record.Candidate {
+			if binding.EvidenceSHA256 != "" {
+				return true, "module"
+			}
+			return true, "none"
+		}
+	}
+	return false, "caller"
 }
 
 // writeReviewReadError maps a store read failure without leaking driver text.
@@ -288,16 +311,18 @@ type reviewDecisionResponse struct {
 // reviewDecisionSummary is one history-page row: the decision facts and the
 // candidate key, without the candidate manifest or the evidence content.
 type reviewDecisionSummary struct {
-	SchemaVersion int                      `json:"schema_version"`
-	DecisionID    string                   `json:"decision_id"`
-	OperationID   string                   `json:"operation_id"`
-	Candidate     m3workspace.CandidateKey `json:"candidate"`
-	EvidenceCount int                      `json:"evidence_count"`
-	Decision      m3review.Decision        `json:"decision"`
-	Reason        string                   `json:"reason,omitempty"`
-	Actor         string                   `json:"actor"`
-	DecidedAt     string                   `json:"decided_at"`
-	RecordSHA256  string                   `json:"record_sha256"`
+	SchemaVersion  int                      `json:"schema_version"`
+	DecisionID     string                   `json:"decision_id"`
+	OperationID    string                   `json:"operation_id"`
+	Candidate      m3workspace.CandidateKey `json:"candidate"`
+	EvidenceCount  int                      `json:"evidence_count"`
+	Decision       m3review.Decision        `json:"decision"`
+	Reason         string                   `json:"reason,omitempty"`
+	Actor          string                   `json:"actor"`
+	DecidedAt      string                   `json:"decided_at"`
+	RecordSHA256   string                   `json:"record_sha256"`
+	Bound          bool                     `json:"bound"`
+	EvidenceSource string                   `json:"evidence_source"`
 }
 
 type reviewDecisionListResponse struct {

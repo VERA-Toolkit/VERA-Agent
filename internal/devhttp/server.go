@@ -227,6 +227,7 @@ func NewHandler(c Config) (http.Handler, error) {
 				return nil, fmt.Errorf("devhttp: open the M3 controlled-change journal: %w", err)
 			}
 			journal = fileStore
+			h.m3Journal = fileStore
 		} else {
 			journal = controlledchange.NewMemoryStore()
 		}
@@ -244,6 +245,7 @@ func NewHandler(c Config) (http.Handler, error) {
 			Now:            h.now,
 		})
 		if err != nil {
+			_ = h.Close()
 			return nil, fmt.Errorf("devhttp: assemble the M3 controlled-change module: %w", err)
 		}
 		h.cc = service
@@ -267,7 +269,31 @@ func NewHandler(c Config) (http.Handler, error) {
 	h.registerM3Routes(mux, "/api")
 	h.registerGroupRoutes(mux, "")
 	h.registerGroupRoutes(mux, "/api")
-	return h.wrap(mux), nil
+	return &wrappedHandler{Handler: h.wrap(mux), closer: h}, nil
+}
+
+// wrappedHandler keeps the wrapped HTTP handler and exposes Close so a host
+// that opened a durable M3 journal releases its writer lock deterministically.
+type wrappedHandler struct {
+	http.Handler
+	closer interface{ Close() error }
+}
+
+func (w *wrappedHandler) Close() error {
+	if w.closer == nil {
+		return nil
+	}
+	return w.closer.Close()
+}
+
+// Close releases the M3 controlled-change journal (including its exclusive
+// writer lock) when the handler owns a durable FileStore. It is safe on a
+// handler without a journal.
+func (h *handler) Close() error {
+	if h.m3Journal != nil {
+		return h.m3Journal.Close()
+	}
+	return nil
 }
 
 // NewInstanceID generates a random Agent instance identity. The command uses it
@@ -325,6 +351,9 @@ type handler struct {
 	// m3live is the injected adapter state of the module: the process-local
 	// worktree and task-bound run handles.
 	m3live *m3Adapters
+	// m3Journal is the durable FileStore owned by this handler, if JournalPath
+	// was configured; Close releases its exclusive writer lock.
+	m3Journal interface{ Close() error }
 	// m3Audit is the execution-policy audit sink of the task-bound runs: the
 	// configured durable sink, or a bounded in-memory fallback when the M3 host
 	// is enabled without one. The fallback is declared at startup as a

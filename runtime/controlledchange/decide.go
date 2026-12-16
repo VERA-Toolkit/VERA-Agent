@@ -62,6 +62,7 @@ func (s *Service) Decide(ctx context.Context, request DecideRequest) (DecideResu
 	evidence := request.Evidence
 	evidenceDigest := ""
 	evidenceSource := "none"
+	var expectedPacket []m3review.EvidenceRef
 	needPacket := request.Decision == m3review.DecisionAccept || len(request.Evidence) > 0
 	if needPacket {
 		packet, digest, packetErr := buildReviewPacket(view)
@@ -71,6 +72,7 @@ func (s *Service) Decide(ctx context.Context, request DecideRequest) (DecideResu
 		if len(request.Evidence) > 0 && !sameEvidencePacket(request.Evidence, packet) {
 			return DecideResult{}, ErrEvidenceNotCurrent
 		}
+		expectedPacket = packet
 		evidence = packet
 		evidenceDigest = digest
 		evidenceSource = "module"
@@ -95,12 +97,32 @@ func (s *Service) Decide(ctx context.Context, request DecideRequest) (DecideResu
 	if recheckErr != nil {
 		return DecideResult{}, recheckErr
 	}
+	return s.commitReviewDecisionLocked(ctx, current, request, record, key, evidenceDigest, expectedPacket, needPacket, evidenceSource)
+}
+
+// commitReviewDecisionLocked runs under s.mu after the generation/evidence/live
+// candidate recheck: it journals the module provenance intent, writes the review
+// store, verifies the resulting record is proven module-produced for this exact
+// generation/packet, and journals the binding.
+func (s *Service) commitReviewDecisionLocked(ctx context.Context, current Task, request DecideRequest, record m3review.Record, key CandidateKey, evidenceDigest string, expectedPacket []m3review.EvidenceRef, needPacket bool, evidenceSource string) (DecideResult, error) {
+	intent := reviewIntent{
+		SchemaVersion: SchemaVersion, TaskID: current.TaskID, Generation: current.Generation,
+		OperationID: record.OperationID, DecisionID: record.DecisionID, RecordSHA256: record.RecordSHA256,
+		Candidate: record.Candidate, EvidenceSHA256: evidenceDigest, At: s.stamp(),
+	}
+	if _, err := s.appendEventLocked(ctx, EventReviewPrepared, intent); err != nil {
+		return DecideResult{}, err
+	}
+	s.reviewIntents[intent.DecisionID] = intent
 	stored, replayed, err := s.cfg.Reviews.CreateDecision(ctx, request.Scope, record)
 	if err != nil {
 		if errors.Is(err, m3review.ErrConflict) {
-			return s.repairConflictLocked(ctx, current, request, key)
+			return s.repairConflictLocked(ctx, current, request, key, expectedPacket, evidenceDigest)
 		}
 		return DecideResult{}, err
+	}
+	if !s.reviewDecisionProvenLocked(stored, current.TaskID, current.Generation, key, evidenceDigest, expectedPacket, needPacket) {
+		return DecideResult{}, ErrReviewOriginUnproven
 	}
 	if err := s.bindReviewDecisionLocked(ctx, current.TaskID, current.Generation, stored, evidenceDigest); err != nil {
 		return DecideResult{}, err
@@ -169,12 +191,16 @@ func evidenceClassMatchesRecord(view EvidenceView, kind string, record EvidenceR
 }
 
 // repairConflictLocked handles the two-store failure window: the review record
-// was already persisted by a previous attempt but its journal binding failed.
-// A retry may recompute a different packet (evidence moved on), which the
-// review store reports as ErrConflict. If the stored decision matches this
-// operation and candidate, rebind the existing record using the evidence digest
-// carried in its own stored evidence packet, then replay it idempotently.
-func (s *Service) repairConflictLocked(ctx context.Context, current Task, request DecideRequest, key CandidateKey) (DecideResult, error) {
+// was already persisted by a previous module attempt but its journal binding
+// failed. Repair is allowed only when the existing record's evidence packet is
+// byte-for-byte the current module-built packet AND the durable review.prepared
+// intent proves this module produced that record for this task generation. A
+// legacy caller evidence record, or a record whose evidence moved on, is never
+// laundered into a module binding.
+func (s *Service) repairConflictLocked(ctx context.Context, current Task, request DecideRequest, key CandidateKey, expectedPacket []m3review.EvidenceRef, expectedDigest string) (DecideResult, error) {
+	if len(expectedPacket) == 0 {
+		return DecideResult{}, ErrReviewOriginUnproven
+	}
 	existing, found, err := s.cfg.Reviews.LatestDecisionByCandidate(ctx, request.Scope, key.TaskID, key.ManifestSHA256)
 	if err != nil {
 		return DecideResult{}, err
@@ -182,18 +208,16 @@ func (s *Service) repairConflictLocked(ctx context.Context, current Task, reques
 	if !found || !sameStoredDecision(existing, request, key) {
 		return DecideResult{}, m3review.ErrConflict
 	}
-	digest, err := evidenceDigestOfRecord(existing)
-	if err != nil {
+	if !sameEvidencePacket(existing.Evidence, expectedPacket) {
+		return DecideResult{}, ErrReviewOriginUnproven
+	}
+	if !s.reviewDecisionProvenLocked(existing, current.TaskID, current.Generation, key, expectedDigest, expectedPacket, true) {
+		return DecideResult{}, ErrReviewOriginUnproven
+	}
+	if err := s.bindReviewDecisionLocked(ctx, current.TaskID, current.Generation, existing, expectedDigest); err != nil {
 		return DecideResult{}, err
 	}
-	source := "none"
-	if len(existing.Evidence) > 0 {
-		source = "module"
-	}
-	if err := s.bindReviewDecisionLocked(ctx, current.TaskID, current.Generation, existing, digest); err != nil {
-		return DecideResult{}, err
-	}
-	return DecideResult{Record: existing, Replayed: true, Bound: true, EvidenceSource: source}, nil
+	return DecideResult{Record: existing, Replayed: true, Bound: true, EvidenceSource: "module"}, nil
 }
 
 // sameStoredDecision reports whether an existing review record matches the
@@ -207,26 +231,35 @@ func sameStoredDecision(existing m3review.Record, request DecideRequest, key Can
 		existing.Actor == strings.TrimSpace(request.Actor)
 }
 
-// evidenceDigestOfRecord extracts the module evidence snapshot digest stored in
-// the canonical evidence packet of a persisted review record. A rejection with
-// no evidence has no digest.
-func evidenceDigestOfRecord(record m3review.Record) (string, error) {
-	digest := ""
-	for _, ref := range record.Evidence {
-		var packet reviewClassPacket
-		if err := json.Unmarshal([]byte(ref.Content), &packet); err != nil {
-			return "", fmt.Errorf("%w: stored evidence packet cannot be decoded", ErrEvidenceNotCurrent)
-		}
-		if packet.EvidenceSHA256 == "" {
-			return "", fmt.Errorf("%w: stored evidence packet has no snapshot digest", ErrEvidenceNotCurrent)
-		}
-		if digest == "" {
-			digest = packet.EvidenceSHA256
-		} else if digest != packet.EvidenceSHA256 {
-			return "", fmt.Errorf("%w: stored evidence packet digests disagree", ErrEvidenceNotCurrent)
-		}
+// reviewDecisionProvenLocked reports whether record can be bound as a
+// module-produced decision for this exact task generation and evidence
+// snapshot. The stored evidence must equal the current module-built packet (or
+// be absent for a task-bound rejection), and either an existing binding or a
+// matching durable review.prepared intent must prove module provenance.
+func (s *Service) reviewDecisionProvenLocked(record m3review.Record, taskID string, generation int64, key CandidateKey, evidenceDigest string, expectedPacket []m3review.EvidenceRef, needPacket bool) bool {
+	if record.Candidate != key || record.DecisionID == "" || record.RecordSHA256 == "" {
+		return false
 	}
-	return digest, nil
+	if needPacket {
+		if len(expectedPacket) == 0 || !sameEvidencePacket(record.Evidence, expectedPacket) {
+			return false
+		}
+	} else if len(record.Evidence) != 0 {
+		return false
+	}
+	if binding, ok := s.bindingsByID[record.DecisionID]; ok &&
+		binding.RecordSHA256 == record.RecordSHA256 && binding.TaskID == taskID &&
+		binding.Generation == generation && binding.Candidate == record.Candidate &&
+		binding.EvidenceSHA256 == evidenceDigest {
+		return true
+	}
+	intent, ok := s.reviewIntents[record.DecisionID]
+	if !ok {
+		return false
+	}
+	return intent.RecordSHA256 == record.RecordSHA256 && intent.TaskID == taskID &&
+		intent.Generation == generation && intent.OperationID == record.OperationID &&
+		intent.Candidate == record.Candidate && intent.EvidenceSHA256 == evidenceDigest
 }
 
 // evidenceForTask reads the module evidence view of task and maps a task that
@@ -433,7 +466,17 @@ func (s *Service) bindReviewDecisionLocked(ctx context.Context, taskID string, g
 	}
 	s.bindings = append(s.bindings, binding)
 	s.boundDecisions[record.DecisionID] = true
+	s.bindingsByID[record.DecisionID] = binding
 	return nil
+}
+
+// ReviewBindingFor returns the durable module review binding of one decision
+// id, if the decision was bound to a controlled-change task generation.
+func (s *Service) ReviewBindingFor(decisionID string) (ReviewBinding, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	binding, ok := s.bindingsByID[decisionID]
+	return binding, ok
 }
 
 // ReviewBindings returns the journaled review bindings of one task id (all

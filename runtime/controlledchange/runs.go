@@ -94,11 +94,9 @@ func (s *Service) EndRun(ctx context.Context, taskID, runID string, end RunEnd) 
 		s.mu.Unlock()
 		return gate, nil
 	}
-	if claim := s.ending[taskID]; claim != nil {
+	key := runKey{taskID: taskID, generation: state.task.Generation, runID: runID}
+	if claim := s.ending[key]; claim != nil {
 		s.mu.Unlock()
-		if claim.runID != runID {
-			return Gate{}, ErrRunInProgress
-		}
 		select {
 		case <-claim.done:
 			return claim.gate, claim.err
@@ -106,31 +104,48 @@ func (s *Service) EndRun(ctx context.Context, taskID, runID string, end RunEnd) 
 			return Gate{}, ErrRequestCancelled
 		}
 	}
-	claim := &runCompletion{runID: runID, done: make(chan struct{})}
-	s.ending[taskID] = claim
+	claim := &runCompletion{done: make(chan struct{})}
+	s.ending[key] = claim
 	task := cloneTask(state.task)
+	prepared, hasPrepared := s.pendingGates[key]
 	s.mu.Unlock()
 
 	var gate Gate
-	if end.Kind == RunEndCompleted {
-		gate = s.completeRunGate(ctx, task)
+	if hasPrepared {
+		// A previous sequential attempt already ran precheck/verify and only the
+		// gate commit failed; retry the commit without re-running the pipeline.
+		gate = prepared
 	} else {
-		gate, _ = gateForRunEnd(end.Kind)
+		if end.Kind == RunEndCompleted {
+			gate = s.completeRunGate(ctx, task)
+		} else {
+			gate, _ = gateForRunEnd(end.Kind)
+		}
+		s.mu.Lock()
+		if _, still := s.tasks[taskID]; still {
+			s.pendingGates[key] = gate
+		}
+		s.mu.Unlock()
 	}
 	committed, err := s.commitGate(ctx, taskID, task.Generation, runID, gate)
+	if err == nil {
+		s.mu.Lock()
+		delete(s.pendingGates, key)
+		s.mu.Unlock()
+	}
 	claim.gate = committed
 	claim.err = err
-	s.finishRunClaim(taskID, claim)
+	s.finishRunClaim(key, claim)
 	return committed, err
 }
 
 // finishRunClaim publishes the in-flight EndRun result to concurrent waiters
 // and releases the per-task claim.
-func (s *Service) finishRunClaim(taskID string, claim *runCompletion) {
+func (s *Service) finishRunClaim(key runKey, claim *runCompletion) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ending[taskID] == claim {
-		delete(s.ending, taskID)
+	if s.ending[key] == claim {
+		delete(s.ending, key)
 	}
 	close(claim.done)
 }

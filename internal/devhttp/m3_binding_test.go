@@ -110,6 +110,23 @@ func TestM3ReviewDecisionBindsModuleEvidence(t *testing.T) {
 	if got := decodeBody(t, replay)["outcome"]; got != "replayed" {
 		t.Fatalf("replay outcome = %v; want replayed", got)
 	}
+	readBack := do(t, handler, http.MethodGet, "/review-decisions?task_id=task-bind&manifest_sha256="+manifestSHA, "")
+	assertStatus(t, readBack, http.StatusOK)
+	readBody := decodeBody(t, readBack)
+	if readBody["outcome"] != "found" || readBody["bound"] != true || readBody["evidence_source"] != "module" {
+		t.Fatalf("GET by candidate provenance = outcome %v bound %v source %v; want found/true/module",
+			readBody["outcome"], readBody["bound"], readBody["evidence_source"])
+	}
+	history := do(t, handler, http.MethodGet, "/review-decisions?task_id=task-bind", "")
+	assertStatus(t, history, http.StatusOK)
+	rows := m3SliceField(t, decodeBody(t, history), "decisions")
+	if len(rows) != 1 {
+		t.Fatalf("history rows = %d; want 1", len(rows))
+	}
+	row := rows[0].(map[string]any)
+	if row["bound"] != true || row["evidence_source"] != "module" {
+		t.Fatalf("GET history provenance = bound %v source %v; want true/module", row["bound"], row["evidence_source"])
+	}
 	forged := map[string]any{
 		"operation_id":       "op-bind-forged",
 		"candidate_manifest": json.RawMessage(manifest),
@@ -150,5 +167,21 @@ func TestM3ReviewDecisionBindsModuleEvidence(t *testing.T) {
 	if legacyBody["bound"] != false || legacyBody["evidence_source"] != "caller" {
 		t.Fatalf("legacy decision binding = bound %v evidence_source %v; want false/caller",
 			legacyBody["bound"], legacyBody["evidence_source"])
+	}
+	legacyDecision := object(t, legacyBody, "decision")
+	legacySHA := m3StringField(t, object(t, legacyDecision, "candidate"), "manifest_sha256")
+	legacyRead := do(t, handler, http.MethodGet, "/review-decisions?task_id=legacy-task&manifest_sha256="+legacySHA, "")
+	assertStatus(t, legacyRead, http.StatusOK)
+	legacyReadBody := decodeBody(t, legacyRead)
+	if legacyReadBody["bound"] != false || legacyReadBody["evidence_source"] != "caller" {
+		t.Fatalf("legacy GET provenance = bound %v source %v; want false/caller",
+			legacyReadBody["bound"], legacyReadBody["evidence_source"])
+	}
+	legacyHistory := do(t, handler, http.MethodGet, "/review-decisions?task_id=legacy-task", "")
+	assertStatus(t, legacyHistory, http.StatusOK)
+	legacyRows := m3SliceField(t, decodeBody(t, legacyHistory), "decisions")
+	if len(legacyRows) != 1 || legacyRows[0].(map[string]any)["bound"] != false ||
+		legacyRows[0].(map[string]any)["evidence_source"] != "caller" {
+		t.Fatalf("legacy history provenance = %v; want one row bound=false source=caller", legacyRows)
 	}
 }

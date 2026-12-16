@@ -45,10 +45,18 @@ type taskState struct {
 // owns the automatic gate pipeline; concurrent callers of the same run wait for
 // its result instead of running precheck/verification a second time.
 type runCompletion struct {
-	runID string
-	done  chan struct{}
-	gate  Gate
-	err   error
+	done chan struct{}
+	gate Gate
+	err  error
+}
+
+// runKey identifies one run attempt inside one task generation. EndRun claims
+// and cached gate results are scoped by it so a reopened generation can never
+// observe an older generation's run completion state.
+type runKey struct {
+	taskID     string
+	generation int64
+	runID      string
 }
 
 // Service is the ControlledChange deep module. All mutable state is guarded by
@@ -66,8 +74,28 @@ type Service struct {
 	latest         map[evidenceKey]map[EvidenceRecordKind]EvidenceRecord
 	bindings       []ReviewBinding
 	boundDecisions map[string]bool
-	ending         map[string]*runCompletion
+	bindingsByID   map[string]ReviewBinding
+	reviewIntents  map[string]reviewIntent
+	ending         map[runKey]*runCompletion
+	pendingGates   map[runKey]Gate
 	rollbacks      map[string]WorkspaceHandle
+}
+
+// reviewIntent is the durable module-side proof that a review decision record
+// was created by this module for one task generation and one evidence snapshot.
+// It is appended before the review store write; a later retry may only bind an
+// existing review record that matches both this intent and the freshly rebuilt
+// module evidence packet.
+type reviewIntent struct {
+	SchemaVersion  int          `json:"schema_version"`
+	TaskID         string       `json:"task_id"`
+	Generation     int64        `json:"generation"`
+	OperationID    string       `json:"operation_id"`
+	DecisionID     string       `json:"decision_id"`
+	RecordSHA256   string       `json:"record_sha256"`
+	Candidate      CandidateKey `json:"candidate"`
+	EvidenceSHA256 string       `json:"evidence_sha256,omitempty"`
+	At             string       `json:"at"`
 }
 
 // NewService validates the injected adapters and replays the durable store. A
@@ -95,17 +123,44 @@ func NewService(cfg Config) (*Service, error) {
 		evidence:       make(map[evidenceKey][]EvidenceRecord),
 		latest:         make(map[evidenceKey]map[EvidenceRecordKind]EvidenceRecord),
 		boundDecisions: make(map[string]bool),
-		ending:         make(map[string]*runCompletion),
+		bindingsByID:   make(map[string]ReviewBinding),
+		reviewIntents:  make(map[string]reviewIntent),
+		ending:         make(map[runKey]*runCompletion),
+		pendingGates:   make(map[runKey]Gate),
 		rollbacks:      make(map[string]WorkspaceHandle),
 	}
 	records, err := cfg.Store.Replay(context.Background())
 	if err != nil {
+		closeConfigStore(cfg.Store)
 		return nil, err
 	}
 	if err := service.replay(records); err != nil {
+		closeConfigStore(cfg.Store)
 		return nil, err
 	}
 	return service, nil
+}
+
+type storeCloser interface {
+	Close() error
+}
+
+// closeConfigStore releases a store that failed service construction so a
+// FileStore's exclusive writer lock cannot leak.
+func closeConfigStore(store Store) {
+	if closer, ok := store.(storeCloser); ok {
+		_ = closer.Close()
+	}
+}
+
+// CloseStore releases resources owned by the injected Store, such as the
+// FileStore exclusive writer lock. It is idempotent for the built-in FileStore
+// and is separate from Service.Close(ctx, taskID), which closes one task.
+func (s *Service) CloseStore() error {
+	if closer, ok := s.cfg.Store.(storeCloser); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 // now returns the injected clock in the durable timestamp form.
@@ -145,6 +200,8 @@ func (s *Service) applyEvent(record JournalRecord) error {
 		return s.replayGateChanged(record)
 	case EventEvidenceAppended:
 		return s.replayEvidenceAppended(record)
+	case EventReviewPrepared:
+		return s.replayReviewPrepared(record)
 	case EventReviewBound:
 		return s.replayReviewBound(record)
 	default:
@@ -231,6 +288,21 @@ func (s *Service) replayReviewBound(record JournalRecord) error {
 	}
 	s.bindings = append(s.bindings, binding)
 	s.boundDecisions[binding.DecisionID] = true
+	s.bindingsByID[binding.DecisionID] = binding
+	return nil
+}
+
+func (s *Service) replayReviewPrepared(record JournalRecord) error {
+	var intent reviewIntent
+	if err := json.Unmarshal(record.Payload, &intent); err != nil {
+		return err
+	}
+	if intent.SchemaVersion != SchemaVersion || intent.TaskID == "" || intent.Generation <= 0 ||
+		intent.OperationID == "" || intent.DecisionID == "" || intent.RecordSHA256 == "" ||
+		intent.Candidate.Zero() || intent.At == "" {
+		return fmt.Errorf("invalid review.prepared record")
+	}
+	s.reviewIntents[intent.DecisionID] = intent
 	return nil
 }
 

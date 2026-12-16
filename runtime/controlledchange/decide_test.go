@@ -4,6 +4,7 @@ package controlledchange
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -49,6 +50,10 @@ func TestDecideBindsModuleEvidence(t *testing.T) {
 		bindings[0].DecisionID != result.Record.DecisionID || bindings[0].RecordSHA256 != result.Record.RecordSHA256 ||
 		!strings.HasPrefix(bindings[0].EvidenceSHA256, "sha256:") {
 		t.Fatalf("review bindings = %+v", bindings)
+	}
+	if binding, ok := f.service.ReviewBindingFor(result.Record.DecisionID); !ok ||
+		binding.RecordSHA256 != result.Record.RecordSHA256 || binding.EvidenceSHA256 == "" {
+		t.Fatalf("ReviewBindingFor = %+v, %t", binding, ok)
 	}
 	replay, err := f.service.Decide(ctx, accept)
 	if err != nil || !replay.Replayed || replay.Record.DecisionID != result.Record.DecisionID {
@@ -182,5 +187,90 @@ func TestRejectWithoutEvidenceStillBindsLiveCandidate(t *testing.T) {
 	result, err := f.service.Decide(ctx, live)
 	if err != nil || !result.Bound || result.EvidenceSource != "none" || len(result.Record.Evidence) != 0 {
 		t.Fatalf("reject with live candidate = %+v, %v", result, err)
+	}
+	binding, ok := f.service.ReviewBindingFor(result.Record.DecisionID)
+	if !ok || binding.Decision != m3review.DecisionReject || binding.EvidenceSHA256 != "" {
+		t.Fatalf("reject binding = %+v, %t", binding, ok)
+	}
+}
+
+// forgedModuleEvidence mimics the shape of a module packet with caller-chosen
+// content, including a fake evidence_sha256, to prove provenance is not inferred
+// from caller evidence.
+func forgedModuleEvidence(key CandidateKey) []m3review.EvidenceRef {
+	refs := make([]m3review.EvidenceRef, 0, len(m3review.EvidenceKinds()))
+	for _, kind := range m3review.EvidenceKinds() {
+		content, err := json.Marshal(reviewClassPacket{
+			Class: string(kind), Status: EvidenceStatusPresent,
+			Digest: "sha256:" + strings.Repeat("ff", 32), Candidate: key,
+			EvidenceSHA256: "sha256:" + strings.Repeat("ee", 32),
+		})
+		if err != nil {
+			panic(err)
+		}
+		refs = append(refs, m3review.EvidenceRef{Kind: kind, Ref: "caller/" + string(kind), Content: string(content)})
+	}
+	return refs
+}
+
+// N1: a legacy free-standing caller-evidence acceptance must never be laundered
+// into a module binding when the same task id/candidate/operation later opens.
+func TestLegacyCallerAcceptCannotBeLaunderedIntoModuleBinding(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, nil)
+	manifest := append([]byte(nil), f.workspace.candidate.ManifestJSON...)
+	key := f.workspace.candidate.Key()
+	legacy := DecideRequest{
+		Scope: testScope, OperationID: "op-laundry", CandidateManifest: manifest,
+		Evidence: forgedModuleEvidence(key), Decision: m3review.DecisionAccept,
+		Reason: "legacy caller evidence", Actor: "dev:local",
+	}
+	first, err := f.service.Decide(ctx, legacy)
+	if err != nil || first.Bound || first.EvidenceSource != "caller" || len(first.Record.Evidence) != 5 {
+		t.Fatalf("legacy accept = %+v, %v; want unbound caller decision", first, err)
+	}
+	openTestTask(t, f.service)
+	if _, err := f.service.Precheck(ctx, "task-1"); err != nil {
+		t.Fatalf("Precheck: %v", err)
+	}
+	if _, err := f.service.Verify(ctx, "task-1", "attempt-1", "agent-host"); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	retry := legacy
+	retry.Evidence = nil // module-built packet differs from the legacy caller packet
+	if _, err := f.service.Decide(ctx, retry); !errors.Is(err, ErrReviewOriginUnproven) {
+		t.Fatalf("laundering retry = %v; want ErrReviewOriginUnproven", err)
+	}
+	if bindings := f.service.ReviewBindings("task-1"); len(bindings) != 0 {
+		t.Fatalf("legacy caller decision was bound: %+v", bindings)
+	}
+	if _, ok := f.service.ReviewBindingFor(first.Record.DecisionID); ok {
+		t.Fatal("ReviewBindingFor reports a binding for the legacy decision")
+	}
+}
+
+// N1: even a legacy free-standing reject with no evidence has an identical
+// request fingerprint; replaying it after the task opens must not bind it.
+func TestLegacyNoEvidenceRejectCannotBeLaunderedIntoModuleBinding(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, nil)
+	manifest := append([]byte(nil), f.workspace.candidate.ManifestJSON...)
+	reject := DecideRequest{
+		Scope: testScope, OperationID: "op-laundry-reject", CandidateManifest: manifest,
+		Decision: m3review.DecisionReject, Reason: "legacy reject before task existed", Actor: "dev:local",
+	}
+	first, err := f.service.Decide(ctx, reject)
+	if err != nil || first.Bound || first.EvidenceSource != "caller" {
+		t.Fatalf("legacy reject = %+v, %v; want unbound caller decision", first, err)
+	}
+	openTestTask(t, f.service)
+	if _, err := f.service.Decide(ctx, reject); !errors.Is(err, ErrReviewOriginUnproven) {
+		t.Fatalf("legacy reject replay after open = %v; want ErrReviewOriginUnproven", err)
+	}
+	if bindings := f.service.ReviewBindings("task-1"); len(bindings) != 0 {
+		t.Fatalf("legacy no-evidence reject was bound: %+v", bindings)
+	}
+	if _, ok := f.service.ReviewBindingFor(first.Record.DecisionID); ok {
+		t.Fatal("legacy reject acquired a module binding")
 	}
 }

@@ -31,6 +31,7 @@ const (
 	EventTaskClosed       EventKind = "task.closed"
 	EventGateChanged      EventKind = "gate.changed"
 	EventEvidenceAppended EventKind = "evidence.appended"
+	EventReviewPrepared   EventKind = "review.prepared"
 	EventReviewBound      EventKind = "review.bound"
 )
 
@@ -313,12 +314,10 @@ func (s *FileStore) Append(_ context.Context, record JournalRecord) error {
 		previous = &s.records[n-1]
 	}
 	if err := validateJournalAppend(record, previous); err != nil {
-		s.poisoned = true
 		return err
 	}
 	line, err := json.Marshal(record)
 	if err != nil {
-		s.poisoned = true
 		return fmt.Errorf("controlledchange: encode journal record: %w", err)
 	}
 	line = append(line, '\n')
@@ -367,8 +366,10 @@ func (s *FileStore) Close() error {
 	if s.closed {
 		return nil
 	}
-	s.closed = true
-	lockPath := s.lockPath
+	if err := releaseStoreLock(s.lockPath); err != nil {
+		return err
+	}
 	s.lockPath = ""
-	return releaseStoreLock(lockPath)
+	s.closed = true
+	return nil
 }

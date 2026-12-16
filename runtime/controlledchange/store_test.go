@@ -259,4 +259,15 @@ func TestStoreRejectsOutOfSequenceAppend(t *testing.T) {
 	if err := store.Append(ctx, record); !errors.Is(err, ErrStoreInvalid) {
 		t.Fatalf("out-of-sequence file append = %v; want ErrStoreInvalid", err)
 	}
+	// S2: a pure local validation failure has not attempted a write and must
+	// not poison the healthy store; the correct next sequence still appends.
+	valid, err := newJournalRecord(1, "", EventTaskClosed, taskClosedEvent{
+		TaskID: "task-1", Generation: 1, ClosedAt: "2026-12-16T09:00:00Z",
+	})
+	if err != nil {
+		t.Fatalf("newJournalRecord valid: %v", err)
+	}
+	if err := store.Append(ctx, valid); err != nil {
+		t.Fatalf("append after local validation refusal = %v; healthy store was poisoned", err)
+	}
 }
