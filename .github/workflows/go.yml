@@ -208,7 +208,9 @@ jobs:
             TestJournalPGM3AmbiguousTaskOpenInterleavedEventsRetry \
             TestJournalPGM3ConcurrentCommitReviewDecision \
             TestJournalPGM3AmbiguousPrecheckOutcomeUsesCommittedEvidence \
-            TestJournalPGM3ScopeIsolation; do
+            TestJournalPGM3ScopeIsolation \
+            TestJournalPGM3ScopeMigrationFromV11 \
+            TestJournalPGM3ScopeMigrationFreshV12; do
             case "$out" in
               *"--- PASS: $name"*) ;;
               *)

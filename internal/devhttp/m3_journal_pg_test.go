@@ -3,7 +3,7 @@
 package devhttp
 
 // PostgreSQL-gated EJ-3 acceptance proofs. Each test opens its own scope in
-// the test PostgreSQL database, migrates to schema v11 and drives the real
+// the test PostgreSQL database, migrates to schema v12 and drives the real
 // M3 host with the ExecutionJournal-backed assembly (no MemoryStore, no m3audit
 // writer, no file journal). Without VERA_TEST_PG_DSN every test SKIPs
 // explicitly and never reports PASS.

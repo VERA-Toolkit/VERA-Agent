@@ -168,10 +168,10 @@ func TestSessionTitleFormat(t *testing.T) {
 }
 
 func TestSchemaVersionAndMigrations(t *testing.T) {
-	if SchemaVersion != 11 {
-		t.Fatalf("SchemaVersion = %d; want 11", SchemaVersion)
+	if SchemaVersion != 12 {
+		t.Fatalf("SchemaVersion = %d; want 12", SchemaVersion)
 	}
-	var v2, v3, v4, v5, v6, v7, v9, v10, v11 *migration
+	var v2, v3, v4, v5, v6, v7, v9, v10, v11, v12 *migration
 	for i := range migrations {
 		switch migrations[i].version {
 		case 2:
@@ -192,6 +192,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 			v10 = &migrations[i]
 		case 11:
 			v11 = &migrations[i]
+		case 12:
+			v12 = &migrations[i]
 		}
 	}
 	if v2 == nil {
@@ -203,8 +205,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	if v4 == nil {
 		t.Fatal("v4 migration not found")
 	}
-	if migrations[len(migrations)-1].version != 11 {
-		t.Fatalf("last migration version = %d; want 11", migrations[len(migrations)-1].version)
+	if migrations[len(migrations)-1].version != 12 {
+		t.Fatalf("last migration version = %d; want 12", migrations[len(migrations)-1].version)
 	}
 
 	joinedV2 := strings.Join(v2.statements, "\n")
@@ -415,11 +417,13 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 		"CREATE TABLE IF NOT EXISTS agent.cc_evidence",
 		"CREATE TABLE IF NOT EXISTS agent.cc_review_bindings",
 		"cc_tasks_open_uq",
-		"PRIMARY KEY (scope, task_id, generation)",
-		"ON agent.cc_tasks (scope, task_id) WHERE state = 'open'",
-		"PRIMARY KEY (scope, task_id, generation, sequence)",
-		"UNIQUE (scope, task_id, generation, record_sha256)",
-		"UNIQUE (scope, task_id, generation, operation_id)",
+		// v11 is the original unscoped DDL: old v11 databases must stay
+		// upgradable by v12, so v11 itself must never be rewritten in place.
+		"PRIMARY KEY (task_id, generation)",
+		"ON agent.cc_tasks (task_id) WHERE state = 'open'",
+		"PRIMARY KEY (task_id, generation, sequence)",
+		"UNIQUE (task_id, generation, record_sha256)",
+		"UNIQUE (task_id, generation, operation_id)",
 	} {
 		if !strings.Contains(joinedV11, want) {
 			t.Fatalf("v11 migration missing %q:\n%s", want, joinedV11)
@@ -428,6 +432,42 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	for _, forbidden := range []string{"DELETE FROM", "DROP TABLE", "DROP COLUMN", "TRUNCATE", "ALTER TABLE AGENT.TURNS", "ALTER TABLE AGENT.REVIEW_DECISIONS", "ALTER TABLE AGENT.JOURNAL", "ALTER TABLE SIGNAL."} {
 		if strings.Contains(strings.ToUpper(joinedV11), forbidden) {
 			t.Fatalf("v11 migration contains %q:\n%s", forbidden, joinedV11)
+		}
+	}
+	for _, forbidden := range []string{"PRIMARY KEY (scope", "UNIQUE (scope", "cc_evidence_scope_chk", "cc_review_bindings_scope_chk", "DROP CONSTRAINT", "ADD COLUMN"} {
+		if strings.Contains(joinedV11, forbidden) {
+			t.Fatalf("v11 migration was rewritten with scope DDL %q (old v11 databases would become unupgradable):\n%s", forbidden, joinedV11)
+		}
+	}
+
+	if v12 == nil {
+		t.Fatal("v12 migration not found")
+	}
+	joinedV12 := strings.Join(v12.statements, "\n")
+	for _, want := range []string{
+		"ALTER TABLE agent.cc_tasks DROP CONSTRAINT IF EXISTS cc_tasks_pkey",
+		"ADD CONSTRAINT cc_tasks_pkey PRIMARY KEY (scope, task_id, generation)",
+		"CREATE UNIQUE INDEX cc_tasks_open_uq ON agent.cc_tasks (scope, task_id) WHERE state = 'open'",
+		"ALTER TABLE agent.cc_evidence ADD COLUMN IF NOT EXISTS scope text",
+		"UPDATE agent.cc_evidence e SET scope = t.scope FROM agent.cc_tasks t",
+		"ALTER TABLE agent.cc_evidence ALTER COLUMN scope SET NOT NULL",
+		"ADD CONSTRAINT cc_evidence_scope_chk CHECK (scope <> '')",
+		"ADD CONSTRAINT cc_evidence_pkey PRIMARY KEY (scope, task_id, generation, sequence)",
+		"ADD CONSTRAINT cc_evidence_record_uq UNIQUE (scope, task_id, generation, record_sha256)",
+		"ALTER TABLE agent.cc_review_bindings ADD COLUMN IF NOT EXISTS scope text",
+		"UPDATE agent.cc_review_bindings b SET scope = t.scope FROM agent.cc_tasks t",
+		"ALTER TABLE agent.cc_review_bindings ALTER COLUMN scope SET NOT NULL",
+		"ADD CONSTRAINT cc_review_bindings_scope_chk CHECK (scope <> '')",
+		"ADD CONSTRAINT cc_review_bindings_op_uq UNIQUE (scope, task_id, generation, operation_id)",
+		"CREATE INDEX cc_review_bindings_task_idx ON agent.cc_review_bindings (scope, task_id, generation)",
+	} {
+		if !strings.Contains(joinedV12, want) {
+			t.Fatalf("v12 migration missing %q:\n%s", want, joinedV12)
+		}
+	}
+	for _, forbidden := range []string{"DROP TABLE", "DROP COLUMN", "TRUNCATE", "DELETE FROM"} {
+		if strings.Contains(strings.ToUpper(joinedV12), forbidden) {
+			t.Fatalf("v12 migration destructively contains %q (old v11 data must be preserved):\n%s", forbidden, joinedV12)
 		}
 	}
 }
