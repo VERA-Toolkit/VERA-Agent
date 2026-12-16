@@ -48,11 +48,13 @@ func run(args []string) int {
 	migrate := fs.Bool("migrate", false, "apply pending Agent schema migrations and ensure the current/next signal_log partition")
 	check := fs.Bool("check", false, "verify database connection and Agent schema version")
 	signalPartitions := fs.Bool("signal-partitions", false, "idempotently create the current and next month signal.signal_log partitions")
+	backfillJournal := fs.Bool("backfill-journal", false, "idempotently backfill legacy turns/events/stops into the ExecutionJournal (explicit maintenance action)")
+	backfillBatch := fs.Int("backfill-batch-size", 100, "legacy turns per backfill transaction")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if !*migrate && !*check && !*signalPartitions {
-		fmt.Fprintln(os.Stderr, "usage: vera-agent-maintain (-migrate|-check|-signal-partitions|expire --older-than <duration>)")
+	if !*migrate && !*check && !*signalPartitions && !*backfillJournal {
+		fmt.Fprintln(os.Stderr, "usage: vera-agent-maintain (-migrate|-check|-signal-partitions|-backfill-journal|expire --older-than <duration>)")
 		fmt.Fprintf(os.Stderr, "the PostgreSQL DSN is read from %s; without it the SQLite bootstrap store is used\n", dsnEnv)
 		return 2
 	}
@@ -94,6 +96,22 @@ func run(args []string) int {
 			fmt.Fprintf(os.Stderr, "signal partitions: %s\n", failureClass(err))
 			return 1
 		}
+	case *backfillJournal:
+		if handle.sqlite {
+			fmt.Fprintf(os.Stderr, "backfill-journal: PostgreSQL is required; set %s\n", dsnEnv)
+			return 2
+		}
+		if *backfillBatch <= 0 {
+			fmt.Fprintln(os.Stderr, "backfill-journal: --backfill-batch-size must be positive")
+			return 2
+		}
+		report, err := handle.backfillFunc(ctx, *backfillBatch)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "backfill-journal: %s\n", failureClass(err))
+			return 1
+		}
+		fmt.Fprintf(os.Stdout, "journal backfill: turns=%d batches=%d streams_inserted=%d facts_inserted=%d ops_inserted=%d\n",
+			report.TurnsProcessed, report.Batches, report.StreamsInserted, report.FactsInserted, report.OpsInserted)
 	}
 	return 0
 }
@@ -146,6 +164,7 @@ type handle struct {
 	backend          store.Backend
 	migrate          func(context.Context) error
 	signalPartitions func(context.Context) error
+	backfillFunc     func(context.Context, int) (pgstore.BackfillReport, error)
 	sqlite           bool
 }
 
@@ -184,6 +203,9 @@ func connect(ctx context.Context) (*handle, int) {
 		return nil, 1
 	}
 	h := &handle{backend: pool.NewStore(), migrate: pool.Migrate}
+	h.backfillFunc = func(ctx context.Context, batchSize int) (pgstore.BackfillReport, error) {
+		return pool.BackfillJournal(ctx, pgstore.BackfillOptions{BatchSize: batchSize})
+	}
 	h.signalPartitions = func(ctx context.Context) error {
 		months, err := signallog.EnsurePartitions(ctx, pool, time.Now())
 		if err != nil {

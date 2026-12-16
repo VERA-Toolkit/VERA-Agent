@@ -149,9 +149,11 @@ jobs:
                 ;;
             esac
           done
-      - name: Run the PostgreSQL-gated ExecutionJournal EJ-1 legs
-        # Every EJ-1 leg exercises the real journal tables, owner fencing and
-        # outbox dispatcher. A SKIP or a missing required PASS is a failure.
+      - name: Run the PostgreSQL-gated ExecutionJournal EJ-1/EJ-2 legs
+        # Every EJ-1/EJ-2 leg exercises the real journal tables, owner fencing
+        # and outbox dispatcher. The EJ-2 legs (admission fail-closed, M2
+        # cutover parity and legacy migration backfill) run on the same real
+        # PostgreSQL service. A SKIP or a missing required PASS is a failure.
         run: |-
           set -uo pipefail
           set +e
@@ -182,7 +184,10 @@ jobs:
             TestJournalPGAppRoleGrants \
             TestJournalPGPolicyTierDeclarations \
             TestJournalPGParentSignalBoundary \
-            TestJournalPGOwnerLivenessContextCancellation; do
+            TestJournalPGOwnerLivenessContextCancellation \
+            TestJournalPGAdmissionFailClosed \
+            TestJournalPGM2CutoverParity \
+            TestJournalPGMigrationBackfill; do
             case "$out" in
               *"--- PASS: $name"*) ;;
               *)

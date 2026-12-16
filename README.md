@@ -69,8 +69,8 @@ curl -sS 'http://127.0.0.1:<port>/sessions/<session_id>/inputs?limit=50' \
 | 执行权限档位 | M3 任务 run 工具面 | `read-only`/`workspace-write` × `none` × `shared-host`；闭集保留 `allowlist` 但宿主启动期拒绝；所有工具同一判定面、统一 8 类机读拒因、deny/suspend/allow 审计（仅显式启用） |
 | 阶段 3 组运行 | `POST /group/runs` | 1 确定性主管 + 2 只读 worker 的同步组运行：组内消息全量入同一外部 trace 子树，plan/steps 写回 `exec` 两张表（仅显式启用 + PostgreSQL） |
 | 审计链路 | `internal/signallog` | `signal.signal_log` 只追加写入：全局链哈希、trace_seq、payload 元数据白名单、月度分区 |
-| turn 信号链 | `internal/runsignals` | PostgreSQL 路径按 turn 生成 `trace_id`，写线性因果链（输入接纳 → turn 开始 → 每轮 dispatch/reply → 终态） |
-| 持久化 | `internal/store.Backend` | PostgreSQL（durable）或单用户 SQLite bootstrap（run 事实进程内，review 决定 durable） |
+| turn 信号链 | `kernel/journal` + `internal/journalaudit`（M1/M2 PostgreSQL）；旧 `internal/runsignals` 仅供 M3/group/旧单测 | M2/M1 PostgreSQL 路径把 run 事实、终态与审计 outbox 同事务提交进 ExecutionJournal，后台 dispatcher 把 outbox 固化的 Signal 投递到 `signal.signal_log`（输入接纳 → turn 开始 → 每轮 dispatch/reply → 可选 message_completed/context_* → 终态）；投影失败只留 gap，不改终态。同步 `SignalSink` 路径保留给尚未迁移的 M3/group 与旧单测 |
+| 持久化 | `internal/store.Backend` + `agent.journal_*` | PostgreSQL（durable：M1/M2 run 事实由 ExecutionJournal 拥有并同事务镜像旧读取面）或单用户 SQLite bootstrap（run 事实进程内、无 journal，非验收锚） |
 
 模型调用统一走 `internal/managedcall`：P1 准入、dispatch、Stop，只消费 VERA 自己的 SSE 投影，不直连 `/chat/completions`、不持有供方凭据。
 
@@ -213,7 +213,7 @@ go test ./internal/devhttp -run 'TestDevHTTPAgainstPostgres' -v -count=1 -timeou
 - 覆盖：pgstore 腿（admin DSN）`TestRunFlowPostgresDurability`、`TestRunFlowPostgresStopAndRecovery`、`TestRunFlowPostgresConflictRecovery`、`TestStoreContractPostgres`（与 SQLite 同一份方言契约：自动标题、重命名/CAS、int32 越界前置条件的一致性）与 `TestSessionInputReadPostgres`（会话输入读取：排序/上限/8 KiB 截断/reference/expired/scope，以及自动标题回读、重命名版本递增与 CAS 冲突）；dev HTTP 腿（admin + 受限 app DSN）`TestDevHTTPAgainstPostgres` 实际执行 app role 的 INSERT/SELECT 面（含 `GET /sessions/{id}/inputs` 回读、`PATCH /sessions/{id}` 的列级 UPDATE 授权与越界 `expected_version` 的 400 一致性）；执行期权限审计腿（admin DSN）`TestSignalPolicyAuditPostgres` 用真实 signal_log writer 写 suspend/deny/allow 三行并回读（含同一 canonical `tiers` token）；权限档位声明腿 `TestM3TierDeclarationsPostgres` 回读 host 启动声明行、任务绑定行（同 task trace、trace_seq 先于首条 decision）、decision 行 `tiers` 与任务视图快照一致，`TestM3TierDeclarationFailClosedPostgres` 用真实 PG 连接失败证明启动/任务 open fail-closed；`cmd/vera-agent-dev` 的 `TestM3TierStartupDeclarationsFromDifferentFlagsPostgres` 用两次不同 `fileTier` 配置的 host 装配/启动（一次 `read-only`，一次空值派生 `workspace-write`；经 `selectM3SurfaceForHost` 与 `devhttp.NewHandler`，不经过 CLI flag 解析）并回读两条不同 `tiers` 的 host 声明行（`created_at` 追加序可辨）。
 - CI 的 PG 腿都做显式断言防止假绿：`go` job 无 DSN 时 PG 用例的 SKIP 是常态；`pg` job 的每个 PG 步骤在出现 `--- SKIP`、或缺少该步骤要求的任一 `--- PASS` 时判红（`-run` 模式选不中也会被断言抓到）。执行策略与档位声明步骤以 `-p 1` 依次运行 `./internal/devhttp` 与 `./cmd/vera-agent-dev`，显式要求 `TestSignalPolicyAuditPostgres`、`TestM3TierDeclarationsPostgres`、`TestM3TierDeclarationFailClosedPostgres`、`TestM3TierStartupDeclarationsFromDifferentFlagsPostgres` 全部 PASS。
 - app role 的 `UPDATE agent.turns`/`agent.messages` 属 M1 运行期写面：其**语义**由 admin DSN 的 pgstore 腿验证，但 app-role 下的 UPDATE **授权**本 job 尚未执行；若后续把 M1 HTTP 面纳入 app-DSN 测试，需先验证该授权。
-- ExecutionJournal EJ-1 的 14 个主 PG 腿使用 admin DSN（`TestJournalPG*`，含 `TestJournalPGPolicyTierDeclarations`、`TestJournalPGParentSignalBoundary`、`TestJournalPGOwnerLivenessContextCancellation` 等）；受限 app DSN 的 grant 探针 `TestJournalPGAppRoleGrants` 在设置 `VERA_TEST_PG_APP_DSN` 时实际用 app role 执行 journal 的 owner/开流/Record/Finish/读回/Drain，并断言 `agent.journal_facts` 与 `agent.journal_ops` 的 `UPDATE`/`DELETE` 均被 permission denied（append-only 授权面）；CI `pg` job 同时注入两个 DSN。
+- ExecutionJournal 的 PG 腿使用 admin DSN（`TestJournalPG*`，含 EJ-1 的 `TestJournalPGAtomicCommit`/`TerminalOnce`/`StopCancel`/`UnknownRecovery`/`Fencing`/`AuditGapAndRetry`/`ProjectionCrashAndAmbiguous`/`PolicyDecisionAuditID`/`IdempotencyConflict`/`ConcurrentLockOrder`/`MessageDeltaNoAudit`/`PolicyTierDeclarations`/`ParentSignalBoundary`/`OwnerLivenessContextCancellation`，以及 EJ-2 新增的 `TestJournalPGAdmissionFailClosed`、`TestJournalPGM2CutoverParity`、`TestJournalPGMigrationBackfill`）；受限 app DSN 的 grant 探针 `TestJournalPGAppRoleGrants` 在设置 `VERA_TEST_PG_APP_DSN` 时实际用 app role 执行 journal 的 owner/开流/Record/Finish/读回/Drain，并断言 `agent.journal_facts` 与 `agent.journal_ops` 的 `UPDATE`/`DELETE` 均被 permission denied（append-only 授权面）；CI `pg` job 同时注入两个 DSN。
 - 失败排查：先读 `-v` 输出里的**首个失败断言**；再核对 `agent.schema_migrations` 的最大版本与二进制要求的 schema 版本（失败步会跑 `vera-agent-maintain -check` 给出精确差异）。job 失败时还会打印 `agent.schema_migrations`、`agent` 表清单与 PostgreSQL service 日志尾部。版本不符先重跑 `-migrate`，不要改测试。
 
 ## Run with PostgreSQL and a real Router (advanced)
@@ -223,12 +223,21 @@ VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
   go run ./cmd/vera-agent-maintain -migrate
 ```
 
-`-migrate` 追加 schema 到 v10：v7 创建 `signal` schema 与按月 RANGE 分区的 `signal.signal_log` 父表并幂等确保当月与下月分区；v8 追加 bootstrap 执行层 `exec` schema 与 `exec.task_plans`/`exec.task_steps` 两表（bootstrap 不建跨 schema FK，差量见 doc19 §六）；v9 增加可变会话标题元数据 `title_source`/`title_version`/`title_updated_at`，把既有行回填为 `server`/0 并收紧标题约束（非空、≤80 字符、来源闭集）；v10 纯加法创建 ExecutionJournal EJ-1 的 `agent.journal_owners`/`journal_traces`/`journal_streams`/`journal_facts`/`journal_ops`/`journal_outbox`（终态事实 partial unique index、`terminal_seq` FK/CHECK、run/case 身份唯一索引；不改旧表，EJ-1 尚未接线 runflow/M3/group）。`-check` 等值校验库已到最新 schema 版本。SQLite bootstrap 没有 exec 层：其上的 exec 调用显式返回 `execstore.ErrUnsupported`，不会静默成功。只补 signal 分区时用 `-signal-partitions`（正常启动从不隐式建分区或迁移）：
+`-migrate` 追加 schema 到 v10：v7 创建 `signal` schema 与按月 RANGE 分区的 `signal.signal_log` 父表并幂等确保当月与下月分区；v8 追加 bootstrap 执行层 `exec` schema 与 `exec.task_plans`/`exec.task_steps` 两表（bootstrap 不建跨 schema FK，差量见 doc19 §六）；v9 增加可变会话标题元数据 `title_source`/`title_version`/`title_updated_at`，把既有行回填为 `server`/0 并收紧标题约束（非空、≤80 字符、来源闭集）；v10 纯加法创建 ExecutionJournal 的 `agent.journal_owners`/`journal_traces`/`journal_streams`/`journal_facts`/`journal_ops`/`journal_outbox`（终态事实 partial unique index、`terminal_seq` FK/CHECK、run/case 身份唯一索引；不改旧表）。EJ-2 起 M1/M2 PostgreSQL 入口经 journal 写入并在同一事务镜像旧读取面；M3/group 仍未迁移（各自切片 EJ-3/EJ-4）。`-check` 等值校验库已到最新 schema 版本。SQLite bootstrap 没有 exec 层：其上的 exec 调用显式返回 `execstore.ErrUnsupported`，不会静默成功。只补 signal 分区时用 `-signal-partitions`（正常启动从不隐式建分区或迁移）：
 
 ```bash
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
   go run ./cmd/vera-agent-maintain -signal-partitions
 ```
+
+从旧数据库（v9 及之前，或已有 legacy turns 的 v10 库）升级到 ExecutionJournal 的 M1/M2 路径时，在 `-migrate` 之后显式执行一次幂等回填（可反复运行/中断后重跑；不需要单独的完成标记，按 keyset 游标分批、每行 `ON CONFLICT DO NOTHING`）：
+
+```bash
+VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
+  go run ./cmd/vera-agent-maintain -backfill-journal [-backfill-batch-size 100]
+```
+
+回填把既有 `agent.turns`/`messages`/`run_events`/`run_stops` 映射为确定性 ID 的 `journal_streams/facts/ops`（`stream_id = uuidv5(ns, "run:"+run_id)`、`fact_id = stream_id+":"+seq`），保留原事件 seq；旧终态 turn 的终态 fact 保持原 seq 并使 `terminal_seq` 指向它，旧非终态 turn 保留原 state、`terminal_seq=NULL`，全部回填流 `owner_epoch=0`。旧终态事件缺失/矛盾时回填报错而不是猜终态。不回写历史 `signal_log`、不伪造历史 outbox。新二进制启动时先 `AcquireOwner(scope)`（拿不到独占所有权则拒绝启动），再以带 fencing 的 `RecoverOpen` 只把旧 epoch 的打开流标 `unknown`（同时镜像到旧表）；已终态流不被改写。
 
 ```bash
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
@@ -243,20 +252,33 @@ VERA_AGENT_ROUTER_MODEL='deepseek-flash' \
 
 ## Turn signal trace (bootstrap, PostgreSQL only)
 
-M2 主 service（`POST /sessions/{id}/turns`）在 PostgreSQL 路径上为每个启动的 turn 生成一个 UUID `trace_id`，并按因果链写入 `signal.signal_log`（doc19 §六 自举承载）：
+M2 主 service（`POST /sessions/{id}/turns`）在 PostgreSQL 路径上经 **ExecutionJournal** 提交 run 事实（`kernel/runflow` 的 `Config.Journal` 路径）：每个启动的 turn 分配一个 UUID `trace_id`；`input.accepted`/`run.started`/`message.*`/`model.dispatched`/`model.replied`/`tool_call.intent`/`tool_call.settled`/`tool_batch.settled`/`context.*`/`run.stopping`/终态 fact 在同一 journal 事务链里追加。带 `AuditSpec` 的 fact 在同事务生成一条 outbox 行（固化 `signal_id`、`signal_ts`、父链、信封与 payload）；dev host 的后台 outbox dispatcher 把这些已提交 Signal 投影到 `signal.signal_log`，重投使用同一固定 id/时间戳/payload，`ErrDuplicateSignal` 视为已投递：
 
-| 顺序 | `event` | 何时写 |
+| 顺序 | `event` | 何时投影 |
 |---|---|---|
-| 1 | `client_input_accepted` | 已准入输入进入 agent、turn 即将启动 |
-| 2 | `turn_started` | run 状态机接纳该 turn |
-| 3..2N+2 | `router_dispatch` / `provider_reply` | 每轮模型调用各一对，`attempt` = 轮次（M2 工具循环每轮都覆盖） |
-| 最后（`2N+3`） | `turn_completed` / `turn_failed` / `turn_interrupted` / `turn_unknown` | 正常链的唯一终态信号 |
+| 1 | `client_input_accepted` | `input.accepted` fact 提交 |
+| 2 | `turn_started` | `run.started` fact 提交 |
+| 3.. | `router_dispatch` / `provider_reply` | 每轮模型调用的 `model.dispatched` / `model.replied` fact（`attempt` = 轮次） |
+| 可选 | `message_completed` / `context_compacted` / `context_compaction_failed` / `turn_stopping` | 对应 fact 提交（仅元数据；`message.delta` 不投影、不写 outbox） |
+| 最后 | `turn_completed` / `turn_failed` / `turn_interrupted` / `turn_unknown` | 由 `Finish`/`FinishUnknown` 与终态状态、`terminal_seq` 同事务提交的唯一终态 fact |
 
-- `parent_signal_id` 指向前一条的 `signal_id`，形成单一线性父链；`trace_seq` 由 S2 writer 分配为 1..N。
-- `channel_type`/`source`/`destination`/`topic`/`priority` 为有界常量；payload 只含扁平审计元数据（`event`/`status`/`reason`/`attempt`/`duration_ms`/`content_length`/`content_sha256` 等），**绝不含提示词、补全或工具正文**；非白名单键/嵌套值/疑似 secret 由 S2 writer fail-closed 拒绝，本仓没有绕过 writer 的写 SQL。
-- **审计写失败策略**：完成链的前置信号（含 `turn_completed`）写失败 ⇒ turn 记为 `failed`（`reason=audit_write_failed`），不产生「无链的成功」；失败/中断/未知终态信号写失败 ⇒ 记显式审计缺口日志，不篡改已确定的终态。
-- 仅在 `VERA_AGENT_PG_DSN` 选到 PostgreSQL 后端时注入；SQLite bootstrap 路径**不生成 trace、不写 signal**，启动也不迁移、不建分区。
-- 分区由维护命令创建（见上）；当前/下月分区缺失时 append 显式失败（`ErrNoPartition`），不会隐式建表。
+- `parent_signal_id` 指向前一条已提交 outbox 行的 `signal_id`，形成单一线性父链；`trace_seq`/`prev_hash`/`curr_hash` 仍只由 signallog writer 投递时分配，journal 不预计算链位置。
+- `channel_type`/`source`/`destination`/`topic`/`priority` 为有界常量；payload 只含扁平审计元数据（`event`/`status`/`reason`/`attempt`/`duration_ms`/`content_length`/`content_sha256` 等），**绝不含提示词、补全或工具正文**；`message.completed` 只投影 `content_length`/`content_sha256`，`message.delta` 正文只留在 fact-plane 与旧读取面。非白名单键/嵌套值/疑似 secret 由 S2 writer fail-closed 拒绝，本仓没有绕过 writer 的写 SQL。
+- **审计失败策略（D1，2026-12-16 裁决）**：审计投影失败/延迟/缺失分区只会让 outbox 的可见 gap 增长（pending/attempts/last_error），**不再把已提交的 completed turn 改写成 failed**，也不改写已提交的终态、Stop 结果或策略决定；恢复后按固化的同一 Signal 重投。旧同步 `SignalSink` 的「审计写失败 ⇒ turn failed」条款只保留给尚未迁移的 M3/group 旧路径（见下），M2/M1 PostgreSQL 合同不再是它。
+- **准入 fail-closed（I6/D6）**：模型派发前必须已提交 `model.dispatched` fact、工具执行前必须已提交 `tool_call.intent` fact；提交失败则模型不调度/工具不执行，run 尝试 `Finish(failed, reason=…_unrecorded)`，写不了 failed 时保持非终态、由带 fencing 的 `RecoverOpen` 标 `unknown`，**绝不 completed**。策略 `RecordedToolPolicy` 只在 `policy.decision` fact 提交成功后才使 allow/deny/suspend 生效并携带 journal 注入的 `audit_event_id`；提交失败一律 fatal，不允许 deny/suspend 被当作已记录返回。
+- **模型结果不确定**：现有 M1 `ErrModelUnknown` 合同保留为终态 `turn.unknown`（当前 owner 通过适配器扩展 `FinishUnknown` 提交，仍在同一 journal 事务内）；`RecoverOpen` 仍是唯一把旧 epoch 打开流标 `unknown` 的系统路径（D8）。
+- **仅 PostgreSQL M1/M2 路径**：SQLite bootstrap 路径不使用 journal（`DurableRuns:false`，无 trace、无 signal），维持非验收锚（D5）。
+- 分区由维护命令创建（见上）；当前/下月分区缺失时需投影的 fact 提交会被拒绝（`ErrNoPartition`，零写入），不会隐式建表。
+
+### ExecutionJournal EJ-2: M1/M2 cutover, legacy mirror, and compatibility window
+
+- **单写路径**：同一 `runflow.Service` 必须配置 `Journal` XOR 旧 `Store`（两者都配或都不配、journal 模式缺 reader/fence 或同时注入旧 `Signals` 都报 `ErrInvalid`）。journal 模式下 `StartTurn`/各事件/终态/`Stop`/`Recover` 走 `Start`/`Record`/`Finish`/`FinishUnknown`/`RequestStop`/`RecoverOpen`；读取走兼容读模型（`Reader`）。
+- **同事务 legacy mirror**：PostgreSQL journal 适配器（`pgstore.JournalStore` + `WithLegacyMirror()`）在同一事务里由已提交 journal facts 派生 `agent.turns`（state/last_seq/summary/ended_at）、`agent.messages`、`agent.run_events`（旧事件类型一一对应的 wire-visible fact，payload 保持旧形状，SSE/wire seq 仍从 1 连续）与 `agent.run_stops`。这是单写者的派生读模型，不是第二个 writer/提交点；`input.accepted`/`model.*`/`tool_call.intent` 等新 kind 及未来 case fact 不进旧 `run_events`。M2/M1 HTTP 合同、SSE replay 与历史读取形状不变。
+- **幂等回填**：`vera-agent-maintain -backfill-journal` 可重入分批（见「Run with PostgreSQL」）。
+- **保留旧路径（M5）**：`runflow.Store`、`SignalSink`、`signals.go`、`runsignals`、`m3audit`、`GroupSignalSink` 在本切片不删除；M3 task-bound run、group worker 与旧单测继续走旧路径（EJ-3/EJ-4 各自迁移）。旧 `kernel/runflow` 的同步 signal 失败测试已显式改名为 `TestLegacySignalSink*`，只钉旧路径；M2/M1 的新合同由真实 PG 腿 `TestJournalPGAdmissionFailClosed`、`TestJournalPGM2CutoverParity`、`TestJournalPGMigrationBackfill` 固定。
+- **R1 fencing 的已知 wire 影响**：新 owner 对旧 epoch 的流（回填的旧 turn，或上一个进程恢复为 `unknown` 的流）的任何写命令，包括 `Stop`/`RequestStop`，都按 R1 返回 `ErrFenced` 且零写入（HTTP 走 503 存储未知，不返回旧 receipt）；旧终态不会被改写。当前 owner 自己打开的终态流上的重复 `Stop` 仍返回 `already-finished`/`stopped`/`stop-unknown`，不加事实、不改状态。这是设计 v3 D8/R1 的有意约束，不是回退。
+- **D1 / F11 授权记录（不冒充新 ADR）**：本实现按 lead 在 owner 2026-12-16 授权下的设计 v3 裁决（D1）执行并在此记录：**审计投影失败只留 gap、不改终态/决定；allow/deny/suspend 以 journal 的 `policy.decision` fact 提交成功为生效门槛**（不再以 `signal_log` 行为门槛）。这是对设计 v3 D1 的 lead 裁决/owner 当日授权记录，**不是新的 ADR 批准**；F11 要求的长期失败语义 ADR/owner 确认仍作为后续文档项保留，不在本切片中冒充已完成。
+- **不在本切片**：EJ-3（M3 run host / ControlledChange durable tx / policy 与 tier 声明 fact 化 / 删除 `m3audit`）与 EJ-4（group）未实现；M3/group 的 run 事实仍是进程内/旧路径；ControlledChange 的 FileStore 仍只是可替换域日志适配器，不是 durable PG 权威。
 
 ## M3 controlled-change host (development only)
 

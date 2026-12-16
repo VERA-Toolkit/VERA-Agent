@@ -339,6 +339,47 @@ func (s *Store) GetTurn(ctx context.Context, scope sessioninput.Scope, runID run
 	return readTurn(ctx, s.pool.pool, runID, scope)
 }
 
+// FindTurnByInput resolves the one-turn-per-admitted-input idempotency key of
+// the read model. It is the runflow journal path's replay lookup (the journal
+// Start request of a retry carries fresh server-generated ids and timestamps).
+func (s *Store) FindTurnByInput(ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef, inputOperationID string) (runflow.TurnView, bool, error) {
+	if s == nil || s.pool == nil || s.pool.pool == nil {
+		return runflow.TurnView{}, false, ErrNotConnected
+	}
+	sessionUUID, err := parseSessionID(session)
+	if err != nil {
+		return runflow.TurnView{}, false, fmt.Errorf("%w: %v", runflow.ErrInvalid, err)
+	}
+	var runID pgtype.UUID
+	err = s.pool.pool.QueryRow(ctx, selectTurnIDByInputSQL,
+		pgtype.UUID{Bytes: sessionUUID, Valid: true}, inputOperationID, string(scope)).Scan(&runID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return runflow.TurnView{}, false, nil
+	}
+	if err != nil {
+		return runflow.TurnView{}, false, fmt.Errorf("pgstore: read turn by input: %w", err)
+	}
+	return readTurn(ctx, s.pool.pool, runflow.RunID(formatUUID(runID.Bytes)), scope)
+}
+
+// FindTurnByRequest resolves the turn-start operation idempotency key of the
+// read model.
+func (s *Store) FindTurnByRequest(ctx context.Context, scope sessioninput.Scope, requestOperationID string) (runflow.TurnView, bool, error) {
+	if s == nil || s.pool == nil || s.pool.pool == nil {
+		return runflow.TurnView{}, false, ErrNotConnected
+	}
+	var runID pgtype.UUID
+	var inputOperationID string
+	err := s.pool.pool.QueryRow(ctx, selectTurnIDByRequestSQL, string(scope), requestOperationID).Scan(&runID, &inputOperationID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return runflow.TurnView{}, false, nil
+	}
+	if err != nil {
+		return runflow.TurnView{}, false, fmt.Errorf("pgstore: read turn by request: %w", err)
+	}
+	return readTurn(ctx, s.pool.pool, runflow.RunID(formatUUID(runID.Bytes)), scope)
+}
+
 func readTurn(ctx context.Context, q dbtx, runID runflow.RunID, scope sessioninput.Scope) (runflow.TurnView, bool, error) {
 	runUUID, err := parseUUID(string(runID))
 	if err != nil {

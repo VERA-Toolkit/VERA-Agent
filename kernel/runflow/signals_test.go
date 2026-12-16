@@ -402,9 +402,13 @@ func TestSignalChainInterruptedTurnWritesInterrupted(t *testing.T) {
 	}
 }
 
-// TestSignalChainWriteFailureFailsTheTurn proves an audit failure before
-// completion fails the turn instead of letting it run untraced.
-func TestSignalChainWriteFailureFailsTheTurn(t *testing.T) {
+// TestLegacySignalSinkRouterDispatchFailureFailsTheTurn pins the legacy
+// synchronous SignalSink path retained only for M3/group and legacy unit tests
+// until their migrations (design §6.1/§6.2). M2/M1 PostgreSQL runs no longer
+// use this path: their audit is a journal outbox projection and a projection
+// failure leaves a gap without rewriting the turn; the new contract is covered
+// by TestJournalPGAdmissionFailClosed / TestJournalPGM2CutoverParity.
+func TestLegacySignalSinkRouterDispatchFailureFailsTheTurn(t *testing.T) {
 	model := &roundModel{results: []roundResult{{text: "answer"}}}
 	sink := &fakeSignalSink{failEvent: SignalEventRouterDispatch, failTimes: 1}
 	svc := signalTestService(t, model, sink)
@@ -434,10 +438,11 @@ func TestSignalChainWriteFailureFailsTheTurn(t *testing.T) {
 	}
 }
 
-// TestSignalChainCompletionWriteFailureFailsTheTurn proves the fail-closed
-// terminal rule: a completed model round whose completion signal cannot be
-// appended is recorded as a failed turn, never as an untraced success.
-func TestSignalChainCompletionWriteFailureFailsTheTurn(t *testing.T) {
+// TestLegacySignalSinkCompletionWriteFailureFailsTheTurn pins the legacy
+// synchronous SignalSink terminal rule (M3/group/legacy path only; M2/M1 uses
+// the journal outbox where a projection failure never rewrites a committed
+// terminal outcome).
+func TestLegacySignalSinkCompletionWriteFailureFailsTheTurn(t *testing.T) {
 	model := &roundModel{results: []roundResult{{text: "answer"}}}
 	sink := &fakeSignalSink{failEvent: SignalEventTurnCompleted, failTimes: 1}
 	svc := signalTestService(t, model, sink)
@@ -462,12 +467,13 @@ func TestSignalChainCompletionWriteFailureFailsTheTurn(t *testing.T) {
 	}
 }
 
-// TestSignalChainOpeningWriteFailureFailsTheTurn proves the opening chain arm:
+// TestLegacySignalSinkOpeningWriteFailureFailsTheTurn proves the legacy
+// SignalSink opening chain arm:
 // when either of the first two signals cannot be written, StartTurn reports an
 // explicit signal-unavailable failure, the turn is durably recorded as failed
 // with one terminal event, and no model round ever runs. This is the negative
 // case of "a success without a chain" (std-2).
-func TestSignalChainOpeningWriteFailureFailsTheTurn(t *testing.T) {
+func TestLegacySignalSinkOpeningWriteFailureFailsTheTurn(t *testing.T) {
 	for _, event := range []string{SignalEventClientInputAccepted, SignalEventTurnStarted} {
 		t.Run(event, func(t *testing.T) {
 			model := &roundModel{results: []roundResult{{text: "answer"}}}
@@ -509,10 +515,9 @@ func TestSignalChainOpeningWriteFailureFailsTheTurn(t *testing.T) {
 	}
 }
 
-// TestSignalChainProviderReplyWriteFailureFailsTheTurn proves the provider_reply
-// arm: a round whose reply cannot be audited fails the turn with the explicit
-// audit reason instead of acting on an unaudited result.
-func TestSignalChainProviderReplyWriteFailureFailsTheTurn(t *testing.T) {
+// TestLegacySignalSinkProviderReplyWriteFailureFailsTheTurn proves the legacy
+// SignalSink provider_reply arm (M3/group/legacy path only).
+func TestLegacySignalSinkProviderReplyWriteFailureFailsTheTurn(t *testing.T) {
 	model := &roundModel{results: []roundResult{{text: "answer"}}}
 	sink := &fakeSignalSink{failEvent: SignalEventProviderReply, failTimes: 1}
 	svc := signalTestService(t, model, sink)
@@ -537,7 +542,8 @@ func TestSignalChainProviderReplyWriteFailureFailsTheTurn(t *testing.T) {
 	}
 }
 
-// TestSignalChainTerminalWriteFailureRecordsAuditGap proves the terminal
+// TestLegacySignalSinkTerminalWriteFailureRecordsAuditGap proves the legacy
+// SignalSink terminal
 // fail-closed rule together with its audit-gap arms (std-3/spec-2):
 //
 //   - a failed turn_completed signal is replaced by one failed terminal fact,
@@ -545,7 +551,7 @@ func TestSignalChainProviderReplyWriteFailureFailsTheTurn(t *testing.T) {
 //   - when the turn_failed replacement cannot be written either, or when a
 //     non-completed terminal signal cannot be written, the already honest
 //     terminal fact is kept and the gap is logged explicitly.
-func TestSignalChainTerminalWriteFailureRecordsAuditGap(t *testing.T) {
+func TestLegacySignalSinkTerminalWriteFailureRecordsAuditGap(t *testing.T) {
 	t.Run("completed_then_failed_retry", func(t *testing.T) {
 		logs := captureLogs(t)
 		model := &roundModel{results: []roundResult{{text: "answer"}}}

@@ -71,6 +71,11 @@ func (s *JournalStore) Start(ctx context.Context, spec journal.StartSpec) (journ
 	if _, err := tx.Exec(ctx, updateStreamSeqSQL, streamID, plan.NextSeq-1, string(journal.StateTurnStarted)); err != nil {
 		return journal.StartResult{}, fmt.Errorf("%w: update run stream: %w", journal.ErrStore, err)
 	}
+	if s.legacyMirror {
+		if err := mirrorRunStartTx(ctx, tx, streamID, spec, plan); err != nil {
+			return journal.StartResult{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return journal.StartResult{}, fmt.Errorf("%w: commit start: %w", journal.ErrStore, err)
 	}
@@ -345,6 +350,11 @@ func (s *JournalStore) recordInTx(ctx context.Context, tx pgx.Tx, fence journal.
 	if _, err := tx.Exec(ctx, updateStreamSeqSQL, stream.ID, lastSeq, string(state)); err != nil {
 		return journal.CommitResult{}, fmt.Errorf("%w: update stream seq: %w", journal.ErrStore, err)
 	}
+	if s.legacyMirror {
+		if err := mirrorRunFactsTx(ctx, tx, stream.ID, plan.Facts, state); err != nil {
+			return journal.CommitResult{}, err
+		}
+	}
 	result := recordOpResult{Seq: lastSeq, FactID: last.FactID, AuditEventID: plan.AuditEventID}
 	if op != "" {
 		if err := insertOp(ctx, tx, stream.ID, "record", op, digest, result, lastSeq, now); err != nil {
@@ -388,6 +398,26 @@ func (s *JournalStore) AppendCaseTx(ctx context.Context, rawTx journal.Tx, fence
 func (s *JournalStore) Finish(ctx context.Context, fence journal.OwnerFence, stream journal.StreamRef,
 	out journal.Outcome,
 ) (journal.FinishResult, error) {
+	return s.finish(ctx, fence, stream, out, false)
+}
+
+// FinishUnknown commits the existing M1/M2 ErrModelUnknown contract outcome as
+// the honest terminal run.unknown for the current owner's own active stream.
+// It is a runflow-adapter extension, not a change to journal.Journal: the
+// public Finish still refuses the unknown terminal, and RecoverOpen stays the
+// only system path that marks an old-epoch stream unknown.
+func (s *JournalStore) FinishUnknown(ctx context.Context, fence journal.OwnerFence,
+	stream journal.StreamRef, out journal.Outcome,
+) (journal.FinishResult, error) {
+	if out.Terminal != journal.TerminalUnknown {
+		return journal.FinishResult{}, fmt.Errorf("%w: FinishUnknown requires the unknown terminal", journal.ErrInvalid)
+	}
+	return s.finish(ctx, fence, stream, out, true)
+}
+
+func (s *JournalStore) finish(ctx context.Context, fence journal.OwnerFence, stream journal.StreamRef,
+	out journal.Outcome, allowUnknown bool,
+) (journal.FinishResult, error) {
 	if err := s.requireConnected(); err != nil {
 		return journal.FinishResult{}, err
 	}
@@ -398,7 +428,7 @@ func (s *JournalStore) Finish(ctx context.Context, fence journal.OwnerFence, str
 		return journal.FinishResult{}, fmt.Errorf("%w: Finish requires an op key", journal.ErrInvalid)
 	}
 	at := s.clock().UTC()
-	fact, err := journal.PrepareOutcome(out, at, false)
+	fact, err := journal.PrepareOutcome(out, at, allowUnknown)
 	if err != nil {
 		return journal.FinishResult{}, err
 	}
@@ -461,6 +491,11 @@ func (s *JournalStore) writeTerminalAndCommit(ctx context.Context, tx pgx.Tx, st
 	if _, err := tx.Exec(ctx, updateStreamTerminalSQL, streamID, string(terminalState),
 		seq, summary, fact.At); err != nil {
 		return journal.FinishResult{}, fmt.Errorf("%w: update terminal stream: %w", journal.ErrStore, err)
+	}
+	if s.legacyMirror {
+		if err := mirrorRunTerminalTx(ctx, tx, streamID, plan.Facts, terminalState, summary, fact.At); err != nil {
+			return journal.FinishResult{}, err
+		}
 	}
 	last := plan.Facts[0]
 	result := finishOpResult{Seq: seq, FactID: last.FactID, State: string(terminalState)}

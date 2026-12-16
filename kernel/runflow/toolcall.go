@@ -203,6 +203,9 @@ type ToolPrecheck struct {
 	Disposition ToolDisposition
 	Reason      string
 	Refusal     *ToolRefusal
+	// Fatal is set when a recorded policy decision could not be committed.
+	// The call never executes and the run terminates fatally (never completed).
+	Fatal error
 }
 
 // ToolApprovalDecision is the decision bound to one proposal.
@@ -363,6 +366,17 @@ type ToolPolicy interface {
 	Decide(ctx context.Context, proposal ToolProposal) *ToolRefusal
 }
 
+// RecordedToolPolicy is the optional extension of ToolPolicy for a policy face
+// whose final decision must be committed durably before it takes effect (the
+// journal-backed execution-policy path). DecideRecorded returns the same
+// refusal as Decide; a non-nil error means the decision fact could not be
+// committed. The run then fails closed as fatal: an allow never executes, a
+// deny/suspend is not reported as recorded and the run cannot complete.
+type RecordedToolPolicy interface {
+	ToolPolicy
+	DecideRecorded(ctx context.Context, proposal ToolProposal) (*ToolRefusal, error)
+}
+
 // ToolCallResult is the structured synthetic tool result paired with one
 // proposal. Exactly one of Output (executed) and Error (not executed) is set; a
 // non-executed result never carries a success field.
@@ -502,7 +516,22 @@ func PrecheckToolCall(ctx context.Context, call ToolCall, executor ToolExecutor,
 		// fingerprint below still covers the canonical bytes only.
 		checkProposal := proposal
 		checkProposal.Arguments = append(json.RawMessage(nil), proposal.Arguments...)
-		if refusal := policy.Decide(ctx, checkProposal); refusal != nil {
+		var (
+			refusal *ToolRefusal
+			fatal   error
+		)
+		if recorded, ok := policy.(RecordedToolPolicy); ok {
+			refusal, fatal = recorded.DecideRecorded(ctx, checkProposal)
+		} else {
+			refusal = policy.Decide(ctx, checkProposal)
+		}
+		if fatal != nil {
+			proposal.Fingerprint = toolFingerprint(proposal, permit)
+			return proposal, ToolPrecheck{
+				Disposition: ToolDenied, Reason: "POLICY_UNAVAILABLE", Fatal: fatal,
+			}
+		}
+		if refusal != nil {
 			refusal = sanitizedRefusal(*refusal, proposal, scope)
 			proposal.Fingerprint = toolFingerprint(proposal, permit)
 			return proposal, ToolPrecheck{

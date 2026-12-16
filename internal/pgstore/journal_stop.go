@@ -75,6 +75,11 @@ func (s *JournalStore) RequestStop(ctx context.Context, fence journal.OwnerFence
 	if err := insertOp(ctx, tx, stream.ID, "stop", operationID, digest, receipt, factSeq, now); err != nil {
 		return journal.StopReceipt{}, err
 	}
+	if s.legacyMirror {
+		if err := mirrorRunStopTx(ctx, tx, stream.ID, receipt, factSeq); err != nil {
+			return journal.StopReceipt{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return journal.StopReceipt{}, fmt.Errorf("%w: commit stop: %w", journal.ErrStore, err)
 	}
@@ -88,6 +93,11 @@ func (s *JournalStore) storeTerminalStop(ctx context.Context, tx pgx.Tx, streamI
 		Outcome: stopOutcomeForTerminal(state), RequestedAt: now}
 	if err := insertOp(ctx, tx, streamID, "stop", operationID, digest, receipt, nil, now); err != nil {
 		return journal.StopReceipt{}, err
+	}
+	if s.legacyMirror {
+		if err := mirrorRunStopReceiptTx(ctx, tx, streamID, receipt); err != nil {
+			return journal.StopReceipt{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return journal.StopReceipt{}, fmt.Errorf("%w: commit stop receipt: %w", journal.ErrStore, err)
@@ -279,6 +289,11 @@ func (s *JournalStore) recoverOne(ctx context.Context, fence journal.OwnerFence,
 	if _, err := tx.Exec(ctx, updateStreamTerminalSQL, streamID, string(journal.StateUnknown),
 		seq, "", fact.At); err != nil {
 		return false, fmt.Errorf("%w: mark recovered stream unknown: %w", journal.ErrStore, err)
+	}
+	if s.legacyMirror {
+		if err := mirrorRunRecoverTx(ctx, tx, streamID, seq, fact.At); err != nil {
+			return false, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, fmt.Errorf("%w: commit recover: %w", journal.ErrStore, err)

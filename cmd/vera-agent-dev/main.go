@@ -33,11 +33,13 @@
 // P00-01 wire is unchanged.
 //
 // The per-turn signal trace is assembled here, at the composition root, and only
-// on the PostgreSQL path: the same pool that owns the run facts backs the
-// append-only signal_log writer, so the M2 run service receives a sink and emits
-// one linear trace per turn. The SQLite bootstrap path injects no sink (no trace
-// id, no signal), and startup never migrates or creates signal partitions on
-// either path.
+// on the PostgreSQL path: M1/M2 turns commit their run facts and audit outbox
+// through the ExecutionJournal, and the background dispatcher projects the
+// committed outbox into the append-only signal_log through the same pool's
+// writer. The legacy synchronous SignalSink stays for the group surface only
+// (M3/group are not migrated in EJ-2); the SQLite bootstrap path injects no
+// journal and no sink (no trace id, no signal), and startup never migrates or
+// creates signal partitions on either path.
 //
 // It is not a production entry point. It starts only with an explicit
 // --dev-unauthenticated flag, binds only to loopback, reads its trusted access
@@ -67,6 +69,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/execpolicy"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/execstore"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/journalaudit"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
@@ -78,6 +81,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sqlitestore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/store"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/titlegen"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 )
 
@@ -271,6 +275,15 @@ type devHost struct {
 	server         *http.Server
 	modelCalls     atomic.Int64
 	toolCalls      atomic.Int64
+	// journalStore is the ExecutionJournal PostgreSQL adapter of the M2/M1
+	// journal-backed path (nil on the SQLite bootstrap path). journalFence is
+	// the scope ownership acquired at startup; the dispatcher projects the
+	// committed outbox into signal_log in the background without holding
+	// journal locks.
+	journalStore  *pgstore.JournalStore
+	journalFence  journal.OwnerFence
+	journalCancel context.CancelFunc
+	journalDone   chan struct{}
 }
 
 // close releases the owned resources in the same LIFO order the original
@@ -278,6 +291,16 @@ type devHost struct {
 func (h *devHost) close() {
 	if h.runService != nil {
 		h.runService.Close()
+	}
+	if h.journalCancel != nil {
+		h.journalCancel()
+	}
+	if h.journalDone != nil {
+		<-h.journalDone
+	}
+	if h.journalStore != nil {
+		_ = h.journalStore.Close()
+		h.journalStore = nil
 	}
 	if h.titleService != nil {
 		h.titleService.Close()
@@ -434,16 +457,27 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 		return 2
 	}
 	h.compactionLine = compactionLine
-	runService, err := runflow.NewService(runflow.Config{
-		Store:           runStore,
+	runConfig := runflow.Config{
 		Model:           h.model,
 		Counters:        h.runCounters(),
 		ToolExecutor:    h.toolSeam.Executor,
 		ToolPermit:      h.toolSeam.Permit,
 		ToolDefinitions: h.toolSeam.Definitions,
-		Signals:         h.signalSink,
 		Compaction:      compactionConfig,
-	})
+	}
+	if pool, ok := h.signalDB.(*pgstore.Pool); ok && pool != nil {
+		// M2/M1 PostgreSQL path: ExecutionJournal owns the run facts and the
+		// audit outbox; the same transaction mirrors the legacy read model.
+		// The legacy synchronous SignalSink is not injected (one trace writer).
+		if err := h.buildJournalRunConfig(pool, &runConfig); err != nil {
+			fmt.Fprintf(os.Stderr, "build turn/run service: %v\n", err)
+			return 1
+		}
+	} else {
+		runConfig.Store = runStore
+		runConfig.Signals = h.signalSink
+	}
+	runService, err := runflow.NewService(runConfig)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "build turn/run service: %v\n", err)
 		return 1
@@ -455,7 +489,69 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 	} else if recovered > 0 {
 		log.Printf("recovered %d open run(s) as unknown after restart", recovered)
 	}
+	if h.journalStore != nil {
+		h.startJournalDispatcher()
+	}
 	return 0
+}
+
+// buildJournalRunConfig assembles the journal-backed M2/M1 run configuration:
+// an owned JournalStore with the outbox projector and the same-transaction
+// legacy mirror, the scope owner fence acquired at startup, and the legacy
+// mirror read model. The synchronous SignalSink is deliberately not set.
+func (h *devHost) buildJournalRunConfig(pool *pgstore.Pool, cfg *runflow.Config) error {
+	js := pgstore.NewJournal(pool,
+		pgstore.WithProjector(journalaudit.New(signallog.NewWriter(pool))),
+		pgstore.WithLegacyMirror(),
+	)
+	fence, err := js.AcquireOwner(context.Background(), string(h.startupGrant.Scope))
+	if err != nil {
+		return fmt.Errorf("acquire journal owner: %w", err)
+	}
+	reader, ok := h.backend.(runflow.TurnReader)
+	if !ok {
+		_ = js.Close()
+		return errors.New("the PostgreSQL backend does not expose the run reader")
+	}
+	h.journalStore = js
+	h.journalFence = fence
+	cfg.Journal = js
+	cfg.Fence = fence
+	cfg.Reader = reader
+	h.signalLine = "signal audit: enabled (M2 turns commit ExecutionJournal facts and an audit outbox; the background dispatcher projects one trace per turn into signal.signal_log; partitions come from vera-agent-maintain)"
+	return nil
+}
+
+// journalDispatchInterval is the outbox dispatcher cadence of the dev host.
+const journalDispatchInterval = 100 * time.Millisecond
+
+// startJournalDispatcher runs the outbox projector in the background. The
+// dispatcher never holds journal stream/trace locks: it reads due outbox rows,
+// appends the committed Signal through the signallog writer, and updates only
+// the outbox delivery metadata. A projection failure grows the visible gap and
+// never blocks a journal commit or changes a committed terminal outcome.
+func (h *devHost) startJournalDispatcher() {
+	ctx, cancel := context.WithCancel(context.Background())
+	h.journalCancel = cancel
+	h.journalDone = make(chan struct{})
+	go func() {
+		defer close(h.journalDone)
+		ticker := time.NewTicker(journalDispatchInterval)
+		defer ticker.Stop()
+		for {
+			drainCtx, drainCancel := context.WithTimeout(ctx, 30*time.Second)
+			_, err := h.journalStore.Drain(drainCtx, 64)
+			drainCancel()
+			if err != nil && ctx.Err() == nil {
+				log.Printf("journal dispatcher: outbox projection interrupted (class=gap); the gap stays visible")
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 }
 
 // selectSurfaces assembles the optional M3 controlled-change surface and the

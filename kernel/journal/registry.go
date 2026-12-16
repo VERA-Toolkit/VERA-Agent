@@ -128,6 +128,14 @@ var factRegistry = map[FactKind]FactSpec{
 			},
 		},
 	},
+	FactToolCallIntent: {
+		CountsAs: KindRun, WireVisible: false,
+		FromStates: []State{StateStreaming, StateStopping},
+		FactKeys: []string{
+			"tool_call_id", "tool", "tool_version", "fingerprint",
+			"proposal_version", "permit_version",
+		},
+	},
 	FactToolCallSettled: {
 		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventToolCallSettled,
 		FromStates: []State{StateStreaming, StateStopping},
@@ -148,6 +156,9 @@ var factRegistry = map[FactKind]FactSpec{
 		FactKeys: []string{
 			"session_id", "turn_id", "kind", "duration_ms", "content_length", "content_sha256",
 			"model", "prompt_tokens", "completion_tokens", "total_tokens", "segment",
+			// Wire read-face payload carried by the same fact (the audit
+			// projection only selects the bounded metadata keys above).
+			"outcome", "prefix_hash", "snapshot_bytes",
 		},
 		Audit: &AuditSpec{
 			Event: "context_compacted", Status: "completed", Topic: "context",
@@ -162,7 +173,7 @@ var factRegistry = map[FactKind]FactSpec{
 	FactContextCompactionFailed: {
 		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventContextCompactionFailed,
 		FromStates: []State{StateStreaming, StateStopping},
-		FactKeys:   []string{"session_id", "turn_id", "reason", "duration_ms"},
+		FactKeys:   []string{"session_id", "turn_id", "reason", "duration_ms", "outcome"},
 		Audit: &AuditSpec{
 			Event: "context_compaction_failed", Status: "failed", Topic: "context",
 			Source: "vera-agent", Destination: "vera-agent",

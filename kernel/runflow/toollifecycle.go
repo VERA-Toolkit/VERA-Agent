@@ -49,11 +49,21 @@ func (s *Service) executeToolRound(ctx context.Context, turn Turn, live *liveRun
 		}
 		pending = append(pending, pendingToolCall{proposal: proposal, precheck: precheck})
 	}
+	for _, call := range pending {
+		if call.precheck.Fatal != nil {
+			// A final policy decision that could not be committed is fatal: no
+			// other call in the batch may execute and the run must not complete.
+			return nil, toolRoundStats{}, fmt.Errorf("%w: %v", errPolicyDecisionUnrecorded, call.precheck.Fatal)
+		}
+	}
 
 	records := make([]toolCallRecord, 0, len(pending))
 	stats := toolRoundStats{Calls: len(pending)}
 	for _, call := range pending {
-		record := s.settleToolCall(ctx, turn, live, batchID, inputEpoch, call)
+		record, rerr := s.settleToolCall(ctx, turn, live, batchID, inputEpoch, call)
+		if rerr != nil {
+			return nil, toolRoundStats{}, rerr
+		}
 		switch {
 		case record.ToolDisposition == ToolExecuted:
 			stats.Executed++
@@ -130,7 +140,7 @@ func (b *toolRoundBudget) record(stats toolRoundStats) bool {
 // honestly; a Stop arriving while it is in flight cancels the run context so a
 // cancellation-aware executor can abort it, but the call is never rewritten as
 // a pre-action cancellation.
-func (s *Service) settleToolCall(ctx context.Context, turn Turn, live *liveRun, batchID string, inputEpoch int64, call pendingToolCall) toolCallRecord {
+func (s *Service) settleToolCall(ctx context.Context, turn Turn, live *liveRun, batchID string, inputEpoch int64, call pendingToolCall) (toolCallRecord, error) {
 	proposal := call.proposal
 	var (
 		disposition ToolDisposition
@@ -166,6 +176,11 @@ func (s *Service) settleToolCall(ctx context.Context, turn Turn, live *liveRun, 
 		// call; the call still settles honestly (the shell tool reports its
 		// host-observed kill reason), and an executor that does not implement
 		// ContextToolExecutor keeps the previous run-to-completion behaviour.
+		if s.journalBacked() {
+			if err := s.recordToolIntent(turn, live, proposal); err != nil {
+				return toolCallRecord{}, fmt.Errorf("%w: %v", errToolIntentUnrecorded, err)
+			}
+		}
 		s.cfg.Counters.addTool()
 		execution := s.executeTool(ctx, proposal.Tool, proposal.Arguments)
 		disposition, reason, result = SettleExecution(proposal, execution)
@@ -186,7 +201,7 @@ func (s *Service) settleToolCall(ctx context.Context, turn Turn, live *liveRun, 
 		record.OutputRef = DigestText(string(result.Output))
 		record.OutputBytes = len(result.Output)
 	}
-	return record
+	return record, nil
 }
 
 // executeTool invokes one admitted call through the cancellation-aware seam when
