@@ -168,10 +168,10 @@ func TestSessionTitleFormat(t *testing.T) {
 }
 
 func TestSchemaVersionAndMigrations(t *testing.T) {
-	if SchemaVersion != 9 {
-		t.Fatalf("SchemaVersion = %d; want 9", SchemaVersion)
+	if SchemaVersion != 10 {
+		t.Fatalf("SchemaVersion = %d; want 10", SchemaVersion)
 	}
-	var v2, v3, v4, v5, v6, v7, v9 *migration
+	var v2, v3, v4, v5, v6, v7, v9, v10 *migration
 	for i := range migrations {
 		switch migrations[i].version {
 		case 2:
@@ -188,6 +188,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 			v7 = &migrations[i]
 		case 9:
 			v9 = &migrations[i]
+		case 10:
+			v10 = &migrations[i]
 		}
 	}
 	if v2 == nil {
@@ -199,8 +201,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	if v4 == nil {
 		t.Fatal("v4 migration not found")
 	}
-	if migrations[len(migrations)-1].version != 9 {
-		t.Fatalf("last migration version = %d; want 9", migrations[len(migrations)-1].version)
+	if migrations[len(migrations)-1].version != 10 {
+		t.Fatalf("last migration version = %d; want 10", migrations[len(migrations)-1].version)
 	}
 
 	joinedV2 := strings.Join(v2.statements, "\n")
@@ -363,6 +365,42 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	for _, forbidden := range []string{"DELETE ", "DROP TABLE", "DROP COLUMN", "TRUNCATE"} {
 		if strings.Contains(strings.ToUpper(joinedV9), forbidden) {
 			t.Fatalf("v9 migration contains %q:\n%s", forbidden, joinedV9)
+		}
+	}
+
+	if v10 == nil {
+		t.Fatal("v10 migration not found")
+	}
+	joinedV10 := strings.Join(v10.statements, "\n")
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS agent.journal_owners",
+		"CREATE TABLE IF NOT EXISTS agent.journal_traces",
+		"CREATE TABLE IF NOT EXISTS agent.journal_streams",
+		"CREATE TABLE IF NOT EXISTS agent.journal_facts",
+		"CREATE TABLE IF NOT EXISTS agent.journal_ops",
+		"CREATE TABLE IF NOT EXISTS agent.journal_outbox",
+		"journal_one_terminal_fact_uq",
+		"WHERE kind IN ('run.completed','run.stopped','run.failed','run.unknown')",
+		"journal_stream_terminal_fk",
+		"FOREIGN KEY (stream_id, terminal_seq) REFERENCES agent.journal_facts (stream_id, seq)",
+		"journal_stream_terminal_chk",
+		"CHECK ((state IN ('completed','stopped','failed','unknown')) = (terminal_seq IS NOT NULL))",
+		"journal_run_input_uq",
+		"journal_run_request_uq",
+		"journal_case_external_uq",
+		"WHERE kind = 'run'",
+		"WHERE kind = 'case'",
+		"journal_outbox_pending_idx",
+	} {
+		if !strings.Contains(joinedV10, want) {
+			t.Fatalf("v10 migration missing %q:\n%s", want, joinedV10)
+		}
+	}
+	// v10 is pure addition: it creates new journal tables/constraints and
+	// must not touch any pre-existing table.
+	for _, forbidden := range []string{"DELETE FROM", "DROP TABLE", "DROP COLUMN", "TRUNCATE", "ALTER TABLE AGENT.TURNS", "ALTER TABLE AGENT.SESSIONS", "ALTER TABLE SIGNAL."} {
+		if strings.Contains(strings.ToUpper(joinedV10), forbidden) {
+			t.Fatalf("v10 migration contains %q:\n%s", forbidden, joinedV10)
 		}
 	}
 }

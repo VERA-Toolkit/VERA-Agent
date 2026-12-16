@@ -1,0 +1,551 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package journal
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// FactSpec declares one closed-registry fact kind: which stream it belongs to,
+// the states it may be appended in, the state it moves to (empty means it is
+// not a transition), its fact-plane payload keys, evidence requirement and the
+// audit projection mapping.
+type FactSpec struct {
+	CountsAs           StreamKind
+	WireVisible        bool
+	FromStates         []State
+	ToState            State
+	RequiresEvidence   bool
+	FactKeys           []string
+	InjectAuditEventID bool
+	Audit              *AuditSpec
+}
+
+// AuditSpec maps one fact kind onto its persisted audit projection. Event,
+// Status, Topic, Source and Destination are the fixed envelope values; a
+// variable status kind leaves Status empty and expects a "status" key in the
+// fact payload (policy.decision derives it from "decision"). Keys is the closed
+// set of every projected payload key, including "event", "status" and, when
+// injected, "audit_event_id". Builder output never contains a key outside Keys.
+type AuditSpec struct {
+	Event       string
+	Status      string
+	Topic       string
+	Source      string
+	Destination string
+	Keys        []string
+}
+
+const (
+	auditPriority = "P1"
+	projectorKind = "signal_log"
+)
+
+// runTransitions is the single run state transition table.
+var runTransitions = map[State][]State{
+	StateTurnStarted: {StateStreaming, StateStopping, StateFailed, StateUnknown},
+	StateStreaming:   {StateStopping, StateCompleted, StateFailed, StateUnknown},
+	StateStopping:    {StateCompleted, StateStopped, StateFailed, StateUnknown},
+}
+
+var factRegistry = map[FactKind]FactSpec{
+	FactInputAccepted: {
+		CountsAs: KindRun, WireVisible: false,
+		FactKeys: []string{"kind", "content_length", "content_sha256"},
+		Audit: &AuditSpec{
+			Event: "client_input_accepted", Status: "accepted", Topic: "input",
+			Source: "client", Destination: "vera-agent",
+			Keys: []string{"event", "status", "kind", "content_length"},
+		},
+	},
+	FactRunStarted: {
+		CountsAs: KindRun, WireVisible: true,
+		Audit: &AuditSpec{
+			Event: "turn_started", Status: "started", Topic: "turn",
+			Source: "vera-agent", Destination: "vera-agent",
+			Keys: []string{"event", "status"},
+		},
+	},
+	FactMessageStarted: {
+		CountsAs: KindRun, WireVisible: true,
+		FromStates: []State{StateTurnStarted}, ToState: StateStreaming,
+		FactKeys: []string{"message_id"},
+	},
+	FactMessageDelta: {
+		CountsAs: KindRun, WireVisible: true,
+		FromStates: []State{StateStreaming, StateStopping},
+		FactKeys:   []string{"message_id", "text"},
+		// S5: message deltas are never projected; body text stays on the fact plane.
+		Audit: nil,
+	},
+	FactMessageCompleted: {
+		CountsAs: KindRun, WireVisible: true,
+		FromStates: []State{StateStreaming, StateStopping},
+		FactKeys:   []string{"message_id", "digest", "length", "text"},
+		Audit: &AuditSpec{
+			Event: "message_completed", Status: "completed", Topic: "turn",
+			Source: "vera-agent", Destination: "vera-agent",
+			Keys: []string{"event", "status", "content_length", "content_sha256"},
+		},
+	},
+	FactModelDispatched: {
+		CountsAs: KindRun, WireVisible: false,
+		FromStates: []State{StateTurnStarted, StateStreaming},
+		FactKeys:   []string{"attempt"},
+		Audit: &AuditSpec{
+			Event: "router_dispatch", Status: "dispatched", Topic: "model",
+			Source: "vera-agent", Destination: "vera-router",
+			Keys: []string{"event", "status", "attempt"},
+		},
+	},
+	FactModelReplied: {
+		CountsAs: KindRun, WireVisible: false,
+		FromStates: []State{StateTurnStarted, StateStreaming, StateStopping},
+		FactKeys: []string{
+			"status", "reason", "attempt", "duration_ms", "content_length", "content_sha256",
+		},
+		Audit: &AuditSpec{
+			Event: "provider_reply", Status: "", Topic: "model",
+			Source: "vera-router", Destination: "vera-agent",
+			Keys: []string{
+				"event", "status", "attempt", "duration_ms", "reason",
+				"content_length", "content_sha256",
+			},
+		},
+	},
+	FactToolCallSettled: {
+		CountsAs: KindRun, WireVisible: true,
+		FromStates: []State{StateStreaming, StateStopping},
+		FactKeys: []string{
+			"tool_call_id", "tool", "tool_version", "fingerprint", "proposal_version",
+			"permit_version", "tool_disposition", "reason", "output_ref", "output_bytes",
+			"batch_id", "partial", "result",
+		},
+	},
+	FactToolBatchSettled: {
+		CountsAs: KindRun, WireVisible: true,
+		FromStates: []State{StateStreaming, StateStopping},
+		FactKeys:   []string{"batch_id", "round", "calls", "executed", "partial", "dispositions"},
+	},
+	FactContextCompacted: {
+		CountsAs: KindRun, WireVisible: true,
+		FromStates: []State{StateStreaming, StateStopping},
+		FactKeys: []string{
+			"session_id", "turn_id", "kind", "duration_ms", "content_length", "content_sha256",
+			"model", "prompt_tokens", "completion_tokens", "total_tokens", "segment",
+		},
+		Audit: &AuditSpec{
+			Event: "context_compacted", Status: "completed", Topic: "context",
+			Source: "vera-agent", Destination: "vera-agent",
+			Keys: []string{
+				"event", "status", "session_id", "turn_id", "kind", "duration_ms",
+				"content_length", "content_sha256", "model",
+				"prompt_tokens", "completion_tokens", "total_tokens",
+			},
+		},
+	},
+	FactContextCompactionFailed: {
+		CountsAs: KindRun, WireVisible: true,
+		FromStates: []State{StateStreaming, StateStopping},
+		FactKeys:   []string{"session_id", "turn_id", "reason", "duration_ms"},
+		Audit: &AuditSpec{
+			Event: "context_compaction_failed", Status: "failed", Topic: "context",
+			Source: "vera-agent", Destination: "vera-agent",
+			Keys: []string{
+				"event", "status", "reason", "session_id", "turn_id", "duration_ms",
+			},
+		},
+	},
+	FactRunStopping: {
+		CountsAs: KindRun, WireVisible: true,
+		FromStates: []State{StateTurnStarted, StateStreaming}, ToState: StateStopping,
+		Audit: &AuditSpec{
+			Event: "turn_stopping", Status: "stopping", Topic: "turn",
+			Source: "vera-agent", Destination: "vera-agent",
+			Keys: []string{"event", "status"},
+		},
+	},
+	FactRunCompleted: {
+		CountsAs: KindRun, WireVisible: true,
+		FromStates: []State{StateStreaming, StateStopping}, ToState: StateCompleted,
+		FactKeys: []string{"reason", "summary"},
+		Audit: &AuditSpec{
+			Event: "turn_completed", Status: "completed", Topic: "turn",
+			Source: "vera-agent", Destination: "vera-client",
+			Keys: []string{"event", "status", "reason"},
+		},
+	},
+	FactRunStopped: {
+		CountsAs: KindRun, WireVisible: true,
+		FromStates: []State{StateStopping}, ToState: StateStopped,
+		FactKeys: []string{"reason", "summary"},
+		Audit: &AuditSpec{
+			Event: "turn_interrupted", Status: "interrupted", Topic: "turn",
+			Source: "vera-agent", Destination: "vera-client",
+			Keys: []string{"event", "status", "reason"},
+		},
+	},
+	FactRunFailed: {
+		CountsAs: KindRun, WireVisible: true,
+		FromStates: []State{StateTurnStarted, StateStreaming, StateStopping}, ToState: StateFailed,
+		FactKeys: []string{"reason", "summary"},
+		Audit: &AuditSpec{
+			Event: "turn_failed", Status: "failed", Topic: "turn",
+			Source: "vera-agent", Destination: "vera-client",
+			Keys: []string{"event", "status", "reason"},
+		},
+	},
+	FactRunUnknown: {
+		CountsAs: KindRun, WireVisible: true,
+		FromStates: []State{StateTurnStarted, StateStreaming, StateStopping}, ToState: StateUnknown,
+		FactKeys: []string{"reason", "summary"},
+		Audit: &AuditSpec{
+			Event: "turn_unknown", Status: "unknown", Topic: "turn",
+			Source: "vera-agent", Destination: "vera-client",
+			Keys: []string{"event", "status", "reason"},
+		},
+	},
+	FactPolicyDecision: {
+		CountsAs: KindCase, WireVisible: false,
+		FactKeys: []string{
+			"decision_id", "capability_ref", "capability_digest", "tool", "decision",
+			"code", "axis", "target", "scope", "escalation", "enforcement", "tiers",
+		},
+		InjectAuditEventID: true,
+		Audit: &AuditSpec{
+			Event: "execution_policy_decision", Status: "", Topic: "execution-policy",
+			Source: "vera-agent", Destination: "vera-agent",
+			Keys: []string{
+				"event", "status", "decision", "code", "axis", "tool", "target", "scope",
+				"audit_event_id", "escalation", "enforcement", "tiers",
+			},
+		},
+	},
+	FactPolicyTierDeclared: {
+		CountsAs: KindCase, WireVisible: false,
+		FactKeys:           []string{"scope", "tiers"},
+		InjectAuditEventID: true,
+		Audit: &AuditSpec{
+			Event: "execution_policy_tier_declared", Status: "declared",
+			Topic: "execution-policy", Source: "vera-agent", Destination: "vera-agent",
+			Keys: []string{"event", "status", "scope", "audit_event_id", "tiers"},
+		},
+	},
+}
+
+// Spec returns the registry declaration for kind.
+func Spec(kind FactKind) (FactSpec, bool) {
+	spec, ok := factRegistry[kind]
+	return spec, ok
+}
+
+// FactKinds returns every registered fact kind in stable sorted order.
+func FactKinds() []FactKind {
+	kinds := make([]FactKind, 0, len(factRegistry))
+	for kind := range factRegistry {
+		kinds = append(kinds, kind)
+	}
+	sort.Slice(kinds, func(i, j int) bool { return kinds[i] < kinds[j] })
+	return kinds
+}
+
+// IsTerminalFact reports whether kind is one of the four run terminal facts.
+func IsTerminalFact(kind FactKind) bool {
+	switch kind {
+	case FactRunCompleted, FactRunStopped, FactRunFailed, FactRunUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// TerminalFactKind maps an Outcome terminal state to its fact kind.
+func TerminalFactKind(terminal string) (FactKind, error) {
+	switch terminal {
+	case TerminalCompleted:
+		return FactRunCompleted, nil
+	case TerminalStopped:
+		return FactRunStopped, nil
+	case TerminalFailed:
+		return FactRunFailed, nil
+	case TerminalUnknown:
+		return FactRunUnknown, nil
+	default:
+		return "", fmt.Errorf("%w: unknown terminal outcome %q", ErrInvalid, terminal)
+	}
+}
+
+// TerminalStateOf maps a terminal fact kind to its state.
+func TerminalStateOf(kind FactKind) (State, bool) {
+	switch kind {
+	case FactRunCompleted:
+		return StateCompleted, true
+	case FactRunStopped:
+		return StateStopped, true
+	case FactRunFailed:
+		return StateFailed, true
+	case FactRunUnknown:
+		return StateUnknown, true
+	default:
+		return "", false
+	}
+}
+
+// transitionAllowed reports whether from may legally move to to.
+func transitionAllowed(from, to State) bool {
+	for _, next := range runTransitions[from] {
+		if next == to {
+			return true
+		}
+	}
+	return false
+}
+
+// stateFromAllowed reports whether current is permitted by the spec's
+// FromStates (an empty list means any active run state).
+func stateFromAllowed(spec FactSpec, current State) bool {
+	if len(spec.FromStates) == 0 {
+		return current.Active()
+	}
+	for _, from := range spec.FromStates {
+		if from == current {
+			return true
+		}
+	}
+	return false
+}
+
+// ApplyFactState validates one fact against the stream kind and current state
+// and returns the resulting state.
+func ApplyFactState(streamKind StreamKind, current State, fact ValidatedFact) (State, error) {
+	spec := fact.Spec
+	if spec.CountsAs != streamKind {
+		return current, fmt.Errorf("%w: fact %s does not belong to a %s stream", ErrInvalid, fact.Kind, streamKind)
+	}
+	if streamKind == KindCase {
+		if spec.ToState != "" {
+			return current, fmt.Errorf("%w: case fact %s cannot transition state", ErrInvalid, fact.Kind)
+		}
+		return current, nil
+	}
+	if current.Terminal() {
+		return current, ErrAlreadyTerminal
+	}
+	if IsTerminalFact(fact.Kind) {
+		return current, fmt.Errorf("%w: terminal fact %s requires Finish", ErrInvalid, fact.Kind)
+	}
+	if !stateFromAllowed(spec, current) {
+		return current, fmt.Errorf("%w: fact %s is not allowed in state %s", ErrInvalid, fact.Kind, current)
+	}
+	if spec.ToState == "" {
+		return current, nil
+	}
+	if spec.ToState == current || !transitionAllowed(current, spec.ToState) {
+		return current, fmt.Errorf("%w: transition %s -> %s (%s) is not allowed", ErrInvalid, current, spec.ToState, fact.Kind)
+	}
+	return spec.ToState, nil
+}
+
+// ValidateFinishState checks whether current may move to the terminal fact kind.
+func ValidateFinishState(current State, kind FactKind) error {
+	spec, ok := factRegistry[kind]
+	if !ok || !IsTerminalFact(kind) {
+		return fmt.Errorf("%w: %s is not a terminal fact", ErrInvalid, kind)
+	}
+	if !current.Active() {
+		return ErrAlreadyTerminal
+	}
+	if !stateFromAllowed(spec, current) || !transitionAllowed(current, spec.ToState) {
+		return fmt.Errorf("%w: cannot finish from state %s with %s", ErrInvalid, current, kind)
+	}
+	return nil
+}
+
+// forbiddenFactKeys are credential-shaped fact-plane keys that are refused
+// everywhere, independent of the per-kind closed key set.
+var forbiddenFactKeys = map[string]bool{
+	"password": true, "passwd": true, "secret": true, "api_key": true, "apikey": true,
+	"authorization": true, "credential": true, "credentials": true, "private_key": true,
+	"client_secret": true, "api_secret": true, "access_token": true, "refresh_token": true,
+	"bearer_token": true,
+}
+
+// isForbiddenFactKey reports whether a fact-plane key may never be submitted.
+func isForbiddenFactKey(key string) bool {
+	lower := strings.ToLower(key)
+	if forbiddenFactKeys[lower] {
+		return true
+	}
+	return strings.Contains(lower, "password") || strings.Contains(lower, "secret")
+}
+
+// normalizePayload validates the fact-plane payload of kind and returns a
+// detached JSON object with normalized numbers. Caller-supplied audit_event_id
+// is refused when non-empty and otherwise dropped.
+func normalizePayload(kind FactKind, spec FactSpec, raw any) (map[string]any, error) {
+	if raw == nil {
+		return map[string]any{}, nil
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: fact %s payload is not JSON encodable: %v", ErrInvalid, kind, err)
+	}
+	decoded, err := decodeJSONValue(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("%w: fact %s payload is not valid JSON: %v", ErrInvalid, kind, err)
+	}
+	object, ok := decoded.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%w: fact %s payload must be a JSON object", ErrInvalid, kind)
+	}
+	allowed := make(map[string]bool, len(spec.FactKeys))
+	for _, key := range spec.FactKeys {
+		allowed[key] = true
+	}
+	for key, value := range object {
+		if key == "audit_event_id" {
+			if value != nil && value != "" {
+				return nil, fmt.Errorf("%w: fact %s payload must not carry audit_event_id", ErrInvalid, kind)
+			}
+			delete(object, key)
+			continue
+		}
+		if isForbiddenFactKey(key) {
+			return nil, fmt.Errorf("%w: fact %s payload key %q is a forbidden credential-shaped key", ErrInvalid, kind, key)
+		}
+		if !allowed[key] {
+			return nil, fmt.Errorf("%w: fact %s payload key %q is not in the fact-plane key set", ErrInvalid, kind, key)
+		}
+	}
+	return object, nil
+}
+
+// validateEvidence requires opaque non-empty kind/ref pairs for every supplied
+// evidence ref and enforces RequiresEvidence.
+func validateEvidence(kind FactKind, spec FactSpec, refs []EvidenceRef) ([]EvidenceRef, error) {
+	if spec.RequiresEvidence && len(refs) == 0 {
+		return nil, fmt.Errorf("%w: fact %s requires evidence refs", ErrInvalid, kind)
+	}
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	out := make([]EvidenceRef, 0, len(refs))
+	for i, ref := range refs {
+		if strings.TrimSpace(ref.Kind) == "" || strings.TrimSpace(ref.Ref) == "" {
+			return nil, fmt.Errorf("%w: fact %s evidence[%d] requires kind and ref", ErrInvalid, kind, i)
+		}
+		out = append(out, ref)
+	}
+	return out, nil
+}
+
+// auditStatus derives the projection status: the fixed AuditSpec.Status when
+// present, otherwise policy.decision's decision or the payload's status.
+func auditStatus(kind FactKind, spec FactSpec, payload map[string]any) (string, error) {
+	if spec.Audit == nil {
+		return "", fmt.Errorf("%w: fact %s has no audit projection", ErrInvalid, kind)
+	}
+	if spec.Audit.Status != "" {
+		return spec.Audit.Status, nil
+	}
+	statusKey := "status"
+	if kind == FactPolicyDecision {
+		statusKey = "decision"
+	}
+	raw, ok := payload[statusKey]
+	if !ok {
+		return "", fmt.Errorf("%w: fact %s payload is missing %q for its audit status", ErrInvalid, kind, statusKey)
+	}
+	status, ok := raw.(string)
+	if !ok || status == "" {
+		return "", fmt.Errorf("%w: fact %s audit status must be a non-empty string", ErrInvalid, kind)
+	}
+	return status, nil
+}
+
+// auditValue resolves one projected key from the fact-plane payload.
+func auditValue(kind FactKind, key string, payload map[string]any) (any, bool) {
+	switch key {
+	case "content_length":
+		if value, ok := payload["content_length"]; ok {
+			return value, true
+		}
+		value, ok := payload["length"]
+		return value, ok
+	case "content_sha256":
+		if value, ok := payload["content_sha256"]; ok {
+			return value, true
+		}
+		value, ok := payload["digest"]
+		return value, ok
+	case "tool":
+		if value, ok := payload["tool"]; ok {
+			return value, true
+		}
+		if ref, ok := payload["capability_ref"].(map[string]any); ok {
+			value, ok := ref["tool_name"]
+			return value, ok
+		}
+		return nil, false
+	default:
+		value, ok := payload[key]
+		return value, ok
+	}
+}
+
+// isAuditScalar reports whether v is a flat scalar allowed in an audit payload.
+func isAuditScalar(v any) bool {
+	switch v.(type) {
+	case nil, string, bool, json.Number, float64, float32,
+		int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return true
+	default:
+		return false
+	}
+}
+
+// buildAuditPayload constructs the complete flat projection payload for a
+// validated fact. When the fact injects audit_event_id the id is required and
+// is also placed into the fact-plane payload by FinalFactPayload.
+func buildAuditPayload(fact ValidatedFact, auditEventID string) (AuditMeta, map[string]any, error) {
+	spec := fact.Spec
+	if spec.Audit == nil {
+		return AuditMeta{}, nil, fmt.Errorf("%w: fact %s has no audit projection", ErrInvalid, fact.Kind)
+	}
+	status, err := auditStatus(fact.Kind, spec, fact.Payload)
+	if err != nil {
+		return AuditMeta{}, nil, err
+	}
+	if spec.InjectAuditEventID && auditEventID == "" {
+		return AuditMeta{}, nil, fmt.Errorf("%w: fact %s requires a journal-generated audit_event_id", ErrInvalid, fact.Kind)
+	}
+	out := map[string]any{"event": spec.Audit.Event, "status": status}
+	for _, key := range spec.Audit.Keys {
+		switch key {
+		case "event", "status":
+			continue
+		case "audit_event_id":
+			if !spec.InjectAuditEventID || auditEventID == "" {
+				return AuditMeta{}, nil, fmt.Errorf("%w: fact %s cannot project audit_event_id", ErrInvalid, fact.Kind)
+			}
+			out[key] = auditEventID
+			continue
+		}
+		value, ok := auditValue(fact.Kind, key, fact.Payload)
+		if !ok {
+			continue
+		}
+		if !isAuditScalar(value) {
+			return AuditMeta{}, nil, fmt.Errorf("%w: fact %s audit key %q is not a flat scalar", ErrInvalid, fact.Kind, key)
+		}
+		out[key] = value
+	}
+	meta := AuditMeta{
+		Event: spec.Audit.Event, Status: status, Topic: spec.Audit.Topic,
+		Source: spec.Audit.Source, Destination: spec.Audit.Destination, Priority: auditPriority,
+	}
+	return meta, out, nil
+}

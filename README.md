@@ -218,7 +218,7 @@ VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
   go run ./cmd/vera-agent-maintain -migrate
 ```
 
-`-migrate` 追加 schema 到 v9：v7 创建 `signal` schema 与按月 RANGE 分区的 `signal.signal_log` 父表并幂等确保当月与下月分区；v8 追加 bootstrap 执行层 `exec` schema 与 `exec.task_plans`/`exec.task_steps` 两表（bootstrap 不建跨 schema FK，差量见 doc19 §六）；v9 增加可变会话标题元数据 `title_source`/`title_version`/`title_updated_at`，把既有行回填为 `server`/0 并收紧标题约束（非空、≤80 字符、来源闭集）。`-check` 等值校验库已到最新 schema 版本。SQLite bootstrap 没有 exec 层：其上的 exec 调用显式返回 `execstore.ErrUnsupported`，不会静默成功。只补 signal 分区时用 `-signal-partitions`（正常启动从不隐式建分区或迁移）：
+`-migrate` 追加 schema 到 v10：v7 创建 `signal` schema 与按月 RANGE 分区的 `signal.signal_log` 父表并幂等确保当月与下月分区；v8 追加 bootstrap 执行层 `exec` schema 与 `exec.task_plans`/`exec.task_steps` 两表（bootstrap 不建跨 schema FK，差量见 doc19 §六）；v9 增加可变会话标题元数据 `title_source`/`title_version`/`title_updated_at`，把既有行回填为 `server`/0 并收紧标题约束（非空、≤80 字符、来源闭集）；v10 纯加法创建 ExecutionJournal EJ-1 的 `agent.journal_owners`/`journal_traces`/`journal_streams`/`journal_facts`/`journal_ops`/`journal_outbox`（终态事实 partial unique index、`terminal_seq` FK/CHECK、run/case 身份唯一索引；不改旧表，EJ-1 尚未接线 runflow/M3/group）。`-check` 等值校验库已到最新 schema 版本。SQLite bootstrap 没有 exec 层：其上的 exec 调用显式返回 `execstore.ErrUnsupported`，不会静默成功。只补 signal 分区时用 `-signal-partitions`（正常启动从不隐式建分区或迁移）：
 
 ```bash
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \

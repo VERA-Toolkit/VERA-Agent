@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Add the ExecutionJournal EJ-1 foundation (not yet wired into runflow, M3 or
+  group). PostgreSQL schema v10 is a pure additive migration creating the
+  `agent.journal_owners`, `journal_traces`, `journal_streams`, `journal_facts`,
+  `journal_ops` and `journal_outbox` tables, including the append-only fact
+  log, DDL-enforced single terminal fact per run stream, run/case identity
+  unique indexes, idempotency receipts and fixed audit outbox. The new
+  `kernel/journal` package owns the closed fact registry, run state machine,
+  owner-fenced write contracts, canonical request digests, journal-generated
+  `audit_event_id` injection and outbox dispatcher; `internal/pgstore`
+  implements the PostgreSQL adapter, fenced recovery and dedicated-connection
+  ownership lock, and `internal/journalaudit` projects committed outbox rows
+  onto the existing `signal.signal_log` writer with the frozen signal id,
+  timestamp and payload. Real PostgreSQL tests cover atomic commit, terminal
+  uniqueness, Stop/Cancel, fenced unknown recovery, stale fences and lock loss,
+  audit gap/retry, projection crash/ambiguous commit, policy decision audit
+  ids, idempotency conflicts, concurrent lock order and delta non-projection.
+
 - Add an opt-in LLM session title and a compaction refresh seam. With the new
   `--title-llm` host flag (default off), a session created together with its
   first input gets a model-generated title asynchronously after admission, so

@@ -310,6 +310,158 @@ var migrations = []migration{
 			`COMMENT ON COLUMN agent.sessions.title_updated_at IS 'Write time of the current title. For a session created together with its first input this equals created_at.'`,
 		},
 	},
+	{
+		version: 10,
+		statements: []string{
+			// ExecutionJournal EJ-1 (design v3 §4.1). Pure addition: new
+			// agent.journal_* tables only; no existing table, row or grant is
+			// touched. journal_facts is append-only and receives no UPDATE/DELETE
+			// grant; the terminal uniqueness invariant is enforced by DDL, not
+			// only by the service predicate.
+			`CREATE TABLE IF NOT EXISTS agent.journal_owners (
+				scope text PRIMARY KEY,
+				epoch bigint NOT NULL DEFAULT 0,
+				holder text NOT NULL,
+				updated_at timestamptz NOT NULL DEFAULT now(),
+				CONSTRAINT journal_owners_epoch_chk CHECK (epoch >= 0),
+				CONSTRAINT journal_owners_scope_chk CHECK (scope <> '')
+			)`,
+			`COMMENT ON TABLE agent.journal_owners IS 'ExecutionJournal scope ownership epoch (D8). AcquireOwner holds a session advisory lock on a dedicated connection and advances epoch in this table; every write command checks its fence against epoch with FOR SHARE.'`,
+			`CREATE TABLE IF NOT EXISTS agent.journal_traces (
+				trace_id uuid PRIMARY KEY,
+				next_ordinal bigint NOT NULL DEFAULT 1,
+				created_at timestamptz NOT NULL DEFAULT now(),
+				CONSTRAINT journal_traces_ordinal_chk CHECK (next_ordinal >= 1)
+			)`,
+			`COMMENT ON TABLE agent.journal_traces IS 'ExecutionJournal audit traces. The per-trace row lock serializes outbox ordinal and parent-signal assignment; next_ordinal is the next ordinal to allocate.'`,
+			`CREATE TABLE IF NOT EXISTS agent.journal_streams (
+				stream_id uuid PRIMARY KEY,
+				kind text NOT NULL,
+				scope text NOT NULL,
+				session_id uuid,
+				turn_id uuid,
+				run_id uuid,
+				message_id uuid,
+				external_key text,
+				request_operation_id text,
+				input_operation_id text,
+				trace_id uuid NOT NULL REFERENCES agent.journal_traces(trace_id),
+				state text NOT NULL,
+				last_seq bigint NOT NULL DEFAULT 0,
+				terminal_seq bigint,
+				owner_epoch bigint NOT NULL,
+				summary text NOT NULL DEFAULT '',
+				created_at timestamptz NOT NULL,
+				started_at timestamptz NOT NULL,
+				ended_at timestamptz,
+				request_sha256 text NOT NULL,
+				CONSTRAINT journal_streams_kind_chk CHECK (kind IN ('run','case')),
+				CONSTRAINT journal_streams_scope_chk CHECK (scope <> ''),
+				CONSTRAINT journal_streams_seq_chk CHECK (last_seq >= 0),
+				CONSTRAINT journal_streams_terminal_seq_chk CHECK (terminal_seq IS NULL OR terminal_seq >= 1),
+				CONSTRAINT journal_streams_owner_epoch_chk CHECK (owner_epoch >= 0),
+				CONSTRAINT journal_streams_request_sha_chk CHECK (request_sha256 <> ''),
+				CONSTRAINT journal_streams_kind_identity_chk CHECK (
+					(kind = 'run' AND session_id IS NOT NULL AND input_operation_id IS NOT NULL
+						AND request_operation_id IS NOT NULL)
+					OR
+					(kind = 'case' AND external_key IS NOT NULL AND external_key <> ''
+						AND input_operation_id IS NULL AND request_operation_id IS NULL)
+				),
+				CONSTRAINT journal_streams_state_kind_chk CHECK (
+					(kind = 'run' AND state IN ('turn-started','streaming','stopping','completed','stopped','failed','unknown'))
+					OR
+					(kind = 'case' AND state = '' AND terminal_seq IS NULL)
+				)
+			)`,
+			`COMMENT ON TABLE agent.journal_streams IS 'ExecutionJournal stream aggregate: run streams carry the run state machine, case streams are append-only with empty state. Run identity uses (session_id,input_operation_id) and (scope,request_operation_id); case identity uses (scope,external_key).'`,
+			`CREATE TABLE IF NOT EXISTS agent.journal_facts (
+				stream_id uuid NOT NULL REFERENCES agent.journal_streams(stream_id),
+				seq bigint NOT NULL,
+				fact_id text NOT NULL,
+				kind text NOT NULL,
+				at timestamptz NOT NULL,
+				payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+				evidence jsonb NOT NULL DEFAULT '[]'::jsonb,
+				PRIMARY KEY (stream_id, seq),
+				CONSTRAINT journal_facts_seq_chk CHECK (seq >= 1),
+				CONSTRAINT journal_facts_kind_chk CHECK (kind <> ''),
+				CONSTRAINT journal_facts_fact_id_uq UNIQUE (fact_id),
+				CONSTRAINT journal_facts_payload_chk CHECK (jsonb_typeof(payload) = 'object'),
+				CONSTRAINT journal_facts_evidence_chk CHECK (jsonb_typeof(evidence) = 'array')
+			)`,
+			`COMMENT ON TABLE agent.journal_facts IS 'ExecutionJournal append-only authoritative fact log. Rows are INSERT-only (no UPDATE/DELETE grant for the app role); audit_event_id in payload is written once, at INSERT, by the journal transaction.'`,
+			`CREATE UNIQUE INDEX journal_one_terminal_fact_uq
+				ON agent.journal_facts (stream_id)
+				WHERE kind IN ('run.completed','run.stopped','run.failed','run.unknown')`,
+			`CREATE TABLE IF NOT EXISTS agent.journal_ops (
+				stream_id uuid NOT NULL REFERENCES agent.journal_streams(stream_id),
+				op_kind text NOT NULL,
+				op_key text NOT NULL,
+				request_sha256 text NOT NULL,
+				result jsonb NOT NULL,
+				fact_seq bigint,
+				created_at timestamptz NOT NULL,
+				PRIMARY KEY (stream_id, op_kind, op_key),
+				CONSTRAINT journal_ops_kind_chk CHECK (op_kind IN ('record','finish','stop')),
+				CONSTRAINT journal_ops_key_chk CHECK (op_key <> ''),
+				CONSTRAINT journal_ops_sha_chk CHECK (request_sha256 <> ''),
+				CONSTRAINT journal_ops_fact_fk FOREIGN KEY (stream_id, fact_seq)
+					REFERENCES agent.journal_facts (stream_id, seq)
+			)`,
+			`COMMENT ON TABLE agent.journal_ops IS 'ExecutionJournal idempotency receipts for Record, Finish and RequestStop. Same op key with the same request digest replays the stored result; a different digest is a conflict.'`,
+			`CREATE TABLE IF NOT EXISTS agent.journal_outbox (
+				outbox_id uuid PRIMARY KEY,
+				trace_id uuid NOT NULL REFERENCES agent.journal_traces(trace_id),
+				ordinal bigint NOT NULL,
+				projection text NOT NULL,
+				signal_id uuid NOT NULL,
+				signal_ts timestamptz NOT NULL,
+				parent_signal_id uuid,
+				stream_id uuid NOT NULL REFERENCES agent.journal_streams(stream_id),
+				fact_seq bigint NOT NULL,
+				channel_type text NOT NULL,
+				source text NOT NULL,
+				destination text NOT NULL DEFAULT '',
+				topic text NOT NULL DEFAULT '',
+				priority text NOT NULL,
+				signal_payload jsonb NOT NULL,
+				delivered_at timestamptz,
+				attempts integer NOT NULL DEFAULT 0,
+				next_attempt_at timestamptz NOT NULL DEFAULT now(),
+				last_error_class text NOT NULL DEFAULT '',
+				created_at timestamptz NOT NULL DEFAULT now(),
+				CONSTRAINT journal_outbox_ordinal_chk CHECK (ordinal >= 1),
+				CONSTRAINT journal_outbox_attempts_chk CHECK (attempts >= 0),
+				CONSTRAINT journal_outbox_payload_chk CHECK (jsonb_typeof(signal_payload) = 'object'),
+				CONSTRAINT journal_outbox_projection_uq UNIQUE (stream_id, fact_seq, projection),
+				CONSTRAINT journal_outbox_trace_ordinal_uq UNIQUE (trace_id, ordinal),
+				CONSTRAINT journal_outbox_signal_uq UNIQUE (signal_id),
+				CONSTRAINT journal_outbox_fact_fk FOREIGN KEY (stream_id, fact_seq)
+					REFERENCES agent.journal_facts (stream_id, seq)
+			)`,
+			`CREATE INDEX journal_outbox_pending_idx
+				ON agent.journal_outbox (trace_id, ordinal)
+				WHERE delivered_at IS NULL`,
+			`COMMENT ON TABLE agent.journal_outbox IS 'ExecutionJournal audit intent written in the same transaction as its fact. The complete normalized Signal input (signal_id, signal_ts, parent, envelope, payload) is frozen at commit and re-encoded identically on every redelivery.'`,
+			`CREATE UNIQUE INDEX journal_run_input_uq
+				ON agent.journal_streams (session_id, input_operation_id) WHERE kind = 'run'`,
+			`CREATE UNIQUE INDEX journal_run_request_uq
+				ON agent.journal_streams (scope, request_operation_id) WHERE kind = 'run'`,
+			`CREATE UNIQUE INDEX journal_case_external_uq
+				ON agent.journal_streams (scope, external_key) WHERE kind = 'case'`,
+			`CREATE INDEX journal_streams_scope_idx
+				ON agent.journal_streams (scope, created_at ASC, stream_id ASC)`,
+			`ALTER TABLE agent.journal_streams
+				ADD CONSTRAINT journal_stream_terminal_fk
+				FOREIGN KEY (stream_id, terminal_seq) REFERENCES agent.journal_facts (stream_id, seq)`,
+			`ALTER TABLE agent.journal_streams
+				ADD CONSTRAINT journal_stream_terminal_chk
+				CHECK ((state IN ('completed','stopped','failed','unknown')) = (terminal_seq IS NOT NULL))`,
+			`COMMENT ON CONSTRAINT journal_stream_terminal_fk ON agent.journal_streams IS 'terminal_seq points at a committed fact of this same stream; the fact is inserted before the stream UPDATE.'`,
+			`COMMENT ON CONSTRAINT journal_stream_terminal_chk ON agent.journal_streams IS 'Terminal state and terminal_seq are set or absent together; combined with journal_one_terminal_fact_uq this makes a second terminal fact impossible at the DDL layer.'`,
+		},
+	},
 }
 
 // Migrate applies pending schema migrations under an advisory lock and records
