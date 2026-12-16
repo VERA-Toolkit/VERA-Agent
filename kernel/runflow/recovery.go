@@ -77,7 +77,15 @@ func (s *Service) readStreamFactsBounded(ctx context.Context, ref journal.Stream
 			return nil, err
 		}
 		for _, fact := range facts {
-			*bytesBudget -= int64(len(fact.Payload))
+			evidenceBytes := 0
+			if len(fact.Evidence) > 0 {
+				if raw, merr := json.Marshal(fact.Evidence); merr == nil {
+					evidenceBytes = len(raw)
+				}
+			}
+			// Charge payload and evidence bytes with the same accounting the
+			// PostgreSQL FactsPage metadata check applies.
+			*bytesBudget -= int64(len(fact.Payload) + evidenceBytes)
 			*factsBudget--
 			if *bytesBudget < 0 || *factsBudget < 0 {
 				return nil, continueError(ErrRecoveryBound, "run lineage exceeds the fact or byte bound")

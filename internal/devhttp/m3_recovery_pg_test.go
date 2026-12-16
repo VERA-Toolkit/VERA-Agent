@@ -418,6 +418,9 @@ func TestJournalPGM3RecoveryContinueAfterRestart(t *testing.T) {
 	if n := m3PGCount(t, pgB.raw, `SELECT count(*) FROM agent.journal_streams WHERE kind='run' AND scope=$1`, string(scope)); n != 2 {
 		t.Fatalf("run streams after idempotent continue retry = %d; want 2 (predecessor + one successor)", n)
 	}
+	if handle := pgB.h.m3live.handle(taskID); handle == nil || handle.run == nil || handle.run.watcherCount() != 1 {
+		t.Fatalf("continue replay registered a duplicate watcher (handle=%v)", handle)
+	}
 	// Wait for the successor to complete.
 	deadline := time.Now().Add(30 * time.Second)
 	for {

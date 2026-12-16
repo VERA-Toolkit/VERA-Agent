@@ -134,6 +134,13 @@ type m3RunHost struct {
 
 	mu     sync.Mutex
 	closed bool
+
+	// watchMu guards watched: at most one gate watcher goroutine is registered
+	// per run id for the lifetime of this run host. A replay or duplicate
+	// continue request never spawns a second watcher; m3WatchTaskRun/EndRun are
+	// themselves idempotent.
+	watchMu sync.Mutex
+	watched map[runflow.RunID]bool
 }
 
 // close stops every in-flight task-bound run and releases the service. It is
@@ -154,6 +161,32 @@ func (r *m3RunHost) close() {
 		r.shellCancel()
 	}
 	r.svc.Close()
+}
+
+// watchRunOnce starts the gate watcher of runID only if this run host has not
+// already registered one for that run. It reports whether a new goroutine was
+// started.
+func (r *m3RunHost) watchRunOnce(h *handler, state *m3TaskState, runID runflow.RunID) bool {
+	r.watchMu.Lock()
+	if r.watched == nil {
+		r.watched = make(map[runflow.RunID]bool)
+	}
+	if r.watched[runID] {
+		r.watchMu.Unlock()
+		return false
+	}
+	r.watched[runID] = true
+	r.watchMu.Unlock()
+	go h.m3WatchTaskRun(state, r, runID)
+	return true
+}
+
+// watcherCount reports how many distinct runs of this host have a registered
+// watcher (test/diagnostic read).
+func (r *m3RunHost) watcherCount() int {
+	r.watchMu.Lock()
+	defer r.watchMu.Unlock()
+	return len(r.watched)
 }
 
 // buildM3RunHost assembles the task-bound run service: the compiled read-only
@@ -749,7 +782,7 @@ func (h *handler) m3ContinueTaskRun(w http.ResponseWriter, r *http.Request) {
 		h.writeM3ContinueError(w, err)
 		return
 	}
-	go h.m3WatchTaskRun(state, run, started.Turn.RunID)
+	run.watchRunOnce(h, state, started.Turn.RunID)
 	view, err := run.svc.GetRun(r.Context(), run.scope, started.Turn.RunID)
 	if err != nil {
 		h.writeM3RunError(w, err)
@@ -914,9 +947,7 @@ func (h *handler) m3StartTaskTurn(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !replayed {
-		go h.m3WatchTaskRun(state, run, started.Turn.RunID)
-	}
+	run.watchRunOnce(h, state, started.Turn.RunID)
 	view, err := run.svc.GetRun(r.Context(), run.scope, started.Turn.RunID)
 	if err != nil {
 		h.writeM3RunError(w, err)

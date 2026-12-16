@@ -154,23 +154,26 @@ func (h *handler) m3ReconcileRecoveredOrphans(ctx context.Context, task controll
 	if jcfg.Journal == nil {
 		return m3RecoveryFail("run_list_unavailable")
 	}
-	views, err := jcfg.Journal.List(ctx, string(task.Scope), task.RunSessionID, journal.Cursor{}, 100)
+	newest, err := m3ScanNewestRunStream(ctx, jcfg.Journal, string(task.Scope), task.RunSessionID)
 	if err != nil {
+		if errors.Is(err, errM3RunScanBound) {
+			return m3RecoveryFail("orphan_run_scan_bound")
+		}
 		return m3RecoveryFail("run_list_unavailable")
 	}
-	var newest *journal.StreamView
-	for i := range views {
-		view := views[i]
-		if view.Kind != journal.KindRun || view.Scope != string(task.Scope) {
-			continue
-		}
-		if newest == nil || view.CreatedAt.After(newest.CreatedAt) ||
-			(view.CreatedAt.Equal(newest.CreatedAt) && view.ID > newest.ID) {
-			copied := view
-			newest = &copied
-		}
+	if newest == nil {
+		return nil
 	}
-	if newest == nil || newest.RunID == task.LatestRunID {
+	baseline, err := h.m3OrphanBaseline(ctx, task, jcfg)
+	if err != nil {
+		return err
+	}
+	if baseline != nil && !streamViewNewer(*newest, *baseline) {
+		// An older or equal run stream must never replace the bound LatestRunID
+		// (or a pre-task stream); only a strictly newer run can be an orphan.
+		return nil
+	}
+	if task.LatestRunID != "" && newest.RunID == task.LatestRunID {
 		return nil
 	}
 	kind, terminal := m3RunEndKindOf(newest.State)
@@ -197,6 +200,94 @@ func (h *handler) m3ReconcileRecoveredOrphans(ctx context.Context, task controll
 		return m3RecoveryFail("orphan_gate_reconcile_failed")
 	}
 	return nil
+}
+
+const (
+	m3OrphanScanPageSize = 100
+	m3OrphanScanMaxPages = 64
+)
+
+// errM3RunScanBound reports that paging could not establish the newest run
+// stream within the configured bound; recovery fails closed instead of guessing.
+var errM3RunScanBound = errors.New("devhttp: orphan run scan bound exceeded")
+
+// m3ScanNewestRunStream pages through every run stream of the session in the
+// journal's ascending (created_at, stream_id) order and returns the newest run.
+// It never treats the first page as complete: a full page advances the cursor
+// by (last.CreatedAt, last.StreamID). More than m3OrphanScanMaxPages pages or a
+// non-advancing cursor fails with errM3RunScanBound/no-progress errors.
+func m3ScanNewestRunStream(ctx context.Context, j journal.Journal, scope, session string) (*journal.StreamView, error) {
+	var newest *journal.StreamView
+	cursor := journal.Cursor{}
+	previous := ""
+	for pages := 0; ; pages++ {
+		if pages >= m3OrphanScanMaxPages {
+			return nil, errM3RunScanBound
+		}
+		views, err := j.List(ctx, scope, session, cursor, m3OrphanScanPageSize)
+		if err != nil {
+			return nil, err
+		}
+		for i := range views {
+			view := views[i]
+			if view.Kind != journal.KindRun || view.Scope != scope {
+				continue
+			}
+			if newest == nil || streamViewNewer(view, *newest) {
+				copied := view
+				newest = &copied
+			}
+		}
+		if len(views) < m3OrphanScanPageSize {
+			return newest, nil
+		}
+		last := views[len(views)-1]
+		if last.CreatedAt.IsZero() || last.ID == "" {
+			return nil, errors.New("devhttp: run list cursor is incomplete")
+		}
+		key := last.CreatedAt.UTC().Format("2006-01-02T15:04:05.999999999Z07:00") + "|" + last.ID
+		if key == previous {
+			return nil, errors.New("devhttp: run list cursor made no progress")
+		}
+		previous = key
+		cursor = journal.Cursor{CreatedAt: last.CreatedAt, StreamID: last.ID}
+	}
+}
+
+// streamViewNewer reports whether a is strictly newer than b in the journal's
+// (created_at, stream_id) order.
+func streamViewNewer(a, b journal.StreamView) bool {
+	if a.CreatedAt.After(b.CreatedAt) {
+		return true
+	}
+	return a.CreatedAt.Equal(b.CreatedAt) && a.ID > b.ID
+}
+
+// m3OrphanBaseline returns the stream that bounds which runs may be treated as
+// orphans: the bound LatestRunID's current stream view, or (when the task has
+// no LatestRunID yet) nil with the task's OpenedAt checked by the caller via
+// m3OrphanNewerThanTaskOpen.
+func (h *handler) m3OrphanBaseline(ctx context.Context, task controlledchange.Task, jcfg *M3JournalConfig) (*journal.StreamView, error) {
+	if task.LatestRunID == "" {
+		openedAt, err := time.Parse(time.RFC3339Nano, task.OpenedAt)
+		if err != nil {
+			return nil, m3RecoveryFail("orphan_run_baseline_unavailable")
+		}
+		return &journal.StreamView{CreatedAt: openedAt, ID: ""}, nil
+	}
+	resolver, ok := jcfg.Journal.(m3RunStreamResolver)
+	if !ok {
+		return nil, m3RecoveryFail("run_stream_unavailable")
+	}
+	ref, err := resolver.RunStream(ctx, task.Scope, runflow.RunID(task.LatestRunID))
+	if err != nil {
+		return nil, m3RecoveryFail("gate_run_unreadable")
+	}
+	view, err := jcfg.Journal.Get(ctx, ref)
+	if err != nil {
+		return nil, m3RecoveryFail("gate_run_unreadable")
+	}
+	return &view, nil
 }
 
 // m3RevalidateWorktree re-runs the full Reattach validation against the
