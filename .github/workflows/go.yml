@@ -206,7 +206,9 @@ jobs:
             TestJournalPGM3AmbiguousTaskOpenRequestMismatchRejected \
             TestJournalPGM3AmbiguousEvidenceEndRunRetries \
             TestJournalPGM3AmbiguousTaskOpenInterleavedEventsRetry \
-            TestJournalPGM3ConcurrentCommitReviewDecision; do
+            TestJournalPGM3ConcurrentCommitReviewDecision \
+            TestJournalPGM3AmbiguousPrecheckOutcomeUsesCommittedEvidence \
+            TestJournalPGM3ScopeIsolation; do
             case "$out" in
               *"--- PASS: $name"*) ;;
               *)

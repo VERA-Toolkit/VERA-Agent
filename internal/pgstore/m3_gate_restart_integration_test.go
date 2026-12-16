@@ -1795,3 +1795,453 @@ func TestJournalPGM3ConcurrentCommitReviewDecision(t *testing.T) {
 		t.Fatalf("review.decided facts = %d; want 1", n)
 	}
 }
+
+// ccOutcomePrechecker returns a scripted sequence of outcomes with a fresh
+// EvaluatedAt/ResultSHA on every call (production-like). It is used to prove
+// that an adopted committed evidence record, not a fresh divergent result,
+// decides outcomes after an ambiguous evidence commit.
+type ccOutcomePrechecker struct {
+	mu       sync.Mutex
+	calls    int
+	outcomes []m3precheck.Outcome
+}
+
+func (p *ccOutcomePrechecker) Precheck(_ context.Context, taskID string, candidate *m3workspace.Candidate) (*m3precheck.Result, error) {
+	p.mu.Lock()
+	n := p.calls
+	p.calls++
+	outcome := p.outcomes[len(p.outcomes)-1]
+	if n < len(p.outcomes) {
+		outcome = p.outcomes[n]
+	}
+	p.mu.Unlock()
+	var key controlledchange.CandidateKey
+	if candidate != nil {
+		key = candidate.Key()
+	}
+	return &m3precheck.Result{
+		SchemaVersion: 1, TaskID: taskID, Candidate: key, Outcome: outcome,
+		EvaluatedAt:  time.Now().UTC().Add(time.Duration(n+1) * time.Millisecond).Format(time.RFC3339Nano),
+		ResultSHA256: fmt.Sprintf("sha256:%064x", 0x3300+n),
+	}, nil
+}
+
+// TestJournalPGM3AmbiguousPrecheckOutcomeUsesCommittedEvidence proves P1
+// (outcome drift): the first precheck is FAILED and its evidence commits, but
+// the acknowledgement and immediate read-back fail. The retry produces a FRESH
+// PASSED precheck with a new timestamp/digest. The gate (and the public
+// Precheck result) must follow the already-committed failed evidence, never the
+// unrecorded fresh pass: gate precheck_failed, no verification evidence, no
+// passed precheck row. A second arm proves Precheck's returned result is the
+// committed one after an ambiguous retry.
+func TestJournalPGM3AmbiguousPrecheckOutcomeUsesCommittedEvidence(t *testing.T) {
+	ctx := context.Background()
+	p, js, clock := ej1Setup(t)
+
+	gateFacts := func(scope, status string) int {
+		return countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+			JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+			WHERE s.scope=$1 AND f.kind='gate.transitioned' AND f.payload->'gate'->>'status'=$2`, scope, status)
+	}
+	setup := func(t *testing.T, scope string, fence journal.OwnerFence, taskID string, pre *ccOutcomePrechecker, ver *ccFreshVerifier,
+		amb *ccAmbiguousStore, withRun bool,
+	) (*controlledchange.Service, string) {
+		t.Helper()
+		realStore, err := NewChangeStore(p, js, fence)
+		if err != nil {
+			t.Fatalf("NewChangeStore: %v", err)
+		}
+		realStore.WithClock(clock.Now)
+		amb.inner = realStore
+		candidate := ccTestCandidate(taskID, "diff-"+taskID+"\n")
+		ws := &ccTestWorkspace{tasks: map[string]*ccTestHandle{}, candidate: candidate}
+		svc, err := controlledchange.NewService(controlledchange.Config{
+			Store: amb, Workspace: ws, Prechecker: pre, Verifier: ver,
+			Reviews: p.NewStore(), VerifyManifest: m3verify.Manifest{}, Now: clock.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		task, err := svc.Open(ctx, controlledchange.OpenRequest{
+			TaskID: taskID, Scope: sessioninput.Scope(scope), TargetRepo: t.TempDir(),
+			BaselineCommit: candidate.BaselineCommit, WriteSet: m3workspace.WriteSet{Allow: []string{"internal/**"}},
+			Tiers: execpolicy.TaskContractTiers().String(), TraceID: ccNewUUID(t),
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if !withRun {
+			return svc, ""
+		}
+		jobID := ccNewUUID(t)
+		if _, err := svc.BeginTurn(ctx, taskID, jobID, "op-turn-1"); err != nil {
+			t.Fatalf("BeginTurn: %v", err)
+		}
+		at := clock.Now()
+		opened, err := js.Start(ctx, journal.StartSpec{
+			Fence: fence, Scope: scope, SessionID: ccNewUUID(t), TurnID: ccNewUUID(t), RunID: jobID,
+			MessageID: ccNewUUID(t), RequestOperationID: "req-" + jobID, InputOperationID: "in-" + jobID,
+			Trace: journal.TraceSpec{ID: task.TraceID},
+			First: []journal.FactDraft{
+				{Kind: journal.FactInputAccepted, At: at, Payload: map[string]any{"kind": "body", "content_length": 2}},
+				{Kind: journal.FactRunStarted, At: at},
+			},
+		})
+		if err != nil {
+			t.Fatalf("journal.Start(run): %v", err)
+		}
+		runRef := journal.StreamRef{Kind: journal.KindRun, ID: opened.Stream.ID}
+		if _, err := js.Record(ctx, fence, runRef, "", journal.FactDraft{
+			Kind: journal.FactMessageStarted, At: at, Payload: map[string]any{"message_id": opened.Stream.MessageID},
+		}); err != nil {
+			t.Fatalf("message.started: %v", err)
+		}
+		if _, err := js.Finish(ctx, fence, runRef, journal.Outcome{
+			Terminal: journal.TerminalCompleted, Summary: "done", OpKey: journal.OpKey("finish-" + jobID),
+		}); err != nil {
+			t.Fatalf("Finish(run): %v", err)
+		}
+		return svc, jobID
+	}
+
+	t.Run("EndRun_gate_follows_committed_failed_precheck", func(t *testing.T) {
+		scope := ej1Scope(t)
+		fence := mustAcquire(t, js, scope)
+		taskID := "task-ej3-outcome-" + ej1UUID(t)[:8]
+		pre := &ccOutcomePrechecker{outcomes: []m3precheck.Outcome{m3precheck.OutcomeFailed, m3precheck.OutcomePassed}}
+		ver := &ccFreshVerifier{}
+		amb := &ccAmbiguousStore{}
+		svc, jobID := setup(t, scope, fence, taskID, pre, ver, amb, true)
+		amb.mu.Lock()
+		amb.arm = func(record controlledchange.JournalRecord) bool {
+			return record.Kind == controlledchange.EventEvidenceAppended
+		}
+		amb.failEvidenceReadAfterAppend = true
+		amb.mu.Unlock()
+		if _, err := svc.EndRun(ctx, taskID, jobID, controlledchange.RunEnd{Kind: controlledchange.RunEndCompleted}); !errors.Is(err, controlledchange.ErrEvidenceStore) {
+			t.Fatalf("first EndRun error = %v; want ErrEvidenceStore", err)
+		}
+		// The committed evidence is the FAILED precheck (gate still running).
+		if n := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_evidence WHERE scope=$1 AND task_id=$2 AND kind='precheck' AND record::jsonb->'document'->>'outcome'='failed'`, scope, taskID); n != 1 {
+			t.Fatalf("committed failed precheck evidence rows = %d; want 1", n)
+		}
+		if live, err := svc.Get(ctx, taskID); err != nil || live.Gate.Status != controlledchange.GateRunning {
+			t.Fatalf("gate after ambiguous failed-precheck EndRun = %+v, %v; want running", live, err)
+		}
+		// Retry returns a FRESH PASSED precheck; adoption of committed failed
+		// evidence must decide the gate: precheck_failed, no verification.
+		gate, err := svc.EndRun(ctx, taskID, jobID, controlledchange.RunEnd{Kind: controlledchange.RunEndCompleted})
+		if err != nil {
+			t.Fatalf("EndRun retry = %v; want precheck_failed gate", err)
+		}
+		if gate.Status != controlledchange.GatePrecheckFailed || gate.Reason != controlledchange.PrecheckReasonFailed ||
+			gate.Verification != controlledchange.VerificationNotRun {
+			t.Fatalf("gate after outcome-drift retry = %+v; want precheck_failed/failed/not_run from committed failed evidence", gate)
+		}
+		if pre.calls != 2 {
+			t.Fatalf("prechecker calls = %d; want 2 (fresh passed result on retry was not recorded)", pre.calls)
+		}
+		if ver.calls != 0 {
+			t.Fatalf("verifier calls = %d; want 0 (committed failed precheck stops the gate)", ver.calls)
+		}
+		if n := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_evidence WHERE scope=$1 AND task_id=$2`, scope, taskID); n != 1 {
+			t.Fatalf("cc_evidence rows after outcome-drift retry = %d; want 1 (no new passed evidence appended)", n)
+		}
+		if n := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_evidence WHERE scope=$1 AND task_id=$2 AND kind='verification'`, scope, taskID); n != 0 {
+			t.Fatalf("verification evidence rows = %d; want 0", n)
+		}
+		if gateFacts(scope, "precheck_failed") != 1 || gateFacts(scope, "awaiting_review") != 0 || gateFacts(scope, "verification_error") != 0 {
+			t.Fatalf("gate facts = precheck_failed %d awaiting_review %d verification_error %d; want 1/0/0",
+				gateFacts(scope, "precheck_failed"), gateFacts(scope, "awaiting_review"), gateFacts(scope, "verification_error"))
+		}
+	})
+
+	t.Run("Precheck_returns_committed_result", func(t *testing.T) {
+		scope := ej1Scope(t)
+		fence := mustAcquire(t, js, scope)
+		taskID := "task-ej3-outcome-direct-" + ej1UUID(t)[:8]
+		pre := &ccOutcomePrechecker{outcomes: []m3precheck.Outcome{m3precheck.OutcomeFailed, m3precheck.OutcomePassed}}
+		ver := &ccFreshVerifier{}
+		amb := &ccAmbiguousStore{}
+		svc, _ := setup(t, scope, fence, taskID, pre, ver, amb, false)
+		amb.mu.Lock()
+		amb.arm = func(record controlledchange.JournalRecord) bool {
+			return record.Kind == controlledchange.EventEvidenceAppended
+		}
+		amb.failEvidenceReadAfterAppend = true
+		amb.mu.Unlock()
+		if _, err := svc.Precheck(ctx, taskID); !errors.Is(err, controlledchange.ErrEvidenceStore) {
+			t.Fatalf("first Precheck error = %v; want ErrEvidenceStore", err)
+		}
+		result, err := svc.Precheck(ctx, taskID)
+		if err != nil {
+			t.Fatalf("Precheck retry = %v", err)
+		}
+		if result.Outcome != m3precheck.OutcomeFailed {
+			t.Fatalf("Precheck retry result outcome = %q; want the committed failed outcome (not the fresh passed result)", result.Outcome)
+		}
+		if pre.calls != 2 {
+			t.Fatalf("prechecker calls = %d; want 2", pre.calls)
+		}
+		records, err := svc.EvidenceRecords(ctx, taskID)
+		if err != nil || len(records) != 1 {
+			t.Fatalf("evidence records after Precheck retry = %d, %v; want 1 committed failed precheck", len(records), err)
+		}
+		var committed m3precheck.Result
+		if err := json.Unmarshal(records[0].Document, &committed); err != nil || committed.Outcome != m3precheck.OutcomeFailed {
+			t.Fatalf("committed precheck document outcome = %q (err %v); want failed", committed.Outcome, err)
+		}
+	})
+}
+
+// TestJournalPGM3ScopeIsolation proves B1: all ControlledChange domain tables
+// and queries are isolated by the trusted access scope. Two ChangeStores with
+// different scopes/fences open the SAME task id concurrently (both succeed,
+// two rows), run independent gates/evidence chains/review bindings even with
+// identical operation ids, never read or alter each other's rows, and close
+// independently. A new-epoch continuation ensured for scope B never touches
+// scope A's streams.
+func TestJournalPGM3ScopeIsolation(t *testing.T) {
+	ctx := context.Background()
+	p, js, clock := ej1Setup(t)
+	scopeAStr, scopeBStr := ej1Scope(t), ej1Scope(t)
+	scopeA, scopeB := sessioninput.Scope(scopeAStr), sessioninput.Scope(scopeBStr)
+	fenceA := mustAcquire(t, js, scopeAStr)
+	fenceB := mustAcquire(t, js, scopeBStr)
+	mkStore := func(fence journal.OwnerFence) *ChangeStore {
+		t.Helper()
+		cs, err := NewChangeStore(p, js, fence)
+		if err != nil {
+			t.Fatalf("NewChangeStore: %v", err)
+		}
+		cs.WithClock(clock.Now)
+		return cs
+	}
+	csA, csB := mkStore(fenceA), mkStore(fenceB)
+	taskID := "shared-task-" + ej1UUID(t)[:8]
+	candA := ccTestCandidate(taskID, "diff-scope-A\n")
+	candB := ccTestCandidate(taskID, "diff-scope-B\n")
+	wsA := &ccTestWorkspace{tasks: map[string]*ccTestHandle{}, candidate: candA}
+	wsB := &ccTestWorkspace{tasks: map[string]*ccTestHandle{}, candidate: candB}
+	mkSvc := func(cs *ChangeStore, ws *ccTestWorkspace) *controlledchange.Service {
+		t.Helper()
+		svc, err := controlledchange.NewService(controlledchange.Config{
+			Store: cs, Workspace: ws, Prechecker: ccTestPrechecker{}, Verifier: ccTestVerifier{},
+			Reviews: p.NewStore(), VerifyManifest: m3verify.Manifest{}, Now: clock.Now,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		return svc
+	}
+	svcA, svcB := mkSvc(csA, wsA), mkSvc(csB, wsB)
+	mkReq := func(candidate *m3workspace.Candidate, scope sessioninput.Scope) controlledchange.OpenRequest {
+		return controlledchange.OpenRequest{
+			TaskID: taskID, Scope: scope, TargetRepo: t.TempDir(),
+			BaselineCommit: candidate.BaselineCommit, WriteSet: m3workspace.WriteSet{Allow: []string{"internal/**"}},
+			Tiers: execpolicy.TaskContractTiers().String(), TraceID: ccNewUUID(t),
+		}
+	}
+	// Parallel open of the SAME task id in two different scopes: both must succeed.
+	var wg sync.WaitGroup
+	var taskA, taskB controlledchange.Task
+	var errA, errB error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		taskA, errA = svcA.Open(ctx, mkReq(candA, scopeA))
+	}()
+	go func() {
+		defer wg.Done()
+		taskB, errB = svcB.Open(ctx, mkReq(candB, scopeB))
+	}()
+	wg.Wait()
+	if errA != nil || errB != nil {
+		t.Fatalf("parallel same-task open across scopes = A err %v / B err %v; want both success", errA, errB)
+	}
+	if taskA.Generation != 1 || taskB.Generation != 1 || taskA.Scope != scopeA || taskB.Scope != scopeB {
+		t.Fatalf("opens = A gen %d scope %s / B gen %d scope %s; want both gen 1 in their own scope", taskA.Generation, taskA.Scope, taskB.Generation, taskB.Scope)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_tasks WHERE task_id=$1 AND state='open'`, taskID); n != 2 {
+		t.Fatalf("cc_tasks open rows for the shared task id = %d; want 2 (scope A + scope B)", n)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_tasks WHERE scope=$1 AND task_id=$2`, scopeA, taskID); n != 1 {
+		t.Fatalf("cc_tasks rows in scope A = %d; want 1", n)
+	}
+	// Gate write in A must not touch B's row.
+	if gate, err := svcA.BeginTurn(ctx, taskID, ccNewUUID(t), "op-turn-A"); err != nil || gate.Status != controlledchange.GateRunning {
+		t.Fatalf("BeginTurn A = %+v, %v; want running", gate, err)
+	}
+	if liveB, err := svcB.Get(ctx, taskID); err != nil || liveB.Gate.Status != "" {
+		t.Fatalf("B task after A BeginTurn = %+v, %v; want its gate untouched (empty)", liveB, err)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_tasks WHERE scope=$1 AND task_id=$2 AND gate->>'status'='running'`, scopeAStr, taskID); n != 1 {
+		t.Fatalf("scope A running gate rows = %d; want 1", n)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_tasks WHERE scope=$1 AND task_id=$2 AND COALESCE(gate->>'status','')=''`, scopeBStr, taskID); n != 1 {
+		t.Fatalf("scope B rows with untouched gate = %d; want 1", n)
+	}
+	countEvidence := func(scope string) int {
+		return countJournalRows(t, p, `SELECT count(*) FROM agent.cc_evidence WHERE scope=$1 AND task_id=$2`, scope, taskID)
+	}
+	// Independent evidence chains (both starting at sequence 1) in the two scopes.
+	if _, err := svcA.Precheck(ctx, taskID); err != nil {
+		t.Fatalf("Precheck A: %v", err)
+	}
+	if _, err := svcA.Verify(ctx, taskID, "attempt-A", "owner-A"); err != nil {
+		t.Fatalf("Verify A: %v", err)
+	}
+	if countEvidence(scopeAStr) != 2 || countEvidence(scopeBStr) != 0 {
+		t.Fatalf("evidence rows after A = A %d / B %d; want 2/0", countEvidence(scopeAStr), countEvidence(scopeBStr))
+	}
+	if _, err := svcB.Precheck(ctx, taskID); err != nil {
+		t.Fatalf("Precheck B: %v", err)
+	}
+	if _, err := svcB.Verify(ctx, taskID, "attempt-B", "owner-B"); err != nil {
+		t.Fatalf("Verify B: %v", err)
+	}
+	if countEvidence(scopeAStr) != 2 || countEvidence(scopeBStr) != 2 {
+		t.Fatalf("evidence rows after B = A %d / B %d; want 2/2", countEvidence(scopeAStr), countEvidence(scopeBStr))
+	}
+	for _, scope := range []string{scopeAStr, scopeBStr} {
+		var minSeq, maxSeq int64
+		if err := p.pool.QueryRow(ctx, `SELECT min(sequence), max(sequence) FROM agent.cc_evidence WHERE scope=$1 AND task_id=$2`, scope, taskID).Scan(&minSeq, &maxSeq); err != nil {
+			t.Fatalf("evidence sequence range in scope %s: %v", scope, err)
+		}
+		if minSeq != 1 || maxSeq != 2 {
+			t.Fatalf("evidence sequences in scope %s = %d..%d; want 1..2 (per-scope chains)", scope, minSeq, maxSeq)
+		}
+	}
+	// Same operation id and same task id in both scopes: independent review rows,
+	// bindings and review.decided facts.
+	decA, errA := svcA.Decide(ctx, controlledchange.DecideRequest{
+		Scope: scopeA, OperationID: "op-shared", CandidateManifest: candA.ManifestJSON,
+		Decision: m3review.DecisionAccept, Reason: "scope A review", Actor: "reviewer",
+	})
+	if errA != nil || !decA.Bound {
+		t.Fatalf("Decide A = %+v, %v; want bound", decA, errA)
+	}
+	decB, errB := svcB.Decide(ctx, controlledchange.DecideRequest{
+		Scope: scopeB, OperationID: "op-shared", CandidateManifest: candB.ManifestJSON,
+		Decision: m3review.DecisionAccept, Reason: "scope B review", Actor: "reviewer",
+	})
+	if errB != nil || !decB.Bound {
+		t.Fatalf("Decide B = %+v, %v; want bound", decB, errB)
+	}
+	if decA.Record.DecisionID == decB.Record.DecisionID {
+		t.Fatalf("review decisions in scope A and B share decision id %s; want independent rows", decA.Record.DecisionID)
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.review_decisions WHERE operation_id='op-shared' AND scope IN ($1,$2)`, string(scopeA), string(scopeB)); n != 2 {
+		t.Fatalf("agent.review_decisions rows for the shared operation id across scopes = %d; want 2", n)
+	}
+	for _, tc := range []struct {
+		name      string
+		scope     sessioninput.Scope
+		decision  string
+		decisionA controlledchange.DecideResult
+	}{{"A", scopeA, decA.Record.DecisionID, decA}, {"B", scopeB, decB.Record.DecisionID, decB}} {
+		if n := countJournalRows(t, p, `SELECT count(*) FROM agent.cc_review_bindings WHERE scope=$1 AND task_id=$2 AND operation_id='op-shared' AND decision_id=$3::uuid`,
+			string(tc.scope), taskID, tc.decision); n != 1 {
+			t.Fatalf("cc_review_bindings rows in scope %s = %d; want 1", tc.name, n)
+		}
+		if n := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts f
+			JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+			WHERE s.scope=$1 AND f.kind='review.decided'`, string(tc.scope)); n != 1 {
+			t.Fatalf("review.decided facts in scope %s = %d; want 1", tc.name, n)
+		}
+	}
+	if b := svcA.ReviewBindings(taskID); len(b) != 1 || b[0].DecisionID != decA.Record.DecisionID {
+		t.Fatalf("ReviewBindings A = %+v; want only decision %s", b, decA.Record.DecisionID)
+	}
+	if b := svcB.ReviewBindings(taskID); len(b) != 1 || b[0].DecisionID != decB.Record.DecisionID {
+		t.Fatalf("ReviewBindings B = %+v; want only decision %s", b, decB.Record.DecisionID)
+	}
+	// Close A only: B remains open and usable.
+	if err := svcA.Close(ctx, taskID); err != nil {
+		t.Fatalf("Close A: %v", err)
+	}
+	var stateA, stateB string
+	if err := p.pool.QueryRow(ctx, `SELECT state FROM agent.cc_tasks WHERE scope=$1 AND task_id=$2`, string(scopeA), taskID).Scan(&stateA); err != nil {
+		t.Fatalf("read scope A state: %v", err)
+	}
+	if err := p.pool.QueryRow(ctx, `SELECT state FROM agent.cc_tasks WHERE scope=$1 AND task_id=$2`, string(scopeB), taskID).Scan(&stateB); err != nil {
+		t.Fatalf("read scope B state: %v", err)
+	}
+	if stateA != "closed" || stateB != "open" {
+		t.Fatalf("states after Close A = A %s / B %s; want closed/open (close is scope-local)", stateA, stateB)
+	}
+	if liveB, err := svcB.Get(ctx, taskID); err != nil || liveB.State != controlledchange.TaskStateOpen {
+		t.Fatalf("B Get after A Close = %+v, %v; want still open", liveB, err)
+	}
+	// New-epoch continuation for scope B must not touch scope A's streams/facts.
+	if err := js.Close(); err != nil {
+		t.Fatalf("close epoch A journal store: %v", err)
+	}
+	js2 := NewJournal(p, WithJournalClock(clock.Now), WithOutboxBackoff(func(int) time.Duration { return 0 }))
+	t.Cleanup(func() { _ = js2.Close() })
+	fenceB2, err := js2.AcquireOwner(ctx, scopeBStr)
+	if err != nil {
+		t.Fatalf("AcquireOwner(scope B epoch 2): %v", err)
+	}
+	if fenceB2.Epoch != fenceB.Epoch+1 {
+		t.Fatalf("scope B new epoch = %d; want %d", fenceB2.Epoch, fenceB.Epoch+1)
+	}
+	csB2, err := NewChangeStore(p, js2, fenceB2)
+	if err != nil {
+		t.Fatalf("NewChangeStore(scope B epoch 2): %v", err)
+	}
+	csB2.WithClock(clock.Now)
+	cont, err := csB2.EnsureTaskCaseStream(ctx, taskID, taskB.Generation)
+	if err != nil {
+		t.Fatalf("EnsureTaskCaseStream(scope B): %v", err)
+	}
+	wantContKey := fmt.Sprintf("task:%s:gen:%d:epoch:%d", taskID, taskB.Generation, fenceB2.Epoch)
+	if cont.ExternalKey != wantContKey || cont.Scope != string(scopeB) || cont.OwnerEpoch != fenceB2.Epoch {
+		t.Fatalf("continuation stream = scope %s key %s owner_epoch %d; want scope %s key %s epoch %d",
+			cont.Scope, cont.ExternalKey, cont.OwnerEpoch, scopeB, wantContKey, fenceB2.Epoch)
+	}
+	countContinuations := func(scope sessioninput.Scope) int {
+		return countJournalRows(t, p, `SELECT count(*) FROM agent.journal_streams
+			WHERE scope=$1 AND kind='case' AND left(external_key, length($2))=$2 AND external_key LIKE '%:epoch:%'`,
+			string(scope), "task:"+taskID)
+	}
+	if countContinuations(scopeB) != 1 || countContinuations(scopeA) != 0 {
+		t.Fatalf("continuation streams = B %d / A %d; want 1/0 (lazy continuation is scope-local)", countContinuations(scopeB), countContinuations(scopeA))
+	}
+	// Evidence read-back under scope B's new ChangeStore returns only B's records.
+	evB, found, err := csB2.CommittedEvidence(ctx, taskID, taskB.Generation)
+	if err != nil || !found || len(evB) != 2 {
+		t.Fatalf("CommittedEvidence B = %d rows, found %v, err %v; want 2", len(evB), found, err)
+	}
+	for _, rec := range evB {
+		if rec.Candidate != candB.Key() {
+			t.Fatalf("scope B evidence read back candidate %s; want only B's candidate", rec.Candidate.ManifestSHA256)
+		}
+	}
+	// Close B via a fresh Service after the epoch change; B closes, A stays closed.
+	svcB2 := mkSvc(csB2, wsB)
+	if _, err := svcB2.Get(ctx, taskID); err != nil {
+		t.Fatalf("Get B after scope B replay: %v", err)
+	}
+	if err := svcB2.Close(ctx, taskID); err != nil {
+		t.Fatalf("Close B: %v", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		scope sessioninput.Scope
+	}{{"A", scopeA}, {"B", scopeB}} {
+		var state string
+		if err := p.pool.QueryRow(ctx, `SELECT state FROM agent.cc_tasks WHERE scope=$1 AND task_id=$2`, string(tc.scope), taskID).Scan(&state); err != nil {
+			t.Fatalf("read scope %s final state: %v", tc.name, err)
+		}
+		if state != "closed" {
+			t.Fatalf("scope %s final state = %s; want closed", tc.name, state)
+		}
+		if n := countEvidence(string(tc.scope)); n != 2 {
+			t.Fatalf("scope %s evidence rows at end = %d; want 2 (unchanged)", tc.name, n)
+		}
+	}
+	if n := countJournalRows(t, p, `SELECT count(*) FROM agent.review_decisions WHERE operation_id='op-shared' AND scope IN ($1,$2)`, string(scopeA), string(scopeB)); n != 2 {
+		t.Fatalf("review rows at end = %d; want 2", n)
+	}
+}

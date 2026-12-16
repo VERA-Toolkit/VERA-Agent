@@ -379,26 +379,38 @@ func (s *Service) Precheck(ctx context.Context, taskID string) (*m3precheck.Resu
 		}
 		return nil, err
 	}
-	if err := s.recordPrecheckResult(ctx, task, result); err != nil {
+	stored, err := s.recordPrecheckResult(ctx, task, result)
+	if err != nil {
 		return nil, err
 	}
-	return result, nil
+	return stored, nil
 }
 
-func (s *Service) recordPrecheckResult(ctx context.Context, task Task, result *m3precheck.Result) error {
+// recordPrecheckResult records the precheck result and returns the result
+// represented by the effective (newly committed or already-committed adopted)
+// evidence record. Callers deciding outcomes (Precheck, the automatic gate)
+// must use the returned result, never a fresh result that was not recorded.
+func (s *Service) recordPrecheckResult(ctx context.Context, task Task, result *m3precheck.Result) (*m3precheck.Result, error) {
 	if result == nil {
-		return fmt.Errorf("%w: precheck returned no result", ErrInvalid)
+		return nil, fmt.Errorf("%w: precheck returned no result", ErrInvalid)
 	}
 	if result.TaskID != "" && result.TaskID != task.TaskID {
-		return fmt.Errorf("%w: precheck result is for another task", ErrInvalid)
+		return nil, fmt.Errorf("%w: precheck result is for another task", ErrInvalid)
 	}
 	document, err := json.Marshal(result)
 	if err != nil {
-		return fmt.Errorf("controlledchange: encode precheck result: %w", err)
+		return nil, fmt.Errorf("controlledchange: encode precheck result: %w", err)
 	}
 	observedAt := evidenceObservedAt(result.EvaluatedAt, s.now())
-	_, err = s.recordEvidence(ctx, task.TaskID, task.Generation, EvidencePrecheck, result.Candidate, result.ResultSHA256, document, observedAt)
-	return err
+	record, err := s.recordEvidence(ctx, task.TaskID, task.Generation, EvidencePrecheck, result.Candidate, result.ResultSHA256, document, observedAt)
+	if err != nil {
+		return nil, err
+	}
+	var committed m3precheck.Result
+	if err := decodeEvidenceDocument(record, &committed); err != nil {
+		return nil, fmt.Errorf("%w: decode committed precheck evidence", ErrStoreCorrupt)
+	}
+	return &committed, nil
 }
 
 // Verify runs the injected fixed verification on the live candidate and
@@ -428,21 +440,11 @@ func (s *Service) Verify(ctx context.Context, taskID, attemptID, owner string) (
 		}
 		return nil, err
 	}
-	if result == nil {
-		return nil, fmt.Errorf("%w: verification returned no result", ErrInvalid)
-	}
-	if result.TaskID != "" && result.TaskID != task.TaskID {
-		return nil, fmt.Errorf("%w: verification result is for another task", ErrInvalid)
-	}
-	document, err := json.Marshal(result)
+	stored, err := s.recordAutoVerification(ctx, task, result)
 	if err != nil {
-		return nil, fmt.Errorf("controlledchange: encode verification result: %w", err)
-	}
-	observedAt := evidenceObservedAt(firstNonEmptyStamp(result.FinishedAt, result.StartedAt), s.now())
-	if _, err := s.recordEvidence(ctx, task.TaskID, task.Generation, EvidenceVerification, result.Candidate, result.ResultSHA256, document, observedAt); err != nil {
 		return nil, err
 	}
-	return result, nil
+	return stored, nil
 }
 
 // recordCancelledVerify records the not_run attempt of a request the host
@@ -523,10 +525,12 @@ func (s *Service) recordEvidence(ctx context.Context, taskID string, generation 
 				if last.Sequence == record.Sequence && last.PrevSHA256 == record.PrevSHA256 &&
 					last.TaskID == taskID && last.Generation == generation &&
 					last.Kind == kind && last.Candidate == candidate {
-					readCancel()
-					cancel()
-					s.appendEvidenceRecordMemoryLocked(last)
-					return cloneEvidenceRecord(last), nil
+					if verr := validateEvidenceRecord(last); verr == nil {
+						readCancel()
+						cancel()
+						s.appendEvidenceRecordMemoryLocked(last)
+						return cloneEvidenceRecord(last), nil
+					}
 				}
 			}
 		}
@@ -581,6 +585,9 @@ func (s *Service) reconcileCommittedEvidenceLocked(ctx context.Context, reader E
 			rec.PrevSHA256 != previous || rec.RecordSHA256 == "" || !rec.Kind.Valid() ||
 			rec.RecordedAt == "" || len(rec.Document) == 0 || !json.Valid(rec.Document) {
 			return EvidenceRecord{}, false, fmt.Errorf("%w: committed evidence chain is broken at sequence %d", ErrStoreCorrupt, next)
+		}
+		if err := validateEvidenceRecord(rec); err != nil {
+			return EvidenceRecord{}, false, fmt.Errorf("%w: committed evidence at sequence %d: %v", ErrStoreCorrupt, rec.Sequence, err)
 		}
 		previous = rec.RecordSHA256
 		next++

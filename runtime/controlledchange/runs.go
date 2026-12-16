@@ -195,48 +195,60 @@ func (s *Service) completeRunGate(ctx context.Context, task Task) (Gate, error) 
 	if err != nil {
 		return terminalGate(GatePrecheckError, "precheck_host_error", VerificationNotRun), nil
 	}
-	if err := s.recordPrecheckResult(ctx, task, precheck); err != nil {
+	committedPrecheck, err := s.recordPrecheckResult(ctx, task, precheck)
+	if err != nil {
 		if errors.Is(err, ErrEvidenceStore) {
 			return Gate{}, err
 		}
 		return terminalGate(GatePrecheckError, "precheck_host_error", VerificationNotRun), nil
 	}
-	if !precheck.Passed() {
-		return terminalGate(GatePrecheckFailed, PrecheckFailedReason(precheck), VerificationNotRun), nil
+	// Decide the gate on the effective evidence record (which may be the
+	// already-committed record adopted by reconciliation), never on a fresh
+	// result that was not recorded.
+	if !committedPrecheck.Passed() {
+		return terminalGate(GatePrecheckFailed, PrecheckFailedReason(committedPrecheck), VerificationNotRun), nil
 	}
 	verified, err := s.cfg.Verifier.Verify(ctx, task.TaskID, candidate, AutoAttemptID(task.LatestRunID), AutoVerifyOwner)
 	if err != nil {
 		return terminalGate(GateVerificationError, "verify_host_error", VerificationError), nil
 	}
-	if err := s.recordAutoVerification(ctx, task, verified); err != nil {
+	committedVerified, err := s.recordAutoVerification(ctx, task, verified)
+	if err != nil {
 		if errors.Is(err, ErrEvidenceStore) {
 			return Gate{}, err
 		}
 		return terminalGate(GateVerificationError, "verify_host_error", VerificationError), nil
 	}
 	reason := ""
-	if !verified.Passed() {
-		reason = string(verified.Outcome)
+	if !committedVerified.Passed() {
+		reason = string(committedVerified.Outcome)
 	}
-	return terminalGate(GateAwaitingReview, reason, VerificationOf(verified)), nil
+	return terminalGate(GateAwaitingReview, reason, VerificationOf(committedVerified)), nil
 }
 
 // recordAutoVerification appends the automatic verification result. A nil
 // result is a host error rather than evidence.
-func (s *Service) recordAutoVerification(ctx context.Context, task Task, verified *m3verify.Result) error {
+func (s *Service) recordAutoVerification(ctx context.Context, task Task, verified *m3verify.Result) (*m3verify.Result, error) {
 	if verified == nil {
-		return fmt.Errorf("%w: verification returned no result", ErrInvalid)
+		return nil, fmt.Errorf("%w: verification returned no result", ErrInvalid)
 	}
 	if verified.TaskID != "" && verified.TaskID != task.TaskID {
-		return fmt.Errorf("%w: verification result is for another task", ErrInvalid)
+		return nil, fmt.Errorf("%w: verification result is for another task", ErrInvalid)
 	}
 	document, err := json.Marshal(verified)
 	if err != nil {
-		return fmt.Errorf("controlledchange: encode verification result: %w", err)
+		return nil, fmt.Errorf("controlledchange: encode verification result: %w", err)
 	}
 	observedAt := evidenceObservedAt(firstNonEmptyStamp(verified.FinishedAt, verified.StartedAt), s.now())
-	_, err = s.recordEvidence(ctx, task.TaskID, task.Generation, EvidenceVerification, verified.Candidate, verified.ResultSHA256, document, observedAt)
-	return err
+	record, err := s.recordEvidence(ctx, task.TaskID, task.Generation, EvidenceVerification, verified.Candidate, verified.ResultSHA256, document, observedAt)
+	if err != nil {
+		return nil, err
+	}
+	var committed m3verify.Result
+	if err := decodeEvidenceDocument(record, &committed); err != nil {
+		return nil, fmt.Errorf("%w: decode committed verification evidence", ErrStoreCorrupt)
+	}
+	return &committed, nil
 }
 
 // commitGate persists one gate transition for the still-running latest run.

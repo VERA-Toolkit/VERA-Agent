@@ -153,21 +153,25 @@ func (s *ChangeStore) CommittedEvidence(ctx context.Context, taskID string, gene
 	if err := s.validateActiveOwner(ctx); err != nil {
 		return nil, false, err
 	}
-	rows, err := s.pool.pool.Query(ctx, `SELECT record FROM agent.cc_evidence
-		WHERE task_id = $1 AND generation = $2 ORDER BY sequence ASC`, taskID, generation)
+	rows, err := s.pool.pool.Query(ctx, `SELECT record, record_sha256 FROM agent.cc_evidence
+		WHERE scope = $1 AND task_id = $2 AND generation = $3 ORDER BY sequence ASC`,
+		s.fence.Scope, taskID, generation)
 	if err != nil {
 		return nil, false, fmt.Errorf("%w: read committed evidence: %v", journal.ErrStore, err)
 	}
 	defer rows.Close()
 	out := make([]controlledchange.EvidenceRecord, 0)
 	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
+		var raw, columnSHA string
+		if err := rows.Scan(&raw, &columnSHA); err != nil {
 			return nil, false, fmt.Errorf("%w: scan committed evidence: %v", journal.ErrStore, err)
 		}
 		var rec controlledchange.EvidenceRecord
 		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
 			return nil, false, fmt.Errorf("%w: decode committed evidence: %v", controlledchange.ErrStoreCorrupt, err)
+		}
+		if columnSHA == "" || rec.RecordSHA256 != columnSHA {
+			return nil, false, fmt.Errorf("%w: committed evidence record digest column does not match the record at sequence %d", controlledchange.ErrStoreCorrupt, rec.Sequence)
 		}
 		out = append(out, rec)
 	}
@@ -319,7 +323,7 @@ func (s *ChangeStore) appendTaskOpened(ctx context.Context, record controlledcha
 		(task_id, generation, scope, target_repo, repo_ref, baseline_commit, write_set_digest,
 		 tiers, trace_id, opened_at, gate, state)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::uuid, $10, $11::jsonb, 'open')
-		ON CONFLICT (task_id, generation) DO NOTHING`,
+		ON CONFLICT (scope, task_id, generation) DO NOTHING`,
 		task.TaskID, task.Generation, string(task.Scope), task.TargetRepo, task.RepoRef,
 		task.BaselineCommit, task.WriteSetDigest, task.Tiers, task.TraceID, openedAt,
 		string(gate))
@@ -373,8 +377,9 @@ func (s *ChangeStore) appendTaskClosed(ctx context.Context, record controlledcha
 	defer func() { _ = tx.Rollback(ctx) }()
 	opKey := "closed:" + event.TaskID + ":" + fmt.Sprint(event.Generation)
 	var taskState string
-	err = tx.QueryRow(ctx, `SELECT state FROM agent.cc_tasks WHERE task_id = $1 AND generation = $2 FOR UPDATE`,
-		event.TaskID, event.Generation).Scan(&taskState)
+	err = tx.QueryRow(ctx, `SELECT state FROM agent.cc_tasks
+		WHERE scope = $1 AND task_id = $2 AND generation = $3 FOR UPDATE`,
+		s.fence.Scope, event.TaskID, event.Generation).Scan(&taskState)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return controlledchange.ErrTaskNotFound
 	}
@@ -396,9 +401,9 @@ func (s *ChangeStore) appendTaskClosed(ctx context.Context, record controlledcha
 		return fmt.Errorf("%w: task generation is closed without a committed close receipt", controlledchange.ErrStoreCorrupt)
 	}
 	tag, err := tx.Exec(ctx, `UPDATE agent.cc_tasks
-		SET state = 'closed', closed_at = $3, close_reason = $4
-		WHERE task_id = $1 AND generation = $2 AND state = 'open'`,
-		event.TaskID, event.Generation, at, event.Reason)
+		SET state = 'closed', closed_at = $4, close_reason = $5
+		WHERE scope = $1 AND task_id = $2 AND generation = $3 AND state = 'open'`,
+		s.fence.Scope, event.TaskID, event.Generation, at, event.Reason)
 	if err != nil {
 		return fmt.Errorf("%w: close cc_tasks: %v", journal.ErrStore, err)
 	}
@@ -466,10 +471,10 @@ func (s *ChangeStore) appendGateChanged(ctx context.Context, record controlledch
 		return fmt.Errorf("%w: gate: %v", controlledchange.ErrStoreInvalid, err)
 	}
 	tag, err := tx.Exec(ctx, `UPDATE agent.cc_tasks
-		SET gate = $3::jsonb, latest_run_id = $4,
-			latest_operation_id = CASE WHEN $5 = '' THEN latest_operation_id ELSE $5 END
-		WHERE task_id = $1 AND generation = $2 AND state = 'open'`,
-		event.TaskID, event.Generation, string(gateJSON), event.RunID, event.OperationID)
+		SET gate = $4::jsonb, latest_run_id = $5,
+			latest_operation_id = CASE WHEN $6 = '' THEN latest_operation_id ELSE $6 END
+		WHERE scope = $1 AND task_id = $2 AND generation = $3 AND state = 'open'`,
+		s.fence.Scope, event.TaskID, event.Generation, string(gateJSON), event.RunID, event.OperationID)
 	if err != nil {
 		return fmt.Errorf("%w: update cc_tasks gate: %v", journal.ErrStore, err)
 	}
@@ -538,10 +543,10 @@ func (s *ChangeStore) appendEvidence(ctx context.Context, record controlledchang
 		return err
 	}
 	tag, err := tx.Exec(ctx, `INSERT INTO agent.cc_evidence
-		(task_id, generation, sequence, kind, record_sha256, record, recorded_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (task_id, generation, sequence) DO NOTHING`,
-		ev.TaskID, ev.Generation, ev.Sequence, string(ev.Kind), ev.RecordSHA256,
+		(scope, task_id, generation, sequence, kind, record_sha256, record, recorded_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (scope, task_id, generation, sequence) DO NOTHING`,
+		s.fence.Scope, ev.TaskID, ev.Generation, ev.Sequence, string(ev.Kind), ev.RecordSHA256,
 		string(record.Payload), at)
 	if err != nil {
 		return fmt.Errorf("%w: insert cc_evidence: %v", journal.ErrStore, err)
@@ -554,8 +559,8 @@ func (s *ChangeStore) appendEvidence(ctx context.Context, record controlledchang
 		// content for an already committed sequence is a genuine conflict.
 		var existingSHA string
 		if err := tx.QueryRow(ctx, `SELECT record_sha256 FROM agent.cc_evidence
-			WHERE task_id=$1 AND generation=$2 AND sequence=$3`,
-			ev.TaskID, ev.Generation, ev.Sequence).Scan(&existingSHA); err != nil {
+			WHERE scope=$1 AND task_id=$2 AND generation=$3 AND sequence=$4`,
+			s.fence.Scope, ev.TaskID, ev.Generation, ev.Sequence).Scan(&existingSHA); err != nil {
 			return fmt.Errorf("%w: read existing evidence record: %v", journal.ErrStore, err)
 		}
 		if existingSHA != ev.RecordSHA256 {
@@ -621,7 +626,7 @@ func (s *ChangeStore) appendReviewBinding(ctx context.Context, record controlled
 	if err := s.lockOpenTaskTx(ctx, tx, binding.TaskID, binding.Generation); err != nil {
 		return err
 	}
-	if err := insertCCReviewBindingTx(ctx, tx, binding, at); err != nil {
+	if err := insertCCReviewBindingTx(ctx, tx, s.fence.Scope, binding, at); err != nil {
 		return err
 	}
 	if _, err := s.appendEventFactTx(ctx, tx, binding.TaskID, binding.Generation, at,
@@ -635,15 +640,15 @@ func (s *ChangeStore) appendReviewBinding(ctx context.Context, record controlled
 	return nil
 }
 
-func insertCCReviewBindingTx(ctx context.Context, tx pgx.Tx, binding controlledchange.ReviewBinding, at time.Time) error {
+func insertCCReviewBindingTx(ctx context.Context, tx pgx.Tx, scope string, binding controlledchange.ReviewBinding, at time.Time) error {
 	raw, err := json.Marshal(binding)
 	if err != nil {
 		return fmt.Errorf("%w: review binding: %v", controlledchange.ErrStoreInvalid, err)
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO agent.cc_review_bindings
-		(decision_id, task_id, generation, operation_id, record_sha256, binding, recorded_at)
-		VALUES ($1::uuid, $2, $3, $4, $5, $6::jsonb, $7)`,
-		binding.DecisionID, binding.TaskID, binding.Generation, binding.OperationID,
+		(decision_id, scope, task_id, generation, operation_id, record_sha256, binding, recorded_at)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7::jsonb, $8)`,
+		binding.DecisionID, scope, binding.TaskID, binding.Generation, binding.OperationID,
 		binding.RecordSHA256, string(raw), at)
 	if err != nil {
 		return fmt.Errorf("%w: insert cc_review_bindings: %v", journal.ErrStore, err)
@@ -708,7 +713,7 @@ func (s *ChangeStore) CommitReviewDecision(ctx context.Context, scope sessioninp
 		if existing.RequestSHA256 != record.RequestSHA256 {
 			return m3review.Record{}, controlledchange.ReviewBinding{}, false, m3review.ErrConflict
 		}
-		storedBinding, bfound, berr := readCCReviewBindingTx(ctx, tx, existing.DecisionID)
+		storedBinding, bfound, berr := readCCReviewBindingTx(ctx, tx, s.fence.Scope, existing.Candidate.TaskID, binding.Generation, existing.DecisionID)
 		if berr != nil {
 			return m3review.Record{}, controlledchange.ReviewBinding{}, false, berr
 		}
@@ -718,7 +723,7 @@ func (s *ChangeStore) CommitReviewDecision(ctx context.Context, scope sessioninp
 		}
 		return existing, storedBinding, true, nil
 	}
-	if err := insertCCReviewBindingTx(ctx, tx, binding, at); err != nil {
+	if err := insertCCReviewBindingTx(ctx, tx, s.fence.Scope, binding, at); err != nil {
 		return m3review.Record{}, controlledchange.ReviewBinding{}, false, err
 	}
 	if _, err := s.appendEventFactTx(ctx, tx, binding.TaskID, binding.Generation, at,
@@ -737,9 +742,11 @@ func (s *ChangeStore) findReviewDecisionByOperationTx(ctx context.Context, tx pg
 	return scanReviewDecision(row)
 }
 
-func readCCReviewBindingTx(ctx context.Context, tx pgx.Tx, decisionID string) (controlledchange.ReviewBinding, bool, error) {
+func readCCReviewBindingTx(ctx context.Context, tx pgx.Tx, scope, taskID string, generation int64, decisionID string) (controlledchange.ReviewBinding, bool, error) {
 	var raw string
-	err := tx.QueryRow(ctx, `SELECT binding::text FROM agent.cc_review_bindings WHERE decision_id = $1::uuid`, decisionID).Scan(&raw)
+	err := tx.QueryRow(ctx, `SELECT binding::text FROM agent.cc_review_bindings
+		WHERE decision_id = $1::uuid AND scope = $2 AND task_id = $3 AND generation = $4`,
+		decisionID, scope, taskID, generation).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return controlledchange.ReviewBinding{}, false, nil
 	}
@@ -759,8 +766,9 @@ func readCCReviewBindingTx(ctx context.Context, tx pgx.Tx, decisionID string) (c
 // crosses the journal lock order).
 func (s *ChangeStore) lockOpenTaskTx(ctx context.Context, tx pgx.Tx, taskID string, generation int64) error {
 	var state string
-	err := tx.QueryRow(ctx, `SELECT state FROM agent.cc_tasks WHERE task_id = $1 AND generation = $2 FOR UPDATE`,
-		taskID, generation).Scan(&state)
+	err := tx.QueryRow(ctx, `SELECT state FROM agent.cc_tasks
+		WHERE scope = $1 AND task_id = $2 AND generation = $3 FOR UPDATE`,
+		s.fence.Scope, taskID, generation).Scan(&state)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && state != "open") {
 		return controlledchange.ErrTaskNotFound
 	}
@@ -911,9 +919,9 @@ func (s *ChangeStore) replayEventPayload(ctx context.Context, factKind, payload 
 		}
 		var recordJSON string
 		err := s.pool.pool.QueryRow(ctx, `SELECT record FROM agent.cc_evidence
-			WHERE task_id = $1 AND generation = $2 AND sequence = $3
-			  AND record_sha256 = $4`,
-			summary.TaskID, summary.Generation, summary.Sequence, summary.RecordSHA256).Scan(&recordJSON)
+			WHERE scope = $1 AND task_id = $2 AND generation = $3 AND sequence = $4
+			  AND record_sha256 = $5`,
+			s.fence.Scope, summary.TaskID, summary.Generation, summary.Sequence, summary.RecordSHA256).Scan(&recordJSON)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", "", fmt.Errorf("%w: evidence record %s/%d/%d is missing", controlledchange.ErrStoreCorrupt,
 				summary.TaskID, summary.Generation, summary.Sequence)

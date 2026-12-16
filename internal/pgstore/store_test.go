@@ -415,6 +415,11 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 		"CREATE TABLE IF NOT EXISTS agent.cc_evidence",
 		"CREATE TABLE IF NOT EXISTS agent.cc_review_bindings",
 		"cc_tasks_open_uq",
+		"PRIMARY KEY (scope, task_id, generation)",
+		"ON agent.cc_tasks (scope, task_id) WHERE state = 'open'",
+		"PRIMARY KEY (scope, task_id, generation, sequence)",
+		"UNIQUE (scope, task_id, generation, record_sha256)",
+		"UNIQUE (scope, task_id, generation, operation_id)",
 	} {
 		if !strings.Contains(joinedV11, want) {
 			t.Fatalf("v11 migration missing %q:\n%s", want, joinedV11)
