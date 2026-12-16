@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
@@ -52,6 +53,8 @@ func (s *Service) ContinueTurn(ctx context.Context, scope sessioninput.Scope, se
 	if err := s.checkJournalScope(scope); err != nil {
 		return StartResult{}, err
 	}
+	unlock := s.lockContinuation(fromRunID)
+	defer unlock()
 	if replayed, found, err := s.continueReplay(ctx, scope, session, requestOperationID, inputOperationID, fromRunID); err != nil || found {
 		return replayed, err
 	}
@@ -78,6 +81,44 @@ func (s *Service) ContinueTurn(ctx context.Context, scope sessioninput.Scope, se
 		totalRounds: totalRounds, batches: batches, executed: executed, refused: refused,
 		checkpointDigest: lineageCheckpointDigest(segments),
 	})
+}
+
+// lockContinuation serializes continues of one predecessor in this process.
+// The journal Start transaction additionally enforces at most one successor
+// durably (advisory lock + committed run.resumed check). Concurrent callers
+// wait for the first to finish and then re-run the replay lookup: the same
+// operation replays, any other operation conflicts.
+func (s *Service) lockContinuation(fromRunID RunID) func() {
+	key := string(fromRunID)
+	s.continueMu.Lock()
+	if s.continueLocks == nil {
+		s.continueLocks = make(map[string]*sync.Mutex)
+	}
+	lock := s.continueLocks[key]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		s.continueLocks[key] = lock
+	}
+	s.continueMu.Unlock()
+	lock.Lock()
+	return lock.Unlock
+}
+
+// LookupContinueReplay resolves an existing successor created by the exact
+// same continue request parameters. The dev host uses it before applying the
+// "predecessor must still be LatestRunID" fresh-turn precondition, so a retry
+// of the same operation after its successor was already bound replays it.
+func (s *Service) LookupContinueReplay(ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef, requestOperationID, inputOperationID string, fromRunID RunID) (StartResult, bool, error) {
+	if !s.journalBacked() {
+		return StartResult{}, false, fmt.Errorf("%w: continue requires the journal-backed path", ErrInvalid)
+	}
+	if err := validateContinueRequest(scope, session, requestOperationID, inputOperationID, fromRunID); err != nil {
+		return StartResult{}, false, err
+	}
+	if err := s.checkJournalScope(scope); err != nil {
+		return StartResult{}, false, err
+	}
+	return s.continueReplay(ctx, scope, session, requestOperationID, inputOperationID, fromRunID)
 }
 
 // successorPlan is the validated input of one successor Start.
@@ -122,6 +163,10 @@ func (s *Service) continueReplay(ctx context.Context, scope sessioninput.Scope, 
 	if !foundRequest && !foundInput {
 		return StartResult{}, false, nil
 	}
+	if view.Turn.SessionID != session || view.Turn.InputOperationID != inputOperationID ||
+		view.Turn.RequestOperationID != requestOperationID || view.Turn.Scope != scope {
+		return StartResult{}, false, fmt.Errorf("%w: continue replay parameters differ from the committed successor", ErrConflict)
+	}
 	resumed, err := s.turnResumedFrom(ctx, scope, view.Turn.RunID, fromRunID)
 	if err != nil {
 		return StartResult{}, false, err
@@ -142,12 +187,12 @@ func (s *Service) turnResumedFrom(ctx context.Context, scope sessioninput.Scope,
 		}
 		return false, mapJournalError(err)
 	}
-	facts, err := s.journal.Facts(ctx, ref, 0)
+	facts, _, err := s.readFactsPage(ctx, ref, 0, 3, 1<<20)
 	if err != nil {
 		if errors.Is(err, journal.ErrNotFound) {
 			return false, nil
 		}
-		return false, mapJournalError(err)
+		return false, err
 	}
 	for _, fact := range facts {
 		if fact.Kind != journal.FactRunResumed {
@@ -440,7 +485,11 @@ func validateCleanRound(index int, round ModelRound, batches map[string]checkpoi
 }
 
 // startSuccessor commits the successor Start (input.accepted + run.started +
-// run.resumed in one transaction) and launches the resumed execution loop.
+// run.resumed in one transaction). It does NOT launch execution: the host must
+// first bind the task gate (BeginTurn / LatestRunID) and then call
+// ActivateContinuedRun. A successor whose gate binding never happened stays a
+// committed turn-started stream and can be replayed, orphan-reconciled or
+// activated later without any model call having been issued.
 func (s *Service) startSuccessor(ctx context.Context, plan successorPlan) (StartResult, error) {
 	turnID, runID, messageID, err := newTurnIDs()
 	if err != nil {
@@ -452,12 +501,6 @@ func (s *Service) startSuccessor(ctx context.Context, plan successorPlan) (Start
 		InputOperationID: plan.inputOperationID, RequestOperationID: plan.requestOperationID,
 		State: StateTurnStarted, MessageID: messageID, CreatedAt: now, StartedAt: now,
 	}
-	live := newLiveRun(s.replayLimit)
-	live.ctx, live.cancelRun = context.WithCancel(s.ctx)
-	live.scope, live.session, live.inputOperationID = plan.scope, plan.session, plan.inputOperationID
-	s.mu.Lock()
-	s.live[runID] = live
-	s.mu.Unlock()
 	tip, root := plan.segments[len(plan.segments)-1], plan.segments[0]
 	resumed := map[string]any{
 		"from_run_id": tip.view.RunID, "from_stream_id": tip.view.ID,
@@ -465,8 +508,7 @@ func (s *Service) startSuccessor(ctx context.Context, plan successorPlan) (Start
 		"checkpoint_digest": plan.checkpointDigest, "binding_digest": s.binding.Digest(),
 		"root_run_id": root.view.RunID,
 	}
-	live.publishMu.Lock()
-	res, err := s.journal.Start(s.ctx, journal.StartSpec{
+	res, err := s.journal.Start(ctx, journal.StartSpec{
 		Fence: s.cfg.Fence, Scope: string(plan.scope), SessionID: string(plan.session),
 		TurnID: string(turnID), RunID: string(runID), MessageID: string(messageID),
 		RequestOperationID: plan.requestOperationID, InputOperationID: plan.inputOperationID,
@@ -477,44 +519,14 @@ func (s *Service) startSuccessor(ctx context.Context, plan successorPlan) (Start
 			{Kind: journal.FactRunResumed, At: now, Payload: resumed},
 		},
 	})
-	if err != nil {
-		live.publishMu.Unlock()
-		live.cancelRun()
-		s.removeLive(runID)
-		if errors.Is(err, journal.ErrConflict) {
-			if replayed, found, rerr := s.continueReplay(ctx, plan.scope, plan.session, plan.requestOperationID, plan.inputOperationID, plan.fromRunID); rerr == nil && found {
-				return replayed, nil
-			}
-		}
-		return StartResult{}, mapJournalError(err)
+	if err == nil && res.Replayed {
+		err = fmt.Errorf("%w: successor start replayed without a readable successor", journal.ErrConflict)
 	}
-	if res.Replayed {
-		live.publishMu.Unlock()
-		live.cancelRun()
-		s.removeLive(runID)
+	if err != nil {
 		if replayed, found, rerr := s.continueReplay(ctx, plan.scope, plan.session, plan.requestOperationID, plan.inputOperationID, plan.fromRunID); rerr == nil && found {
 			return replayed, nil
 		}
-		return StartResult{}, fmt.Errorf("%w: successor start replayed without a readable successor", ErrConflict)
+		return StartResult{}, mapJournalError(err)
 	}
-	live.setJournalStreamID(res.Stream.ID)
-	live.prime(Event{
-		RunID: turn.RunID, TurnID: turn.TurnID, Seq: 1, EventID: NewEventID(turn.RunID, 1),
-		Type: EventTurnStarted, At: now,
-		Payload: mustMarshalEventPayload(map[string]string{
-			"turn_id": string(turnID), "run_id": string(runID), "session_id": string(plan.session),
-			"input_operation_id": plan.inputOperationID,
-		}),
-	})
-	live.publishMu.Unlock()
-	resume := &resumeState{
-		roundBase: plan.totalRounds, toolBatches: plan.batches,
-		executedRounds: plan.executed, refusedRounds: plan.refused,
-	}
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		s.execute(turn, live, plan.input, nil, resume)
-	}()
 	return StartResult{Turn: turn}, nil
 }

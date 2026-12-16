@@ -21,7 +21,78 @@ const (
 	maxLineageDepth  = 16
 	maxLineageFacts  = 4096
 	maxLineageRounds = 256
+	maxLineageBytes  = 32 << 20
 )
+
+// boundedFactReader is the optional bounded read seam of the journal adapter.
+// FactsPage returns at most limit facts after after and refuses (with
+// journal.ErrTooLarge) a page whose payload bytes exceed maxBytes before any
+// oversized payload is transferred. ContinueTurn fails closed when the
+// journal adapter does not expose it: lineage reads are never an unbounded
+// Facts(…, 0) scan.
+type boundedFactReader interface {
+	FactsPage(ctx context.Context, stream journal.StreamRef, after int64, limit int, maxBytes int64) ([]journal.Fact, bool, error)
+}
+
+func (s *Service) boundedFacts() (boundedFactReader, error) {
+	reader, ok := s.journal.(boundedFactReader)
+	if !ok {
+		return nil, continueError(ErrRecoveryBound, "journal adapter does not support bounded fact reads")
+	}
+	return reader, nil
+}
+
+// readFactsPage maps the bounded reader's limit refusal onto ErrRecoveryBound.
+func (s *Service) readFactsPage(ctx context.Context, ref journal.StreamRef, after int64, limit int, maxBytes int64) ([]journal.Fact, bool, error) {
+	reader, err := s.boundedFacts()
+	if err != nil {
+		return nil, false, err
+	}
+	facts, more, err := reader.FactsPage(ctx, ref, after, limit, maxBytes)
+	if err != nil {
+		if errors.Is(err, journal.ErrTooLarge) {
+			return nil, false, continueError(ErrRecoveryBound, "journal fact read exceeded the byte bound")
+		}
+		return nil, false, mapJournalError(err)
+	}
+	return facts, more, nil
+}
+
+// readStreamFactsBounded pages a whole stream while charging every page against
+// the caller's shared fact and payload-byte budgets. No more than the remaining
+// budget is ever requested from the adapter.
+func (s *Service) readStreamFactsBounded(ctx context.Context, ref journal.StreamRef, factsBudget *int, bytesBudget *int64) ([]journal.Fact, error) {
+	var out []journal.Fact
+	var after int64
+	for {
+		if *factsBudget <= 0 || *bytesBudget <= 0 {
+			return nil, continueError(ErrRecoveryBound, "run lineage exceeds the fact or byte bound")
+		}
+		limit := *factsBudget
+		if limit > 128 {
+			limit = 128
+		}
+		facts, more, err := s.readFactsPage(ctx, ref, after, limit, *bytesBudget)
+		if err != nil {
+			return nil, err
+		}
+		for _, fact := range facts {
+			*bytesBudget -= int64(len(fact.Payload))
+			*factsBudget--
+			if *bytesBudget < 0 || *factsBudget < 0 {
+				return nil, continueError(ErrRecoveryBound, "run lineage exceeds the fact or byte bound")
+			}
+		}
+		out = append(out, facts...)
+		if !more {
+			return out, nil
+		}
+		if len(facts) == 0 {
+			return nil, continueError(ErrRecoveryBound, "bounded fact reader made no progress")
+		}
+		after = facts[len(facts)-1].Seq
+	}
+}
 
 // ContinueTurn rejection classes. Every refusal wraps ErrContinueRejected and
 // one of the specific sentinels so callers classify with errors.Is.
@@ -214,6 +285,7 @@ func (s *Service) loadLineage(ctx context.Context, scope sessioninput.Scope, ses
 	}
 	seen := make(map[string]bool)
 	var reversed []*lineageSegment
+	factsBudget, bytesBudget := maxLineageFacts, int64(maxLineageBytes)
 	for depth := 0; ; depth++ {
 		if depth >= maxLineageDepth {
 			return nil, continueError(ErrRecoveryBound, "run lineage exceeds the depth bound")
@@ -235,9 +307,9 @@ func (s *Service) loadLineage(ctx context.Context, scope sessioninput.Scope, ses
 			return nil, continueError(ErrLineageMismatch, "run lineage contains a cycle")
 		}
 		seen[view.ID] = true
-		facts, err := s.journal.Facts(ctx, ref, 0)
+		facts, err := s.readStreamFactsBounded(ctx, ref, &factsBudget, &bytesBudget)
 		if err != nil {
-			return nil, mapJournalError(err)
+			return nil, err
 		}
 		segment, err := buildLineageSegment(view, facts)
 		if err != nil {

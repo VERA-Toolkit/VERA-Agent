@@ -41,6 +41,7 @@ type recoveryStubModel struct {
 	calls    int
 	generate func(call int, req runflow.GenerateRequest, emit func(string) error) (runflow.GenerateResult, error)
 	requests []runflow.GenerateRequest
+	identity *runflow.ModelIdentity
 }
 
 func (m *recoveryStubModel) Generate(ctx context.Context, req runflow.GenerateRequest, emit func(string) error) (runflow.GenerateResult, error) {
@@ -61,8 +62,13 @@ func (m *recoveryStubModel) Generate(ctx context.Context, req runflow.GenerateRe
 // ModelIdentity gives the recovery stub the transport identity required for a
 // journal-backed controlled run binding.
 func (m *recoveryStubModel) ModelIdentity() runflow.ModelIdentity {
+	if m.identity != nil {
+		return *m.identity
+	}
 	return runflow.ModelIdentity{RequestedModel: "recovery-test-model", Protocol: runflow.ModelProtocolOpenAIChat}
 }
+
+var _ runflow.ModelIdentitySource = (*recoveryStubModel)(nil)
 
 func (m *recoveryStubModel) snapshot() (calls int, requests []runflow.GenerateRequest) {
 	m.mu.Lock()
@@ -169,9 +175,17 @@ func blockingAfterToolModel(block <-chan struct{}) *recoveryStubModel {
 // authority and an existing real repository/worktree base, mimicking a new
 // process of the same scope: it acquires the next owner epoch, runs the same
 // RecoverOpen the binary does before NewHandler, then builds the handler.
+// m3RecoveryHost keeps the concrete handler of one simulated host process so a
+// test can reach the task-bound run service (to exercise the kernel API) in
+// addition to the HTTP surface.
+type m3RecoveryHost struct {
+	*m3JournalPGContext
+	h *handler
+}
+
 func newM3RecoveryPGEnv(t *testing.T, model runflow.Model, scope sessioninput.Scope,
 	repo, baseline, base string, thinking runflow.ThinkingSnapshot, counters *atomic.Int64, crashAtSecondDispatch bool,
-) *m3JournalPGContext {
+) *m3RecoveryHost {
 	t.Helper()
 	dsn := m3JournalPGSkip(t)
 	ctx := context.Background()
@@ -251,15 +265,15 @@ func newM3RecoveryPGEnv(t *testing.T, model runflow.Model, scope sessioninput.Sc
 			EnsureRunSession: changeStore.EnsureRunSession,
 		},
 	}
-	handler, err := NewHandler(cfg)
+	impl, httpHandler, err := newHandlerRuntime(cfg)
 	if err != nil {
 		t.Fatalf("NewHandler(recovery host): %v", err)
 	}
-	env := &m3TestEnv{handler: handler, repo: repo, baseline: baseline, base: base, verifier: verifier, reviewer: reviewer}
-	return &m3JournalPGContext{
+	env := &m3TestEnv{handler: httpHandler, repo: repo, baseline: baseline, base: base, verifier: verifier, reviewer: reviewer}
+	return &m3RecoveryHost{m3JournalPGContext: &m3JournalPGContext{
 		pool: pool, raw: raw, js: js, store: changeStore, reader: reader, project: projector,
 		scope: scope, fence: fence, hostFence: hostFence, env: env, cfg: cfg,
-	}
+	}, h: impl}
 }
 
 // waitRecoveryRunFact waits until a run stream of the scope has a committed fact
@@ -349,6 +363,31 @@ func TestJournalPGM3RecoveryContinueAfterRestart(t *testing.T) {
 	// RecoverOpen appended the terminal run.unknown(interrupted) to the old
 	// stream. From here on the old stream must never change again.
 	oldFacts := recoveryRunFactsSnapshot(t, pgB.raw, oldStreamID)
+	// Expected binding (not self-compared): the controlled input.accepted fact
+	// pins the recovery stub's requested model + protocol, thinking mode/effort,
+	// host tool-definition digest and prompt version, and its digest matches.
+	oldFactViews := loadM3PGFacts(t, pgB.raw, oldStreamID)
+	inputAccepted := m3PGFactByKind(t, oldFactViews, string(journal.FactInputAccepted))
+	if len(inputAccepted) != 1 {
+		t.Fatalf("input.accepted facts = %d; want 1", len(inputAccepted))
+	}
+	accepted := inputAccepted[0].Payload
+	toolDigest, _ := accepted["tool_defs_digest"].(string)
+	expectedBinding := runflow.ModelBinding{
+		RequestedModel: "recovery-test-model", Protocol: runflow.ModelProtocolOpenAIChat,
+		ThinkingMode: runflow.ThinkingEnabled, ReasoningEffort: runflow.ReasoningEffortHigh,
+		ToolDefinitionsDigest: toolDigest, PromptVersion: runflow.ModelPromptVersionV1,
+	}
+	if err := expectedBinding.Validate(); err != nil {
+		t.Fatalf("expected binding is invalid: %v (tool digest %q)", err, toolDigest)
+	}
+	if accepted["model"] != expectedBinding.RequestedModel || accepted["protocol_version"] != expectedBinding.Protocol ||
+		accepted["thinking_mode"] != string(expectedBinding.ThinkingMode) ||
+		accepted["reasoning_effort"] != string(expectedBinding.ReasoningEffort) ||
+		accepted["prompt_version"] != expectedBinding.PromptVersion || toolDigest == "" ||
+		accepted["binding_digest"] != expectedBinding.Digest() {
+		t.Fatalf("input.accepted binding = %v; want the expected recovery model binding (digest %s)", accepted, expectedBinding.Digest())
+	}
 	// Recovered task GET is found and writes nothing durable.
 	closedBefore := m3PGCount(t, pgB.raw, `SELECT count(*) FROM agent.journal_facts WHERE kind='task.closed'`)
 	rec := do(t, pgB.env.handler, http.MethodGet, "/m3/tasks/"+taskID, "")
@@ -366,6 +405,18 @@ func TestJournalPGM3RecoveryContinueAfterRestart(t *testing.T) {
 	newRunID := runIDOf(t, contBody)
 	if newRunID == oldRunID || newRunID == "" {
 		t.Fatalf("successor run id = %q; want a new run id distinct from %q", newRunID, oldRunID)
+	}
+	// Retrying the same operation_id after LatestRunID has already moved to the
+	// successor must replay the exact same successor (200 replayed), not fail
+	// with not_latest_run and not create a second run stream.
+	retry := do(t, pgB.env.handler, http.MethodPost, "/m3/tasks/"+taskID+"/runs/"+oldRunID+"/continue", `{"operation_id":"continue-op-1"}`)
+	assertStatus(t, retry, http.StatusOK)
+	retryBody := decodeBody(t, retry)
+	if retryBody["outcome"] != "replayed" || runIDOf(t, retryBody) != newRunID {
+		t.Fatalf("continue retry = %v; want outcome replayed with the same successor %s", retryBody, newRunID)
+	}
+	if n := m3PGCount(t, pgB.raw, `SELECT count(*) FROM agent.journal_streams WHERE kind='run' AND scope=$1`, string(scope)); n != 2 {
+		t.Fatalf("run streams after idempotent continue retry = %d; want 2 (predecessor + one successor)", n)
 	}
 	// Wait for the successor to complete.
 	deadline := time.Now().Add(30 * time.Second)

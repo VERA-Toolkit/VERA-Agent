@@ -117,6 +117,8 @@ func mapJournalError(err error) error {
 		return fmt.Errorf("%w: %w", ErrInvalid, err)
 	case errors.Is(err, journal.ErrConflict):
 		return fmt.Errorf("%w: %w", ErrConflict, err)
+	case errors.Is(err, journal.ErrAlreadyContinued):
+		return fmt.Errorf("%w: %w", ErrConflict, err)
 	case errors.Is(err, journal.ErrNotFound):
 		return fmt.Errorf("%w: %w", ErrNotFound, err)
 	default:
@@ -124,9 +126,12 @@ func mapJournalError(err error) error {
 	}
 }
 
-// journalInputPayload is the fact-plane payload of input.accepted. It mirrors
-// the bounded metadata the legacy signal chain carried: a content kind and,
-// for body content, its byte length; the admitted text never enters the fact.
+// journalInputPayload is the fact-plane payload of input.accepted. It carries
+// the bounded metadata the legacy signal chain projects (content kind and byte
+// length) plus the controlled fact-plane-only input text and model binding
+// snapshot that C4 recovery needs. AuditSpec.Keys of input.accepted selects
+// only the bounded metadata, so neither the text nor the binding reaches
+// signal_log, run_events or the client wire.
 func journalInputPayload(content sessioninput.Content, binding ModelBinding) map[string]any {
 	payload := map[string]any{"kind": "reference"}
 	if content.Kind == sessioninput.ContentKindBody {

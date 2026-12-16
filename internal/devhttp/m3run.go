@@ -704,6 +704,10 @@ func (h *handler) m3ContinueTaskRun(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if h.cfg.M3.Reviewer == nil {
+		writeRefused(w, http.StatusServiceUnavailable, "not_configured", "precheck_reviewer_not_configured")
+		return
+	}
 	runID := r.PathValue("run_id")
 	if !validUUID(runID) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_run_id")
@@ -718,6 +722,7 @@ func (h *handler) m3ContinueTaskRun(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_operation_id")
 		return
 	}
+	inputOperationID := m3RunInputOperationID(req.OperationID)
 	run.mu.Lock()
 	if run.closed {
 		run.mu.Unlock()
@@ -730,35 +735,66 @@ func (h *handler) m3ContinueTaskRun(w http.ResponseWriter, r *http.Request) {
 		h.writeM3StorageUnknown(w, "m3-run")
 		return
 	}
-	if !m3ContinuePreconditions(w, task, runID, req.OperationID) {
+	started, foundReplay, ok := h.m3ResolveContinue(w, r, task, run, runID, req, inputOperationID)
+	if !ok {
 		run.mu.Unlock()
 		return
 	}
-	started, err := run.svc.ContinueTurn(r.Context(), run.scope, run.session, req.OperationID,
-		m3RunInputOperationID(req.OperationID), runflow.RunID(runID))
-	if err != nil {
-		run.mu.Unlock()
-		h.writeM3ContinueError(w, err)
-		return
-	}
-	gate, ok := h.m3BindContinuedRun(w, r, task, run, started, req.OperationID)
+	gate, ok := h.m3BindContinuedRun(w, r, task, started, req.OperationID, runflow.RunID(runID))
 	run.mu.Unlock()
 	if !ok {
 		return
 	}
-	if !started.Replayed {
-		go h.m3WatchTaskRun(state, run, started.Turn.RunID)
+	if _, err := run.svc.ActivateContinuedRun(r.Context(), run.scope, started.Turn.RunID); err != nil {
+		h.writeM3ContinueError(w, err)
+		return
 	}
+	go h.m3WatchTaskRun(state, run, started.Turn.RunID)
 	view, err := run.svc.GetRun(r.Context(), run.scope, started.Turn.RunID)
 	if err != nil {
 		h.writeM3RunError(w, err)
 		return
 	}
 	status, outcome := http.StatusCreated, "started"
-	if started.Replayed {
+	if foundReplay || started.Replayed {
 		status, outcome = http.StatusOK, "replayed"
 	}
 	writeJSON(w, status, m3RunStartResponse{Outcome: outcome, Run: m3RunViewOf(state.task.ID(), view, gate)})
+}
+
+// m3ResolveContinue runs the replay lookup, fresh-run preconditions, worktree
+// revalidation and ContinueTurn call while the caller holds run.mu. It writes
+// refusals itself and reports false when no successor is ready to bind.
+func (h *handler) m3ResolveContinue(w http.ResponseWriter, r *http.Request, task controlledchange.Task, run *m3RunHost, runID string, req m3ContinueRequest, inputOperationID string) (runflow.StartResult, bool, bool) {
+	replayed, foundReplay, err := run.svc.LookupContinueReplay(r.Context(), run.scope, run.session,
+		req.OperationID, inputOperationID, runflow.RunID(runID))
+	if err != nil {
+		h.writeM3ContinueError(w, err)
+		return runflow.StartResult{}, false, false
+	}
+	started := replayed
+	if !foundReplay && !m3ContinuePreconditions(w, task, runID, req.OperationID) {
+		return runflow.StartResult{}, false, false
+	}
+	// A new successor or a committed-but-not-yet-activated successor must pass
+	// the full worktree validation again; a startup pass does not freeze HEAD,
+	// the write set or the branch state.
+	needsWorktreeCheck := !foundReplay || started.Turn.State == runflow.StateTurnStarted
+	if needsWorktreeCheck {
+		if err := h.m3RevalidateWorktree(r.Context(), task); err != nil {
+			writeM3RecoveryUnavailable(w, m3RecoveryReason(err))
+			return runflow.StartResult{}, false, false
+		}
+	}
+	if !foundReplay {
+		started, err = run.svc.ContinueTurn(r.Context(), run.scope, run.session, req.OperationID,
+			inputOperationID, runflow.RunID(runID))
+		if err != nil {
+			h.writeM3ContinueError(w, err)
+			return runflow.StartResult{}, false, false
+		}
+	}
+	return started, foundReplay, true
 }
 
 // m3ContinuePreconditions checks the task-bound latest-run and gate checks that
@@ -776,14 +812,29 @@ func m3ContinuePreconditions(w http.ResponseWriter, task controlledchange.Task, 
 }
 
 // m3BindContinuedRun records the in-flight gate fact for the successor run and
-// returns the gate of the run view. It runs while the run host lock is held.
-func (h *handler) m3BindContinuedRun(w http.ResponseWriter, r *http.Request, task controlledchange.Task, run *m3RunHost, started runflow.StartResult, operationID string) (controlledchange.Gate, bool) {
+// returns the gate of the run view. It runs while the run host lock is held and
+// before the successor execution is activated. A replay after a crash between
+// Start and BeginTurn binds the gate now; a replay after BeginTurn reuses the
+// running gate or the terminal gate of the same successor.
+func (h *handler) m3BindContinuedRun(w http.ResponseWriter, r *http.Request, task controlledchange.Task, started runflow.StartResult, operationID string, fromRunID runflow.RunID) (controlledchange.Gate, bool) {
 	var gate controlledchange.Gate
 	var err error
-	if !started.Replayed {
+	successorID := string(started.Turn.RunID)
+	if task.LatestRunID == successorID {
+		if task.Gate.Status == controlledchange.GateRunning {
+			if task.LatestOperationID != operationID {
+				writeRefused(w, http.StatusConflict, "conflict", "run_in_progress")
+				return controlledchange.Gate{}, false
+			}
+			gate = task.Gate
+		} else {
+			gate, err = h.cc.RunGate(task.TaskID, successorID)
+		}
+	} else if task.LatestRunID == string(fromRunID) || task.LatestRunID == "" {
 		gate, err = h.cc.BeginTurn(r.Context(), task.TaskID, string(started.Turn.RunID), operationID)
 	} else {
-		gate, err = h.cc.RunGate(task.TaskID, string(started.Turn.RunID))
+		writeRefused(w, http.StatusConflict, "conflict", "not_latest_run")
+		return controlledchange.Gate{}, false
 	}
 	if err == nil {
 		return gate, true

@@ -98,15 +98,20 @@ func TestReattachRejectsInvalidLocator(t *testing.T) {
 	// Wrong repository: the same directory is not a registered worktree there.
 	wrongRepoSpec := spec
 	wrongRepoSpec.TargetRepo = otherRepo
-	if _, err := host.Reattach(ctx, wrongRepoSpec, worktree); !errors.Is(err, ErrWorktreeReattachFailed) ||
-		(!errors.Is(err, ErrTargetRepoMismatch) && !errors.Is(err, ErrWorktreeNotRegistered) && !errors.Is(err, ErrBaselineInvalid)) {
-		t.Fatalf("Reattach(wrong repo) = %v; want a bounded target-repo/baseline refusal", err)
+	if _, err := host.Reattach(ctx, wrongRepoSpec, worktree); !errors.Is(err, ErrWorktreeNotRegistered) {
+		t.Fatalf("Reattach(wrong repo) = %v; want ErrWorktreeNotRegistered (not a baseline error)", err)
 	}
 	// Wrong write-set digest.
 	wrongDigest := spec
 	wrongDigest.WriteSetDigest = "sha256:" + strings.Repeat("0", 64)
 	if _, err := host.Reattach(ctx, wrongDigest, worktree); !errors.Is(err, ErrWriteSetMismatch) {
 		t.Fatalf("Reattach(wrong write-set digest) = %v; want ErrWriteSetMismatch", err)
+	}
+	// Missing write-set digest is refused, never treated as "no digest to check".
+	emptyDigest := spec
+	emptyDigest.WriteSetDigest = ""
+	if _, err := host.Reattach(ctx, emptyDigest, worktree); !errors.Is(err, ErrWriteSetMismatch) {
+		t.Fatalf("Reattach(empty write-set digest) = %v; want ErrWriteSetMismatch", err)
 	}
 	// Empty and relative locators.
 	if _, err := host.Reattach(ctx, spec, ""); !errors.Is(err, ErrWorktreeMissing) {
@@ -155,5 +160,70 @@ func TestReattachRejectsInvalidLocator(t *testing.T) {
 	gitFixture(t, worktree, "checkout", "-q", "--detach", baseline)
 	if len(registeredWorktrees(t, host, repo)) < 2 {
 		t.Fatalf("worktree registrations unexpectedly vanished")
+	}
+}
+
+// TestReattachRejectsMainWorktreeAndRemoveGuard proves a target repository's
+// main worktree is never accepted as a recoverable linked worktree and that the
+// cleanup helper can never remove the repository root, a path outside the host
+// base or a directory this host did not create.
+func TestReattachRejectsMainWorktreeAndRemoveGuard(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	repo := filepath.Join(base, "target-repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	gitFixture(t, repo, "init", "-q", "-b", "main")
+	writeTestFile(t, filepath.Join(repo, "readme.txt"), "hello\n")
+	gitFixture(t, repo, "add", "-A")
+	gitFixture(t, repo, "commit", "-q", "-m", "base")
+	baseline := headOf(t, repo)
+	host, err := NewHost(base)
+	if err != nil {
+		t.Fatalf("NewHost(parent of repo): %v", err)
+	}
+	task, err := host.Open(ctx, TaskSpec{TaskID: "main-reject", TargetRepo: repo, BaselineCommit: baseline,
+		WriteSet: WriteSet{Allow: []string{"readme.txt"}}})
+	if err != nil {
+		t.Fatalf("Host.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = task.Close(context.Background()) })
+	spec := reattachSpecFor(task, repo)
+	// The main worktree path is below base and registered in the repo's
+	// worktree list, yet Reattach must refuse it as not a linked worktree.
+	if _, err := host.Reattach(ctx, spec, repo); !errors.Is(err, ErrWorktreeNotLinked) {
+		t.Fatalf("Reattach(main worktree) = %v; want ErrWorktreeNotLinked", err)
+	}
+	if body, err := os.ReadFile(filepath.Join(repo, "readme.txt")); err != nil || string(body) != "hello\n" {
+		t.Fatalf("main worktree changed after rejected reattach: %q, %v", body, err)
+	}
+	// removeWorktree must never delete the repo root even if called directly.
+	if err := host.removeWorktree(ctx, repo, repo); !errors.Is(err, ErrWorktreeCleanupFailed) {
+		t.Fatalf("removeWorktree(repo root) = %v; want ErrWorktreeCleanupFailed", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "readme.txt")); err != nil {
+		t.Fatalf("removeWorktree deleted the target repository root: %v", err)
+	}
+	// Paths outside the host base and directories not created by this host are
+	// never removed either.
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "keep.txt")
+	writeTestFile(t, outsideFile, "keep\n")
+	if err := host.removeWorktree(ctx, repo, outside); !errors.Is(err, ErrWorktreeCleanupFailed) {
+		t.Fatalf("removeWorktree(outside base) = %v; want ErrWorktreeCleanupFailed", err)
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("removeWorktree touched a path outside the base: %v", err)
+	}
+	stray := filepath.Join(base, "not-host-created")
+	if err := os.MkdirAll(stray, 0o755); err != nil {
+		t.Fatalf("mkdir stray: %v", err)
+	}
+	if err := host.removeWorktree(ctx, repo, stray); !errors.Is(err, ErrWorktreeCleanupFailed) {
+		t.Fatalf("removeWorktree(non-host dir) = %v; want ErrWorktreeCleanupFailed", err)
+	}
+	if _, err := os.Stat(stray); err != nil {
+		t.Fatalf("removeWorktree removed a non-host-created directory: %v", err)
 	}
 }

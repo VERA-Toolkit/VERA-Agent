@@ -129,9 +129,102 @@ func (h *handler) recoverM3Task(ctx context.Context, task controlledchange.Task)
 		h.uninstallRecoveredHandle(handle)
 		return err
 	}
+	if err := h.m3ReconcileRecoveredOrphans(ctx, task, handle); err != nil {
+		h.uninstallRecoveredHandle(handle)
+		return err
+	}
 	if _, err := h.cc.AttachRecoveredHandle(task.TaskID, task.Generation, handle); err != nil {
 		h.uninstallRecoveredHandle(handle)
 		return m3RecoveryFail("handle_attach_failed")
+	}
+	return nil
+}
+
+// m3ReconcileRecoveredOrphans discovers a newer run stream of the task's
+// persisted session that was committed by Start but never bound to the task
+// (the crash window between Start and BeginTurn). It binds the gate to that
+// terminal orphan through the same BeginTurn/EndRun transitions a live watcher
+// would have recorded, so the task leaves the gate dead end. It never starts a
+// successor automatically and never rewrites the orphan stream.
+func (h *handler) m3ReconcileRecoveredOrphans(ctx context.Context, task controlledchange.Task, _ *m3LiveHandle) error {
+	if strings.TrimSpace(task.RunSessionID) == "" {
+		return nil
+	}
+	jcfg := h.cfg.M3.Journal
+	if jcfg.Journal == nil {
+		return m3RecoveryFail("run_list_unavailable")
+	}
+	views, err := jcfg.Journal.List(ctx, string(task.Scope), task.RunSessionID, journal.Cursor{}, 100)
+	if err != nil {
+		return m3RecoveryFail("run_list_unavailable")
+	}
+	var newest *journal.StreamView
+	for i := range views {
+		view := views[i]
+		if view.Kind != journal.KindRun || view.Scope != string(task.Scope) {
+			continue
+		}
+		if newest == nil || view.CreatedAt.After(newest.CreatedAt) ||
+			(view.CreatedAt.Equal(newest.CreatedAt) && view.ID > newest.ID) {
+			copied := view
+			newest = &copied
+		}
+	}
+	if newest == nil || newest.RunID == task.LatestRunID {
+		return nil
+	}
+	kind, terminal := m3RunEndKindOf(newest.State)
+	if !terminal {
+		if newest.State.Active() {
+			return m3RecoveryFail("orphan_run_active")
+		}
+		return m3RecoveryFail("orphan_run_state_unknown")
+	}
+	if newest.RequestOperationID == "" {
+		return m3RecoveryFail("orphan_run_operation_unavailable")
+	}
+	if _, err := h.cc.BeginTurn(ctx, task.TaskID, newest.RunID, newest.RequestOperationID); err != nil {
+		if errors.Is(err, controlledchange.ErrTaskNotFound) {
+			return nil
+		}
+		if errors.Is(err, controlledchange.ErrRunInProgress) {
+			return m3RecoveryFail("orphan_gate_in_progress")
+		}
+		return m3RecoveryFail("orphan_gate_bind_failed")
+	}
+	if _, err := h.cc.EndRun(ctx, task.TaskID, newest.RunID, controlledchange.RunEnd{Kind: kind}); err != nil &&
+		!errors.Is(err, controlledchange.ErrTaskNotFound) {
+		return m3RecoveryFail("orphan_gate_reconcile_failed")
+	}
+	return nil
+}
+
+// m3RevalidateWorktree re-runs the full Reattach validation against the
+// persisted task locator immediately before a continue may create or activate
+// a successor. The startup recovery pass validated the worktree earlier; this
+// catches a HEAD move, branch switch, write-set drift or worktree removal that
+// happened afterwards. It never modifies the worktree or durable facts.
+func (h *handler) m3RevalidateWorktree(ctx context.Context, task controlledchange.Task) error {
+	if strings.TrimSpace(task.WorktreeDir) == "" {
+		return m3RecoveryFail("worktree_locator_unavailable")
+	}
+	if !h.m3TargetRepoMatches(task.TargetRepo) {
+		return m3RecoveryFail("target_repo_mismatch")
+	}
+	if h.m3Tiers().String() != task.Tiers {
+		return m3RecoveryFail("tiers_mismatch")
+	}
+	wsTask, err := h.cfg.M3.Host.Reattach(ctx, m3workspace.TaskSpec{
+		TaskID: task.TaskID, TargetRepo: task.TargetRepo, BaselineCommit: task.BaselineCommit,
+		WriteSet: task.WriteSet.Clone(), WriteSetDigest: task.WriteSetDigest,
+	}, task.WorktreeDir)
+	if err != nil {
+		return m3RecoveryFail(m3ReattachFailureReason(err))
+	}
+	handle := h.m3live.handle(task.TaskID)
+	if handle == nil || handle.task == nil ||
+		!strings.EqualFold(filepath.Clean(handle.task.Worktree()), filepath.Clean(wsTask.Worktree())) {
+		return m3RecoveryFail("worktree_handle_mismatch")
 	}
 	return nil
 }
@@ -284,6 +377,8 @@ func m3ReattachFailureReason(err error) string {
 		return "worktree_not_registered"
 	case errors.Is(err, m3workspace.ErrWorktreeNotDetached):
 		return "worktree_not_detached"
+	case errors.Is(err, m3workspace.ErrWorktreeNotLinked):
+		return "worktree_not_linked"
 	case errors.Is(err, m3workspace.ErrWorktreeHEADChanged):
 		return "worktree_head_changed"
 	case errors.Is(err, m3workspace.ErrWriteSetMismatch):

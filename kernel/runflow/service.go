@@ -150,6 +150,10 @@ type Service struct {
 
 	mu   sync.Mutex
 	live map[RunID]*liveRun
+	// continueMu guards continueLocks: one per-predecessor lock serializes
+	// explicit ContinueTurn validation/Start in this process.
+	continueMu    sync.Mutex
+	continueLocks map[string]*sync.Mutex
 
 	// clockMu serializes start-time assignment so consecutive turns get strictly
 	// increasing CreatedAt values. History orders by (created_at, turn_id); with

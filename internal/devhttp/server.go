@@ -195,8 +195,17 @@ func (c Config) Validate() error {
 // NewHandler builds the development handler. It rejects a disabled or
 // incomplete configuration; it never falls back to an enabled default.
 func NewHandler(c Config) (http.Handler, error) {
+	_, handler, err := newHandlerRuntime(c)
+	return handler, err
+}
+
+// newHandlerRuntime builds the handler and returns both its concrete
+// implementation and the wrapped HTTP handler. NewHandler is the public
+// constructor; same-package tests use the concrete handler to reach the
+// task-bound run service after the recovery pass.
+func newHandlerRuntime(c Config) (*handler, http.Handler, error) {
 	if err := c.Validate(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// The bounded shell sandbox sweeps its crash residue exactly once, here at
 	// host startup, never per task open: a per-task sweep would remove another
@@ -209,7 +218,7 @@ func NewHandler(c Config) (http.Handler, error) {
 	h := &handler{cfg: c, maxListLimit: maxListLimit}
 	if c.M3 != nil {
 		if err := h.setupM3(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -231,7 +240,7 @@ func NewHandler(c Config) (http.Handler, error) {
 	h.registerM3Routes(mux, "/api")
 	h.registerGroupRoutes(mux, "")
 	h.registerGroupRoutes(mux, "/api")
-	return &wrappedHandler{Handler: h.wrap(mux), closer: h}, nil
+	return h, &wrappedHandler{Handler: h.wrap(mux), closer: h}, nil
 }
 
 // setupM3 assembles the M3 controlled-change module for the enabled surface.

@@ -173,6 +173,10 @@ var (
 	ErrWorktreeNotRegistered = errors.New("m3workspace: persisted worktree is not registered with the target repository")
 	// ErrWorktreeNotDetached means the worktree HEAD is on a branch, not detached.
 	ErrWorktreeNotDetached = errors.New("m3workspace: persisted worktree is not detached")
+	// ErrWorktreeNotLinked means the persisted path is the target repository's
+	// main worktree (or another non-linked worktree), never a worktree created
+	// by Host.Open; reattach refuses it so Close can never remove the repo root.
+	ErrWorktreeNotLinked = errors.New("m3workspace: persisted worktree is not a linked worktree")
 	// ErrTargetRepoMismatch means the persisted task target repository does not
 	// match the host configuration.
 	ErrTargetRepoMismatch = errors.New("m3workspace: persisted target repository does not match the host configuration")

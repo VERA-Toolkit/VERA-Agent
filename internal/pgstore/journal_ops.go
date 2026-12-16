@@ -58,6 +58,9 @@ func (s *JournalStore) Start(ctx context.Context, spec journal.StartSpec) (journ
 	if err != nil {
 		return journal.StartResult{}, fmt.Errorf("%w: insert run stream: %w", journal.ErrStore, err)
 	}
+	if err := checkSuccessorUniquenessTx(ctx, tx, spec.Scope, validated); err != nil {
+		return journal.StartResult{}, err
+	}
 	plan, err := s.planAfterStream(ctx, tx, streamID, traceID, 1, spec.Trace.ParentSignalID, validated)
 	if err != nil {
 		return journal.StartResult{}, err
@@ -86,6 +89,40 @@ func (s *JournalStore) Start(ctx context.Context, spec journal.StartSpec) (journ
 		TraceID: traceID, State: journal.StateTurnStarted, LastSeq: plan.NextSeq - 1,
 		OwnerEpoch: spec.Fence.Epoch, CreatedAt: now, StartedAt: now,
 	}}, nil
+}
+
+// checkSuccessorUniquenessTx enforces at most one successor run per predecessor
+// stream inside the Start transaction. The advisory transaction lock serializes
+// concurrent Starts from the same predecessor; the committed run.resumed fact
+// makes the check durable across restarts and processes. A caller retrying the
+// exact same Start is resolved earlier by the stream-identity replay path.
+func checkSuccessorUniquenessTx(ctx context.Context, tx pgx.Tx, scope string, facts []journal.ValidatedFact) error {
+	fromStream := ""
+	for _, fact := range facts {
+		if fact.Kind == journal.FactRunResumed {
+			fromStream, _ = fact.Payload["from_stream_id"].(string)
+		}
+	}
+	if fromStream == "" {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+		"vera-run-successor:"+fromStream); err != nil {
+		return fmt.Errorf("%w: lock predecessor successor: %w", journal.ErrStore, err)
+	}
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM agent.journal_facts f
+		JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+		WHERE f.kind = $1 AND f.payload->>'from_stream_id' = $2
+		  AND s.kind = 'run' AND s.scope = $3)`,
+		string(journal.FactRunResumed), fromStream, scope).Scan(&exists); err != nil {
+		return fmt.Errorf("%w: check predecessor successor: %w", journal.ErrStore, err)
+	}
+	if exists {
+		return journal.ErrAlreadyContinued
+	}
+	return nil
 }
 
 // planAfterStream locks the trace (after the stream lock) and plans the fact

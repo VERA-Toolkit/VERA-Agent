@@ -342,4 +342,11 @@ var (
 	ErrProjectorRejected = errors.New("journal: projector rejected signal")
 	ErrStore             = errors.New("journal: store failed")
 	ErrNotConfigured     = errors.New("journal: projector is not configured")
+	// ErrTooLarge means a bounded journal read refused to return the requested
+	// page because its payload bytes exceeded the caller's bound. The oversized
+	// payload is never transferred from PostgreSQL.
+	ErrTooLarge = errors.New("journal: bounded read limit exceeded")
+	// ErrAlreadyContinued means a run.resumed Start tried to create a second
+	// successor of a predecessor stream that already has one.
+	ErrAlreadyContinued = errors.New("journal: predecessor run already has a successor")
 )
