@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"time"
 
@@ -92,10 +93,25 @@ func mirrorRunStartTx(ctx context.Context, tx pgx.Tx, streamID string, spec jour
 	if !foundStart {
 		return fmt.Errorf("%w: mirror start has no run.started fact", journal.ErrStore)
 	}
-	if _, err := tx.Exec(ctx, insertTurnFromJournalSQL, spec.TurnID, spec.RunID, spec.SessionID,
+	tag, err := tx.Exec(ctx, insertTurnFromJournalSQL, spec.TurnID, spec.RunID, spec.SessionID,
 		spec.Scope, spec.InputOperationID, spec.RequestOperationID, string(journal.StateTurnStarted),
-		spec.MessageID, startedAt); err != nil {
+		spec.MessageID, startedAt)
+	if err != nil {
 		return fmt.Errorf("%w: mirror insert turn: %w", journal.ErrStore, err)
+	}
+	if tag.RowsAffected() == 0 {
+		// ON CONFLICT DO NOTHING must never silently attach a journal commit to
+		// a legacy turn of a different identity sharing a unique key.
+		existing, ok, lerr := loadMirrorTurn(ctx, tx, streamID)
+		if lerr != nil {
+			return lerr
+		}
+		if !ok || existing.turnID != spec.TurnID || existing.runID != spec.RunID ||
+			existing.sessionID != spec.SessionID || existing.scope != spec.Scope ||
+			existing.inputOperationID != spec.InputOperationID ||
+			existing.requestOperationID != spec.RequestOperationID || existing.messageID != spec.MessageID {
+			return fmt.Errorf("%w: mirror turn identity conflict for run %s", journal.ErrConflict, spec.RunID)
+		}
 	}
 	return mirrorRunFactsTx(ctx, tx, streamID, plan.Facts, journal.StateTurnStarted)
 }
@@ -381,14 +397,30 @@ func jsonInt(v any) (int32, error) {
 	switch typed := v.(type) {
 	case json.Number:
 		n, err := typed.Int64()
-		return int32(n), err
+		if err != nil {
+			return 0, err
+		}
+		if n < math.MinInt32 || n > math.MaxInt32 {
+			return 0, fmt.Errorf("integer %d is outside the int32 range", n)
+		}
+		return int32(n), nil
 	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) || typed != math.Trunc(typed) ||
+			typed < math.MinInt32 || typed > math.MaxInt32 {
+			return 0, fmt.Errorf("number %v is not an int32", typed)
+		}
 		return int32(typed), nil
 	case int:
+		if typed < math.MinInt32 || typed > math.MaxInt32 {
+			return 0, fmt.Errorf("integer %d is outside the int32 range", typed)
+		}
 		return int32(typed), nil
 	case int32:
 		return typed, nil
 	case int64:
+		if typed < math.MinInt32 || typed > math.MaxInt32 {
+			return 0, fmt.Errorf("integer %d is outside the int32 range", typed)
+		}
 		return int32(typed), nil
 	default:
 		return 0, fmt.Errorf("not a number: %T", v)

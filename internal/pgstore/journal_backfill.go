@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -56,7 +57,12 @@ type BackfillOptions struct {
 // counts are rows actually inserted by this call (ON CONFLICT DO NOTHING);
 // a re-run reports zero inserted rows and the same deterministic totals.
 type BackfillReport struct {
-	TurnsProcessed  int
+	TurnsProcessed int
+	// TurnsSkipped counts legacy rows already represented by an existing
+	// journal stream (a deterministic stream from an earlier backfill, or a
+	// journal-owned random-id stream created after v10). Skipped rows insert
+	// nothing and never fabricate a second stream.
+	TurnsSkipped    int
 	Batches         int
 	StreamsInserted int64
 	FactsInserted   int64
@@ -117,6 +123,7 @@ func (p *Pool) BackfillJournal(ctx context.Context, opts BackfillOptions) (Backf
 		}
 		report.TurnsProcessed += len(turns)
 		report.Batches++
+		report.TurnsSkipped += batch.TurnsSkipped
 		report.StreamsInserted += batch.StreamsInserted
 		report.FactsInserted += batch.FactsInserted
 		report.OpsInserted += batch.OpsInserted
@@ -210,6 +217,7 @@ func (p *Pool) backfillBatch(ctx context.Context, turns []legacyTurnRow) (Backfi
 		report.StreamsInserted += inserted.StreamsInserted
 		report.FactsInserted += inserted.FactsInserted
 		report.OpsInserted += inserted.OpsInserted
+		report.TurnsSkipped += inserted.TurnsSkipped
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return BackfillReport{}, fmt.Errorf("%w: backfill commit: %w", journal.ErrStore, err)
@@ -239,35 +247,108 @@ type legacyStopRow struct {
 
 func backfillOneRunTx(ctx context.Context, tx pgx.Tx, turn legacyTurnRow) (BackfillReport, error) {
 	var report BackfillReport
-	events, err := loadLegacyEventsTx(ctx, tx, turn)
+	streamID := formatUUID(uuidV5(backfillNamespace, "run:"+turn.runID))
+	existing, found, err := findBackfillStreamConflictTx(ctx, tx, turn, streamID)
 	if err != nil {
 		return report, err
 	}
+	if found {
+		// Either this legacy run was already backfilled under its deterministic
+		// stream id, or a journal-owned stream (random stream id) already owns
+		// the run identity / unique keys. In both cases the row must be skipped:
+		// inserting facts under a stream id that was not inserted would violate
+		// the facts foreign key, and a second stream for the same run is never
+		// allowed.
+		_ = existing
+		report.TurnsSkipped = 1
+		return report, nil
+	}
+	facts, terminalSeq, err := loadBackfillFactsTx(ctx, tx, turn)
+	if err != nil {
+		return report, err
+	}
+	streamReport, err := insertBackfilledStreamTx(ctx, tx, turn, streamID, facts)
+	if err != nil {
+		return report, err
+	}
+	if streamReport.TurnsSkipped > 0 {
+		return streamReport, nil
+	}
+	if err := finalizeBackfillStreamTx(ctx, tx, streamID, turn, facts, terminalSeq); err != nil {
+		return report, err
+	}
+	ops, err := backfillStopsTx(ctx, tx, streamID, turn, facts)
+	if err != nil {
+		return report, err
+	}
+	report.StreamsInserted = streamReport.StreamsInserted
+	report.FactsInserted = streamReport.FactsInserted
+	report.OpsInserted = ops
+	return report, nil
+}
+
+// findBackfillStreamConflictTx checks whether any journal stream already
+// represents the legacy turn: the deterministic stream id, the run identity,
+// or either run unique key (session+input / scope+request). It is the guard
+// that makes backfill idempotent on a mixed v10 database where post-upgrade
+// journal turns use random stream ids.
+func findBackfillStreamConflictTx(ctx context.Context, tx pgx.Tx, turn legacyTurnRow, streamID string) (string, bool, error) {
+	var existing string
+	err := tx.QueryRow(ctx, `SELECT stream_id::text FROM agent.journal_streams
+		WHERE kind = 'run'
+		  AND (stream_id = $1::uuid
+		    OR (scope = $2 AND run_id = $3::uuid)
+		    OR (session_id = $4::uuid AND input_operation_id = $5)
+		    OR (scope = $2 AND request_operation_id = $6))
+		ORDER BY (stream_id = $1::uuid) DESC
+		LIMIT 1`,
+		streamID, turn.scope, turn.runID, turn.sessionID, turn.inputOp, turn.requestOp).Scan(&existing)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("%w: backfill check existing stream: %w", journal.ErrStore, err)
+	}
+	return existing, true, nil
+}
+
+// loadBackfillFactsTx reads the legacy events/messages of one turn and maps
+// them to validated journal facts.
+func loadBackfillFactsTx(ctx context.Context, tx pgx.Tx, turn legacyTurnRow) ([]backfillFact, int64, error) {
+	events, err := loadLegacyEventsTx(ctx, tx, turn)
+	if err != nil {
+		return nil, 0, err
+	}
 	if len(events) == 0 {
-		return report, fmt.Errorf("%w: legacy turn has no events; terminal state cannot be mapped without guessing", journal.ErrInvalid)
+		return nil, 0, fmt.Errorf("%w: legacy turn has no events; terminal state cannot be mapped without guessing", journal.ErrInvalid)
 	}
 	messages, err := loadLegacyMessagesTx(ctx, tx, turn.runID)
 	if err != nil {
-		return report, err
+		return nil, 0, err
 	}
-	facts, terminalSeq, err := legayEventsToFacts(turn, events, messages)
-	if err != nil {
-		return report, err
-	}
-	streamID := formatUUID(uuidV5(backfillNamespace, "run:"+turn.runID))
+	return legacyEventsToFacts(turn, events, messages)
+}
+
+// insertBackfilledStreamTx inserts the trace and the stream row. The stream is
+// inserted in its placeholder shape (state/last_seq/terminal_seq finalized
+// after the facts exist); a zero RowsAffected is re-checked instead of blindly
+// inserting facts, so a concurrent backfill or a journal-owned identity conflict
+// skips the row rather than violating the facts foreign key.
+func insertBackfilledStreamTx(ctx context.Context, tx pgx.Tx, turn legacyTurnRow, streamID string,
+	facts []backfillFact,
+) (BackfillReport, error) {
+	var report BackfillReport
 	traceID := formatUUID(uuidV5(backfillNamespace, "trace:"+turn.runID))
 	if _, err := tx.Exec(ctx, `INSERT INTO agent.journal_traces (trace_id, next_ordinal, created_at)
 		VALUES ($1::uuid, 1, $2) ON CONFLICT (trace_id) DO NOTHING`, traceID, turn.createdAt); err != nil {
 		return report, fmt.Errorf("%w: backfill trace insert: %w", journal.ErrStore, err)
 	}
 	requestSHA := sha256Hex([]byte("legacy-backfill:" + turn.runID + ":" + turn.turnID))
-	// A terminal stream needs terminal_seq to reference an already-inserted
-	// fact (FK), so it is inserted in the non-terminal placeholder shape, the
-	// facts are inserted, and then the stream is finalized in this transaction.
-	terminal := stateIsTerminal(turn.state)
 	placeholderState := turn.state
 	placeholderSeq := int64(len(facts))
-	if terminal {
+	if stateIsTerminal(turn.state) {
+		// terminal_seq has a composite FK to journal_facts: start in the
+		// non-terminal placeholder shape and finalize after the facts exist.
 		placeholderState = string(journal.StateTurnStarted)
 		placeholderSeq = 0
 	}
@@ -288,43 +369,67 @@ func backfillOneRunTx(ctx context.Context, tx pgx.Tx, turn legacyTurnRow) (Backf
 	if err != nil {
 		return report, fmt.Errorf("%w: backfill stream insert: %w", journal.ErrStore, err)
 	}
-	report.StreamsInserted += tag.RowsAffected()
+	if tag.RowsAffected() == 0 {
+		// A concurrent backfill committed the deterministic stream, or a
+		// concurrent journal Start claimed one of the run identity unique keys
+		// between the pre-check and this insert. Re-check explicitly and skip:
+		// never insert facts under a stream id that was not inserted.
+		existing, found, qerr := findBackfillStreamConflictTx(ctx, tx, turn, streamID)
+		if qerr != nil {
+			return report, qerr
+		}
+		if !found {
+			return report, fmt.Errorf("%w: backfill stream insert conflicted without any existing stream", journal.ErrConflict)
+		}
+		_ = existing
+		report.TurnsSkipped = 1
+		return report, nil
+	}
+	report.StreamsInserted = 1
+	inserted, err := insertBackfillFactsTx(ctx, tx, streamID, facts)
+	if err != nil {
+		return report, err
+	}
+	report.FactsInserted = inserted
+	return report, nil
+}
+
+func insertBackfillFactsTx(ctx context.Context, tx pgx.Tx, streamID string, facts []backfillFact) (int64, error) {
+	var inserted int64
 	for _, fact := range facts {
 		payload, err := json.Marshal(fact.payload)
 		if err != nil {
-			return report, fmt.Errorf("%w: backfill encode fact payload: %w", journal.ErrInvalid, err)
+			return inserted, fmt.Errorf("%w: backfill encode fact payload: %w", journal.ErrInvalid, err)
 		}
 		factID := factIDFor(streamID, fact.seq)
 		tag, err := tx.Exec(ctx, `INSERT INTO agent.journal_facts
 			(stream_id, seq, fact_id, kind, at, payload, evidence)
-			VALUES ($1::uuid, $2, $3, $4, $5, $6::jsonb, '[]'::jsonb)
-			ON CONFLICT DO NOTHING`,
+			VALUES ($1::uuid, $2, $3, $4, $5, $6::jsonb, '[]'::jsonb)`,
 			streamID, fact.seq, factID, string(fact.kind), fact.at, string(payload))
 		if err != nil {
-			return report, fmt.Errorf("%w: backfill fact %d insert: %w", journal.ErrStore, fact.seq, err)
+			return inserted, fmt.Errorf("%w: backfill fact %d insert: %w", journal.ErrStore, fact.seq, err)
 		}
-		report.FactsInserted += tag.RowsAffected()
+		inserted += tag.RowsAffected()
 	}
-	if !terminal {
+	return inserted, nil
+}
+
+func finalizeBackfillStreamTx(ctx context.Context, tx pgx.Tx, streamID string, turn legacyTurnRow,
+	facts []backfillFact, terminalSeq int64,
+) error {
+	if !stateIsTerminal(turn.state) {
 		if _, err := tx.Exec(ctx, `UPDATE agent.journal_streams SET state = $2, last_seq = $3
-			WHERE stream_id = $1::uuid AND (state IS DISTINCT FROM $2 OR last_seq IS DISTINCT FROM $3)`,
-			streamID, turn.state, placeholderSeq); err != nil {
-			return report, fmt.Errorf("%w: backfill stream finalize: %w", journal.ErrStore, err)
+			WHERE stream_id = $1::uuid`, streamID, turn.state, int64(len(facts))); err != nil {
+			return fmt.Errorf("%w: backfill stream finalize: %w", journal.ErrStore, err)
 		}
-	} else {
-		if _, err := tx.Exec(ctx, `UPDATE agent.journal_streams
-			SET state = $2, last_seq = $3, terminal_seq = $4
-			WHERE stream_id = $1::uuid AND (state IS DISTINCT FROM $2 OR terminal_seq IS DISTINCT FROM $4)`,
-			streamID, turn.state, int64(len(facts)), terminalSeq); err != nil {
-			return report, fmt.Errorf("%w: backfill terminal stream finalize: %w", journal.ErrStore, err)
-		}
+		return nil
 	}
-	ops, err := backfillStopsTx(ctx, tx, streamID, turn, facts)
-	if err != nil {
-		return report, err
+	if _, err := tx.Exec(ctx, `UPDATE agent.journal_streams
+		SET state = $2, last_seq = $3, terminal_seq = $4
+		WHERE stream_id = $1::uuid`, streamID, turn.state, int64(len(facts)), terminalSeq); err != nil {
+		return fmt.Errorf("%w: backfill terminal stream finalize: %w", journal.ErrStore, err)
 	}
-	report.OpsInserted += ops
-	return report, nil
+	return nil
 }
 
 func stateIsTerminal(state string) bool {
@@ -339,10 +444,10 @@ type backfillFact struct {
 	payload map[string]any
 }
 
-// legayEventsToFacts maps the legacy event log one-to-one onto journal facts,
+// legacyEventsToFacts maps the legacy event log one-to-one onto journal facts,
 // preserving the original seq numbers (terminal fact keeps its original seq),
 // and validates that the legacy state and terminal event agree.
-func legayEventsToFacts(turn legacyTurnRow, events []legacyEventRow, messages map[string]legacyMessageRow) ([]backfillFact, int64, error) {
+func legacyEventsToFacts(turn legacyTurnRow, events []legacyEventRow, messages map[string]legacyMessageRow) ([]backfillFact, int64, error) {
 	state := journal.State(turn.state)
 	if !state.Valid() {
 		return nil, 0, fmt.Errorf("%w: legacy turn state %q is not a journal state", journal.ErrInvalid, turn.state)
@@ -366,6 +471,9 @@ func legayEventsToFacts(turn legacyTurnRow, events []legacyEventRow, messages ma
 		payload, err := legacyFactPayload(turn, kind, event, messages)
 		if err != nil {
 			return nil, 0, err
+		}
+		if err := journal.ValidateStoredFact(kind, event.at, payload, nil); err != nil {
+			return nil, 0, fmt.Errorf("%w: legacy event %s at seq %d failed registry validation: %w", journal.ErrInvalid, event.eventType, event.seq, err)
 		}
 		facts = append(facts, backfillFact{seq: event.seq, kind: kind, at: event.at, payload: payload})
 	}
@@ -469,30 +577,7 @@ func legacyFactPayload(turn legacyTurnRow, kind journal.FactKind, event legacyEv
 	default:
 		out = payload
 	}
-	if err := checkBackfillKeys(kind, out); err != nil {
-		return nil, err
-	}
 	return out, nil
-}
-
-func checkBackfillKeys(kind journal.FactKind, payload map[string]any) error {
-	spec, ok := journal.Spec(kind)
-	if !ok {
-		return fmt.Errorf("%w: backfill fact kind %q is not registered", journal.ErrInvalid, kind)
-	}
-	allowed := make(map[string]bool, len(spec.FactKeys))
-	for _, key := range spec.FactKeys {
-		allowed[key] = true
-	}
-	for key := range payload {
-		if key == "audit_event_id" && spec.InjectAuditEventID {
-			continue
-		}
-		if !allowed[key] {
-			return fmt.Errorf("%w: legacy payload of %s carries key %q outside the fact-plane set", journal.ErrInvalid, kind, key)
-		}
-	}
-	return nil
 }
 
 func loadLegacyEventsTx(ctx context.Context, tx pgx.Tx, turn legacyTurnRow) ([]legacyEventRow, error) {

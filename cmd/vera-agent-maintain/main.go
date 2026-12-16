@@ -110,8 +110,8 @@ func run(args []string) int {
 			fmt.Fprintf(os.Stderr, "backfill-journal: %s\n", failureClass(err))
 			return 1
 		}
-		fmt.Fprintf(os.Stdout, "journal backfill: turns=%d batches=%d streams_inserted=%d facts_inserted=%d ops_inserted=%d\n",
-			report.TurnsProcessed, report.Batches, report.StreamsInserted, report.FactsInserted, report.OpsInserted)
+		fmt.Fprintf(os.Stdout, "journal backfill: turns=%d skipped=%d batches=%d streams_inserted=%d facts_inserted=%d ops_inserted=%d\n",
+			report.TurnsProcessed, report.TurnsSkipped, report.Batches, report.StreamsInserted, report.FactsInserted, report.OpsInserted)
 	}
 	return 0
 }

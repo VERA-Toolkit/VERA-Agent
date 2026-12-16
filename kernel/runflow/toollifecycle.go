@@ -49,12 +49,10 @@ func (s *Service) executeToolRound(ctx context.Context, turn Turn, live *liveRun
 		}
 		pending = append(pending, pendingToolCall{proposal: proposal, precheck: precheck})
 	}
-	for _, call := range pending {
-		if call.precheck.Fatal != nil {
-			// A final policy decision that could not be committed is fatal: no
-			// other call in the batch may execute and the run must not complete.
-			return nil, toolRoundStats{}, fmt.Errorf("%w: %v", errPolicyDecisionUnrecorded, call.precheck.Fatal)
-		}
+	// A final policy decision that could not be committed is fatal: no other
+	// call in the batch may execute and the run must not complete.
+	if err := firstFatalPrecheck(pending); err != nil {
+		return nil, toolRoundStats{}, err
 	}
 
 	records := make([]toolCallRecord, 0, len(pending))
@@ -110,6 +108,17 @@ func (s *Service) executeToolRound(ctx context.Context, turn Turn, live *liveRun
 		Calls:   append([]ToolCall(nil), calls...),
 		Results: results,
 	}}, stats, nil
+}
+
+// firstFatalPrecheck returns the first fatal recorded-policy failure of a
+// prechecked proposal batch, if any.
+func firstFatalPrecheck(pending []pendingToolCall) error {
+	for _, call := range pending {
+		if call.precheck.Fatal != nil {
+			return fmt.Errorf("%w: %w", errPolicyDecisionUnrecorded, call.precheck.Fatal)
+		}
+	}
+	return nil
 }
 
 // toolRoundBudget tracks the two independent tool-round bounds of one run: the
@@ -178,7 +187,7 @@ func (s *Service) settleToolCall(ctx context.Context, turn Turn, live *liveRun, 
 		// ContextToolExecutor keeps the previous run-to-completion behaviour.
 		if s.journalBacked() {
 			if err := s.recordToolIntent(turn, live, proposal); err != nil {
-				return toolCallRecord{}, fmt.Errorf("%w: %v", errToolIntentUnrecorded, err)
+				return toolCallRecord{}, fmt.Errorf("%w: %w", errToolIntentUnrecorded, err)
 			}
 		}
 		s.cfg.Counters.addTool()

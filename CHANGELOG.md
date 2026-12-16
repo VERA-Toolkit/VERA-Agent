@@ -30,6 +30,22 @@
   documented in the README as a lead-ruling record (not a new ADR): audit
   projection failure leaves only a gap, and a policy decision takes effect only
   after its journal fact commits.
+  D10/errata (lead ruling): to preserve the existing M1 `ErrModelUnknown →
+  turn.unknown` contract, the current fence owner may close only its own active
+  streaming/stopping stream as `unknown` through the runflow adapter extension
+  `FinishUnknown` (same journal transaction; not crash recovery; `turn-started`,
+  terminal streams and old-epoch streams are refused; public `Finish` still
+  rejects unknown). `RecoverOpen(fence)` remains the only recovery path for old
+  epochs or lost owners. `RecordedToolPolicy` is a kernel seam with a test
+  implementation only in this slice (production M3 policy stays on its legacy
+  path until EJ-3). The backfill checks existing run streams (deterministic id,
+  run identity and unique keys) before inserting and skips already-backfilled
+  or journal-owned random-id streams, so a mixed v10 database (legacy fixture +
+  new journal turns) re-runs idempotently without orphan facts. Journal-path
+  compaction audit facts carry `duration_ms` like the legacy signal chain.
+  A Stop accepted in the turn-started window finishes the run as stopped instead
+  of leaving it non-terminal, and recorded-policy fatal failures take precedence
+  over a concurrent Stop (never stopped/completed).
 
 - Add the ExecutionJournal EJ-1 foundation (not yet wired into runflow, M3 or
   group). PostgreSQL schema v10 is a pure additive migration creating the

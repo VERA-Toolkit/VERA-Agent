@@ -402,10 +402,12 @@ func (s *JournalStore) Finish(ctx context.Context, fence journal.OwnerFence, str
 }
 
 // FinishUnknown commits the existing M1/M2 ErrModelUnknown contract outcome as
-// the honest terminal run.unknown for the current owner's own active stream.
-// It is a runflow-adapter extension, not a change to journal.Journal: the
-// public Finish still refuses the unknown terminal, and RecoverOpen stays the
-// only system path that marks an old-epoch stream unknown.
+// the honest terminal run.unknown for the current fence owner's own active
+// streaming or stopping stream (D10/errata). It is a runflow-adapter extension,
+// not a change to journal.Journal: the public Finish still refuses the unknown
+// terminal, turn-started and terminal streams are refused, the stream must
+// carry the current fence's owner_epoch, and RecoverOpen stays the only system
+// path that marks an old-epoch or lost-owner stream unknown.
 func (s *JournalStore) FinishUnknown(ctx context.Context, fence journal.OwnerFence,
 	stream journal.StreamRef, out journal.Outcome,
 ) (journal.FinishResult, error) {
@@ -455,6 +457,13 @@ func (s *JournalStore) finish(ctx context.Context, fence journal.OwnerFence, str
 	}
 	if locked.TerminalSeq != 0 {
 		return journal.FinishResult{}, journal.ErrAlreadyTerminal
+	}
+	if allowUnknown && locked.State != journal.StateStreaming && locked.State != journal.StateStopping {
+		// D10 / errata: the current fence may close only its own active
+		// streaming or stopping stream as unknown (the existing M1
+		// ErrModelUnknown contract). turn-started is not yet a model-uncertain
+		// run and must fail normally; terminal streams are never overwritten.
+		return journal.FinishResult{}, fmt.Errorf("%w: FinishUnknown requires an active streaming or stopping stream (state=%s)", journal.ErrInvalid, locked.State)
 	}
 	if err := journal.ValidateFinishState(locked.State, fact.Kind); err != nil {
 		return journal.FinishResult{}, err

@@ -504,8 +504,13 @@ func (h *devHost) buildJournalRunConfig(pool *pgstore.Pool, cfg *runflow.Config)
 		pgstore.WithProjector(journalaudit.New(signallog.NewWriter(pool))),
 		pgstore.WithLegacyMirror(),
 	)
-	fence, err := js.AcquireOwner(context.Background(), string(h.startupGrant.Scope))
+	// Owner acquisition is bounded: a stuck ownership lock fails startup
+	// closed instead of hanging the host forever.
+	ownerCtx, cancel := context.WithTimeout(context.Background(), journalStartupTimeout)
+	defer cancel()
+	fence, err := js.AcquireOwner(ownerCtx, string(h.startupGrant.Scope))
 	if err != nil {
+		_ = js.Close()
 		return fmt.Errorf("acquire journal owner: %w", err)
 	}
 	reader, ok := h.backend.(runflow.TurnReader)
@@ -525,6 +530,14 @@ func (h *devHost) buildJournalRunConfig(pool *pgstore.Pool, cfg *runflow.Config)
 // journalDispatchInterval is the outbox dispatcher cadence of the dev host.
 const journalDispatchInterval = 100 * time.Millisecond
 
+// journalStartupTimeout bounds the startup owner acquisition and the
+// dispatcher's per-round drain so neither can hang the host.
+const (
+	journalStartupTimeout     = 15 * time.Second
+	journalDispatchTimeout    = 30 * time.Second
+	journalFailureLogInterval = 30 * time.Second
+)
+
 // startJournalDispatcher runs the outbox projector in the background. The
 // dispatcher never holds journal stream/trace locks: it reads due outbox rows,
 // appends the committed Signal through the signallog writer, and updates only
@@ -538,11 +551,16 @@ func (h *devHost) startJournalDispatcher() {
 		defer close(h.journalDone)
 		ticker := time.NewTicker(journalDispatchInterval)
 		defer ticker.Stop()
+		var lastFailureLog time.Time
 		for {
-			drainCtx, drainCancel := context.WithTimeout(ctx, 30*time.Second)
+			drainCtx, drainCancel := context.WithTimeout(ctx, journalDispatchTimeout)
 			_, err := h.journalStore.Drain(drainCtx, 64)
 			drainCancel()
-			if err != nil && ctx.Err() == nil {
+			// A projection gap can persist for many rounds; rate-limit the log
+			// line so a broken projection cannot flood the host output while
+			// the outbox gap/attempt counters remain the visible truth.
+			if err != nil && ctx.Err() == nil && time.Since(lastFailureLog) >= journalFailureLogInterval {
+				lastFailureLog = time.Now()
 				log.Printf("journal dispatcher: outbox projection interrupted (class=gap); the gap stays visible")
 			}
 			select {

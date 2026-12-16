@@ -261,6 +261,10 @@ type compactionAppliedRecord struct {
 	PrefixHash    string         `json:"prefix_hash"`
 	SnapshotBytes int64          `json:"snapshot_bytes"`
 	Segment       DerivedSegment `json:"segment"`
+	// DurationMS carries the compactor wall time to the journal fact-plane so
+	// the audit projection keeps the same duration_ms metadata as the legacy
+	// signal chain. It is never part of the uncompacted wire event payload.
+	DurationMS int64 `json:"-"`
 }
 
 // compactionFailedRecord reports a failed or invalid compaction attempt. It
@@ -268,6 +272,8 @@ type compactionAppliedRecord struct {
 type compactionFailedRecord struct {
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason"`
+	// DurationMS is fact-plane only (see compactionAppliedRecord).
+	DurationMS int64 `json:"-"`
 }
 
 // DerivedSegmentID is the deterministic identity of a derived segment for a

@@ -1019,3 +1019,187 @@ func assertContiguousEvents(t *testing.T, events []runflow.Event, runID, turnID,
 		t.Fatalf("turn.started event = %s %s", events[0].Type, events[0].Payload)
 	}
 }
+
+// parityCompactor derives a deterministic segment after a short delay so the
+// journal audit projection can be checked for duration_ms parity with the
+// legacy signal chain (or fails after the same delay for the failure arm).
+type parityCompactor struct {
+	fail  bool
+	delay time.Duration
+}
+
+func (c parityCompactor) Compact(_ context.Context, snapshot runflow.ContextSnapshot) (*runflow.DerivedSegment, error) {
+	if c.delay > 0 {
+		time.Sleep(c.delay)
+	}
+	if c.fail {
+		return nil, fmt.Errorf("parity compactor refused after delay")
+	}
+	kind, version := "parity-test", "v1"
+	return &runflow.DerivedSegment{
+		ID:                runflow.DerivedSegmentID(snapshot, kind, version),
+		Kind:              kind,
+		Version:           version,
+		GovernanceVersion: snapshot.GovernanceVersion,
+		BasePrefixHash:    snapshot.PrefixHash,
+		Text:              "derived note for parity",
+		CreatedAt:         time.Now().UTC(),
+	}, nil
+}
+
+// TestJournalPGCompactionAuditParity proves the journal-backed compaction audit
+// signal keeps the bounded duration_ms metadata of the legacy signal chain,
+// while the wire event payload stays exactly the old shape (no duration_ms, no
+// derived summary text in the audit projection).
+func TestJournalPGCompactionAuditParity(t *testing.T) {
+	dsn := paritySkipUnlessDSN(t)
+	ctx := context.Background()
+	p, err := pgstore.NewPool(dsn)
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	defer p.Close()
+	if err := p.Connect(ctx); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if err := p.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	parityEnsurePartition(t, p, time.Now().UTC())
+	store := p.NewStore()
+	scope := sessioninput.Scope("ej2-compact-" + parityUUID(t))
+	js := pgstore.NewJournal(p,
+		pgstore.WithOwnerHealthInterval(20*time.Millisecond),
+		pgstore.WithOutboxBackoff(func(int) time.Duration { return 0 }),
+		pgstore.WithLegacyMirror(),
+		pgstore.WithProjector(journalaudit.New(signallog.NewWriter(p))),
+	)
+	t.Cleanup(func() { _ = js.Close() })
+	fence, err := js.AcquireOwner(ctx, string(scope))
+	if err != nil {
+		t.Fatalf("AcquireOwner: %v", err)
+	}
+
+	runArm := func(t *testing.T, fail bool) {
+		t.Helper()
+		receipt := paritySeedSession(t, store, scope, "compact-input-"+parityUUID(t), "admitted input text")
+		content, _ := sessioninput.BodyContent("admitted input text")
+		svc, err := runflow.NewService(runflow.Config{
+			Journal: js, Fence: fence, Reader: store, Model: &parityModel{},
+			Compaction: &runflow.CompactionConfig{
+				Compactor:      parityCompactor{fail: fail, delay: 15 * time.Millisecond},
+				ThresholdBytes: 1, GovernanceVersion: "dev-context-v1",
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewService(compaction): %v", err)
+		}
+		t.Cleanup(svc.Close)
+		input := runflow.AdmittedInput{
+			OperationID: string(receipt.Identity.ID), Scope: scope,
+			Session: receipt.Session, Content: content,
+		}
+		started, err := svc.StartTurn(ctx, scope, receipt.Session, "compact-request-"+parityUUID(t), input)
+		if err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			view, err := svc.GetRun(ctx, scope, started.Turn.RunID)
+			if err != nil {
+				t.Fatalf("GetRun: %v", err)
+			}
+			if view.Turn.State.Terminal() {
+				if view.Turn.State != runflow.StateCompleted {
+					t.Fatalf("state = %s; want completed (compaction outcome never rewrites terminal)", view.Turn.State)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("compaction turn did not terminate")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		stream, err := svc.OpenStream(ctx, scope, started.Turn.RunID, 0, false)
+		if err != nil {
+			t.Fatalf("OpenStream: %v", err)
+		}
+		eventType := runflow.EventContextCompacted
+		auditEvent := "context_compacted"
+		if fail {
+			eventType, auditEvent = runflow.EventContextCompactionFailed, "context_compaction_failed"
+		}
+		var wirePayload map[string]any
+		for _, ev := range stream.Events {
+			if ev.Type != eventType {
+				continue
+			}
+			if err := json.Unmarshal(ev.Payload, &wirePayload); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if wirePayload == nil {
+			t.Fatalf("events did not contain %s", eventType)
+		}
+		if _, leaked := wirePayload["duration_ms"]; leaked {
+			t.Fatalf("wire %s payload leaked fact-plane duration_ms: %v", eventType, wirePayload)
+		}
+		if fail {
+			if len(wirePayload) != 2 || wirePayload["outcome"] != "failed" || wirePayload["reason"] != "compaction_failed" {
+				t.Fatalf("wire failure payload = %v; want exactly outcome=failed reason=compaction_failed", wirePayload)
+			}
+		} else if wirePayload["outcome"] != "compacted" || wirePayload["prefix_hash"] == nil || wirePayload["segment"] == nil {
+			t.Fatalf("wire applied payload = %v; want legacy compacted record fields", wirePayload)
+		}
+		traceID := parityStreamTrace(t, p, string(started.Turn.RunID))
+		parityDrainAll(t, js)
+		signals := paritySignals(t, p, traceID)
+		var audit map[string]any
+		for _, signal := range signals {
+			if signal.payload["event"] == auditEvent {
+				audit = signal.payload
+			}
+		}
+		if audit == nil {
+			t.Fatalf("audit signal %s not projected; signals=%v", auditEvent, signals)
+		}
+		rawDuration, ok := audit["duration_ms"].(float64)
+		if !ok || rawDuration < 10 {
+			t.Fatalf("%s audit duration_ms = %v; want the measured compactor elapsed ms (>=10)", auditEvent, audit["duration_ms"])
+		}
+		if audit["session_id"] != string(receipt.Session) {
+			t.Fatalf("%s audit session_id = %v; want %s", auditEvent, audit["session_id"], receipt.Session)
+		}
+		encoded, _ := json.Marshal(audit)
+		if strings.Contains(string(encoded), "derived note for parity") {
+			t.Fatalf("%s audit payload leaked derived summary text: %s", auditEvent, encoded)
+		}
+		if !fail {
+			if audit["kind"] != "parity-test" || audit["status"] != "completed" {
+				t.Fatalf("context_compacted audit payload = %v; want kind/status metadata", audit)
+			}
+			if audit["content_length"] == nil || audit["content_sha256"] == nil {
+				t.Fatalf("context_compacted audit payload missing content metadata: %v", audit)
+			}
+		} else if audit["status"] != "failed" || audit["reason"] != "compaction_failed" {
+			t.Fatalf("context_compaction_failed audit payload = %v; want failed/compaction_failed", audit)
+		}
+	}
+	t.Run("applied", func(t *testing.T) { runArm(t, false) })
+	t.Run("failed", func(t *testing.T) { runArm(t, true) })
+}
+
+func parityStreamTrace(t *testing.T, p *pgstore.Pool, runID string) string {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := p.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var traceID string
+	if err := tx.QueryRow(ctx, `SELECT trace_id::text FROM agent.journal_streams WHERE kind = 'run' AND run_id = $1::uuid`, runID).Scan(&traceID); err != nil {
+		t.Fatalf("find trace for run %s: %v", runID, err)
+	}
+	return traceID
+}

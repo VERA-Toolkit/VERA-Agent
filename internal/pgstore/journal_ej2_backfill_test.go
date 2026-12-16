@@ -9,8 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
 )
@@ -37,22 +41,13 @@ import (
 func TestJournalPGMigrationBackfill(t *testing.T) {
 	ctx := context.Background()
 	dsn := testDSN(t)
-	p := connectPool(t, dsn)
+	// A dedicated throwaway database isolates the destructive v9 fixture and
+	// schema reset from every other PG-gated test sharing the configured DSN.
+	p := freshBackfillTestDB(t, dsn)
 	clock := &ej1Clock{now: time.Now().UTC().Truncate(time.Second)}
-	ensureJournalPartition(t, p, clock.Now())
 
-	// Start from a fresh v9 schema: the upgrade fixture must not inherit the
-	// v10 journal tables of an earlier test in this package.
-	for _, stmt := range []string{
-		`DROP SCHEMA IF EXISTS agent CASCADE`,
-		`DROP SCHEMA IF EXISTS signal CASCADE`,
-		`DROP SCHEMA IF EXISTS exec CASCADE`,
-	} {
-		if _, err := p.pool.Exec(ctx, stmt); err != nil {
-			t.Fatalf("reset schema: %v", err)
-		}
-	}
-	t.Cleanup(func() { _ = p.Migrate(context.Background()) })
+	// The fresh database starts empty: build the pre-upgrade v9 schema first
+	// (signal schema/partition only exist after v7), never before Migrate.
 	migrateUpTo(t, p, 9)
 	ensureJournalPartition(t, p, clock.Now())
 	var version int
@@ -62,19 +57,28 @@ func TestJournalPGMigrationBackfill(t *testing.T) {
 
 	base := clock.Now().Add(-2 * time.Hour)
 	fx := seedLegacyBackfillFixture(t, p, base)
-	legacyBefore := legacyFixtureChecksum(t, p)
-	signalBefore := countJournalRows(t, p, `SELECT count(*) FROM signal.signal_log`)
 
 	// v9 → v10: pure addition, legacy rows untouched.
+	checksumV9 := legacyFixtureChecksum(t, p)
 	if err := p.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate to v10: %v", err)
 	}
 	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_streams`); got != 0 {
 		t.Fatalf("fresh v10 journal_streams = %d; want 0", got)
 	}
-	if got := legacyFixtureChecksum(t, p); got != legacyBefore {
-		t.Fatalf("migration v10 changed legacy rows: %s -> %s", legacyBefore, got)
+	if got := legacyFixtureChecksum(t, p); got != checksumV9 {
+		t.Fatalf("migration v10 changed legacy rows: %s -> %s", checksumV9, got)
 	}
+
+	// Mixed v10 library: a real journal-backed turn is created after the
+	// upgrade (random stream_id, mirrored legacy rows). The legacy fixture and
+	// this journal-owned turn coexist in the same database before backfill.
+	mixedRunID, mixedStreamID := seedMixedJournalTurn(t, p, clock)
+	legacyBefore := legacyFixtureChecksum(t, p)
+	signalBefore := countJournalRows(t, p, `SELECT count(*) FROM signal.signal_log`)
+	outboxBefore := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_outbox`)
+	mixedFactsBefore := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id = $1::uuid`, mixedStreamID)
+	totalTurns := len(fx.turns) + 1
 
 	// Batch 1 of 1 turn: durable progress is the committed rows + returned
 	// cursor; the remaining turns stay untouched.
@@ -85,8 +89,12 @@ func TestJournalPGMigrationBackfill(t *testing.T) {
 	if report1.TurnsProcessed != 1 || report1.Batches != 1 || report1.Done || report1.Next == nil {
 		t.Fatalf("batch 1 report = %+v; want one turn and a resumable cursor", report1)
 	}
-	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_streams`); got != 1 {
-		t.Fatalf("journal streams after batch 1 = %d; want 1", got)
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_streams`); got != 2 {
+		t.Fatalf("journal streams after batch 1 = %d; want 1 backfilled + 1 journal-owned", got)
+	}
+	mixedStreamIDCheck := formatUUID(uuidV5(backfillNamespace, "run:"+mixedRunID))
+	if mixedStreamID == mixedStreamIDCheck {
+		t.Fatal("mixed journal turn unexpectedly used the deterministic backfill stream id")
 	}
 
 	// Resume from the cursor for two more turns, then let the whole range run
@@ -98,18 +106,29 @@ func TestJournalPGMigrationBackfill(t *testing.T) {
 	if report2.TurnsProcessed != 2 || report2.Done || report2.Next == nil {
 		t.Fatalf("batch 2 report = %+v; want two more turns and a cursor", report2)
 	}
-	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_streams`); got != 3 {
-		t.Fatalf("journal streams after batch 2 = %d; want 3", got)
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_streams`); got != 4 {
+		t.Fatalf("journal streams after batch 2 = %d; want 3 backfilled + 1 journal-owned", got)
 	}
 	full1, err := p.BackfillJournal(ctx, BackfillOptions{BatchSize: 3})
 	if err != nil {
 		t.Fatalf("BackfillJournal full: %v", err)
 	}
-	if !full1.Done || full1.Next != nil || full1.TurnsProcessed != len(fx.turns) {
-		t.Fatalf("full backfill report = %+v; want done with %d turns", full1, len(fx.turns))
+	if !full1.Done || full1.Next != nil || full1.TurnsProcessed != totalTurns {
+		t.Fatalf("full backfill report = %+v; want done with %d turns", full1, totalTurns)
 	}
-	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_streams`); got != len(fx.turns) {
-		t.Fatalf("journal streams after full backfill = %d; want %d", got, len(fx.turns))
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_streams`); got != totalTurns {
+		t.Fatalf("journal streams after full backfill = %d; want %d", got, totalTurns)
+	}
+	// Already backfilled legacy turns and the journal-owned turn are skipped,
+	// not inserted again or under an orphan deterministic stream id.
+	if full1.TurnsSkipped != 4 {
+		t.Fatalf("full backfill skipped = %d; want 3 already-backfilled + 1 journal-owned = 4", full1.TurnsSkipped)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_streams WHERE stream_id = $1::uuid`, mixedStreamIDCheck); got != 0 {
+		t.Fatalf("backfill created %d deterministic streams for the journal-owned run; want 0", got)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id = $1::uuid`, mixedStreamID); got != mixedFactsBefore {
+		t.Fatalf("backfill changed the journal-owned stream facts: %d -> %d", mixedFactsBefore, got)
 	}
 	checksum1 := journalBackfillChecksum(t, p, fx.runIDs)
 	streamsAfterFull := full1.StreamsInserted
@@ -121,8 +140,11 @@ func TestJournalPGMigrationBackfill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BackfillJournal rerun: %v", err)
 	}
-	if !full2.Done || full2.TurnsProcessed != len(fx.turns) {
-		t.Fatalf("rerun report = %+v; want done with the same %d turns", full2, len(fx.turns))
+	if !full2.Done || full2.TurnsProcessed != totalTurns {
+		t.Fatalf("rerun report = %+v; want done with the same %d turns", full2, totalTurns)
+	}
+	if full2.TurnsSkipped != totalTurns {
+		t.Fatalf("rerun skipped = %d; want every row (%d) skipped", full2.TurnsSkipped, totalTurns)
 	}
 	if full2.StreamsInserted != 0 || full2.FactsInserted != 0 || full2.OpsInserted != 0 {
 		t.Fatalf("rerun inserted rows: %+v; want zero (ON CONFLICT DO NOTHING)", full2)
@@ -136,8 +158,11 @@ func TestJournalPGMigrationBackfill(t *testing.T) {
 	if got := countJournalRows(t, p, `SELECT count(*) FROM signal.signal_log`); got != signalBefore {
 		t.Fatalf("backfill fabricated signal_log rows: %d -> %d", signalBefore, got)
 	}
-	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_outbox`); got != 0 {
-		t.Fatalf("backfill fabricated outbox rows: %d; want 0", got)
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_outbox`); got != outboxBefore {
+		t.Fatalf("backfill fabricated outbox rows: %d -> %d", outboxBefore, got)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id = $1::uuid`, mixedStreamID); got != mixedFactsBefore {
+		t.Fatalf("rerun changed the journal-owned stream facts: %d -> %d", mixedFactsBefore, got)
 	}
 	if streamsAfterFull == 0 || factsAfterFull == 0 || opsAfterFull == 0 {
 		t.Fatalf("fresh full backfill inserted nothing: streams=%d facts=%d ops=%d", streamsAfterFull, factsAfterFull, opsAfterFull)
@@ -151,7 +176,7 @@ func TestJournalPGMigrationBackfill(t *testing.T) {
 	badRunID := ej1UUID(t)
 	badTurnID := ej1UUID(t)
 	badSession := ej1UUID(t)
-	badAt := base.Add(time.Hour)
+	badAt := clock.Now().Add(time.Hour)
 	if _, err := p.pool.Exec(ctx, `INSERT INTO agent.sessions (session_id, original_operation_id, scope, title)
 		VALUES ($1::uuid, $2, $3, $4)`, badSession, "bad-session-"+badSession, fx.scope, "Session "+badSession[:8]); err != nil {
 		t.Fatalf("seed bad session: %v", err)
@@ -168,7 +193,14 @@ func TestJournalPGMigrationBackfill(t *testing.T) {
 		badRunID, fx.scope, badRunID+":1", badAt); err != nil {
 		t.Fatalf("seed bad event: %v", err)
 	}
-	lastCursor := &BackfillCursor{CreatedAt: fx.turns[len(fx.turns)-1].createdAt, TurnID: fx.turns[len(fx.turns)-1].turnID}
+	var lastCreated time.Time
+	var lastTurnID string
+	if err := p.pool.QueryRow(ctx, `SELECT created_at, turn_id::text FROM agent.turns
+		WHERE run_id <> $1::uuid ORDER BY created_at DESC, turn_id DESC LIMIT 1`,
+		badRunID).Scan(&lastCreated, &lastTurnID); err != nil {
+		t.Fatalf("read backfill cursor: %v", err)
+	}
+	lastCursor := &BackfillCursor{CreatedAt: lastCreated, TurnID: lastTurnID}
 	if _, err := p.BackfillJournal(ctx, BackfillOptions{After: lastCursor, BatchSize: 10}); !errors.Is(err, journal.ErrInvalid) {
 		t.Fatalf("backfill of contradictory terminal turn err = %v; want ErrInvalid", err)
 	}
@@ -570,6 +602,106 @@ func verifyBackfillStreams(t *testing.T, p *Pool, fx legacyFixture) {
 			}
 		}
 	}
+}
+
+// freshBackfillTestDB creates a throwaway database on the configured admin
+// server and drops it after the test, so the destructive v9 fixture and schema
+// reset can never race other PG-gated tests sharing the base DSN.
+func freshBackfillTestDB(t *testing.T, baseDSN string) *Pool {
+	t.Helper()
+	u, err := url.Parse(baseDSN)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		t.Skipf("SKIP (PostgreSQL journal backfill): test DSN must be a URL to create an isolated test database")
+	}
+	ctx := context.Background()
+	adminCfg, err := pgx.ParseConfig(baseDSN)
+	if err != nil {
+		t.Fatalf("parse admin DSN: %v", err)
+	}
+	admin, err := pgx.ConnectConfig(ctx, adminCfg)
+	if err != nil {
+		t.Fatalf("connect admin: %v", err)
+	}
+	name := "ej2_bf_" + strings.ReplaceAll(ej1UUID(t), "-", "")
+	if _, err := admin.Exec(ctx, `CREATE DATABASE "`+name+`"`); err != nil {
+		_ = admin.Close(ctx)
+		t.Fatalf("create isolated backfill database: %v", err)
+	}
+	childURL := *u
+	childURL.Path = "/" + name
+	p, err := NewPool(childURL.String())
+	if err != nil {
+		_ = admin.Close(ctx)
+		t.Fatalf("NewPool(isolated): %v", err)
+	}
+	if err := p.Connect(ctx); err != nil {
+		_ = admin.Close(ctx)
+		t.Fatalf("Connect(isolated): %v", err)
+	}
+	t.Cleanup(func() {
+		p.Close()
+		dropCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, _ = admin.Exec(dropCtx, `DROP DATABASE IF EXISTS "`+name+`" WITH (FORCE)`)
+		_ = admin.Close(dropCtx)
+	})
+	return p
+}
+
+// seedMixedJournalTurn creates one real journal-backed, mirrored, completed
+// turn after the v10 upgrade (random stream id). It shares the database with
+// the legacy fixture to prove backfill skips journal-owned turns idempotently.
+func seedMixedJournalTurn(t *testing.T, p *Pool, clock *ej1Clock) (runID, streamID string) {
+	t.Helper()
+	ctx := context.Background()
+	scope := "ej2-mixed-" + ej1UUID(t)
+	sessionID := ej1UUID(t)
+	if _, err := p.pool.Exec(ctx, `INSERT INTO agent.sessions
+		(session_id, original_operation_id, scope, title, title_source, title_version, title_updated_at)
+		VALUES ($1::uuid, $2, $3, 'Session mixed', 'server', 0, now())`,
+		sessionID, "mixed-session-op-"+sessionID, scope); err != nil {
+		t.Fatalf("seed mixed session: %v", err)
+	}
+	js := NewJournal(p,
+		WithJournalClock(clock.Now),
+		WithOwnerHealthInterval(20*time.Millisecond),
+		WithOutboxBackoff(func(int) time.Duration { return 0 }),
+		WithLegacyMirror(),
+		WithProjector(realAuditProjector(p)),
+	)
+	fence, err := js.AcquireOwner(ctx, scope)
+	if err != nil {
+		t.Fatalf("mixed AcquireOwner: %v", err)
+	}
+	at := clock.Now()
+	spec := journal.StartSpec{
+		Fence: fence, Scope: scope, SessionID: sessionID,
+		TurnID: ej1UUID(t), RunID: ej1UUID(t), MessageID: ej1UUID(t),
+		RequestOperationID: "mixed-req-" + sessionID, InputOperationID: "mixed-in-" + sessionID,
+		First: []journal.FactDraft{
+			{Kind: journal.FactInputAccepted, At: at, Payload: map[string]any{"kind": "body", "content_length": 4}},
+			{Kind: journal.FactRunStarted, At: at},
+		},
+	}
+	res, err := js.Start(ctx, spec)
+	if err != nil {
+		t.Fatalf("mixed journal Start: %v", err)
+	}
+	ref := journal.StreamRef{Kind: journal.KindRun, ID: res.Stream.ID}
+	if _, err := js.Record(ctx, fence, ref, "", journal.FactDraft{
+		Kind: journal.FactMessageStarted, At: at, Payload: map[string]any{"message_id": spec.MessageID},
+	}); err != nil {
+		t.Fatalf("mixed journal Record: %v", err)
+	}
+	if _, err := js.Finish(ctx, fence, ref, journal.Outcome{
+		Terminal: journal.TerminalCompleted, Reason: "completed", Summary: "mixed journal turn", OpKey: "finish-mixed",
+	}); err != nil {
+		t.Fatalf("mixed journal Finish: %v", err)
+	}
+	if err := js.Close(); err != nil {
+		t.Fatalf("mixed journal close: %v", err)
+	}
+	return spec.RunID, res.Stream.ID
 }
 
 func readJournalFacts(ctx context.Context, p *Pool, streamID string) ([]journal.Fact, error) {

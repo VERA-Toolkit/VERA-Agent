@@ -436,6 +436,13 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 	startedAt := s.now()
 	msg, ok := s.startAssistantMessage(turn, live, startedAt)
 	if !ok {
+		if s.stopRequested(turn.RunID) {
+			// A Stop accepted in the window between the entry check and
+			// message.started leaves the stream in stopping, where
+			// message.started is refused by the registry. Finish legally as
+			// stopped from stopping instead of returning with no terminal state.
+			s.terminate(turn, live, chain, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", "")
+		}
 		return
 	}
 	// Restore the session's already-applied derived segments from durable
@@ -556,6 +563,10 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 	switch {
 	case genErr == nil:
 		s.terminate(turn, live, chain, EventTurnCompleted, StateCompleted, OutcomeCompleted, "completed", finalText)
+	case isFatalAdmissionFailure(genErr):
+		// D6: an unrecorded admission/policy decision is fatal and must never be
+		// washed into stopped by a concurrent Stop or into completed.
+		s.terminate(turn, live, chain, EventTurnFailed, StateFailed, OutcomeFailed, ModelErrorReason(genErr), "")
 	case errors.Is(genErr, ErrStopRequested):
 		s.terminate(turn, live, chain, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", finalText)
 	case errors.Is(genErr, ErrModelUnknown):
@@ -564,6 +575,21 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		s.terminate(turn, live, chain, EventTurnStopped, StateStopped, OutcomeStopped, "stopped", finalText)
 	default:
 		s.terminate(turn, live, chain, EventTurnFailed, StateFailed, OutcomeFailed, ModelErrorReason(genErr), "")
+	}
+}
+
+// isFatalAdmissionFailure reports whether genErr is one of the fail-closed
+// admission failures of the journal-backed path (model dispatch / provider
+// reply / tool intent / recorded policy decision not committed). Those must
+// terminate failed even when a Stop was accepted concurrently (D6), never be
+// overwritten as stopped or completed.
+func isFatalAdmissionFailure(err error) bool {
+	switch ModelErrorReason(err) {
+	case reasonModelDispatchUnrecorded, reasonProviderReplyUnrecorded,
+		reasonToolIntentUnrecorded, reasonPolicyDecisionUnrecorded:
+		return true
+	default:
+		return false
 	}
 }
 

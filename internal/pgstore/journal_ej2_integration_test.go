@@ -215,6 +215,11 @@ type ej2Policy struct {
 	ref      journal.StreamRef
 	clock    *ej1Clock
 	calls    atomic.Int64
+	// Optional deterministic barrier before the policy.decision commit, used by
+	// the fatal-vs-Stop ordering test.
+	blockStarted chan struct{}
+	blockRelease chan struct{}
+	blockOnce    sync.Once
 	// observedCommitted is called after a successful Record and lets a test
 	// observe the committed fact from another connection.
 	afterRecord func()
@@ -227,6 +232,10 @@ func (p *ej2Policy) Decide(_ context.Context, proposal runflow.ToolProposal) *ru
 
 func (p *ej2Policy) DecideRecorded(ctx context.Context, proposal runflow.ToolProposal) (*runflow.ToolRefusal, error) {
 	n := p.calls.Add(1)
+	if p.blockStarted != nil {
+		p.blockOnce.Do(func() { close(p.blockStarted) })
+		<-p.blockRelease
+	}
 	payload := map[string]any{
 		"decision_id": fmt.Sprintf("dec-%s-%d", p.decision, n),
 		"capability_ref": map[string]any{
@@ -717,4 +726,268 @@ func TestJournalPGAdmissionFailClosed(t *testing.T) {
 			t.Fatalf("recovered state = %s; want unknown", view.Turn.State)
 		}
 	})
+}
+
+// TestJournalPGStopDuringTurnStartWindow is the deterministic regression for a
+// Stop accepted between execute's entry check and message.started: the stream
+// is already stopping, message.started is refused from that state, and the run
+// must finish as stopped (never remain stuck non-terminal, never fail).
+func TestJournalPGStopDuringTurnStartWindow(t *testing.T) {
+	p, js, _, fence, scope := ej2Setup(t)
+	ctx := context.Background()
+	sv := sessioninput.Scope(scope)
+	session := ej2SeedSession(t, p, scope)
+	var calls atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	gatedNow := func() time.Time {
+		if calls.Add(1) == 2 {
+			close(entered)
+			<-release
+		}
+		return time.Now().UTC()
+	}
+	model := &ej2ScriptModel{steps: []ej2ModelStep{{text: "must not be called"}}}
+	svc, err := runflow.NewService(runflow.Config{
+		Journal: js, Fence: fence, Reader: p.NewStore(), Model: model, Now: gatedNow,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	t.Cleanup(svc.Close)
+	started, err := svc.StartTurn(ctx, sv, session, "turn-stop-window",
+		ej2AdmittedInput(t, sv, session, "input-stop-window"))
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("execute did not reach the turn-start window")
+	}
+	receipt, err := svc.Stop(ctx, sv, started.Turn.RunID, "stop-window")
+	if err != nil || receipt.Outcome != runflow.StopRequested {
+		t.Fatalf("Stop in turn-start window = %+v, %v; want stop-requested", receipt, err)
+	}
+	close(release)
+	view := ej2WaitTerminal(t, svc, sv, started.Turn.RunID)
+	if view.Turn.State != runflow.StateStopped {
+		t.Fatalf("state = %s; want stopped (Stop in turn-start window must close as stopped)", view.Turn.State)
+	}
+	if model.calls.Load() != 0 {
+		t.Fatalf("model calls = %d; want 0", model.calls.Load())
+	}
+	stream, err := svc.OpenStream(ctx, sv, started.Turn.RunID, 0, false)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	var types []string
+	for _, ev := range stream.Events {
+		types = append(types, string(ev.Type))
+	}
+	if len(types) != 3 || types[0] != string(runflow.EventTurnStarted) ||
+		types[1] != string(runflow.EventTurnStopping) || types[2] != string(runflow.EventTurnStopped) {
+		t.Fatalf("events = %v; want [turn.started turn.stopping turn.stopped]", types)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(stream.Events[len(stream.Events)-1].Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["outcome"] != "stopped" || payload["reason"] != "stopped" {
+		t.Fatalf("turn.stopped payload = %s; want outcome stopped reason stopped", stream.Events[len(stream.Events)-1].Payload)
+	}
+}
+
+// TestJournalPGPolicyFatalBeatsStop proves D6 priority: when a recorded policy
+// decision cannot be committed, a Stop accepted concurrently must not turn the
+// fatal failure into stopped (nor completed).
+func TestJournalPGPolicyFatalBeatsStop(t *testing.T) {
+	p, js, clock, fence, scope := ej2Setup(t)
+	faults := ej2InstallFaults(t, p)
+	faults.arm(string(journal.FactPolicyDecision), "allow")
+	t.Cleanup(faults.clear)
+	ctx := context.Background()
+	sv := sessioninput.Scope(scope)
+	session := ej2SeedSession(t, p, scope)
+	opened, err := js.OpenCase(ctx, journal.CaseSpec{Fence: fence, Scope: scope, ExternalKey: "case-fatal-stop-" + ej1UUID(t)})
+	if err != nil {
+		t.Fatalf("OpenCase: %v", err)
+	}
+	policy := &ej2Policy{decision: "allow", scope: scope, js: js, fence: fence,
+		ref: journal.StreamRef{Kind: journal.KindCase, ID: opened.Stream.ID}, clock: clock,
+		blockStarted: make(chan struct{}), blockRelease: make(chan struct{})}
+	model := &ej2ScriptModel{steps: []ej2ModelStep{
+		{calls: []runflow.ToolCall{{ToolCallID: "call-fatal-stop", Tool: "list_files", Arguments: json.RawMessage(`{"path":"."}`)}}},
+		{text: "must not be reached"},
+	}}
+	exec := &ej2ToolExecutor{}
+	svc := ej2NewService(t, js, p, fence, model, exec, policy)
+	started, err := svc.StartTurn(ctx, sv, session, "turn-fatal-stop",
+		ej2AdmittedInput(t, sv, session, "input-fatal-stop"))
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	select {
+	case <-policy.blockStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("policy decision was not reached")
+	}
+	receipt, err := svc.Stop(ctx, sv, started.Turn.RunID, "stop-during-policy")
+	if err != nil || receipt.Outcome != runflow.StopRequested {
+		t.Fatalf("Stop during policy decision = %+v, %v; want stop-requested", receipt, err)
+	}
+	close(policy.blockRelease)
+	view := ej2WaitTerminal(t, svc, sv, started.Turn.RunID)
+	if view.Turn.State != runflow.StateFailed {
+		t.Fatalf("state = %s; want failed (policy fatal must not be washed into stopped/completed)", view.Turn.State)
+	}
+	if exec.executed.Load() != 0 {
+		t.Fatalf("tool executed %d times; want 0", exec.executed.Load())
+	}
+	if model.calls.Load() != 1 {
+		t.Fatalf("model calls = %d; want 1", model.calls.Load())
+	}
+	stream, err := svc.OpenStream(ctx, sv, started.Turn.RunID, 0, false)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	last := stream.Events[len(stream.Events)-1]
+	if last.Type != runflow.EventTurnFailed || !strings.Contains(string(last.Payload), "policy_decision_unrecorded") {
+		t.Fatalf("terminal event = %s %s; want turn.failed policy_decision_unrecorded", last.Type, last.Payload)
+	}
+}
+
+// TestJournalPGFinishUnknownContract pins the D10/errata adapter contract for
+// the existing M1 ErrModelUnknown → turn.unknown outcome: only the current
+// fence owner may close its own active streaming/stopping stream as unknown;
+// turn-started is refused, terminal streams can never be overwritten, old-epoch
+// streams are ErrFenced, and the public Finish still refuses unknown.
+func TestJournalPGFinishUnknownContract(t *testing.T) {
+	p, js, clock := ej1Setup(t)
+	ctx := context.Background()
+	scope := ej1Scope(t)
+	fence := mustAcquire(t, js, scope)
+	at := clock.Now()
+	startStream := func() journal.StreamRef {
+		stream := mustStart(t, js, newStartSpec(scope, fence, at))
+		return journal.StreamRef{Kind: journal.KindRun, ID: stream.ID}
+	}
+	unknownOut := func(op string) journal.Outcome {
+		return journal.Outcome{Terminal: journal.TerminalUnknown, Reason: "model_unknown", Summary: "", OpKey: journal.OpKey(op)}
+	}
+	countFacts := func(ref journal.StreamRef) int {
+		return countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id = $1::uuid`, ref.ID)
+	}
+
+	// (a) turn-started is not an active model-uncertain stream: refused, zero writes.
+	turnStarted := startStream()
+	before := countFacts(turnStarted)
+	if _, err := js.FinishUnknown(ctx, fence, turnStarted, unknownOut("u-turn-started")); !errors.Is(err, journal.ErrInvalid) {
+		t.Fatalf("FinishUnknown(turn-started) = %v; want ErrInvalid", err)
+	}
+	if countFacts(turnStarted) != before {
+		t.Fatalf("refused FinishUnknown(turn-started) appended facts: %d -> %d", before, countFacts(turnStarted))
+	}
+	// The public Finish still refuses unknown for an active stream.
+	mustStreaming(t, js, fence, turnStarted, at)
+	if _, err := js.Finish(ctx, fence, turnStarted, unknownOut("u-public-finish")); !errors.Is(err, journal.ErrInvalid) {
+		t.Fatalf("public Finish(unknown) = %v; want ErrInvalid", err)
+	}
+	// (b) current fence closes its own active streaming stream as unknown.
+	fin, err := js.FinishUnknown(ctx, fence, turnStarted, unknownOut("u-streaming"))
+	if err != nil || fin.State != journal.StateUnknown {
+		t.Fatalf("FinishUnknown(streaming) = %+v, %v; want unknown terminal", fin, err)
+	}
+	view, err := js.Get(ctx, turnStarted)
+	if err != nil || view.State != journal.StateUnknown || view.TerminalSeq == 0 {
+		t.Fatalf("stream after FinishUnknown = %+v, %v; want unknown terminal", view, err)
+	}
+	facts, err := js.Facts(ctx, turnStarted, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := facts[len(facts)-1]
+	if last.Kind != journal.FactRunUnknown || last.Seq != view.TerminalSeq {
+		t.Fatalf("terminal fact = seq %d kind %s; want run.unknown at terminal_seq %d", last.Seq, last.Kind, view.TerminalSeq)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(last.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["reason"] != "model_unknown" {
+		t.Fatalf("run.unknown reason = %v; want model_unknown", payload["reason"])
+	}
+	// Terminal streams are never reopened or rewritten by another FinishUnknown.
+	afterUnknown := countFacts(turnStarted)
+	if _, err := js.FinishUnknown(ctx, fence, turnStarted, unknownOut("u-after-terminal")); !errors.Is(err, journal.ErrAlreadyTerminal) {
+		t.Fatalf("FinishUnknown(terminal unknown) = %v; want ErrAlreadyTerminal", err)
+	}
+	if countFacts(turnStarted) != afterUnknown {
+		t.Fatalf("FinishUnknown on terminal stream appended facts: %d -> %d", afterUnknown, countFacts(turnStarted))
+	}
+	// (c) a completed stream cannot be overwritten by FinishUnknown.
+	completed := startStream()
+	mustStreaming(t, js, fence, completed, at)
+	if _, err := js.Finish(ctx, fence, completed, journal.Outcome{
+		Terminal: journal.TerminalCompleted, Reason: "completed", Summary: "done", OpKey: "fin-completed",
+	}); err != nil {
+		t.Fatalf("Finish(completed): %v", err)
+	}
+	beforeCompleted := countFacts(completed)
+	if _, err := js.FinishUnknown(ctx, fence, completed, unknownOut("u-overwrite-completed")); !errors.Is(err, journal.ErrAlreadyTerminal) {
+		t.Fatalf("FinishUnknown(completed) = %v; want ErrAlreadyTerminal", err)
+	}
+	if countFacts(completed) != beforeCompleted {
+		t.Fatalf("FinishUnknown(completed) appended facts: %d -> %d", beforeCompleted, countFacts(completed))
+	}
+	view, _ = js.Get(ctx, completed)
+	if view.State != journal.StateCompleted {
+		t.Fatalf("completed stream state = %s; want completed unchanged", view.State)
+	}
+	// (d) a stopping stream may be closed as unknown by the current fence.
+	stopping := startStream()
+	mustStreaming(t, js, fence, stopping, at)
+	if _, err := js.RequestStop(ctx, fence, stopping, "stop-stopping"); err != nil {
+		t.Fatalf("RequestStop: %v", err)
+	}
+	if fin, err := js.FinishUnknown(ctx, fence, stopping, unknownOut("u-stopping")); err != nil || fin.State != journal.StateUnknown {
+		t.Fatalf("FinishUnknown(stopping) = %+v, %v; want unknown", fin, err)
+	}
+	// (e) an old-epoch stream cannot be closed by the new owner's FinishUnknown.
+	oldEpoch := startStream()
+	mustStreaming(t, js, fence, oldEpoch, at)
+	if err := js.Close(); err != nil {
+		t.Fatalf("close old owner: %v", err)
+	}
+	js2 := NewJournal(p, WithJournalClock(clock.Now), WithOwnerHealthInterval(20*time.Millisecond),
+		WithOutboxBackoff(func(int) time.Duration { return 0 }))
+	t.Cleanup(func() { _ = js2.Close() })
+	fence2 := mustAcquire(t, js2, scope)
+	if fence2.Epoch <= fence.Epoch {
+		t.Fatalf("new owner epoch = %d; want > %d", fence2.Epoch, fence.Epoch)
+	}
+	beforeOld := countFacts(oldEpoch)
+	if _, err := js2.FinishUnknown(ctx, fence2, oldEpoch, unknownOut("u-old-epoch")); !errors.Is(err, journal.ErrFenced) {
+		t.Fatalf("FinishUnknown(old epoch, new owner) = %v; want ErrFenced", err)
+	}
+	if countFacts(oldEpoch) != beforeOld {
+		t.Fatalf("fenced FinishUnknown appended facts: %d -> %d", beforeOld, countFacts(oldEpoch))
+	}
+	view, _ = js2.Get(ctx, oldEpoch)
+	if view.State != journal.StateStreaming || view.TerminalSeq != 0 {
+		t.Fatalf("old-epoch stream after refused FinishUnknown = %+v; want still streaming", view)
+	}
+	// The old-epoch stream is recovered only through the fenced RecoverOpen path.
+	recovered, err := js2.RecoverOpen(ctx, fence2, clock.Now())
+	if err != nil || recovered != 1 {
+		t.Fatalf("RecoverOpen = %d, %v; want 1 old-epoch stream recovered", recovered, err)
+	}
+	view, _ = js2.Get(ctx, oldEpoch)
+	if view.State != journal.StateUnknown {
+		t.Fatalf("old-epoch stream after RecoverOpen = %s; want unknown", view.State)
+	}
+	// And an old-epoch terminal stream is not writable by the new owner either.
+	if _, err := js2.FinishUnknown(ctx, fence2, turnStarted, unknownOut("u-old-terminal")); !errors.Is(err, journal.ErrFenced) {
+		t.Fatalf("FinishUnknown(old-epoch terminal) = %v; want ErrFenced", err)
+	}
 }

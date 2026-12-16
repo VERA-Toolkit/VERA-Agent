@@ -40,9 +40,12 @@ type TurnLookup interface {
 // extensions rather than additions to the frozen journal.Journal seam:
 //
 //   - RunStream resolves the journal stream of a run id for Stop/RequestStop;
-//   - FinishUnknown lets the current owner commit the existing M1/M2
-//     ErrModelUnknown outcome as the honest terminal run.unknown. RecoverOpen
-//     remains the only system path that marks an old-epoch stream unknown.
+//   - FinishUnknown (D10/errata) lets the current fence owner close only its
+//     own active streaming/stopping stream as the honest terminal run.unknown,
+//     preserving the existing M1 ErrModelUnknown outcome contract. It is not
+//     crash recovery and never overrides a terminal outcome; RecoverOpen
+//     remains the only system path that marks an old-epoch or lost-owner
+//     stream unknown.
 type journalRunBackend interface {
 	journal.Journal
 	RunStream(ctx context.Context, scope sessioninput.Scope, runID RunID) (journal.StreamRef, error)
@@ -107,11 +110,11 @@ func mapJournalError(err error) error {
 	}
 	switch {
 	case errors.Is(err, journal.ErrInvalid):
-		return fmt.Errorf("%w: %v", ErrInvalid, err)
+		return fmt.Errorf("%w: %w", ErrInvalid, err)
 	case errors.Is(err, journal.ErrConflict):
-		return fmt.Errorf("%w: %v", ErrConflict, err)
+		return fmt.Errorf("%w: %w", ErrConflict, err)
 	case errors.Is(err, journal.ErrNotFound):
-		return fmt.Errorf("%w: %v", ErrNotFound, err)
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
 	default:
 		return err
 	}
@@ -348,6 +351,7 @@ func journalFactForEvent(turn Turn, draft EventDraft, transition *Transition) (j
 		fact.Payload = map[string]any{
 			"outcome": record.Outcome, "reason": record.Reason,
 			"session_id": string(turn.SessionID), "turn_id": string(turn.TurnID),
+			"duration_ms": record.DurationMS,
 		}
 	default:
 		return journal.FactDraft{}, fmt.Errorf("%w: event %s has no journal fact mapping", ErrInvalid, draft.Type)
@@ -366,6 +370,7 @@ func journalCompactionAppliedPayload(turn Turn, record compactionAppliedRecord) 
 		"session_id": string(turn.SessionID), "turn_id": string(turn.TurnID),
 		"kind": segment.Kind, "content_length": len(segment.Text),
 		"content_sha256": DigestText(segment.Text),
+		"duration_ms":    record.DurationMS,
 	}
 	if accounting := segment.Accounting; accounting != nil {
 		if accounting.Model != "" {

@@ -171,8 +171,12 @@ type CaseSpec struct {
 }
 
 // Outcome is the request to finish a run stream. OpKey is required for
-// idempotency. Terminal is completed, stopped or failed; unknown is reserved
-// for the fenced RecoverOpen path.
+// idempotency. Terminal is completed, stopped or failed for the Journal.Finish
+// seam; unknown is reserved for the fenced RecoverOpen path. The PostgreSQL
+// runflow adapter extension FinishUnknown (D10/errata) additionally closes the
+// current fence owner's own active streaming/stopping stream as unknown to
+// preserve the M1 ErrModelUnknown contract; it never applies to terminal
+// streams, turn-started streams or old-epoch streams.
 type Outcome struct {
 	Terminal string
 	Reason   string
