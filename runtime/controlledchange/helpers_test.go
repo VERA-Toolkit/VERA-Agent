@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -62,36 +64,66 @@ func testCandidate(taskID, diffSeed string) *m3workspace.Candidate {
 // replay a task whose handle is still live, or discover a missing handle.
 type fakeWorkspace struct {
 	mu           sync.Mutex
-	tasks        map[string]bool
+	tasks        map[string]*fakeHandle
 	candidate    *m3workspace.Candidate
 	candidateErr error
 	openErr      error
 	closeErr     error
+	closeErrOnce bool
 	openCalls    int
 	closeCalls   int
+	closeStarted chan struct{}
+	closeGate    chan struct{}
 }
+
+type fakeHandle struct {
+	taskID string
+}
+
+func (h *fakeHandle) HandleTaskID() string { return h.taskID }
 
 func newFakeWorkspace(taskID string) *fakeWorkspace {
-	return &fakeWorkspace{tasks: map[string]bool{}, candidate: testCandidate(taskID, "diff-one\n")}
+	return &fakeWorkspace{tasks: map[string]*fakeHandle{}, candidate: testCandidate(taskID, "diff-one\n")}
 }
 
-func (f *fakeWorkspace) OpenTask(_ context.Context, spec TaskSpec) error {
+func (f *fakeWorkspace) OpenTask(_ context.Context, spec TaskSpec) (WorkspaceHandle, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.openCalls++
 	if f.openErr != nil {
-		return f.openErr
+		return nil, f.openErr
 	}
-	f.tasks[spec.TaskID] = true
-	return nil
+	if f.tasks[spec.TaskID] != nil {
+		return nil, fmt.Errorf("fake workspace: live handle already exists for task %q", spec.TaskID)
+	}
+	handle := &fakeHandle{taskID: spec.TaskID}
+	f.tasks[spec.TaskID] = handle
+	return handle, nil
 }
 
-func (f *fakeWorkspace) CloseTask(_ context.Context, taskID string) error {
+func (f *fakeWorkspace) CloseTask(_ context.Context, taskID string, handle WorkspaceHandle) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.closeCalls++
 	if f.closeErr != nil {
-		return f.closeErr
+		err := f.closeErr
+		if f.closeErrOnce {
+			f.closeErr = nil
+		}
+		return err
+	}
+	if f.closeStarted != nil {
+		f.closeStarted <- struct{}{}
+	}
+	if f.closeGate != nil {
+		<-f.closeGate
+	}
+	current := f.tasks[taskID]
+	if current == nil {
+		return nil
+	}
+	if handle == nil || current != handle {
+		return fmt.Errorf("fake workspace: close handle does not match the live handle for task %q", taskID)
 	}
 	delete(f.tasks, taskID)
 	return nil
@@ -103,7 +135,7 @@ func (f *fakeWorkspace) Candidate(_ context.Context, taskID string) (*m3workspac
 	if f.candidateErr != nil {
 		return nil, f.candidateErr
 	}
-	if !f.tasks[taskID] {
+	if f.tasks[taskID] == nil {
 		return nil, m3workspace.ErrTaskClosed
 	}
 	if f.candidate == nil {
@@ -115,41 +147,64 @@ func (f *fakeWorkspace) Candidate(_ context.Context, taskID string) (*m3workspac
 func (f *fakeWorkspace) HasTask(taskID string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.tasks[taskID]
+	return f.tasks[taskID] != nil
+}
+
+func (f *fakeWorkspace) LookupTaskHandle(taskID string) WorkspaceHandle {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if handle := f.tasks[taskID]; handle != nil {
+		return handle
+	}
+	return nil
 }
 
 type fakePrechecker struct {
-	mu      sync.Mutex
-	result  *m3precheck.Result
-	err     error
-	calls   int
-	lastKey CandidateKey
+	mu        sync.Mutex
+	result    *m3precheck.Result
+	err       error
+	calls     int
+	lastKey   CandidateKey
+	started   chan struct{}
+	release   chan struct{}
+	rawResult bool
 }
 
 func (f *fakePrechecker) Precheck(_ context.Context, taskID string, candidate *m3workspace.Candidate) (*m3precheck.Result, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.calls++
 	var key CandidateKey
 	if candidate != nil {
 		key = candidate.Key()
 	}
 	f.lastKey = key
-	if f.err != nil {
-		return nil, f.err
+	err := f.err
+	result := f.result
+	started := f.started
+	release := f.release
+	rawResult := f.rawResult
+	f.mu.Unlock()
+	if started != nil {
+		started <- struct{}{}
 	}
-	if f.result != nil {
-		result := *f.result
-		if result.TaskID == "" {
-			result.TaskID = taskID
+	if release != nil {
+		<-release
+	}
+	if err != nil {
+		return nil, err
+	}
+	if result != nil {
+		copied := *result
+		if !rawResult && copied.TaskID == "" {
+			copied.TaskID = taskID
 		}
-		if result.Candidate.Zero() {
-			result.Candidate = key
+		if !rawResult && copied.Candidate.Zero() {
+			copied.Candidate = key
 		}
-		if result.ResultSHA256 == "" {
-			result.ResultSHA256 = "sha256:" + strings.Repeat("11", 32)
+		if !rawResult && copied.ResultSHA256 == "" {
+			copied.ResultSHA256 = "sha256:" + strings.Repeat("11", 32)
 		}
-		return &result, nil
+		return &copied, nil
 	}
 	return &m3precheck.Result{
 		SchemaVersion: 1,
@@ -168,6 +223,7 @@ type fakeVerifier struct {
 	calls      int
 	attemptIDs []string
 	unresolved []m3verify.Unresolved
+	rawResult  bool
 }
 
 func (f *fakeVerifier) Verify(_ context.Context, taskID string, candidate *m3workspace.Candidate, attemptID, owner string) (*m3verify.Result, error) {
@@ -184,13 +240,13 @@ func (f *fakeVerifier) Verify(_ context.Context, taskID string, candidate *m3wor
 	}
 	if f.result != nil {
 		result := *f.result
-		if result.TaskID == "" {
+		if !f.rawResult && result.TaskID == "" {
 			result.TaskID = taskID
 		}
-		if result.Candidate.Zero() {
+		if !f.rawResult && result.Candidate.Zero() {
 			result.Candidate = key
 		}
-		if result.ResultSHA256 == "" {
+		if !f.rawResult && result.ResultSHA256 == "" {
 			result.ResultSHA256 = "sha256:" + strings.Repeat("22", 32)
 		}
 		return &result, nil
@@ -309,7 +365,15 @@ func newFixture(t *testing.T, store Store) *fixture {
 
 func (f *fixture) newService(t *testing.T) *Service {
 	t.Helper()
-	service, err := NewService(Config{
+	service, err := NewService(f.config())
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	return service
+}
+
+func (f *fixture) config() Config {
+	return Config{
 		Store:          f.store,
 		Workspace:      f.workspace,
 		Prechecker:     f.prechecker,
@@ -317,11 +381,7 @@ func (f *fixture) newService(t *testing.T) *Service {
 		Reviews:        f.reviews,
 		VerifyManifest: m3verify.Manifest{},
 		Now:            fixedNow,
-	})
-	if err != nil {
-		t.Fatalf("NewService: %v", err)
 	}
-	return service
 }
 
 func openRequest(taskID, baseline string) OpenRequest {
@@ -350,4 +410,41 @@ func fiveReviewEvidence() []m3review.EvidenceRef {
 		refs = append(refs, m3review.EvidenceRef{Kind: kind, Ref: "caller/" + string(kind), Content: "caller content"})
 	}
 	return refs
+}
+
+// failKindStore wraps a Store and fails the next remaining Append calls for one
+// event kind, so tests can inject a durable-write failure at an exact step.
+type failKindStore struct {
+	Store
+	mu        sync.Mutex
+	failKind  EventKind
+	remaining int
+}
+
+func (f *failKindStore) Append(ctx context.Context, record JournalRecord) error {
+	f.mu.Lock()
+	if record.Kind == f.failKind && f.remaining > 0 {
+		f.remaining--
+		f.mu.Unlock()
+		return errors.New("injected journal append failure")
+	}
+	f.mu.Unlock()
+	return f.Store.Append(ctx, record)
+}
+
+func (f *failKindStore) Replay(ctx context.Context) ([]JournalRecord, error) {
+	return f.Store.Replay(ctx)
+}
+
+// ctxCheckingStore models a future Store that refuses a cancelled context; the
+// module must detach critical evidence writes from the cancelled request.
+type ctxCheckingStore struct {
+	Store
+}
+
+func (c *ctxCheckingStore) Append(ctx context.Context, record JournalRecord) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Store.Append(ctx, record)
 }

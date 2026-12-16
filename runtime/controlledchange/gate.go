@@ -3,6 +3,7 @@
 package controlledchange
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
@@ -64,6 +65,42 @@ func gateForRunEnd(kind RunEndKind) (Gate, bool) {
 	default:
 		return Gate{}, false
 	}
+}
+
+// validateGateTransition is the single gate state-machine rule shared by live
+// transitions and journal replay. A running event starts a new run from either
+// the zero gate or a terminal gate and must use a fresh run id. A terminal event
+// requires the current gate to be running for the same latest run and turn; a
+// terminal gate is therefore final for that run and cannot be overwritten.
+func validateGateTransition(task Task, event gateChangedEvent) error {
+	if event.RunID == "" {
+		return fmt.Errorf("gate transition has no run id")
+	}
+	if event.Gate.Status == GateRunning {
+		if task.Gate.Status == GateRunning {
+			return fmt.Errorf("running gate already present for run %q", task.LatestRunID)
+		}
+		if event.RunID == task.LatestRunID {
+			return fmt.Errorf("run id %q was already used by the task", event.RunID)
+		}
+		if event.OperationID == "" {
+			return fmt.Errorf("running gate transition has no operation id")
+		}
+		return nil
+	}
+	if event.Gate.Status == "" || !event.Gate.valid() {
+		return fmt.Errorf("gate transition carries an invalid status %q", event.Gate.Status)
+	}
+	if task.Gate.Status != GateRunning {
+		return fmt.Errorf("terminal gate transition without a running gate")
+	}
+	if event.RunID != task.LatestRunID {
+		return fmt.Errorf("gate transition for run %q does not match the running run %q", event.RunID, task.LatestRunID)
+	}
+	if event.OperationID != "" && task.LatestOperationID != "" && event.OperationID != task.LatestOperationID {
+		return fmt.Errorf("gate transition operation does not match the running turn")
+	}
+	return nil
 }
 
 // VerificationOf maps one recorded fixed-verification result to the gate's

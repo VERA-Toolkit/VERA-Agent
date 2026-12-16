@@ -102,6 +102,9 @@ func TestFileStoreDetectsTamperingAndTruncatesIncompleteTail(t *testing.T) {
 	if _, err := OpenFileStore(path); !errors.Is(err, ErrStoreCorrupt) {
 		t.Fatalf("tampered journal = %v; want ErrStoreCorrupt", err)
 	}
+	if _, err := os.Stat(path + ".lock"); !os.IsNotExist(err) {
+		t.Fatalf("failed OpenFileStore left its writer lock behind: %v", err)
+	}
 	// Reordering complete records breaks the hash chain as well.
 	lines := bytes.Split(bytes.TrimSuffix(valid, []byte("\n")), []byte("\n"))
 	if len(lines) < 2 {
@@ -114,6 +117,127 @@ func TestFileStoreDetectsTamperingAndTruncatesIncompleteTail(t *testing.T) {
 	}
 	if _, err := OpenFileStore(path); !errors.Is(err, ErrStoreCorrupt) {
 		t.Fatalf("reordered journal = %v; want ErrStoreCorrupt", err)
+	}
+}
+
+func TestFileStoreExclusiveWriterLockAndRelease(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "journal.jsonl")
+	first, err := OpenFileStore(path)
+	if err != nil {
+		t.Fatalf("OpenFileStore first: %v", err)
+	}
+	record, err := newJournalRecord(1, "", EventTaskClosed, taskClosedEvent{
+		TaskID: "task-1", Generation: 1, ClosedAt: "2026-12-16T09:00:00Z",
+	})
+	if err != nil {
+		t.Fatalf("newJournalRecord: %v", err)
+	}
+	if err := first.Append(ctx, record); err != nil {
+		t.Fatalf("first append: %v", err)
+	}
+	if second, err := OpenFileStore(path); !errors.Is(err, ErrStoreLocked) || second != nil {
+		t.Fatalf("second OpenFileStore = %v, %v; want nil, ErrStoreLocked", second, err)
+	}
+	if _, err := os.Stat(path + ".lock"); err != nil {
+		t.Fatalf("lock file missing while first writer open: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	second, err := OpenFileStore(path)
+	if err != nil {
+		t.Fatalf("OpenFileStore after Close: %v", err)
+	}
+	replayed, err := second.Replay(ctx)
+	if err != nil || len(replayed) != 1 || replayed[0].RecordSHA256 != record.RecordSHA256 {
+		t.Fatalf("second replay = %+v, %v", replayed, err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if _, err := os.Stat(path + ".lock"); !os.IsNotExist(err) {
+		t.Fatalf("Close did not release the lock file: %v", err)
+	}
+	// A lock file left by an unclean exit is reported as locked with a stale
+	// hint; removing it only after confirming no writer is alive unblocks open.
+	if err := os.WriteFile(path+".lock", []byte("pid=999999\n"), 0o644); err != nil {
+		t.Fatalf("write stale lock: %v", err)
+	}
+	if _, err := OpenFileStore(path); !errors.Is(err, ErrStoreLocked) {
+		t.Fatalf("stale lock open = %v; want ErrStoreLocked", err)
+	}
+	if err := os.Remove(path + ".lock"); err != nil {
+		t.Fatalf("remove stale lock: %v", err)
+	}
+	third, err := OpenFileStore(path)
+	if err != nil {
+		t.Fatalf("OpenFileStore after stale lock removal: %v", err)
+	}
+	_ = third.Close()
+}
+
+func TestFileStorePoisonsAfterAppendFailureAndRequiresReopen(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "journal.jsonl")
+	store, err := OpenFileStore(path)
+	if err != nil {
+		t.Fatalf("OpenFileStore: %v", err)
+	}
+	first, err := newJournalRecord(1, "", EventTaskClosed, taskClosedEvent{
+		TaskID: "task-1", Generation: 1, ClosedAt: "2026-12-16T09:00:00Z",
+	})
+	if err != nil {
+		t.Fatalf("newJournalRecord first: %v", err)
+	}
+	if err := store.Append(ctx, first); err != nil {
+		t.Fatalf("first Append: %v", err)
+	}
+	// Force the next append to fail: the journal path becomes a directory.
+	backup := path + ".bak"
+	if err := os.Rename(path, backup); err != nil {
+		t.Fatalf("move journal aside: %v", err)
+	}
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatalf("create blocking directory: %v", err)
+	}
+	second, err := newJournalRecord(2, first.RecordSHA256, EventTaskClosed, taskClosedEvent{
+		TaskID: "task-2", Generation: 2, ClosedAt: "2026-12-16T09:00:01Z",
+	})
+	if err != nil {
+		t.Fatalf("newJournalRecord second: %v", err)
+	}
+	if err := store.Append(ctx, second); err == nil {
+		t.Fatal("Append to a directory journal path succeeded")
+	}
+	// The failed store is poisoned: neither another append with the same
+	// in-memory sequence nor a replay may proceed without reopening.
+	if err := store.Append(ctx, second); !errors.Is(err, ErrStorePoisoned) {
+		t.Fatalf("Append after failure = %v; want ErrStorePoisoned", err)
+	}
+	if _, err := store.Replay(ctx); !errors.Is(err, ErrStorePoisoned) {
+		t.Fatalf("Replay after failure = %v; want ErrStorePoisoned", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close poisoned store: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove blocking directory: %v", err)
+	}
+	if err := os.Rename(backup, path); err != nil {
+		t.Fatalf("restore journal: %v", err)
+	}
+	reopened, err := OpenFileStore(path)
+	if err != nil {
+		t.Fatalf("reopen after failure: %v", err)
+	}
+	defer reopened.Close()
+	records, err := reopened.Replay(ctx)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("reopened replay = %+v, %v; want one committed record", records, err)
+	}
+	if err := reopened.Append(ctx, second); err != nil {
+		t.Fatalf("append after reopen: %v", err)
 	}
 }
 

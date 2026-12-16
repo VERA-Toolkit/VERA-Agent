@@ -36,7 +36,19 @@ type evidenceKey struct {
 }
 
 type taskState struct {
-	task Task
+	task            Task
+	handle          WorkspaceHandle
+	workspaceClosed bool
+}
+
+// runCompletion is the per-task claim of one in-flight EndRun. The first caller
+// owns the automatic gate pipeline; concurrent callers of the same run wait for
+// its result instead of running precheck/verification a second time.
+type runCompletion struct {
+	runID string
+	done  chan struct{}
+	gate  Gate
+	err   error
 }
 
 // Service is the ControlledChange deep module. All mutable state is guarded by
@@ -54,6 +66,8 @@ type Service struct {
 	latest         map[evidenceKey]map[EvidenceRecordKind]EvidenceRecord
 	bindings       []ReviewBinding
 	boundDecisions map[string]bool
+	ending         map[string]*runCompletion
+	rollbacks      map[string]WorkspaceHandle
 }
 
 // NewService validates the injected adapters and replays the durable store. A
@@ -81,6 +95,8 @@ func NewService(cfg Config) (*Service, error) {
 		evidence:       make(map[evidenceKey][]EvidenceRecord),
 		latest:         make(map[evidenceKey]map[EvidenceRecordKind]EvidenceRecord),
 		boundDecisions: make(map[string]bool),
+		ending:         make(map[string]*runCompletion),
+		rollbacks:      make(map[string]WorkspaceHandle),
 	}
 	records, err := cfg.Store.Replay(context.Background())
 	if err != nil {
@@ -151,7 +167,11 @@ func (s *Service) replayTaskOpened(record JournalRecord) error {
 	}
 	task.Recovered = true
 	task.Gate = task.Gate.normalised()
-	s.tasks[task.TaskID] = &taskState{task: task}
+	state := &taskState{task: task}
+	if lookup, ok := s.cfg.Workspace.(TaskHandleLookup); ok {
+		state.handle = lookup.LookupTaskHandle(task.TaskID)
+	}
+	s.tasks[task.TaskID] = state
 	return nil
 }
 
@@ -177,11 +197,8 @@ func (s *Service) replayGateChanged(record JournalRecord) error {
 	if state == nil || state.task.Generation != event.Generation {
 		return fmt.Errorf("gate.changed does not match an open task generation")
 	}
-	if event.Gate.Status == "" || !event.Gate.valid() || event.RunID == "" {
-		return fmt.Errorf("gate.changed carries an invalid gate")
-	}
-	if event.Gate.Status != GateRunning && event.RunID != state.task.LatestRunID {
-		return fmt.Errorf("gate.changed terminal event is not for the latest run")
+	if err := validateGateTransition(state.task, event); err != nil {
+		return err
 	}
 	state.task.Gate = event.Gate.normalised()
 	state.task.LatestRunID = event.RunID
@@ -270,9 +287,9 @@ func validateEvidenceRecord(record EvidenceRecord) error {
 	return nil
 }
 
-// applyEvidenceRecordLocked validates the chain position and appends the
-// immutable record. The caller holds s.mu.
-func (s *Service) applyEvidenceRecordLocked(record EvidenceRecord) error {
+// validateNextEvidenceLocked validates the record and its chain position
+// before anything is appended to the durable store. The caller holds s.mu.
+func (s *Service) validateNextEvidenceLocked(record EvidenceRecord) error {
 	if err := validateEvidenceRecord(record); err != nil {
 		return err
 	}
@@ -287,11 +304,29 @@ func (s *Service) applyEvidenceRecordLocked(record EvidenceRecord) error {
 	if record.Sequence != next || record.PrevSHA256 != previous {
 		return fmt.Errorf("%w: evidence chain is broken", ErrStoreCorrupt)
 	}
+	return nil
+}
+
+// appendEvidenceRecordMemoryLocked appends a record that already passed
+// validateNextEvidenceLocked. It performs no validation that could fail after
+// the event was durably appended.
+func (s *Service) appendEvidenceRecordMemoryLocked(record EvidenceRecord) {
+	key := evidenceKey{taskID: record.TaskID, generation: record.Generation}
+	list := s.evidence[key]
 	copied := cloneEvidenceRecord(record)
 	s.evidence[key] = append(list, copied)
 	if s.latest[key] == nil {
 		s.latest[key] = make(map[EvidenceRecordKind]EvidenceRecord)
 	}
 	s.latest[key][record.Kind] = copied
+}
+
+// applyEvidenceRecordLocked validates the chain position and appends the
+// immutable record while replaying. The caller holds s.mu.
+func (s *Service) applyEvidenceRecordLocked(record EvidenceRecord) error {
+	if err := s.validateNextEvidenceLocked(record); err != nil {
+		return err
+	}
+	s.appendEvidenceRecordMemoryLocked(record)
 	return nil
 }

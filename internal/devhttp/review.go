@@ -113,7 +113,7 @@ func (h *handler) createReviewDecision(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusOK
 		outcome = "replayed"
 	}
-	writeJSON(w, status, reviewDecisionResponse{Outcome: outcome, Decision: stored})
+	writeJSON(w, status, reviewDecisionResponse{Outcome: outcome, Decision: stored, EvidenceSource: "caller"})
 }
 
 // createBoundReviewDecision records a decision through the ControlledChange
@@ -154,7 +154,9 @@ func (h *handler) createBoundReviewDecision(w http.ResponseWriter, r *http.Reque
 		status = http.StatusOK
 		outcome = "replayed"
 	}
-	writeJSON(w, status, reviewDecisionResponse{Outcome: outcome, Decision: result.Record})
+	writeJSON(w, status, reviewDecisionResponse{
+		Outcome: outcome, Decision: result.Record, Bound: result.Bound, EvidenceSource: result.EvidenceSource,
+	})
 }
 
 // readReviewDecisions reads durable review decisions. With manifest_sha256 it
@@ -275,6 +277,12 @@ func parseReviewDecisionLimit(raw string) (int, error) {
 type reviewDecisionResponse struct {
 	Outcome  string          `json:"outcome"`
 	Decision m3review.Record `json:"decision"`
+	// Bound reports whether the decision was bound to an open controlled-change
+	// task's module-produced evidence rather than the legacy free-standing seam.
+	Bound bool `json:"bound"`
+	// EvidenceSource is "module", "none" (task-bound rejection without a
+	// packet), or "caller" (legacy free-standing decision).
+	EvidenceSource string `json:"evidence_source"`
 }
 
 // reviewDecisionSummary is one history-page row: the decision facts and the

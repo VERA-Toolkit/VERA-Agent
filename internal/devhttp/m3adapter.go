@@ -31,10 +31,14 @@ var (
 // m3LiveHandle is the process-local live state of one open task: the worktree
 // handle, the optional task-bound run service and the open-time tier snapshot.
 type m3LiveHandle struct {
-	task  *m3workspace.Task
-	run   *m3RunHost
-	tiers execpolicy.Tiers
+	taskID string
+	task   *m3workspace.Task
+	run    *m3RunHost
+	tiers  execpolicy.Tiers
 }
+
+// HandleTaskID implements the module's opaque WorkspaceHandle identity.
+func (h *m3LiveHandle) HandleTaskID() string { return h.taskID }
 
 // m3Adapters implements controlledchange.Workspace, Prechecker and Verifier over
 // the concrete m3 packages and the task-bound runflow host.
@@ -52,7 +56,13 @@ func newM3Adapters(h *handler) *m3Adapters {
 // when the model seam is configured, and records the durable tier declaration
 // before any task record is published by the module. Any failure cleans up the
 // worktree and leaves no live handle behind.
-func (a *m3Adapters) OpenTask(ctx context.Context, spec controlledchange.TaskSpec) error {
+func (a *m3Adapters) OpenTask(ctx context.Context, spec controlledchange.TaskSpec) (controlledchange.WorkspaceHandle, error) {
+	a.mu.Lock()
+	_, exists := a.live[spec.TaskID]
+	a.mu.Unlock()
+	if exists {
+		return nil, fmt.Errorf("devhttp: M3 live worktree handle already exists for task %q", spec.TaskID)
+	}
 	taskSpec := m3workspace.TaskSpec{
 		TaskID:         spec.TaskID,
 		TargetRepo:     spec.TargetRepo,
@@ -61,17 +71,17 @@ func (a *m3Adapters) OpenTask(ctx context.Context, spec controlledchange.TaskSpe
 	}
 	task, err := a.h.cfg.M3.Host.Open(ctx, taskSpec)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tiers := a.h.m3Tiers()
-	handle := &m3LiveHandle{task: task, tiers: tiers}
+	handle := &m3LiveHandle{taskID: spec.TaskID, task: task, tiers: tiers}
 	state := &m3TaskState{task: task, tiers: tiers}
 	if a.h.cfg.M3.RunModel != nil {
 		runHost, runErr := buildM3RunHost(task, spec.Scope, a.h.cfg.M3.RunModel, a.h.cfg.M3.RunCounters,
 			tiers, a.h.m3Audit, a.h.cfg.M3.Shell)
 		if runErr != nil {
 			_ = m3CleanupUnboundTask(task, ctx)
-			return fmt.Errorf("%w: %v", errM3RunAssembly, runErr)
+			return nil, fmt.Errorf("%w: %v", errM3RunAssembly, runErr)
 		}
 		handle.run = runHost
 		state.run = runHost
@@ -79,28 +89,39 @@ func (a *m3Adapters) OpenTask(ctx context.Context, spec controlledchange.TaskSpe
 	if err := a.h.recordTaskTierDeclaration(ctx, state); err != nil {
 		handle.run.close()
 		_ = m3CleanupUnboundTask(task, ctx)
-		return fmt.Errorf("%w: %v", errM3TierDeclaration, err)
+		return nil, fmt.Errorf("%w: %v", errM3TierDeclaration, err)
 	}
 	a.mu.Lock()
+	if _, exists := a.live[spec.TaskID]; exists {
+		a.mu.Unlock()
+		handle.run.close()
+		_ = m3CleanupUnboundTask(task, ctx)
+		return nil, fmt.Errorf("devhttp: M3 live worktree handle already exists for task %q", spec.TaskID)
+	}
 	a.live[spec.TaskID] = handle
 	a.mu.Unlock()
-	return nil
+	return handle, nil
 }
 
 // CloseTask stops the task-bound run service and closes the worktree. A missing
 // handle is already closed (a retry after a durable append failure, or a
 // rollback of an open that failed before the handle was published).
-func (a *m3Adapters) CloseTask(ctx context.Context, taskID string) error {
-	handle := a.handle(taskID)
-	if handle == nil {
+func (a *m3Adapters) CloseTask(ctx context.Context, taskID string, handle controlledchange.WorkspaceHandle) error {
+	a.mu.Lock()
+	current := a.live[taskID]
+	a.mu.Unlock()
+	if current == nil {
 		return nil
 	}
-	handle.run.close()
-	if err := handle.task.Close(ctx); err != nil {
+	if handle == nil || current != handle {
+		return fmt.Errorf("devhttp: M3 close handle does not match the live handle for task %q", taskID)
+	}
+	current.run.close()
+	if err := current.task.Close(ctx); err != nil {
 		return err
 	}
 	a.mu.Lock()
-	if a.live[taskID] == handle {
+	if a.live[taskID] == current {
 		delete(a.live, taskID)
 	}
 	a.mu.Unlock()
@@ -119,6 +140,15 @@ func (a *m3Adapters) Candidate(ctx context.Context, taskID string) (*m3workspace
 // HasTask reports whether this process owns a live worktree handle for taskID.
 func (a *m3Adapters) HasTask(taskID string) bool {
 	return a.handle(taskID) != nil
+}
+
+// LookupTaskHandle reattaches a recovered journal task to a still-live handle
+// when one exists in this process.
+func (a *m3Adapters) LookupTaskHandle(taskID string) controlledchange.WorkspaceHandle {
+	if handle := a.handle(taskID); handle != nil {
+		return handle
+	}
+	return nil
 }
 
 // Precheck runs the injected precheck implementation on the supplied candidate

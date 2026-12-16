@@ -706,7 +706,16 @@ func (h *handler) m3LaunchTaskTurn(w http.ResponseWriter, r *http.Request, state
 			return runflow.StartResult{}, false, controlledchange.Gate{}, false
 		}
 	} else {
-		gate, _ = h.cc.RunGate(state.domain.TaskID, string(started.Turn.RunID))
+		gate, err = h.cc.RunGate(state.domain.TaskID, string(started.Turn.RunID))
+		if err != nil {
+			run.mu.Unlock()
+			if errors.Is(err, controlledchange.ErrTaskNotFound) {
+				writeM3UnknownTask(w)
+			} else {
+				h.writeM3StorageUnknown(w, "m3-run")
+			}
+			return runflow.StartResult{}, false, controlledchange.Gate{}, false
+		}
 	}
 	run.mu.Unlock()
 	return started, started.Replayed, gate, true

@@ -38,6 +38,9 @@ func (s *Service) BeginTurn(ctx context.Context, taskID, runID, operationID stri
 		Gate:        gate,
 		At:          s.stamp(),
 	}
+	if err := validateGateTransition(state.task, event); err != nil {
+		return Gate{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
 	if _, err := s.appendEventLocked(ctx, EventGateChanged, event); err != nil {
 		return Gate{}, err
 	}
@@ -67,6 +70,11 @@ func (s *Service) RunGate(taskID, runID string) (Gate, error) {
 // or duplicate completion of the same run returns the existing gate unchanged.
 // A completed run enters the automatic precheck -> verification gate.
 func (s *Service) EndRun(ctx context.Context, taskID, runID string, end RunEnd) (Gate, error) {
+	if end.Kind != RunEndCompleted {
+		if _, ok := gateForRunEnd(end.Kind); !ok {
+			return Gate{}, fmt.Errorf("%w: unknown run end %q", ErrInvalid, end.Kind)
+		}
+	}
 	s.mu.Lock()
 	state := s.tasks[taskID]
 	if state == nil {
@@ -86,6 +94,20 @@ func (s *Service) EndRun(ctx context.Context, taskID, runID string, end RunEnd) 
 		s.mu.Unlock()
 		return gate, nil
 	}
+	if claim := s.ending[taskID]; claim != nil {
+		s.mu.Unlock()
+		if claim.runID != runID {
+			return Gate{}, ErrRunInProgress
+		}
+		select {
+		case <-claim.done:
+			return claim.gate, claim.err
+		case <-ctx.Done():
+			return Gate{}, ErrRequestCancelled
+		}
+	}
+	claim := &runCompletion{runID: runID, done: make(chan struct{})}
+	s.ending[taskID] = claim
 	task := cloneTask(state.task)
 	s.mu.Unlock()
 
@@ -93,13 +115,24 @@ func (s *Service) EndRun(ctx context.Context, taskID, runID string, end RunEnd) 
 	if end.Kind == RunEndCompleted {
 		gate = s.completeRunGate(ctx, task)
 	} else {
-		mapped, ok := gateForRunEnd(end.Kind)
-		if !ok {
-			return Gate{}, fmt.Errorf("%w: unknown run end %q", ErrInvalid, end.Kind)
-		}
-		gate = mapped
+		gate, _ = gateForRunEnd(end.Kind)
 	}
-	return s.commitGate(ctx, taskID, task.Generation, runID, gate)
+	committed, err := s.commitGate(ctx, taskID, task.Generation, runID, gate)
+	claim.gate = committed
+	claim.err = err
+	s.finishRunClaim(taskID, claim)
+	return committed, err
+}
+
+// finishRunClaim publishes the in-flight EndRun result to concurrent waiters
+// and releases the per-task claim.
+func (s *Service) finishRunClaim(taskID string, claim *runCompletion) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ending[taskID] == claim {
+		delete(s.ending, taskID)
+	}
+	close(claim.done)
 }
 
 // completeRunGate runs the automatic same-candidate precheck -> verification
@@ -177,6 +210,9 @@ func (s *Service) commitGate(ctx context.Context, taskID string, generation int6
 		OperationID: state.task.LatestOperationID,
 		Gate:        gate,
 		At:          s.stamp(),
+	}
+	if err := validateGateTransition(state.task, event); err != nil {
+		return Gate{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	if _, err := s.appendEventLocked(ctx, EventGateChanged, event); err != nil {
 		return Gate{}, err

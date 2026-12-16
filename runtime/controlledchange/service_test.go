@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
@@ -236,5 +237,59 @@ func TestVerifyCancellationRecordsUnboundAttempt(t *testing.T) {
 	records, _ = f.service.EvidenceRecords(context.Background(), "task-1")
 	if len(records) != 1 {
 		t.Fatalf("storage failure recorded evidence: %d records", len(records))
+	}
+}
+
+// TestEndRunConcurrentCompletionRunsPipelineOnce pins the per-run completion
+// claim: two callers racing on the same running gate must not both enter the
+// automatic precheck -> verify pipeline (one precheck, one verify, two evidence
+// records) and both callers observe the same committed gate.
+func TestEndRunConcurrentCompletionRunsPipelineOnce(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, nil)
+	openTestTask(t, f.service)
+	f.prechecker.started = make(chan struct{}, 4)
+	f.prechecker.release = make(chan struct{})
+	if _, err := f.service.BeginTurn(ctx, "task-1", "run-1", "op-1"); err != nil {
+		t.Fatalf("BeginTurn: %v", err)
+	}
+	type endResult struct {
+		gate Gate
+		err  error
+	}
+	first := make(chan endResult, 1)
+	second := make(chan endResult, 1)
+	go func() {
+		gate, err := f.service.EndRun(ctx, "task-1", "run-1", RunEnd{Kind: RunEndCompleted})
+		first <- endResult{gate: gate, err: err}
+	}()
+	select {
+	case <-f.prechecker.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first EndRun never entered the precheck")
+	}
+	go func() {
+		gate, err := f.service.EndRun(ctx, "task-1", "run-1", RunEnd{Kind: RunEndCompleted})
+		second <- endResult{gate: gate, err: err}
+	}()
+	secondEntered := false
+	select {
+	case <-f.prechecker.started:
+		secondEntered = true
+	case <-time.After(150 * time.Millisecond):
+	}
+	close(f.prechecker.release)
+	r1 := <-first
+	r2 := <-second
+	if secondEntered || f.prechecker.calls != 1 || f.verifier.calls != 1 {
+		t.Fatalf("concurrent EndRun entered pipeline twice: secondEntered=%t precheck=%d verify=%d",
+			secondEntered, f.prechecker.calls, f.verifier.calls)
+	}
+	if r1.err != nil || r2.err != nil || r1.gate != r2.gate || r1.gate.Status != GateAwaitingReview {
+		t.Fatalf("concurrent EndRun results = %+v / %+v; want the same awaiting_review gate", r1, r2)
+	}
+	records, err := f.service.EvidenceRecords(ctx, "task-1")
+	if err != nil || len(records) != 2 {
+		t.Fatalf("evidence records = %d, %v; want exactly 2 (one precheck, one verification)", len(records), err)
 	}
 }

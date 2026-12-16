@@ -35,7 +35,7 @@ func TestDecideBindsModuleEvidence(t *testing.T) {
 		t.Fatalf("Verify: %v", err)
 	}
 	result, err := f.service.Decide(ctx, accept)
-	if err != nil || !result.Bound || result.Replayed || len(result.Record.Evidence) != 5 {
+	if err != nil || !result.Bound || result.EvidenceSource != "module" || result.Replayed || len(result.Record.Evidence) != 5 {
 		t.Fatalf("accept = %+v, %v", result, err)
 	}
 	for _, ref := range result.Record.Evidence {
@@ -128,7 +128,7 @@ func TestLegacyReviewDecisionStillUsesCallerEvidence(t *testing.T) {
 		Scope: testScope, OperationID: "op-legacy", CandidateManifest: manifest,
 		Evidence: fiveReviewEvidence(), Decision: m3review.DecisionAccept, Reason: "legacy", Actor: "dev:local",
 	})
-	if err != nil || result.Bound || len(result.Record.Evidence) != 5 {
+	if err != nil || result.Bound || result.EvidenceSource != "caller" || len(result.Record.Evidence) != 5 {
 		t.Fatalf("legacy decision = %+v, %v", result, err)
 	}
 	if len(f.service.ReviewBindings("legacy-task")) != 0 {
@@ -144,11 +144,43 @@ func TestRejectWithoutEvidenceBindsTaskWithoutEvidenceDigest(t *testing.T) {
 		Scope: testScope, OperationID: "op-reject", CandidateManifest: f.workspace.candidate.ManifestJSON,
 		Decision: m3review.DecisionReject, Reason: "human rejected before checks", Actor: "dev:local",
 	})
-	if err != nil || !result.Bound || len(result.Record.Evidence) != 0 {
+	if err != nil || !result.Bound || result.EvidenceSource != "none" || len(result.Record.Evidence) != 0 {
 		t.Fatalf("early reject = %+v, %v", result, err)
 	}
 	bindings := f.service.ReviewBindings("task-1")
 	if len(bindings) != 1 || bindings[0].EvidenceSHA256 != "" || bindings[0].Decision != m3review.DecisionReject {
 		t.Fatalf("reject binding = %+v", bindings)
+	}
+}
+
+// TestRejectWithoutEvidenceStillBindsLiveCandidate pins M3: a rejection may omit
+// the evidence packet, but it must still name the live candidate manifest. A
+// hand-written manifest for a different candidate is refused and never stored.
+func TestRejectWithoutEvidenceStillBindsLiveCandidate(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, nil)
+	openTestTask(t, f.service)
+	liveManifest := append([]byte(nil), f.workspace.candidate.ManifestJSON...)
+	otherManifest := testCandidate("task-1", "a different diff\n").ManifestJSON
+	if string(liveManifest) == string(otherManifest) {
+		t.Fatal("fixture manifests unexpectedly equal")
+	}
+	forged := DecideRequest{
+		Scope: testScope, OperationID: "op-reject-other", CandidateManifest: otherManifest,
+		Decision: m3review.DecisionReject, Reason: "reject a manifest nobody produced", Actor: "dev:local",
+	}
+	if _, err := f.service.Decide(ctx, forged); !errors.Is(err, ErrEvidenceNotCurrent) {
+		t.Fatalf("reject with non-live candidate = %v; want ErrEvidenceNotCurrent", err)
+	}
+	if f.reviews.calls != 0 || len(f.service.ReviewBindings("task-1")) != 0 {
+		t.Fatalf("refused reject reached store/binding: calls=%d bindings=%d",
+			f.reviews.calls, len(f.service.ReviewBindings("task-1")))
+	}
+	live := forged
+	live.OperationID = "op-reject-live"
+	live.CandidateManifest = liveManifest
+	result, err := f.service.Decide(ctx, live)
+	if err != nil || !result.Bound || result.EvidenceSource != "none" || len(result.Record.Evidence) != 0 {
+		t.Fatalf("reject with live candidate = %+v, %v", result, err)
 	}
 }

@@ -20,11 +20,19 @@ import (
 // failed after the worktree was created.
 const cleanupTimeout = 15 * time.Second
 
+// evidenceWriteTimeout bounds a detached evidence journal append so a cancelled
+// request cannot lose the attempt fact while a store that honours ctx is used.
+const evidenceWriteTimeout = 15 * time.Second
+
 // Open validates the request, reserves the task id, opens the injected worktree
-// and journals the new Task generation. The reservation is released on every
-// failure; a failed open leaves no half-open task.
+// and journals the new Task generation. The reservation stays held until a
+// failed open's rollback of the exact opened handle has completed; a failed
+// rollback stays recorded as pending and is retried by the next Open of the id.
 func (s *Service) Open(ctx context.Context, request OpenRequest) (Task, error) {
 	if err := validateOpenRequest(request); err != nil {
+		return Task{}, err
+	}
+	if err := s.retryPendingRollback(ctx, request.TaskID); err != nil {
 		return Task{}, err
 	}
 	if err := s.reserveOpen(ctx, request.TaskID); err != nil {
@@ -38,18 +46,51 @@ func (s *Service) Open(ctx context.Context, request OpenRequest) (Task, error) {
 		WriteSet:       request.WriteSet.Clone(),
 		Tiers:          request.Tiers,
 	}
-	if err := s.cfg.Workspace.OpenTask(ctx, spec); err != nil {
+	handle, err := s.cfg.Workspace.OpenTask(ctx, spec)
+	if err != nil {
 		s.releaseOpen(request.TaskID)
 		return Task{}, err
 	}
-	task, err := s.publishOpened(ctx, request)
+	task, err := s.publishOpened(ctx, request, handle)
 	if err != nil {
 		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-		defer cancel()
-		_ = s.cfg.Workspace.CloseTask(rollbackCtx, request.TaskID)
+		closeErr := s.cfg.Workspace.CloseTask(rollbackCtx, request.TaskID, handle)
+		cancel()
+		if closeErr != nil {
+			s.mu.Lock()
+			s.rollbacks[request.TaskID] = handle
+			// Keep s.opening reserved until the rollback succeeds.
+			s.mu.Unlock()
+			return Task{}, fmt.Errorf("%w: open rollback failed and remains pending: %w", err, closeErr)
+		}
+		s.releaseOpen(request.TaskID)
 		return Task{}, err
 	}
 	return cloneTask(task), nil
+}
+
+// retryPendingRollback retries a previously failed rollback of the exact handle
+// that open created. While it is pending the task id stays reserved.
+func (s *Service) retryPendingRollback(ctx context.Context, taskID string) error {
+	s.mu.Lock()
+	handle, pending := s.rollbacks[taskID]
+	s.mu.Unlock()
+	if !pending {
+		return nil
+	}
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	err := s.cfg.Workspace.CloseTask(rollbackCtx, taskID, handle)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRollbackPending, err)
+	}
+	s.mu.Lock()
+	if current, ok := s.rollbacks[taskID]; ok && current == handle {
+		delete(s.rollbacks, taskID)
+		delete(s.opening, taskID)
+	}
+	s.mu.Unlock()
+	return nil
 }
 
 // validateOpenRequest re-checks the host request bounds owned by the module.
@@ -77,6 +118,9 @@ func (s *Service) reserveOpen(ctx context.Context, taskID string) error {
 	defer s.mu.Unlock()
 	if s.opening[taskID] {
 		return ErrConflict
+	}
+	if _, pending := s.rollbacks[taskID]; pending {
+		return ErrRollbackPending
 	}
 	if existing := s.tasks[taskID]; existing != nil {
 		if !existing.task.Recovered || s.workspaceHasTask(taskID) {
@@ -107,10 +151,15 @@ func (s *Service) workspaceHasTask(taskID string) bool {
 	return presence.HasTask(taskID)
 }
 
-// publishOpened journals the new Task generation and publishes it.
-func (s *Service) publishOpened(ctx context.Context, request OpenRequest) (Task, error) {
+// publishOpened journals the new Task generation and publishes it. On an append
+// failure the opening reservation is intentionally kept: the caller must
+// rollback the opened handle before releasing it.
+func (s *Service) publishOpened(ctx context.Context, request OpenRequest, handle WorkspaceHandle) (Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.opening[request.TaskID] {
+		return Task{}, fmt.Errorf("%w: task open was not reserved", ErrInvalid)
+	}
 	task := Task{
 		SchemaVersion:  SchemaVersion,
 		TaskID:         request.TaskID,
@@ -127,28 +176,44 @@ func (s *Service) publishOpened(ctx context.Context, request OpenRequest) (Task,
 		Gate:           Gate{},
 	}
 	if _, err := s.appendEventLocked(ctx, EventTaskOpened, task); err != nil {
-		delete(s.opening, request.TaskID)
 		return Task{}, err
 	}
 	delete(s.opening, request.TaskID)
-	s.tasks[request.TaskID] = &taskState{task: task}
+	s.tasks[request.TaskID] = &taskState{task: task, handle: handle}
 	return task, nil
 }
 
-// Get returns the open Task snapshot.
+// Get returns the open, still-live Task snapshot. A task whose workspace is
+// closed while task.closed is waiting to be journaled is not readable as live;
+// Close itself remains retryable by task id until the event is durable.
 func (s *Service) Get(_ context.Context, taskID string) (Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.tasks[taskID]
-	if state == nil {
+	if state == nil || state.workspaceClosed {
 		return Task{}, ErrTaskNotFound
 	}
 	return cloneTask(state.task), nil
 }
 
+// LiveTask atomically returns the open Task snapshot together with the exact
+// worktree handle opened for that generation. A handler never pairs a domain
+// snapshot with a separately looked-up handle.
+func (s *Service) LiveTask(_ context.Context, taskID string) (Task, WorkspaceHandle, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.tasks[taskID]
+	if state == nil || state.workspaceClosed {
+		return Task{}, nil, ErrTaskNotFound
+	}
+	return cloneTask(state.task), state.handle, nil
+}
+
 // Close closes the live worktree through the injected adapter and journals the
-// task.closed event. A failed adapter cleanup leaves the task open and
-// retryable, exactly like the previous host behaviour.
+// task.closed event. Once the adapter accepted cleanup the task is marked
+// workspaceClosed: all reads report unknown_task, and a failed task.closed
+// append leaves Close retryable without calling the adapter again. A failed
+// adapter cleanup leaves the task fully open and retryable.
 func (s *Service) Close(ctx context.Context, taskID string) error {
 	s.mu.Lock()
 	state := s.tasks[taskID]
@@ -157,9 +222,22 @@ func (s *Service) Close(ctx context.Context, taskID string) error {
 		return ErrTaskNotFound
 	}
 	generation := state.task.Generation
+	handle := state.handle
+	alreadyClosed := state.workspaceClosed
 	s.mu.Unlock()
-	if err := s.cfg.Workspace.CloseTask(ctx, taskID); err != nil {
-		return err
+	if !alreadyClosed {
+		if err := s.cfg.Workspace.CloseTask(ctx, taskID, handle); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		state = s.tasks[taskID]
+		if state == nil || state.task.Generation != generation {
+			s.mu.Unlock()
+			return ErrTaskNotFound
+		}
+		state.workspaceClosed = true
+		state.handle = nil
+		s.mu.Unlock()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -169,7 +247,7 @@ func (s *Service) Close(ctx context.Context, taskID string) error {
 	}
 	event := taskClosedEvent{TaskID: taskID, Generation: generation, ClosedAt: s.stamp()}
 	if _, err := s.appendEventLocked(ctx, EventTaskClosed, event); err != nil {
-		return err
+		return fmt.Errorf("controlledchange: record task.closed after workspace cleanup (close is retryable): %w", err)
 	}
 	delete(s.tasks, taskID)
 	return nil
@@ -315,7 +393,7 @@ func (s *Service) recordEvidence(ctx context.Context, taskID string, generation 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.tasks[taskID]
-	if state == nil || state.task.Generation != generation {
+	if state == nil || state.workspaceClosed || state.task.Generation != generation {
 		return EvidenceRecord{}, ErrTaskNotFound
 	}
 	key := evidenceKey{taskID: taskID, generation: generation}
@@ -339,12 +417,16 @@ func (s *Service) recordEvidence(ctx context.Context, taskID string, generation 
 		PrevSHA256:    previous,
 	}
 	record.RecordSHA256 = record.digest()
-	if _, err := s.appendEventLocked(ctx, EventEvidenceAppended, record); err != nil {
+	if err := s.validateNextEvidenceLocked(record); err != nil {
 		return EvidenceRecord{}, err
 	}
-	if err := s.applyEvidenceRecordLocked(record); err != nil {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), evidenceWriteTimeout)
+	_, err := s.appendEventLocked(writeCtx, EventEvidenceAppended, record)
+	cancel()
+	if err != nil {
 		return EvidenceRecord{}, err
 	}
+	s.appendEvidenceRecordMemoryLocked(record)
 	return cloneEvidenceRecord(record), nil
 }
 
@@ -354,7 +436,7 @@ func (s *Service) EvidenceRecords(_ context.Context, taskID string) ([]EvidenceR
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.tasks[taskID]
-	if state == nil {
+	if state == nil || state.workspaceClosed {
 		return nil, ErrTaskNotFound
 	}
 	list := s.evidence[evidenceKey{taskID: taskID, generation: state.task.Generation}]

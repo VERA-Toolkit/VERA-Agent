@@ -164,10 +164,12 @@ func (s *MemoryStore) Replay(_ context.Context) ([]JournalRecord, error) {
 // hash chain, truncating only an incomplete trailing line left by a crash. A
 // complete line that does not verify is ErrStoreCorrupt and is never skipped.
 type FileStore struct {
-	mu      sync.Mutex
-	path    string
-	records []JournalRecord
-	closed  bool
+	mu       sync.Mutex
+	path     string
+	lockPath string
+	records  []JournalRecord
+	closed   bool
+	poisoned bool
 }
 
 // OpenFileStore opens or creates the append-only journal at path and replays
@@ -182,28 +184,70 @@ func OpenFileStore(path string) (*FileStore, error) {
 			return nil, fmt.Errorf("controlledchange: create journal directory: %w", err)
 		}
 	}
+	lockPath, err := acquireStoreLock(path)
+	if err != nil {
+		return nil, err
+	}
+	releaseLock := func() { _ = releaseStoreLock(lockPath) }
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
+		releaseLock()
 		return nil, fmt.Errorf("controlledchange: open journal: %w", err)
 	}
 	data, err := io.ReadAll(file)
 	if err != nil {
 		file.Close()
+		releaseLock()
 		return nil, fmt.Errorf("controlledchange: read journal: %w", err)
 	}
 	data, err = trimIncompleteTail(file, data)
 	if err != nil {
 		file.Close()
+		releaseLock()
 		return nil, err
 	}
 	if err := file.Close(); err != nil {
+		releaseLock()
 		return nil, fmt.Errorf("controlledchange: close journal after replay: %w", err)
 	}
 	records, err := parseJournal(data)
 	if err != nil {
+		releaseLock()
 		return nil, err
 	}
-	return &FileStore{path: path, records: records}, nil
+	return &FileStore{path: path, lockPath: lockPath, records: records}, nil
+}
+
+// acquireStoreLock creates the sibling exclusive lock file. O_EXCL makes the
+// claim atomic across processes on a local filesystem. The file carries the
+// owner pid for diagnosis; a crash leaves it behind (stale), and it must be
+// removed by the operator only after confirming no writer is alive.
+func acquireStoreLock(path string) (string, error) {
+	lockPath := path + ".lock"
+	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		if os.IsExist(err) {
+			return "", fmt.Errorf("%w: lock file %q exists (stale after an unclean exit; remove it only after confirming no writer is alive)", ErrStoreLocked, lockPath)
+		}
+		return "", fmt.Errorf("controlledchange: acquire journal lock: %w", err)
+	}
+	_, _ = fmt.Fprintf(file, "pid=%d\n", os.Getpid())
+	if err := file.Close(); err != nil {
+		_ = os.Remove(lockPath)
+		return "", fmt.Errorf("controlledchange: close journal lock: %w", err)
+	}
+	return lockPath, nil
+}
+
+// releaseStoreLock removes the lock file owned by this store instance.
+func releaseStoreLock(lockPath string) error {
+	if lockPath == "" {
+		return nil
+	}
+	if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("controlledchange: release journal lock: %w", err)
+	}
+	return nil
 }
 
 // trimIncompleteTail drops only a partial final line (no newline) left by a
@@ -251,38 +295,50 @@ func parseJournal(data []byte) ([]JournalRecord, error) {
 
 // Append writes one complete JSON line and fsyncs it before returning. The file
 // is opened for the append and closed again, so a store never holds an open
-// handle that would block a Windows temp-directory cleanup.
+// handle that would block a Windows temp-directory cleanup. Any append failure
+// poisons the store: a partially written or unconfirmed line leaves the on-disk
+// sequence uncertain, so the caller must Close and reopen instead of writing
+// another record with the same in-memory sequence.
 func (s *FileStore) Append(_ context.Context, record JournalRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return errors.New("controlledchange: file store is closed")
 	}
+	if s.poisoned {
+		return ErrStorePoisoned
+	}
 	var previous *JournalRecord
 	if n := len(s.records); n > 0 {
 		previous = &s.records[n-1]
 	}
 	if err := validateJournalAppend(record, previous); err != nil {
+		s.poisoned = true
 		return err
 	}
 	line, err := json.Marshal(record)
 	if err != nil {
+		s.poisoned = true
 		return fmt.Errorf("controlledchange: encode journal record: %w", err)
 	}
 	line = append(line, '\n')
 	file, err := os.OpenFile(s.path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
 	if err != nil {
+		s.poisoned = true
 		return fmt.Errorf("controlledchange: open journal for append: %w", err)
 	}
 	if _, err := file.Write(line); err != nil {
 		_ = file.Close()
+		s.poisoned = true
 		return fmt.Errorf("controlledchange: append journal record: %w", err)
 	}
 	if err := file.Sync(); err != nil {
 		_ = file.Close()
+		s.poisoned = true
 		return fmt.Errorf("controlledchange: sync journal: %w", err)
 	}
 	if err := file.Close(); err != nil {
+		s.poisoned = true
 		return fmt.Errorf("controlledchange: close journal after append: %w", err)
 	}
 	s.records = append(s.records, record.clone())
@@ -293,6 +349,9 @@ func (s *FileStore) Append(_ context.Context, record JournalRecord) error {
 func (s *FileStore) Replay(_ context.Context) ([]JournalRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.poisoned {
+		return nil, ErrStorePoisoned
+	}
 	out := make([]JournalRecord, len(s.records))
 	for i := range s.records {
 		out[i] = s.records[i].clone()
@@ -300,8 +359,8 @@ func (s *FileStore) Replay(_ context.Context) ([]JournalRecord, error) {
 	return out, nil
 }
 
-// Close marks the store closed. Every Append already closed its file handle;
-// the store is not usable after Close.
+// Close marks the store closed and releases the exclusive writer lock. Every
+// Append already closed its file handle; the store is not usable after Close.
 func (s *FileStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -309,5 +368,7 @@ func (s *FileStore) Close() error {
 		return nil
 	}
 	s.closed = true
-	return nil
+	lockPath := s.lockPath
+	s.lockPath = ""
+	return releaseStoreLock(lockPath)
 }

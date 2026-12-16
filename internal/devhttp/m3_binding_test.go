@@ -85,7 +85,12 @@ func TestM3ReviewDecisionBindsModuleEvidence(t *testing.T) {
 	}
 	created := do(t, handler, http.MethodPost, "/review-decisions", reviewCreateBody(t, payload))
 	assertStatus(t, created, http.StatusCreated)
-	decision := object(t, decodeBody(t, created), "decision")
+	createdBody := decodeBody(t, created)
+	if createdBody["bound"] != true || createdBody["evidence_source"] != "module" {
+		t.Fatalf("created decision binding = bound %v evidence_source %v; want true/module",
+			createdBody["bound"], createdBody["evidence_source"])
+	}
+	decision := object(t, createdBody, "decision")
 	if got := object(t, decision, "candidate")["manifest_sha256"]; got != manifestSHA {
 		t.Fatalf("decision candidate = %v; want %s", got, manifestSHA)
 	}
@@ -132,4 +137,18 @@ func TestM3ReviewDecisionBindsModuleEvidence(t *testing.T) {
 	}
 	assertRefused(t, do(t, handler, http.MethodPost, "/review-decisions", reviewCreateBody(t, stale)),
 		http.StatusConflict, "conflict", "evidence_not_current")
+	legacy := map[string]any{
+		"operation_id":       "op-legacy-m3-enabled",
+		"candidate_manifest": json.RawMessage(reviewManifest(t, "legacy-task", "legacy diff")),
+		"evidence":           fiveEvidenceJSON(),
+		"decision":           "accept",
+		"reason":             "free-standing legacy review",
+	}
+	legacyRec := do(t, handler, http.MethodPost, "/review-decisions", reviewCreateBody(t, legacy))
+	assertStatus(t, legacyRec, http.StatusCreated)
+	legacyBody := decodeBody(t, legacyRec)
+	if legacyBody["bound"] != false || legacyBody["evidence_source"] != "caller" {
+		t.Fatalf("legacy decision binding = bound %v evidence_source %v; want false/caller",
+			legacyBody["bound"], legacyBody["evidence_source"])
+	}
 }

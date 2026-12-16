@@ -25,8 +25,11 @@ package devhttp
 // its cwd/env; it can only carry task_id, baseline_commit, write_set, attempt_id
 // and owner. With no JournalPath configured the module uses its process-local
 // MemoryStore, so a devhost restart still loses tasks and evidence; a configured
-// journal replays the lifecycle facts (live worktree/run handles remain
-// process-local and are not rehydrated).
+// journal replays only the ControlledChange domain facts (Task/gate/evidence/
+// review binding); runflow still uses its in-memory store, so run facts are not
+// durable here. ExecutionJournal remains the single final authority per the
+// main repository design docs/specs/execution-journal-design.md (D2); live
+// worktree/run handles remain process-local and are not rehydrated).
 
 import (
 	"context"
@@ -283,7 +286,7 @@ func (h *handler) m3TaskState(w http.ResponseWriter, r *http.Request) (*m3TaskSt
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_task_id")
 		return nil, false
 	}
-	domain, err := h.cc.Get(r.Context(), id)
+	domain, handle, err := h.cc.LiveTask(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, controlledchange.ErrTaskNotFound) {
 			writeM3UnknownTask(w)
@@ -292,18 +295,25 @@ func (h *handler) m3TaskState(w http.ResponseWriter, r *http.Request) (*m3TaskSt
 		}
 		return nil, false
 	}
-	handle := h.m3live.handle(id)
 	if handle == nil {
 		// A task recovered from a durable journal has no process-local worktree
 		// handle after a restart. Retire it explicitly and report the same
 		// unknown_task gap as before instead of pretending it is live.
 		if domain.Recovered {
-			_ = h.cc.Abandon(r.Context(), id)
+			if err := h.cc.Abandon(r.Context(), id); err != nil {
+				h.writeM3StorageUnknown(w, "m3-task")
+				return nil, false
+			}
 		}
 		writeM3UnknownTask(w)
 		return nil, false
 	}
-	return &m3TaskState{domain: domain, task: handle.task, run: handle.run, tiers: handle.tiers}, true
+	live, ok := handle.(*m3LiveHandle)
+	if !ok || live == nil || live.taskID != id || live.task == nil {
+		h.writeM3StorageUnknown(w, "m3-task")
+		return nil, false
+	}
+	return &m3TaskState{domain: domain, task: live.task, run: live.run, tiers: live.tiers}, true
 }
 
 // writeM3UnknownTask writes the closed 404 gap branch: the task is not open or
@@ -507,12 +517,20 @@ func (h *handler) m3GetTask(w http.ResponseWriter, r *http.Request) {
 // worktree adapter, then journals task.closed. A failed cleanup is a 503
 // unknown/storage and the task is kept retryable, exactly as before.
 func (h *handler) m3CloseTask(w http.ResponseWriter, r *http.Request) {
-	state, ok := h.m3TaskState(w, r)
-	if !ok {
+	if !h.m3Configured(w) {
 		return
 	}
-	if err := h.cc.Close(r.Context(), state.domain.TaskID); err != nil {
-		h.writeM3StorageUnknown(w, "m3-task")
+	id := r.PathValue("task_id")
+	if !m3workspace.ValidTaskID(id) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_task_id")
+		return
+	}
+	if err := h.cc.Close(r.Context(), id); err != nil {
+		if errors.Is(err, controlledchange.ErrTaskNotFound) {
+			writeM3UnknownTask(w)
+		} else {
+			h.writeM3StorageUnknown(w, "m3-task")
+		}
 		return
 	}
 	// When the policy audit is the bounded in-memory fallback, publish its

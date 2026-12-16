@@ -186,13 +186,24 @@ var (
 	ErrScopeMismatch          = errors.New("controlledchange: access scope does not cover the task")
 	ErrStoreInvalid           = errors.New("controlledchange: store record is invalid")
 	ErrStoreCorrupt           = errors.New("controlledchange: durable store is corrupt")
+	ErrStoreLocked            = errors.New("controlledchange: durable store is locked by another writer")
+	ErrStorePoisoned          = errors.New("controlledchange: durable store failed an append and must be reopened")
+	ErrRollbackPending        = errors.New("controlledchange: a previous open rollback is still pending")
 )
+
+// WorkspaceHandle is the opaque identity of one process-local live worktree
+// handle. The module never inspects the handle beyond passing it back to the
+// adapter, so a rollback or close always targets the exact opened handle rather
+// than whatever currently occupies the task id.
+type WorkspaceHandle interface {
+	HandleTaskID() string
+}
 
 // Workspace is the injected worktree adapter. It owns process-local live
 // worktree handles; the module owns the Task record and lifecycle facts.
 type Workspace interface {
-	OpenTask(ctx context.Context, spec TaskSpec) error
-	CloseTask(ctx context.Context, taskID string) error
+	OpenTask(ctx context.Context, spec TaskSpec) (WorkspaceHandle, error)
+	CloseTask(ctx context.Context, taskID string, handle WorkspaceHandle) error
 	Candidate(ctx context.Context, taskID string) (*m3workspace.Candidate, error)
 }
 
@@ -200,6 +211,14 @@ type Workspace interface {
 // a recovered task from a previous process still has a live worktree handle.
 type TaskPresence interface {
 	HasTask(taskID string) bool
+}
+
+// TaskHandleLookup is the optional workspace probe the module uses after journal
+// replay to reattach a recovered task to a still-live worktree handle. A nil
+// result means the handle belonged to a previous process and the task can only
+// be abandoned or closed as a recovered record.
+type TaskHandleLookup interface {
+	LookupTaskHandle(taskID string) WorkspaceHandle
 }
 
 // Prechecker is the injected same-candidate precheck adapter.
@@ -261,6 +280,12 @@ type DecideResult struct {
 	Record   m3review.Record
 	Replayed bool
 	Bound    bool
+	// EvidenceSource names where the recorded evidence came from: "module"
+	// (module-built packet for a controlled-change task), "none" (task-bound
+	// rejection before evidence existed), or "caller" (legacy free-standing
+	// review decision whose caller-supplied evidence was only structurally
+	// validated).
+	EvidenceSource string
 }
 
 // ReviewBinding is the journaled fact that a human decision was bound to one

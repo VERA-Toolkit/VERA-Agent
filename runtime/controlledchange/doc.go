@@ -6,6 +6,14 @@
 // log, the binding of human review decisions to agent-produced evidence, and the
 // durable Store that replays all of them.
 //
+// Durable boundary: the Store (MemoryStore or the JSONL FileStore) is a
+// domain-log adapter for Task/gate/evidence/review binding. It is not the
+// runflow ExecutionJournal: task-bound runs still use runflow's in-memory store,
+// so run facts and the end-to-end loop are not durable. Per the main repository
+// ExecutionJournal design (docs/specs/execution-journal-design.md, D2),
+// ExecutionJournal is the single final authority; this domain log must not
+// claim to be a second authority and is replaceable through the TxJournal seam.
+//
 // The process-bound pieces are injected adapters: the git worktree (Workspace),
 // the same-candidate precheck (Prechecker), fixed verification (Verifier), the
 // runflow turn executor, and the review-decision store. The HTTP surface in
