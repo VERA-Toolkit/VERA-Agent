@@ -329,24 +329,35 @@ func TestDisabledRequestNeverReplaysReasoningHistory(t *testing.T) {
 }
 
 func TestEnabledReasoningFinalMustMatchAccumulation(t *testing.T) {
+	call := testCall(testRunID)
+	started := testStartedFrame(call)
 	cases := []struct {
-		name    string
-		raw     string
-		wantErr bool
+		name        string
+		raw         string
+		wantErr     bool
+		wantPresent bool
+		wantContent string
 	}{
-		{"match", testStartedFrame(testCall(testRunID)) +
-			testFrame("reasoning.delta", testEventData(testCall(testRunID), "reasoning.delta", map[string]any{"delta": "ab"})) +
-			testFrame("call.completed", testEventData(testCall(testRunID), "call.completed", map[string]any{"finish_reason": "stop", "reasoning_content": "ab"})), false},
-		{"mismatch", testStartedFrame(testCall(testRunID)) +
-			testFrame("reasoning.delta", testEventData(testCall(testRunID), "reasoning.delta", map[string]any{"delta": "a"})) +
-			testFrame("call.completed", testEventData(testCall(testRunID), "call.completed", map[string]any{"finish_reason": "stop", "reasoning_content": "b"})), true},
-		{"deltas-without-final", testStartedFrame(testCall(testRunID)) +
-			testFrame("reasoning.delta", testEventData(testCall(testRunID), "reasoning.delta", map[string]any{"delta": "a"})) +
-			testCompletedFrame(testCall(testRunID)), true},
-		{"empty-final", testStartedFrame(testCall(testRunID)) +
-			testFrame("call.completed", testEventData(testCall(testRunID), "call.completed", map[string]any{"finish_reason": "stop", "reasoning_content": ""})), true},
-		{"final-without-deltas", testStartedFrame(testCall(testRunID)) +
-			testFrame("call.completed", testEventData(testCall(testRunID), "call.completed", map[string]any{"finish_reason": "stop", "reasoning_content": "only-final"})), true},
+		{"match", started +
+			testFrame("reasoning.delta", testEventData(call, "reasoning.delta", map[string]any{"delta": "ab"})) +
+			testFrame("call.completed", testEventData(call, "call.completed", map[string]any{"finish_reason": "stop", "reasoning_content": "ab"})),
+			false, true, "ab"},
+		{"v2-match", started +
+			testFrame("reasoning.delta", testEventData(call, "reasoning.delta", map[string]any{"version": 2, "delta": "ab"})) +
+			testFrame("call.completed", testEventData(call, "call.completed", map[string]any{"version": 2, "finish_reason": "stop", "reasoning_content": "ab"})),
+			false, true, "ab"},
+		{"present-empty", started +
+			testFrame("call.completed", testEventData(call, "call.completed", map[string]any{"version": 2, "finish_reason": "stop", "reasoning_content": ""})),
+			false, true, ""},
+		{"absent-no-deltas", started + testCompletedFrame(call), false, false, ""},
+		{"mismatch", started +
+			testFrame("reasoning.delta", testEventData(call, "reasoning.delta", map[string]any{"delta": "a"})) +
+			testFrame("call.completed", testEventData(call, "call.completed", map[string]any{"finish_reason": "stop", "reasoning_content": "b"})), true, false, ""},
+		{"deltas-without-final", started +
+			testFrame("reasoning.delta", testEventData(call, "reasoning.delta", map[string]any{"delta": "a"})) +
+			testCompletedFrame(call), true, false, ""},
+		{"final-without-deltas", started +
+			testFrame("call.completed", testEventData(call, "call.completed", map[string]any{"finish_reason": "stop", "reasoning_content": "only-final"})), true, false, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -363,11 +374,112 @@ func TestEnabledReasoningFinalMustMatchAccumulation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("stream rejected: %v", err)
 			}
-			if !projection.ReasoningPresent || projection.ReasoningContent != "ab" {
-				t.Fatalf("projection reasoning = %+v", projection)
+			if projection.ReasoningPresent != tc.wantPresent || projection.ReasoningContent != tc.wantContent {
+				t.Fatalf("projection reasoning = %+v; want present=%v content=%q", projection, tc.wantPresent, tc.wantContent)
+			}
+			if tc.wantPresent && projection.ReasoningProvenance != runflow.ReasoningProvenanceProvider {
+				t.Fatalf("projection reasoning provenance = %q; want provider", projection.ReasoningProvenance)
+			}
+			if !tc.wantPresent && projection.ReasoningProvenance != "" {
+				t.Fatalf("absent reasoning carried provenance %q", projection.ReasoningProvenance)
 			}
 		})
 	}
+}
+
+func TestProjectionVersion2NegotiationAndPresentEmptyReasoning(t *testing.T) {
+	// Every dispatch POST (enabled or disabled turn, title and summary) sends
+	// the explicit projection version header.
+	t.Run("header-enabled-turn", func(t *testing.T) {
+		router := managedtest.New()
+		defer router.Close()
+		router.Configure(managedtest.Scenario{ProjectionVersion: 2, Deltas: []string{"answer"}})
+		result, err, _ := runAdapter(t, router, thinkingRequest(testRunID, enabledSnapshot(runflow.ReasoningEffortLow)))
+		if err != nil || result.Text != "answer" {
+			t.Fatalf("v2 Generate = %+v, %v", result, err)
+		}
+		if got := router.DispatchProjectionVersions(); len(got) != 1 || got[0] != "2" {
+			t.Fatalf("dispatch projection versions = %v; want [2]", got)
+		}
+	})
+	t.Run("header-disabled-turn", func(t *testing.T) {
+		router := managedtest.New()
+		defer router.Close()
+		router.Configure(managedtest.Scenario{Deltas: []string{"answer"}})
+		if _, err, _ := runAdapter(t, router, thinkingRequest(testRunID, runflow.ThinkingSnapshot{})); err != nil {
+			t.Fatalf("disabled Generate: %v", err)
+		}
+		if got := router.DispatchProjectionVersions(); len(got) != 1 || got[0] != "2" {
+			t.Fatalf("disabled dispatch projection versions = %v; want [2]", got)
+		}
+	})
+	t.Run("header-title", func(t *testing.T) {
+		router := managedtest.New()
+		defer router.Close()
+		router.Configure(managedtest.Scenario{ProjectionVersion: 2, Deltas: []string{"Fix bug"}})
+		adapter := newTestAdapter(t, router.URL, 5*time.Second)
+		if _, err := adapter.GenerateTitle(context.Background(), TitleRequest{
+			Session: string(testSession), Scope: string(testScope), CallID: testTitleCallID, Text: "fix the bug",
+		}); err != nil {
+			t.Fatalf("GenerateTitle v2: %v", err)
+		}
+		if got := router.DispatchProjectionVersions(); len(got) != 1 || got[0] != "2" {
+			t.Fatalf("title dispatch projection versions = %v; want [2]", got)
+		}
+	})
+	t.Run("header-summary", func(t *testing.T) {
+		router := managedtest.New()
+		defer router.Close()
+		router.Configure(managedtest.Scenario{ProjectionVersion: 2, Deltas: []string{"summary text"}})
+		adapter := newTestAdapter(t, router.URL, 5*time.Second)
+		if _, err := adapter.GenerateSummary(context.Background(), summaryTestRequest("USER:\nfix the bug")); err != nil {
+			t.Fatalf("GenerateSummary v2: %v", err)
+		}
+		if got := router.DispatchProjectionVersions(); len(got) != 1 || got[0] != "2" {
+			t.Fatalf("summary dispatch projection versions = %v; want [2]", got)
+		}
+	})
+	// End-to-end v2 projection: separate reasoning.delta accumulation and
+	// reasoning_content pointer presence, including explicit present-empty.
+	t.Run("v2-present-empty-end-to-end", func(t *testing.T) {
+		router := managedtest.New()
+		defer router.Close()
+		empty := ""
+		router.Configure(managedtest.Scenario{
+			ProjectionVersion: 2, Deltas: []string{"answer"},
+			ReasoningDeltas: []string{"reasoning ", "text"}, ReasoningContent: &empty,
+		})
+		// Deltas non-empty with an empty final must mismatch (present-empty
+		// is only consistent when the accumulated reasoning is empty too).
+		if _, err, _ := runAdapter(t, router, thinkingRequest(testRunID, enabledSnapshot(runflow.ReasoningEffortLow))); runflow.ModelErrorReason(err) != "protocol_error" {
+			t.Fatalf("non-empty reasoning deltas with empty final = %v; want protocol_error", err)
+		}
+		router2 := managedtest.New()
+		defer router2.Close()
+		router2.Configure(managedtest.Scenario{
+			ProjectionVersion: 2, Deltas: []string{"answer"}, ReasoningContent: &empty,
+		})
+		result, err, _ := runAdapter(t, router2, thinkingRequest(testRunID, enabledSnapshot(runflow.ReasoningEffortLow)))
+		if err != nil {
+			t.Fatalf("v2 present-empty Generate: %v", err)
+		}
+		if !result.ReasoningPresent || result.ReasoningContent != "" ||
+			result.ReasoningProvenance != runflow.ReasoningProvenanceProvider || result.Text != "answer" {
+			t.Fatalf("v2 present-empty result = %+v; want present empty provider reasoning", result)
+		}
+	})
+	t.Run("v2-absent-end-to-end", func(t *testing.T) {
+		router := managedtest.New()
+		defer router.Close()
+		router.Configure(managedtest.Scenario{ProjectionVersion: 2, Deltas: []string{"answer"}})
+		result, err, _ := runAdapter(t, router, thinkingRequest(testRunID, enabledSnapshot(runflow.ReasoningEffortLow)))
+		if err != nil {
+			t.Fatalf("v2 absent Generate: %v", err)
+		}
+		if result.ReasoningPresent || result.ReasoningContent != "" || result.ReasoningProvenance != "" {
+			t.Fatalf("v2 absent result = %+v; want absent reasoning", result)
+		}
+	})
 }
 
 func TestProjectionUnknownSemanticsFailExplicitly(t *testing.T) {

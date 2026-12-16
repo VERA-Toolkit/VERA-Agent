@@ -270,7 +270,7 @@ func decodeDispatchEvent(frame sseFrame, want callIdentity) (*dispatchEventJSON,
 	if err := decodeStrict([]byte(frame.Data), &ev); err != nil {
 		return nil, fmt.Errorf("invalid event payload: %w", err)
 	}
-	if ev.Version != 1 {
+	if ev.Version != 1 && ev.Version != 2 {
 		return nil, fmt.Errorf("unsupported event version %d", ev.Version)
 	}
 	if ev.Type != frame.Event {
@@ -557,12 +557,13 @@ func readDispatchStreamWithReasoning(r io.Reader, want callIdentity, reasoningEn
 			if reasoningEnabled {
 				accumulated := reasoning.String()
 				if ev.ReasoningContent != nil {
-					if *ev.ReasoningContent == "" {
-						return fail(protocolError("call.completed carried an empty reasoning_content"))
-					}
 					if *ev.ReasoningContent != accumulated {
 						return fail(protocolError("final reasoning_content does not match the accumulated reasoning deltas"))
 					}
+					// Pointer presence is meaningful in projection v2: a
+					// present value (including an explicit empty string) is
+					// provider-returned reasoning; an absent key is omission.
+					// The value is never synthesized or concatenated.
 					projection.ReasoningContent = accumulated
 					projection.ReasoningPresent = true
 					projection.ReasoningProvenance = runflow.ReasoningProvenanceProvider

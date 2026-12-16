@@ -31,6 +31,14 @@ const (
 
 const (
 	protocolOpenAIChat = "openai-chat"
+	// projectionVersionHeader negotiates the Router->Agent SSE projection
+	// version. The Agent always sends 2 on every dispatch POST (including
+	// explicitly disabled title/summary calls): v2 carries reasoning.delta,
+	// reasoning_content, transport metadata, pointer usage and diagnostics.
+	// The zero value of a Router that ignores this header still answers the
+	// original v1 envelope, which the Agent also accepts.
+	projectionVersionHeader = "X-VERA-Projection-Version"
+	projectionVersionV2     = "2"
 
 	// deadlineLayout is the exact managed-call wire deadline form: UTC RFC3339
 	// with millisecond precision and a trailing Z.
@@ -521,6 +529,9 @@ func (a *Adapter) send(ctx context.Context, path string, body []byte, accept str
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", accept)
+	if path == pathDispatch {
+		req.Header.Set(projectionVersionHeader, projectionVersionV2)
+	}
 	// The #262 development entry point authenticates a fixed development
 	// principal and ignores this value; the header is the one place a real
 	// controlled authentication channel would carry the Agent credential.
