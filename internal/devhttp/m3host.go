@@ -16,12 +16,20 @@ package devhttp
 // routes stay under /m3/tasks/{task_id}/.... The M2 run service, the
 // /sessions|/runs routes and the runflow state machine are untouched by it.
 //
-// Everything here is host configuration plus process-local state. A request can
+// This adapter is host configuration, wire encoding and trusted access handling
+// only. The ControlledChange deep module (runtime/controlledchange) owns the
+// Task record, gate transitions, append-only evidence records, durable journal
+// and human-review binding; the concrete worktree, precheck, verification and
+// task-bound runflow service are injected adapters (m3adapter.go). A request can
 // never name the target repository, a worktree path, a verification program or
 // its cwd/env; it can only carry task_id, baseline_commit, write_set, attempt_id
-// and owner. Tasks, their task-bound runs and the last precheck/verification
-// results live in memory for the lifetime of this handler: a devhost restart
-// loses them, and nothing here pretends otherwise.
+// and owner. With no JournalPath configured the module uses its process-local
+// MemoryStore, so a devhost restart still loses tasks and evidence; a configured
+// journal replays only the ControlledChange domain facts (Task/gate/evidence/
+// review binding); runflow still uses its in-memory store, so run facts are not
+// durable here. ExecutionJournal remains the single final authority per the
+// main repository design docs/specs/execution-journal-design.md (D2); live
+// worktree/run handles remain process-local and are not rehydrated).
 
 import (
 	"context"
@@ -32,7 +40,6 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/execpolicy"
@@ -42,6 +49,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/shelltool"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/runtime/controlledchange"
 )
 
 // M3HostConfig is the host-only configuration of the /m3 surface. Every value is
@@ -92,6 +100,11 @@ type M3HostConfig struct {
 	// bounded in-memory sink and the startup declaration says the policy audit
 	// is not durable; it is never presented as a signal_log write.
 	Audit execpolicy.AuditSink
+	// JournalPath is the optional durable append-only journal of the
+	// ControlledChange module. Empty uses the process-local MemoryStore (the
+	// previous no-configuration behaviour); a path makes task lifecycle facts,
+	// gates, evidence records and review bindings replay across a restart.
+	JournalPath string
 }
 
 // validate rejects an incomplete M3 configuration. A nil config is the disabled
@@ -177,123 +190,16 @@ func (f fixedReviewer) Review(_ context.Context, _ m3precheck.ReviewRequest) (m3
 	return f.response, nil
 }
 
-// m3TaskState is the process-local state of one open task: the live workspace
-// handle, the host task specification, the optional task-bound run service and
-// the most recently recorded precheck and verification results (with their
-// capture time). The timestamps are kept for host-side ordering and are
-// deliberately not published on the bounded evidence read face.
-//
-// tiers is the read-only snapshot of the grant in effect when the task opened:
-// it is written once at open and never updated by any route. It is an audit
-// record of the open-time tiers, not a permanent authorization and not an
-// exemption from a later revocation or tightening; this slice has no runtime
-// tier-change API and the task table is never persisted.
+// m3TaskState is the per-request view pairing the ControlledChange module's
+// Task snapshot with the injected adapter's process-local live handles. The
+// module owns the task record, gate, evidence, review binding and durable
+// journal; this struct only lets the existing adapter code reach the worktree
+// and task-bound run service.
 type m3TaskState struct {
-	task           *m3workspace.Task
-	spec           m3workspace.TaskSpec
-	tiers          execpolicy.Tiers
-	run            *m3RunHost
-	lastPrecheck   *m3precheck.Result
-	lastPrecheckAt time.Time
-	lastVerify     *m3verify.Result
-	lastVerifyAt   time.Time
-}
-
-// m3TaskTable is the in-memory task registry. It is not persisted: a restart
-// loses every task and every recorded result.
-type m3TaskTable struct {
-	mu      sync.Mutex
-	tasks   map[string]*m3TaskState
-	opening map[string]bool
-}
-
-func newM3TaskTable() *m3TaskTable {
-	return &m3TaskTable{
-		tasks:   make(map[string]*m3TaskState),
-		opening: make(map[string]bool),
-	}
-}
-
-// get returns the open task state for id.
-func (t *m3TaskTable) get(id string) (*m3TaskState, bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	state, ok := t.tasks[id]
-	return state, ok
-}
-
-// beginOpen reserves one task id. It reports false when the id is already open
-// or currently being opened, which is the 409 conflict case. The reservation is
-// released by finishOpen or abortOpen.
-func (t *m3TaskTable) beginOpen(id string) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if _, exists := t.tasks[id]; exists {
-		return false
-	}
-	if t.opening[id] {
-		return false
-	}
-	t.opening[id] = true
-	return true
-}
-
-// finishOpen publishes one opened task state.
-func (t *m3TaskTable) finishOpen(id string, state *m3TaskState) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	delete(t.opening, id)
-	t.tasks[id] = state
-}
-
-// abortOpen releases a reservation whose open failed.
-func (t *m3TaskTable) abortOpen(id string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	delete(t.opening, id)
-}
-
-// remove drops one closed task state. It only removes the exact state it is
-// given, so a stale close can never drop a newer state with the same id.
-func (t *m3TaskTable) remove(id string, state *m3TaskState) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.tasks[id] == state {
-		delete(t.tasks, id)
-	}
-}
-
-// recordPrecheck stores the most recent precheck result for one task.
-func (t *m3TaskTable) recordPrecheck(id string, state *m3TaskState, result *m3precheck.Result, at time.Time) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.tasks[id] != state {
-		return
-	}
-	state.lastPrecheck = result
-	state.lastPrecheckAt = at
-}
-
-// recordVerify stores the most recent verification result for one task.
-func (t *m3TaskTable) recordVerify(id string, state *m3TaskState, result *m3verify.Result, at time.Time) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.tasks[id] != state {
-		return
-	}
-	state.lastVerify = result
-	state.lastVerifyAt = at
-}
-
-// results returns the recorded precheck and verification result pointers. The
-// results are immutable documents once recorded, so a caller may keep them.
-func (t *m3TaskTable) results(id string, state *m3TaskState) (precheck *m3precheck.Result, verify *m3verify.Result) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.tasks[id] != state {
-		return nil, nil
-	}
-	return state.lastPrecheck, state.lastVerify
+	domain controlledchange.Task
+	task   *m3workspace.Task
+	run    *m3RunHost
+	tiers  execpolicy.Tiers
 }
 
 // Request body bounds. The M3 wire carries no evidence packet, so the default
@@ -304,18 +210,9 @@ const (
 	m3MaxToolBodyBytes = 16 << 20
 )
 
-// Materialized limit facts reported by the limits_uncovered evidence class. The
-// m3 packages keep these bounds compiled and unexported, so this read face
-// reports them as literal facts. Shadowing a bound would silently misreport the
-// enforced limit, so this mirror must be kept in sync with
-// m3workspace.maxCandidateDiffBytes (4 MiB), m3workspace.maxWriteBytes (1 MiB)
-// and m3verify.maxEntries (2); the host-wire test pins the reported literals
-// 4194304 / 1048576 / 2, and the m3 package tests pin the enforcement side.
-const (
-	m3CandidateDiffBytesLimit = 4 << 20 // mirrors m3workspace.maxCandidateDiffBytes
-	m3WriteContentBytesLimit  = 1 << 20 // mirrors m3workspace.maxWriteBytes
-	m3VerifyEntriesLimit      = 2       // mirrors m3verify.maxEntries
-)
+// Materialized limit facts now live with the evidence read in the module; the
+// devhttp host-wire tests keep pinning the reported literals 4194304 / 1048576
+// / 2 against the compiled m3 bounds.
 
 // Evidence class names. They are the same five-class vocabulary the M3 review
 // decision seam uses, re-exported here through that domain package so the two
@@ -328,12 +225,12 @@ var m3EvidenceClasses = []string{
 	string(m3review.EvidenceLimitsUncovered),
 }
 
-// Evidence class statuses.
+// Evidence class statuses (aliases of the ControlledChange vocabulary).
 const (
-	m3EvidencePresent = "present"
-	m3EvidenceStale   = "stale"
-	m3EvidenceMissing = "missing"
-	m3EvidenceUnknown = "unknown"
+	m3EvidencePresent = controlledchange.EvidenceStatusPresent
+	m3EvidenceStale   = controlledchange.EvidenceStatusStale
+	m3EvidenceMissing = controlledchange.EvidenceStatusMissing
+	m3EvidenceUnknown = controlledchange.EvidenceStatusUnknown
 )
 
 // registerM3Routes installs the M3 host surface. The canonical paths carry no
@@ -376,9 +273,10 @@ func (h *handler) m3Tiers() execpolicy.Tiers {
 	return execpolicy.TaskContractTiers()
 }
 
-// m3TaskState resolves the task named in the path. It writes the malformed-id
-// refusal (400), the disabled-surface refusal (503) or the unknown-task gap
-// (404 itself).
+// m3TaskState resolves the task named in the path through the ControlledChange
+// module and pairs it with the adapter's live worktree/run handles. It writes
+// the malformed-id refusal (400), the disabled-surface refusal (503), the
+// storage failure (503) or the unknown-task gap (404 itself).
 func (h *handler) m3TaskState(w http.ResponseWriter, r *http.Request) (*m3TaskState, bool) {
 	if !h.m3Configured(w) {
 		return nil, false
@@ -388,12 +286,34 @@ func (h *handler) m3TaskState(w http.ResponseWriter, r *http.Request) (*m3TaskSt
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_task_id")
 		return nil, false
 	}
-	state, ok := h.m3.get(id)
-	if !ok {
+	domain, handle, err := h.cc.LiveTask(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, controlledchange.ErrTaskNotFound) {
+			writeM3UnknownTask(w)
+		} else {
+			h.writeM3StorageUnknown(w, "m3-task")
+		}
+		return nil, false
+	}
+	if handle == nil {
+		// A task recovered from a durable journal has no process-local worktree
+		// handle after a restart. Retire it explicitly and report the same
+		// unknown_task gap as before instead of pretending it is live.
+		if domain.Recovered {
+			if err := h.cc.Abandon(r.Context(), id); err != nil {
+				h.writeM3StorageUnknown(w, "m3-task")
+				return nil, false
+			}
+		}
 		writeM3UnknownTask(w)
 		return nil, false
 	}
-	return state, true
+	live, ok := handle.(*m3LiveHandle)
+	if !ok || live == nil || live.taskID != id || live.task == nil {
+		h.writeM3StorageUnknown(w, "m3-task")
+		return nil, false
+	}
+	return &m3TaskState{domain: domain, task: live.task, run: live.run, tiers: live.tiers}, true
 }
 
 // writeM3UnknownTask writes the closed 404 gap branch: the task is not open or
@@ -501,19 +421,18 @@ func (h *handler) writeM3CandidateFailure(w http.ResponseWriter, failure m3Candi
 	}
 }
 
-// m3TaskViewOf renders the bounded task view. worktree_head is the recorded
-// baseline: M3 never commits inside the worktree, so the detached HEAD is the
-// baseline by invariant, and any deviation is a host-detected violation surfaced
-// by the candidate or close paths rather than a second fact here. repo_ref is the
+// m3TaskViewOf renders the bounded task view from the module's durable Task
+// record. worktree_head is the recorded baseline: M3 never commits inside the
+// worktree, so the detached HEAD is the baseline by invariant. repo_ref is the
 // target repository basename; the absolute host path never leaves the process.
-func m3TaskViewOf(state *m3TaskState) m3TaskView {
+func m3TaskViewOf(task controlledchange.Task) m3TaskView {
 	return m3TaskView{
-		TaskID:         state.task.ID(),
-		BaselineCommit: state.task.BaselineCommit(),
-		RepoRef:        filepath.Base(state.task.TargetRepo()),
-		WriteSetDigest: state.task.WriteSetDigest(),
-		WorktreeHead:   state.task.BaselineCommit(),
-		Tiers:          state.tiers.String(),
+		TaskID:         task.TaskID,
+		BaselineCommit: task.BaselineCommit,
+		RepoRef:        task.RepoRef,
+		WriteSetDigest: task.WriteSetDigest,
+		WorktreeHead:   task.BaselineCommit,
+		Tiers:          task.Tiers,
 	}
 }
 
@@ -537,8 +456,8 @@ func m3CleanupUnboundTask(task *m3workspace.Task, requestCtx context.Context) er
 }
 
 // m3OpenTask opens one detached worktree at the requested baseline commit and
-// records it under its task id. It creates nothing for a duplicate open and
-// keeps no half-open reservation.
+// asks the ControlledChange module to journal the task. It creates nothing for
+// a duplicate open and keeps no half-open reservation.
 func (h *handler) m3OpenTask(w http.ResponseWriter, r *http.Request) {
 	if !h.m3Configured(w) {
 		return
@@ -560,56 +479,29 @@ func (h *handler) m3OpenTask(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_write_set")
 		return
 	}
-	if !h.m3.beginOpen(req.TaskID) {
-		writeRefused(w, http.StatusConflict, "conflict", "task_id_exists")
-		return
-	}
-	spec := m3workspace.TaskSpec{
+	task, err := h.cc.Open(r.Context(), controlledchange.OpenRequest{
 		TaskID:         req.TaskID,
 		TargetRepo:     h.cfg.M3.TargetRepo,
 		BaselineCommit: req.BaselineCommit,
 		WriteSet:       req.WriteSet,
-	}
-	task, err := h.cfg.M3.Host.Open(r.Context(), spec)
+		Scope:          h.access(r).GrantedScope,
+		Tiers:          h.m3Tiers().String(),
+	})
 	if err != nil {
-		h.m3.abortOpen(req.TaskID)
-		h.writeM3OpenError(w, err)
-		return
-	}
-	state := &m3TaskState{task: task, spec: spec, tiers: h.m3Tiers()}
-	// The task-bound run service is created together with the task: its read
-	// root is this task's worktree and its permit is the task-level permission
-	// surface. A seam that cannot be assembled fails the open closed instead of
-	// leaving a half-bound task behind. It is assembled before any declaration
-	// row is appended, so a failed assembly leaves no durable declaration for a
-	// task that was never opened.
-	if h.cfg.M3.RunModel != nil {
-		runHost, runErr := buildM3RunHost(task, h.access(r).GrantedScope, h.cfg.M3.RunModel, h.cfg.M3.RunCounters,
-			state.tiers, h.m3Audit, h.cfg.M3.Shell)
-		if runErr != nil {
-			_ = m3CleanupUnboundTask(task, r.Context())
-			h.m3.abortOpen(req.TaskID)
+		switch {
+		case errors.Is(err, controlledchange.ErrConflict):
+			writeRefused(w, http.StatusConflict, "conflict", "task_id_exists")
+		case errors.Is(err, errM3RunAssembly):
 			h.writeM3StorageUnknown(w, "m3-run")
-			return
+		case errors.Is(err, m3workspace.ErrTaskSpecInvalid), errors.Is(err, m3workspace.ErrWriteSetInvalid),
+			errors.Is(err, m3workspace.ErrBaselineInvalid):
+			h.writeM3OpenError(w, err)
+		default:
+			h.writeM3StorageUnknown(w, "m3-task")
 		}
-		state.run = runHost
-	}
-	// The task-bound tier declaration is a durable requirement of the open: it
-	// names the same m3-task/<taskID> scope the decisions use, so it lands on the
-	// task trace before the first decision. A configured sink that refuses it
-	// fails the open closed: the assembled run service is closed, the worktree
-	// is cleaned up, no task is published and the id reservation is released.
-	// Without PostgreSQL the declaration goes to the declared bounded in-memory
-	// sink, which is NOT durable.
-	if err := h.recordTaskTierDeclaration(r.Context(), state); err != nil {
-		state.run.close()
-		_ = m3CleanupUnboundTask(task, r.Context())
-		h.m3.abortOpen(req.TaskID)
-		h.writeM3StorageUnknown(w, "m3-task")
 		return
 	}
-	h.m3.finishOpen(req.TaskID, state)
-	writeJSON(w, http.StatusCreated, m3TaskResponse{Outcome: "opened", Task: m3TaskViewOf(state)})
+	writeJSON(w, http.StatusCreated, m3TaskResponse{Outcome: "opened", Task: m3TaskViewOf(task)})
 }
 
 // m3GetTask reads one open task view without touching the worktree.
@@ -618,26 +510,29 @@ func (h *handler) m3GetTask(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, m3TaskResponse{Outcome: "found", Task: m3TaskViewOf(state)})
+	writeJSON(w, http.StatusOK, m3TaskResponse{Outcome: "found", Task: m3TaskViewOf(state.domain)})
 }
 
-// m3CloseTask removes the detached worktree and drops the in-memory task. The
-// task-bound run service is stopped first so no in-flight run keeps writing
-// while the worktree disappears; a failed cleanup is a 503 unknown/storage and
-// the task is kept, so close can be retried instead of silently reported as
-// done (the run seam of a task kept that way is already closed and fails
-// closed).
+// m3CloseTask closes the detached worktree through the module and its injected
+// worktree adapter, then journals task.closed. A failed cleanup is a 503
+// unknown/storage and the task is kept retryable, exactly as before.
 func (h *handler) m3CloseTask(w http.ResponseWriter, r *http.Request) {
-	state, ok := h.m3TaskState(w, r)
-	if !ok {
+	if !h.m3Configured(w) {
 		return
 	}
-	state.run.close()
-	if err := state.task.Close(r.Context()); err != nil {
-		h.writeM3StorageUnknown(w, "m3-task")
+	id := r.PathValue("task_id")
+	if !m3workspace.ValidTaskID(id) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_task_id")
 		return
 	}
-	h.m3.remove(state.task.ID(), state)
+	if err := h.cc.Close(r.Context(), id); err != nil {
+		if errors.Is(err, controlledchange.ErrTaskNotFound) {
+			writeM3UnknownTask(w)
+		} else {
+			h.writeM3StorageUnknown(w, "m3-task")
+		}
+		return
+	}
 	// When the policy audit is the bounded in-memory fallback, publish its
 	// summary at task close: the retention has a real consumer and a dropped
 	// event is visible instead of silent. The durable signal_log sink reports
@@ -698,9 +593,10 @@ func (h *handler) m3Candidate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, m3CandidateResponse{Outcome: "found", Candidate: m3CandidateViewOf(candidate, manifest)})
 }
 
-// m3Precheck runs the same-candidate front check once and records the result as
-// the task's latest precheck evidence. The semantic half is the injected
-// development-only seam; with reviewer=none the route is not configured.
+// m3Precheck asks the ControlledChange module to run the injected same-candidate
+// precheck and append the result as evidence. The handler only decodes the
+// empty body, checks the reviewer configuration and maps the closed error
+// surface onto the wire.
 func (h *handler) m3Precheck(w http.ResponseWriter, r *http.Request) {
 	state, ok := h.m3TaskState(w, r)
 	if !ok {
@@ -716,31 +612,29 @@ func (h *handler) m3Precheck(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusServiceUnavailable, "not_configured", "precheck_reviewer_not_configured")
 		return
 	}
-	candidate, failure := m3LiveCandidate(state, r)
-	if failure != m3CandidateReadOK {
-		h.writeM3CandidateFailure(w, failure, "m3-precheck")
-		return
-	}
-	result, err := m3precheck.Run(r.Context(), m3precheck.Request{
-		Task:      state.task,
-		Candidate: candidate,
-		Reviewer:  reviewer,
-		Now:       h.now,
-	})
+	result, err := h.cc.Precheck(r.Context(), state.domain.TaskID)
 	if err != nil {
-		if errors.Is(err, m3precheck.ErrRequestInvalid) {
+		switch {
+		case errors.Is(err, controlledchange.ErrTaskNotFound):
+			writeM3UnknownTask(w)
+		case errors.Is(err, controlledchange.ErrRequestCancelled):
+			h.writeM3Cancelled(w, "m3-precheck")
+		case errors.Is(err, controlledchange.ErrNotConfigured):
+			writeRefused(w, http.StatusServiceUnavailable, "not_configured", "precheck_reviewer_not_configured")
+		case errors.Is(err, controlledchange.ErrCandidateRead):
+			h.writeM3StorageUnknown(w, "m3-candidate")
+		case errors.Is(err, m3precheck.ErrRequestInvalid):
 			writeRefused(w, http.StatusBadRequest, "invalid", "invalid_precheck_request")
-			return
+		default:
+			h.writeM3StorageUnknown(w, "m3-precheck")
 		}
-		h.writeM3StorageUnknown(w, "m3-precheck")
 		return
 	}
-	h.m3.recordPrecheck(state.task.ID(), state, result, h.now())
 	writeJSON(w, http.StatusOK, m3PrecheckResponse{Outcome: "checked", Result: result})
 }
 
-// m3Verify runs the host-configured fixed verification once against the live
-// candidate and records the result as the task's latest verification evidence.
+// m3Verify asks the ControlledChange module to run the injected fixed
+// verification against the live candidate and append the result as evidence.
 // The request carries only attempt_id and owner; program, cwd, args, env and
 // timeout are host configuration.
 func (h *handler) m3Verify(w http.ResponseWriter, r *http.Request) {
@@ -761,298 +655,51 @@ func (h *handler) m3Verify(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_owner")
 		return
 	}
-	candidate, failure := m3LiveCandidate(state, r)
-	if failure != m3CandidateReadOK {
-		if failure == m3CandidateRequestCancelled {
-			h.m3RecordCancelledVerify(state, req.AttemptID)
-		}
-		h.writeM3CandidateFailure(w, failure, "m3-verify")
-		return
-	}
-	result, err := h.cfg.M3.Verifier.Verify(r.Context(), m3verify.Request{
-		Task:      state.task,
-		Candidate: candidate,
-		Manifest:  h.cfg.M3.VerifyManifest,
-		AttemptID: req.AttemptID,
-		Owner:     req.Owner,
-	})
+	result, err := h.cc.Verify(r.Context(), state.domain.TaskID, req.AttemptID, req.Owner)
 	if err != nil {
-		if errors.Is(err, m3verify.ErrRequestInvalid) || errors.Is(err, m3verify.ErrManifestInvalid) {
+		switch {
+		case errors.Is(err, controlledchange.ErrRequestCancelled):
+			log.Printf("devhttp: M3 verify cancellation recorded (attempt_id=%s reason=%s)",
+				req.AttemptID, controlledchange.CancelledBeforeCandidateReason)
+			h.writeM3Cancelled(w, "m3-verify")
+		case errors.Is(err, controlledchange.ErrTaskNotFound):
+			writeM3UnknownTask(w)
+		case errors.Is(err, controlledchange.ErrCandidateRead):
+			h.writeM3StorageUnknown(w, "m3-candidate")
+		case errors.Is(err, m3verify.ErrRequestInvalid), errors.Is(err, m3verify.ErrManifestInvalid):
 			writeRefused(w, http.StatusBadRequest, "invalid", "invalid_verify_request")
-			return
+		default:
+			h.writeM3StorageUnknown(w, "m3-verify")
 		}
-		h.writeM3StorageUnknown(w, "m3-verify")
 		return
 	}
-	h.m3.recordVerify(state.task.ID(), state, result, h.now())
 	writeJSON(w, http.StatusOK, m3VerifyResponse{Outcome: "verified", Result: result})
 }
 
-// m3CancelledVerifyReason is the verification reason of an attempt the host
-// cancelled before it could read a candidate. No entry ran and no candidate
-// binding exists; the recorded document is the not_run attempt fact (#418).
-const m3CancelledVerifyReason = "cancelled_before_candidate"
-
-// m3RecordCancelledVerify records the cancelled attempt before the response, so
-// the attempt is readable through /evidence even though the client is gone. The
-// task keeps one latest-verification slot (last-writer-wins), so this not_run
-// attempt replaces the previous attempt as the latest fact: the old result's
-// termination evidence stops being reported by the evidence read, exactly like
-// any later attempt replacing an earlier one.
-func (h *handler) m3RecordCancelledVerify(state *m3TaskState, attemptID string) {
-	observedAt := h.now()
-	log.Printf("devhttp: M3 verify cancellation recorded (attempt_id=%s reason=%s)", attemptID, m3CancelledVerifyReason)
-	h.m3.recordVerify(state.task.ID(), state,
-		m3verify.NewNotRunResult(state.task.ID(), attemptID, m3CancelledVerifyReason, observedAt), observedAt)
-}
-
-// m3Evidence assembles the five evidence classes from the live candidate and the
-// recorded results. It is a read-only summary: it never re-runs the precheck,
-// re-runs verification or calls the semantic model. The per-class builders below
-// share one read view and only touch the values they report.
+// m3Evidence asks the ControlledChange module for the bounded five-class
+// evidence read assembled from the live candidate and the latest append-only
+// evidence records. It is a read-only summary: it never re-runs precheck,
+// verification or the semantic model.
 func (h *handler) m3Evidence(w http.ResponseWriter, r *http.Request) {
 	state, ok := h.m3TaskState(w, r)
 	if !ok {
 		return
 	}
-	input, ok := h.m3EvidenceInput(w, r, state)
-	if !ok {
+	view, err := h.cc.Evidence(r.Context(), state.domain.TaskID)
+	if err != nil {
+		if errors.Is(err, controlledchange.ErrTaskNotFound) {
+			writeM3UnknownTask(w)
+		} else {
+			h.writeM3StorageUnknown(w, "m3-candidate")
+		}
 		return
-	}
-	classes := map[string]m3EvidenceClass{
-		string(m3review.EvidenceCandidateBaselineDiff): m3CandidateEvidenceClass(input),
-		string(m3review.EvidencePrecheck): m3BoundResultClass(
-			input.precheck,
-			func(result *m3precheck.Result) string { return result.ResultSHA256 },
-			func(result *m3precheck.Result) bool { return result.Binds(input.liveKey) },
-			input.liveOK,
-		),
-		string(m3review.EvidenceVerification):       m3VerificationEvidenceClass(input),
-		string(m3review.EvidenceUnknownCleanupCost): h.m3UnknownCleanupEvidenceClass(input),
-		string(m3review.EvidenceLimitsUncovered):    h.m3LimitsEvidenceClass(state, input),
 	}
 	writeJSON(w, http.StatusOK, m3EvidenceResponse{
 		Outcome:   "evidence",
-		TaskID:    input.taskID,
-		Candidate: input.liveKey,
-		Classes:   classes,
+		TaskID:    view.TaskID,
+		Candidate: view.Candidate,
+		Classes:   view.Classes,
 	})
-}
-
-// m3EvidenceInput is the one read view the five evidence class builders share:
-// the live candidate facts and the two recorded result documents. It is computed
-// exactly once per /evidence read.
-type m3EvidenceInput struct {
-	taskID       string
-	live         *m3workspace.Candidate
-	liveOK       bool
-	liveKey      m3workspace.CandidateKey
-	precheck     *m3precheck.Result
-	verification *m3verify.Result
-}
-
-// m3EvidenceInput computes the live candidate and the recorded results. A task
-// that closed concurrently is the unknown-task gap; any other live-candidate
-// failure is carried as liveOK=false so the classes report unknown instead of
-// claiming an older candidate is current.
-func (h *handler) m3EvidenceInput(w http.ResponseWriter, r *http.Request, state *m3TaskState) (m3EvidenceInput, bool) {
-	taskID := state.task.ID()
-	live, liveErr := state.task.Candidate(r.Context())
-	if liveErr != nil && errors.Is(liveErr, m3workspace.ErrTaskClosed) {
-		writeM3UnknownTask(w)
-		return m3EvidenceInput{}, false
-	}
-	input := m3EvidenceInput{taskID: taskID, live: live, liveOK: liveErr == nil}
-	if input.liveOK {
-		input.liveKey = live.Key()
-	}
-	input.precheck, input.verification = h.m3.results(taskID, state)
-	return input, true
-}
-
-// m3CandidateEvidenceClass builds the candidate_baseline_diff class: the live
-// candidate is the binding fact, and a failed recompute is unknown — never a
-// claim that an older candidate is current.
-func m3CandidateEvidenceClass(input m3EvidenceInput) m3EvidenceClass {
-	if !input.liveOK {
-		return m3EvidenceClass{Status: m3EvidenceUnknown}
-	}
-	manifest, err := input.live.Manifest()
-	if err != nil {
-		return m3EvidenceClass{Status: m3EvidenceUnknown}
-	}
-	return m3EvidenceClass{
-		Status: m3EvidencePresent,
-		Digest: "sha256:" + input.liveKey.ManifestSHA256,
-		Content: m3CandidateEvidence{
-			Candidate:  input.liveKey,
-			Manifest:   manifest,
-			DiffSHA256: input.live.DiffSHA256,
-			DiffBytes:  len(input.live.Diff),
-			Files:      input.live.Files,
-		},
-	}
-}
-
-// m3BoundResultClass renders one candidate-bound result class (precheck or
-// verification). A nil result is missing; when the live candidate cannot be
-// recomputed the class is unknown; a result that binds the live key is present
-// and any other key is stale.
-func m3BoundResultClass[T any](result *T, digestOf func(*T) string, binds func(*T) bool, liveOK bool) m3EvidenceClass {
-	class := m3EvidenceClass{Status: m3EvidenceMissing}
-	if result == nil {
-		return class
-	}
-	class = m3EvidenceClass{Status: m3EvidenceStale, Digest: digestOf(result), Content: result}
-	switch {
-	case !liveOK:
-		class.Status = m3EvidenceUnknown
-	case binds(result):
-		class.Status = m3EvidencePresent
-	}
-	return class
-}
-
-// m3VerificationEvidenceClass renders the verification class. A recorded attempt
-// that never bound a candidate — the host cancelled the request before the
-// candidate could be read — is unknown rather than stale: the attempt is
-// readable, but it cannot be compared with the live candidate and must not be
-// shown as an older result for a newer candidate (#418).
-func m3VerificationEvidenceClass(input m3EvidenceInput) m3EvidenceClass {
-	if result := input.verification; result != nil && result.Candidate.Zero() {
-		return m3EvidenceClass{Status: m3EvidenceUnknown, Digest: result.ResultSHA256, Content: result}
-	}
-	return m3BoundResultClass(input.verification,
-		func(result *m3verify.Result) string { return result.ResultSHA256 },
-		func(result *m3verify.Result) bool { return result.Binds(input.liveKey) },
-		input.liveOK,
-	)
-}
-
-// m3UnknownCleanupEvidenceClass builds the unknown_cleanup_cost class: this
-// task's unresolved responsibility objects plus the termination evidence of the
-// most recent verification. It is missing only when the task produced neither.
-func (h *handler) m3UnknownCleanupEvidenceClass(input m3EvidenceInput) m3EvidenceClass {
-	objects := h.cfg.M3.Verifier.Registry().List(m3verify.Filter{TaskID: input.taskID})
-	terminations := make([]m3VerificationTermination, 0, m3VerifyEntriesLimit)
-	if input.verification != nil {
-		for _, entry := range input.verification.Entries {
-			if entry.Termination != nil {
-				terminations = append(terminations, m3VerificationTermination{
-					Entry:       entry.Name,
-					Status:      entry.Status,
-					Termination: *entry.Termination,
-				})
-			}
-		}
-	}
-	if len(objects) == 0 && len(terminations) == 0 {
-		return m3EvidenceClass{Status: m3EvidenceMissing}
-	}
-	return m3EvidenceClass{
-		Status:  m3EvidencePresent,
-		Content: m3UnknownCleanupEvidence{Unresolved: objects, Termination: terminations},
-	}
-}
-
-// m3LimitsEvidenceClass builds the limits_uncovered class from the configured
-// limits and the facts the recorded results leave uncovered. It is present only
-// when every input binds the live candidate and nothing is left uncovered;
-// stale, missing and unknown keep the class from claiming full coverage. A
-// missing input wins over a failed live recompute: a class cannot be unknown
-// about results the task never recorded.
-func (h *handler) m3LimitsEvidenceClass(state *m3TaskState, input m3EvidenceInput) m3EvidenceClass {
-	uncovered := m3UncoveredFacts(input.precheck, input.verification)
-	status := m3EvidencePresent
-	switch {
-	case input.precheck == nil || input.verification == nil:
-		status = m3EvidenceMissing
-	case !input.liveOK:
-		status = m3EvidenceUnknown
-	case input.verification.Candidate.Zero():
-		// An attempt that never bound a candidate keeps the limits coverage
-		// unknown: the recorded attempt is readable but cannot be compared.
-		status = m3EvidenceUnknown
-	case !input.precheck.Binds(input.liveKey) || !input.verification.Binds(input.liveKey):
-		status = m3EvidenceStale
-	case len(uncovered) > 0:
-		status = m3EvidenceUnknown
-	}
-	writeSet := state.task.WriteSet()
-	return m3EvidenceClass{
-		Status: status,
-		Content: m3LimitsUncoveredContent{
-			Limits: m3LimitsFacts{
-				CandidateDiffBytesMax: m3CandidateDiffBytesLimit,
-				WriteContentBytesMax:  m3WriteContentBytesLimit,
-				VerifyEntriesMax:      m3VerifyEntriesLimit,
-				WriteSetDigest:        state.task.WriteSetDigest(),
-				WriteSetAllowCount:    len(writeSet.Allow),
-				WriteSetExcludeCount:  len(writeSet.Exclude),
-				VerifyManifestSHA256:  h.cfg.M3.VerifyManifest.Digest(),
-				VerifyEntryCount:      len(h.cfg.M3.VerifyManifest.Entries),
-			},
-			Uncovered: uncovered,
-		},
-	}
-}
-
-// m3UncoveredFacts derives the uncovered facts from the recorded results. It
-// reports exactly the three sources the spec names: failed precheck items, a
-// semantic needs_human/unknown half, and verification not_run reasons.
-func m3UncoveredFacts(precheck *m3precheck.Result, verification *m3verify.Result) []string {
-	uncovered := make([]string, 0, 4)
-	if precheck != nil {
-		if precheck.Outcome != m3precheck.OutcomePassed {
-			for _, reason := range precheck.Reasons {
-				if reason != "" {
-					uncovered = append(uncovered, "precheck:"+reason)
-				}
-			}
-		}
-		if precheck.Semantic.Status == m3precheck.SemanticUnknown {
-			uncovered = append(uncovered, "semantic:unknown")
-		}
-		if precheck.Semantic.Status == m3precheck.SemanticReviewed && precheck.Semantic.Verdict == m3precheck.VerdictNeedsHuman {
-			uncovered = append(uncovered, "semantic:needs_human")
-		}
-	}
-	if verification != nil {
-		for _, entry := range verification.Entries {
-			if entry.Status == m3verify.EntryNotRun {
-				reason := entry.Reason
-				if reason == "" {
-					reason = "not_run"
-				}
-				uncovered = append(uncovered, "verify:"+entry.Name+":"+reason)
-			}
-		}
-		if verification.Outcome == m3verify.OutcomeNotRun && len(verification.Entries) == 0 {
-			for _, reason := range verification.Reasons {
-				if reason != "" {
-					uncovered = append(uncovered, "verify:"+reason)
-				}
-			}
-		}
-	}
-	return m3Dedupe(uncovered)
-}
-
-// m3Dedupe keeps the first occurrence of every value.
-func m3Dedupe(values []string) []string {
-	if len(values) < 2 {
-		return values
-	}
-	seen := make(map[string]bool, len(values))
-	deduped := make([]string, 0, len(values))
-	for _, value := range values {
-		if seen[value] {
-			continue
-		}
-		seen[value] = true
-		deduped = append(deduped, value)
-	}
-	return deduped
 }
 
 // readM3Body reads one bounded raw request body.
@@ -1155,58 +802,10 @@ type m3GapJSON struct {
 
 // m3EvidenceResponse is the bounded five-class evidence read.
 type m3EvidenceResponse struct {
-	Outcome   string                     `json:"outcome"`
-	TaskID    string                     `json:"task_id"`
-	Candidate m3workspace.CandidateKey   `json:"candidate"`
-	Classes   map[string]m3EvidenceClass `json:"classes"`
-}
-
-type m3EvidenceClass struct {
-	Status string `json:"status"`
-	// Digest is the recorded document digest for a persisted M3 document. The
-	// derived classes carry no canonical document digest.
-	Digest  string `json:"digest,omitempty"`
-	Content any    `json:"content,omitempty"`
-}
-
-// m3CandidateEvidence is the candidate_baseline_diff evidence content (§10.4). It
-// intentionally does not reuse m3CandidateView: an evidence class must stay a
-// bounded document and must not carry the full diff text, and its key field is
-// named "candidate" rather than the /candidate route's "key". See the comment on
-// m3CandidateView for the two-wire split.
-type m3CandidateEvidence struct {
-	Candidate  m3workspace.CandidateKey      `json:"candidate"`
-	Manifest   m3workspace.CandidateManifest `json:"manifest"`
-	DiffSHA256 string                        `json:"diff_sha256"`
-	DiffBytes  int                           `json:"diff_bytes"`
-	Files      []m3workspace.CandidateFile   `json:"files"`
-}
-
-type m3VerificationTermination struct {
-	Entry       string               `json:"entry"`
-	Status      m3verify.EntryStatus `json:"status"`
-	Termination m3verify.Termination `json:"termination"`
-}
-
-type m3UnknownCleanupEvidence struct {
-	Unresolved  []m3verify.Unresolved       `json:"unresolved"`
-	Termination []m3VerificationTermination `json:"termination"`
-}
-
-type m3LimitsFacts struct {
-	CandidateDiffBytesMax int    `json:"candidate_diff_bytes_max"`
-	WriteContentBytesMax  int    `json:"write_content_bytes_max"`
-	VerifyEntriesMax      int    `json:"verify_entries_max"`
-	WriteSetDigest        string `json:"write_set_digest"`
-	WriteSetAllowCount    int    `json:"write_set_allow_count"`
-	WriteSetExcludeCount  int    `json:"write_set_exclude_count"`
-	VerifyManifestSHA256  string `json:"verify_manifest_sha256"`
-	VerifyEntryCount      int    `json:"verify_entry_count"`
-}
-
-type m3LimitsUncoveredContent struct {
-	Limits    m3LimitsFacts `json:"limits"`
-	Uncovered []string      `json:"uncovered"`
+	Outcome   string                                    `json:"outcome"`
+	TaskID    string                                    `json:"task_id"`
+	Candidate m3workspace.CandidateKey                  `json:"candidate"`
+	Classes   map[string]controlledchange.EvidenceClass `json:"classes"`
 }
 
 // m3CandidateViewOf renders the candidate view without changing the package's

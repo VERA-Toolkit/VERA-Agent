@@ -23,6 +23,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/execpolicy"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/runtime/controlledchange"
 )
 
 // ErrDevModeRequired is returned when the development host is constructed
@@ -205,7 +206,7 @@ func NewHandler(c Config) (http.Handler, error) {
 	if maxListLimit == 0 {
 		maxListLimit = sessioninput.MaxSessionListLimit
 	}
-	h := &handler{cfg: c, maxListLimit: maxListLimit, m3: newM3TaskTable()}
+	h := &handler{cfg: c, maxListLimit: maxListLimit}
 	if c.M3 != nil {
 		// An enabled M3 host without the durable sink keeps the most recent
 		// decisions in bounded memory and never claims they were written to
@@ -218,6 +219,36 @@ func NewHandler(c Config) (http.Handler, error) {
 		if err := h.recordHostTierDeclaration(context.Background(), h.m3Tiers(), h.now()); err != nil {
 			return nil, fmt.Errorf("devhttp: declare the M3 execution tiers at startup: %w", err)
 		}
+		h.m3live = newM3Adapters(h)
+		var journal controlledchange.Store
+		if c.M3.JournalPath != "" {
+			fileStore, err := controlledchange.OpenFileStore(c.M3.JournalPath)
+			if err != nil {
+				return nil, fmt.Errorf("devhttp: open the M3 controlled-change journal: %w", err)
+			}
+			journal = fileStore
+			h.m3Journal = fileStore
+		} else {
+			journal = controlledchange.NewMemoryStore()
+		}
+		var prechecker controlledchange.Prechecker
+		if c.M3.Reviewer != nil {
+			prechecker = h.m3live
+		}
+		service, err := controlledchange.NewService(controlledchange.Config{
+			Store:          journal,
+			Workspace:      h.m3live,
+			Prechecker:     prechecker,
+			Verifier:       h.m3live,
+			Reviews:        c.Reviews,
+			VerifyManifest: c.M3.VerifyManifest,
+			Now:            h.now,
+		})
+		if err != nil {
+			_ = h.Close()
+			return nil, fmt.Errorf("devhttp: assemble the M3 controlled-change module: %w", err)
+		}
+		h.cc = service
 	}
 
 	mux := http.NewServeMux()
@@ -238,7 +269,31 @@ func NewHandler(c Config) (http.Handler, error) {
 	h.registerM3Routes(mux, "/api")
 	h.registerGroupRoutes(mux, "")
 	h.registerGroupRoutes(mux, "/api")
-	return h.wrap(mux), nil
+	return &wrappedHandler{Handler: h.wrap(mux), closer: h}, nil
+}
+
+// wrappedHandler keeps the wrapped HTTP handler and exposes Close so a host
+// that opened a durable M3 journal releases its writer lock deterministically.
+type wrappedHandler struct {
+	http.Handler
+	closer interface{ Close() error }
+}
+
+func (w *wrappedHandler) Close() error {
+	if w.closer == nil {
+		return nil
+	}
+	return w.closer.Close()
+}
+
+// Close releases the M3 controlled-change journal (including its exclusive
+// writer lock) when the handler owns a durable FileStore. It is safe on a
+// handler without a journal.
+func (h *handler) Close() error {
+	if h.m3Journal != nil {
+		return h.m3Journal.Close()
+	}
+	return nil
 }
 
 // NewInstanceID generates a random Agent instance identity. The command uses it
@@ -290,9 +345,15 @@ func HostAllowlistFromAddr(addr net.Addr) []string {
 type handler struct {
 	cfg          Config
 	maxListLimit int
-	// m3 is the process-local M3 task registry. It exists even when the M3
-	// surface is disabled so the disabled routes are handled uniformly.
-	m3 *m3TaskTable
+	// cc is the ControlledChange deep module that owns M3 task lifecycle, gates,
+	// evidence and review binding. It is nil when the /m3 surface is disabled.
+	cc *controlledchange.Service
+	// m3live is the injected adapter state of the module: the process-local
+	// worktree and task-bound run handles.
+	m3live *m3Adapters
+	// m3Journal is the durable FileStore owned by this handler, if JournalPath
+	// was configured; Close releases its exclusive writer lock.
+	m3Journal interface{ Close() error }
 	// m3Audit is the execution-policy audit sink of the task-bound runs: the
 	// configured durable sink, or a bounded in-memory fallback when the M3 host
 	// is enabled without one. The fallback is declared at startup as a
