@@ -60,38 +60,11 @@ func (s *Store) CreateDecision(ctx context.Context, scope sessioninput.Scope, re
 	if err := m3review.ValidateCreateScopeAndRecord(scope, record); err != nil {
 		return m3review.Record{}, false, err
 	}
-	decisionID, err := reviewUUID(record.DecisionID)
+	args, err := reviewDecisionInsertArgs(scope, record)
 	if err != nil {
 		return m3review.Record{}, false, err
 	}
-	evidence, err := json.Marshal(record.Evidence)
-	if err != nil {
-		return m3review.Record{}, false, fmt.Errorf("%w: evidence cannot be encoded", m3review.ErrStoreInvalid)
-	}
-	decidedAt, err := time.Parse(time.RFC3339Nano, record.DecidedAt)
-	if err != nil {
-		return m3review.Record{}, false, fmt.Errorf("%w: decision time is not RFC 3339", m3review.ErrStoreInvalid)
-	}
-
-	tag, execErr := s.pool.pool.Exec(ctx, insertReviewDecisionSQL,
-		decisionID,
-		record.OperationID,
-		string(scope),
-		record.RequestSHA256,
-		record.Candidate.TaskID,
-		record.Candidate.BaselineCommit,
-		record.Candidate.RepoRef,
-		record.Candidate.WriteSetDigest,
-		record.Candidate.DiffSHA256,
-		record.Candidate.ManifestSHA256,
-		string(record.CandidateManifest),
-		evidence,
-		string(record.Decision),
-		record.Reason,
-		record.Actor,
-		decidedAt,
-		record.RecordSHA256,
-	)
+	tag, execErr := s.pool.pool.Exec(ctx, insertReviewDecisionSQL, args...)
 	if execErr != nil {
 		return m3review.Record{}, false, classifyReviewStoreErr(execErr)
 	}
@@ -112,6 +85,46 @@ func (s *Store) CreateDecision(ctx context.Context, scope sessioninput.Scope, re
 		return m3review.Record{}, false, m3review.ErrConflict
 	}
 	return existing, true, nil
+}
+
+// reviewDecisionInsertArgs encodes the 17 bind parameters of
+// insertReviewDecisionSQL. It is shared by the standalone review store and the
+// same-transaction ControlledChange adapter so both write the identical row.
+func reviewDecisionInsertArgs(scope sessioninput.Scope, record m3review.Record) ([]any, error) {
+	if err := m3review.ValidateCreateScopeAndRecord(scope, record); err != nil {
+		return nil, err
+	}
+	decisionID, err := reviewUUID(record.DecisionID)
+	if err != nil {
+		return nil, err
+	}
+	evidence, err := json.Marshal(record.Evidence)
+	if err != nil {
+		return nil, fmt.Errorf("%w: evidence cannot be encoded", m3review.ErrStoreInvalid)
+	}
+	decidedAt, err := time.Parse(time.RFC3339Nano, record.DecidedAt)
+	if err != nil {
+		return nil, fmt.Errorf("%w: decision time is not RFC 3339", m3review.ErrStoreInvalid)
+	}
+	return []any{
+		decisionID,
+		record.OperationID,
+		string(scope),
+		record.RequestSHA256,
+		record.Candidate.TaskID,
+		record.Candidate.BaselineCommit,
+		record.Candidate.RepoRef,
+		record.Candidate.WriteSetDigest,
+		record.Candidate.DiffSHA256,
+		record.Candidate.ManifestSHA256,
+		string(record.CandidateManifest),
+		evidence,
+		string(record.Decision),
+		record.Reason,
+		record.Actor,
+		decidedAt,
+		record.RecordSHA256,
+	}, nil
 }
 
 // LatestDecisionByCandidate implements m3review.Store. It never falls back to a

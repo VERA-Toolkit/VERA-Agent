@@ -162,6 +162,7 @@ func (s *Service) launchJournalTurn(ctx context.Context, turn Turn, started Even
 		MessageID:          string(turn.MessageID),
 		RequestOperationID: turn.RequestOperationID,
 		InputOperationID:   turn.InputOperationID,
+		Trace:              journal.TraceSpec{ID: s.cfg.TraceID},
 		First: []journal.FactDraft{
 			{Kind: journal.FactInputAccepted, At: turn.CreatedAt, Payload: journalInputPayload(input.Content)},
 			{Kind: journal.FactRunStarted, At: turn.CreatedAt},

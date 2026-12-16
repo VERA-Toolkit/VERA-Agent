@@ -175,6 +175,22 @@ func (s *JournalStore) OpenCase(ctx context.Context, spec journal.CaseSpec) (jou
 		return journal.OpenResult{}, fmt.Errorf("%w: begin open case: %w", journal.ErrStore, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	result, err := s.openCaseInTx(ctx, tx, spec, validated, digest)
+	if err != nil {
+		return journal.OpenResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return journal.OpenResult{}, fmt.Errorf("%w: commit open case: %w", journal.ErrStore, err)
+	}
+	return result, nil
+}
+
+// openCaseInTx is the shared body of OpenCase and OpenCaseTx: it locks the
+// owner fence row, resolves the trace, inserts the case stream and its first
+// facts/outbox inside the caller-owned transaction. It never commits.
+func (s *JournalStore) openCaseInTx(ctx context.Context, tx pgx.Tx, spec journal.CaseSpec,
+	validated []journal.ValidatedFact, digest string,
+) (journal.OpenResult, error) {
 	if err := lockOwnerFence(ctx, tx, spec.Fence); err != nil {
 		return journal.OpenResult{}, err
 	}
@@ -213,9 +229,6 @@ func (s *JournalStore) OpenCase(ctx context.Context, spec journal.CaseSpec) (jou
 			return journal.OpenResult{}, fmt.Errorf("%w: update case stream seq: %w", journal.ErrStore, err)
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return journal.OpenResult{}, fmt.Errorf("%w: commit open case: %w", journal.ErrStore, err)
-	}
 	return journal.OpenResult{Stream: journal.StreamView{
 		ID: streamID, Kind: journal.KindCase, Scope: spec.Scope, ExternalKey: spec.ExternalKey,
 		TraceID: traceID, LastSeq: lastSeq, OwnerEpoch: spec.Fence.Epoch,
@@ -250,6 +263,35 @@ func (s *JournalStore) replayOpenCase(ctx context.Context, tx pgx.Tx, spec journ
 		return journal.OpenResult{}, journal.ErrFenced
 	}
 	return journal.OpenResult{Stream: view, Replayed: true}, nil
+}
+
+// OpenCaseTx opens an append-only case stream (and its first facts, trace row
+// and outbox) inside the caller's PostgreSQL transaction. It is the
+// same-transaction companion of AppendCaseTx used by the ControlledChange
+// PostgreSQL adapter: the task domain row and the task.opened / tier-declared
+// facts commit together or not at all. It never commits or rolls back the
+// caller's transaction and takes the journal locks in owners -> trace order
+// (the new stream row is inserted unlocked by this transaction itself).
+func (s *JournalStore) OpenCaseTx(ctx context.Context, rawTx journal.Tx, spec journal.CaseSpec) (journal.OpenResult, error) {
+	if err := s.requireConnected(); err != nil {
+		return journal.OpenResult{}, err
+	}
+	if err := validateCaseSpec(spec); err != nil {
+		return journal.OpenResult{}, err
+	}
+	validated, err := journal.PrepareCase(spec.First)
+	if err != nil {
+		return journal.OpenResult{}, err
+	}
+	digest := journal.DigestOpenCase(spec, validated)
+	tx, ok := rawTx.(pgx.Tx)
+	if !ok || tx == nil {
+		return journal.OpenResult{}, fmt.Errorf("%w: OpenCaseTx requires a pgx.Tx", journal.ErrInvalid)
+	}
+	if err := s.requireOwnerFence(ctx, spec.Fence); err != nil {
+		return journal.OpenResult{}, err
+	}
+	return s.openCaseInTx(ctx, tx, spec, validated, digest)
 }
 
 // Record appends non-terminal facts to a run or case stream in one

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -45,6 +46,7 @@ func (s *Service) Open(ctx context.Context, request OpenRequest) (Task, error) {
 		BaselineCommit: request.BaselineCommit,
 		WriteSet:       request.WriteSet.Clone(),
 		Tiers:          request.Tiers,
+		TraceID:        request.TraceID,
 	}
 	handle, err := s.cfg.Workspace.OpenTask(ctx, spec)
 	if err != nil {
@@ -174,13 +176,71 @@ func (s *Service) publishOpened(ctx context.Context, request OpenRequest, handle
 		State:          TaskStateOpen,
 		OpenedAt:       s.stamp(),
 		Gate:           Gate{},
+		TraceID:        request.TraceID,
 	}
 	if _, err := s.appendEventLocked(ctx, EventTaskOpened, task); err != nil {
+		// Ambiguous-commit recovery: the store may have committed task.opened but
+		// returned an error. A durable store that exposes the committed task.opened
+		// payload lets the retry adopt the canonical Task (its original OpenedAt
+		// and TraceID) and restore the in-memory chain position instead of
+		// reporting a conflict or publishing a divergent live snapshot.
+		if reader, ok := s.cfg.Store.(TaskOpenedReader); ok {
+			if raw, found, rerr := reader.CommittedTaskOpened(ctx, request.TaskID); rerr == nil && found {
+				var canonical Task
+				if json.Unmarshal(raw, &canonical) == nil {
+					if !taskOpenedMatchesRequest(canonical, task) {
+						// Never adopt a committed task.opened of a different request
+						// (different baseline/write set/tiers/scope/target/trace): the
+						// host adapter has already built its handle for THIS request,
+						// so silent adoption would diverge domain state from the live
+						// handle. A mismatched retry is an explicit conflict.
+						return Task{}, fmt.Errorf("%w: committed task.opened for %q generation %d does not match this open request",
+							ErrConflict, request.TaskID, task.Generation)
+					}
+					// Adopt the canonical committed generation. When the committed
+					// open is exactly the next chain position, advance the in-memory
+					// chain; when other task events committed in between (so the
+					// requested generation number moved past the committed one), keep
+					// the current chain position and publish the original generation
+					// instead of rolling the sequence backwards.
+					if canonical.Generation == s.lastSequence+1 {
+						if record, nerr := newJournalRecord(s.lastSequence+1, s.lastRecordSHA, EventTaskOpened, canonical); nerr == nil {
+							s.lastSequence = record.Sequence
+							s.lastRecordSHA = record.RecordSHA256
+						}
+					} else if canonical.Generation > s.lastSequence {
+						s.lastSequence = canonical.Generation
+					}
+					delete(s.opening, request.TaskID)
+					s.tasks[request.TaskID] = &taskState{task: canonical, handle: handle}
+					return cloneTask(canonical), nil
+				}
+			}
+		}
 		return Task{}, err
 	}
 	delete(s.opening, request.TaskID)
 	s.tasks[request.TaskID] = &taskState{task: task, handle: handle}
 	return task, nil
+}
+
+// taskOpenedMatchesRequest compares the committed canonical Task with the Task
+// built for the current open request on every identity/contract field the
+// adapter used to build the live handle and run host.
+func taskOpenedMatchesRequest(canonical, requested Task) bool {
+	return canonical.SchemaVersion == SchemaVersion &&
+		canonical.TaskID == requested.TaskID &&
+		canonical.Scope == requested.Scope &&
+		canonical.TargetRepo == requested.TargetRepo &&
+		canonical.RepoRef == requested.RepoRef &&
+		canonical.BaselineCommit == requested.BaselineCommit &&
+		canonical.WriteSetDigest == requested.WriteSetDigest &&
+		canonical.WriteSet.Digest() == requested.WriteSet.Digest() &&
+		slices.Equal(canonical.WriteSet.Allow, requested.WriteSet.Allow) &&
+		slices.Equal(canonical.WriteSet.Exclude, requested.WriteSet.Exclude) &&
+		canonical.Tiers == requested.Tiers &&
+		canonical.TraceID == requested.TraceID &&
+		canonical.State == TaskStateOpen
 }
 
 // Get returns the open, still-live Task snapshot. A task whose workspace is
@@ -319,25 +379,38 @@ func (s *Service) Precheck(ctx context.Context, taskID string) (*m3precheck.Resu
 		}
 		return nil, err
 	}
-	if err := s.recordPrecheckResult(ctx, task, result); err != nil {
+	stored, err := s.recordPrecheckResult(ctx, task, result)
+	if err != nil {
 		return nil, err
 	}
-	return result, nil
+	return stored, nil
 }
 
-func (s *Service) recordPrecheckResult(ctx context.Context, task Task, result *m3precheck.Result) error {
+// recordPrecheckResult records the precheck result and returns the result
+// represented by the effective (newly committed or already-committed adopted)
+// evidence record. Callers deciding outcomes (Precheck, the automatic gate)
+// must use the returned result, never a fresh result that was not recorded.
+func (s *Service) recordPrecheckResult(ctx context.Context, task Task, result *m3precheck.Result) (*m3precheck.Result, error) {
 	if result == nil {
-		return fmt.Errorf("%w: precheck returned no result", ErrInvalid)
+		return nil, fmt.Errorf("%w: precheck returned no result", ErrInvalid)
 	}
 	if result.TaskID != "" && result.TaskID != task.TaskID {
-		return fmt.Errorf("%w: precheck result is for another task", ErrInvalid)
+		return nil, fmt.Errorf("%w: precheck result is for another task", ErrInvalid)
 	}
 	document, err := json.Marshal(result)
 	if err != nil {
-		return fmt.Errorf("controlledchange: encode precheck result: %w", err)
+		return nil, fmt.Errorf("controlledchange: encode precheck result: %w", err)
 	}
-	_, err = s.recordEvidence(ctx, task.TaskID, task.Generation, EvidencePrecheck, result.Candidate, result.ResultSHA256, document, s.now())
-	return err
+	observedAt := evidenceObservedAt(result.EvaluatedAt, s.now())
+	record, err := s.recordEvidence(ctx, task.TaskID, task.Generation, EvidencePrecheck, result.Candidate, result.ResultSHA256, document, observedAt)
+	if err != nil {
+		return nil, err
+	}
+	var committed m3precheck.Result
+	if err := decodeEvidenceDocument(record, &committed); err != nil {
+		return nil, fmt.Errorf("%w: decode committed precheck evidence", ErrStoreCorrupt)
+	}
+	return &committed, nil
 }
 
 // Verify runs the injected fixed verification on the live candidate and
@@ -367,20 +440,11 @@ func (s *Service) Verify(ctx context.Context, taskID, attemptID, owner string) (
 		}
 		return nil, err
 	}
-	if result == nil {
-		return nil, fmt.Errorf("%w: verification returned no result", ErrInvalid)
-	}
-	if result.TaskID != "" && result.TaskID != task.TaskID {
-		return nil, fmt.Errorf("%w: verification result is for another task", ErrInvalid)
-	}
-	document, err := json.Marshal(result)
+	stored, err := s.recordAutoVerification(ctx, task, result)
 	if err != nil {
-		return nil, fmt.Errorf("controlledchange: encode verification result: %w", err)
-	}
-	if _, err := s.recordEvidence(ctx, task.TaskID, task.Generation, EvidenceVerification, result.Candidate, result.ResultSHA256, document, s.now()); err != nil {
 		return nil, err
 	}
-	return result, nil
+	return stored, nil
 }
 
 // recordCancelledVerify records the not_run attempt of a request the host
@@ -409,6 +473,19 @@ func (s *Service) recordEvidence(ctx context.Context, taskID string, generation 
 		return EvidenceRecord{}, ErrTaskNotFound
 	}
 	key := evidenceKey{taskID: taskID, generation: generation}
+	// Durable adapters expose the committed evidence chain. Reconcile it before
+	// appending so a retry after an ambiguous commit (whose result/document
+	// timestamp may be fresh on every attempt) adopts the already-committed
+	// record of this attempt instead of conflicting on the same sequence.
+	if reader, ok := s.cfg.Store.(EvidenceReader); ok {
+		adopted, replay, err := s.reconcileCommittedEvidenceLocked(ctx, reader, taskID, generation, kind, candidate)
+		if err != nil {
+			return EvidenceRecord{}, err
+		}
+		if replay {
+			return adopted, nil
+		}
+	}
 	list := s.evidence[key]
 	previous := ""
 	next := int64(1)
@@ -434,12 +511,118 @@ func (s *Service) recordEvidence(ctx context.Context, taskID string, generation 
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), evidenceWriteTimeout)
 	_, err := s.appendEventLocked(writeCtx, EventEvidenceAppended, record)
-	cancel()
 	if err != nil {
-		return EvidenceRecord{}, err
+		// Ambiguous commit: the store may have committed the record despite
+		// returning an error. Read the committed chain back and adopt the record
+		// of this attempt (same sequence/kind/candidate/previous link) instead of
+		// returning a conflict to the caller (in particular before the automatic
+		// gate would otherwise degrade a passed precheck into precheck_error).
+		readCtx, readCancel := context.WithTimeout(context.WithoutCancel(ctx), evidenceWriteTimeout)
+		if reader, ok := s.cfg.Store.(EvidenceReader); ok {
+			committed, found, rerr := reader.CommittedEvidence(readCtx, taskID, generation)
+			if rerr == nil && found && len(committed) == len(list)+1 {
+				last := committed[len(committed)-1]
+				if last.Sequence == record.Sequence && last.PrevSHA256 == record.PrevSHA256 &&
+					last.TaskID == taskID && last.Generation == generation &&
+					last.Kind == kind && last.Candidate == candidate {
+					if verr := validateEvidenceRecord(last); verr == nil {
+						readCancel()
+						cancel()
+						s.appendEvidenceRecordMemoryLocked(last)
+						return cloneEvidenceRecord(last), nil
+					}
+				}
+			}
+		}
+		readCancel()
+		cancel()
+		return EvidenceRecord{}, fmt.Errorf("%w: %w", ErrEvidenceStore, err)
 	}
+	cancel()
 	s.appendEvidenceRecordMemoryLocked(record)
 	return cloneEvidenceRecord(record), nil
+}
+
+// reconcileCommittedEvidenceLocked aligns the in-memory evidence chain with
+// the durable committed chain of one task generation. When the durable chain
+// has records beyond memory (an earlier ambiguous commit the caller is
+// retrying), the missing records are validated and adopted; if the last
+// adopted record is the evidence of this requested attempt (same kind and
+// candidate), it is returned as the idempotent replay result without appending
+// a fresh duplicate. The caller holds s.mu.
+func (s *Service) reconcileCommittedEvidenceLocked(ctx context.Context, reader EvidenceReader, taskID string,
+	generation int64, kind EvidenceRecordKind, candidate CandidateKey,
+) (EvidenceRecord, bool, error) {
+	committed, found, err := reader.CommittedEvidence(ctx, taskID, generation)
+	if err != nil {
+		return EvidenceRecord{}, false, fmt.Errorf("%w: %w", ErrEvidenceStore, err)
+	}
+	if !found {
+		return EvidenceRecord{}, false, nil
+	}
+	key := evidenceKey{taskID: taskID, generation: generation}
+	memory := s.evidence[key]
+	if len(committed) < len(memory) {
+		return EvidenceRecord{}, false, fmt.Errorf("%w: committed evidence is shorter than the in-memory chain", ErrStoreCorrupt)
+	}
+	for i := range memory {
+		if committed[i].RecordSHA256 != memory[i].RecordSHA256 || committed[i].Sequence != memory[i].Sequence {
+			return EvidenceRecord{}, false, fmt.Errorf("%w: committed evidence diverges from the in-memory chain at sequence %d", ErrStoreCorrupt, i+1)
+		}
+	}
+	if len(committed) == len(memory) {
+		return EvidenceRecord{}, false, nil
+	}
+	previous := ""
+	next := int64(1)
+	if n := len(memory); n > 0 {
+		previous = memory[n-1].RecordSHA256
+		next = memory[n-1].Sequence + 1
+	}
+	missing := committed[len(memory):]
+	for _, rec := range missing {
+		if rec.TaskID != taskID || rec.Generation != generation || rec.Sequence != next ||
+			rec.PrevSHA256 != previous || rec.RecordSHA256 == "" || !rec.Kind.Valid() ||
+			rec.RecordedAt == "" || len(rec.Document) == 0 || !json.Valid(rec.Document) {
+			return EvidenceRecord{}, false, fmt.Errorf("%w: committed evidence chain is broken at sequence %d", ErrStoreCorrupt, next)
+		}
+		if err := validateEvidenceRecord(rec); err != nil {
+			return EvidenceRecord{}, false, fmt.Errorf("%w: committed evidence at sequence %d: %v", ErrStoreCorrupt, rec.Sequence, err)
+		}
+		previous = rec.RecordSHA256
+		next++
+	}
+	for _, rec := range missing {
+		s.appendEvidenceRecordMemoryLocked(rec)
+	}
+	last := missing[len(missing)-1]
+	if last.Kind == kind && last.Candidate == candidate {
+		return cloneEvidenceRecord(last), true, nil
+	}
+	// The missing committed records were of other attempts; the caller may now
+	// append this attempt after the reconciled chain.
+	return EvidenceRecord{}, false, nil
+}
+
+// evidenceObservedAt returns the deterministic timestamp of one evidence record:
+// the result document's own evaluated/finished timestamp when it parses (so a
+// retry of the same result after an ambiguous commit rebuilds the identical
+// record and digest), otherwise the injected clock.
+func evidenceObservedAt(stamp string, fallback time.Time) time.Time {
+	if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(stamp)); err == nil && !parsed.IsZero() {
+		return parsed.UTC()
+	}
+	return fallback.UTC()
+}
+
+// firstNonEmptyStamp returns the first non-empty timestamp string.
+func firstNonEmptyStamp(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 // EvidenceRecords returns a copy of the append-only evidence history of the open

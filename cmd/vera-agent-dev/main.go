@@ -281,6 +281,7 @@ type devHost struct {
 	// committed outbox into signal_log in the background without holding
 	// journal locks.
 	journalStore  *pgstore.JournalStore
+	journalPool   *pgstore.Pool
 	journalFence  journal.OwnerFence
 	journalCancel context.CancelFunc
 	journalDone   chan struct{}
@@ -519,6 +520,7 @@ func (h *devHost) buildJournalRunConfig(pool *pgstore.Pool, cfg *runflow.Config)
 		return errors.New("the PostgreSQL backend does not expose the run reader")
 	}
 	h.journalStore = js
+	h.journalPool = pool
 	h.journalFence = fence
 	cfg.Journal = js
 	cfg.Fence = fence
@@ -576,6 +578,15 @@ func (h *devHost) startJournalDispatcher() {
 // optional stage-3 group-run surface from host-only flags. A failed M3 shell
 // selection keeps its classified exit status (m3ShellExitCode).
 func (h *devHost) selectSurfaces(ctx context.Context, opts *devFlags) int {
+	var m3Journal *devhttp.M3JournalConfig
+	if h.journalStore != nil {
+		built, err := h.buildM3JournalConfig()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "build M3 journal assembly: %v\n", err)
+			return 1
+		}
+		m3Journal = built
+	}
 	// M3 host surface: host-only configuration of the controlled-change
 	// worktree lifecycle, the task-bound run seams, the declared execution tiers,
 	// the policy audit sink and the optional bounded shell grant. A request can
@@ -592,10 +603,18 @@ func (h *devHost) selectSurfaces(ctx context.Context, opts *devFlags) int {
 		networkTier:      *opts.m3NetworkTier,
 		shellWriteDomain: *opts.m3ShellWriteDomain,
 		shellBackend:     *opts.m3ShellBackend,
-	}, h.model, h.runCounters(), h.signalDB)
+	}, h.model, h.runCounters(), h.signalDB, m3Journal)
 	if m3Err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", m3Err)
 		return m3ShellExitCode(m3Err)
+	}
+	// The host-scope journal owner (vera-agent-host) is acquired lazily ONLY
+	// when the M3 journal surface is actually enabled. An M2-only PostgreSQL
+	// devhost never takes that process-global scope, so it cannot be blocked by
+	// another host's M3 surface.
+	if err := h.attachM3HostOwner(ctx, m3Config); err != nil {
+		fmt.Fprintf(os.Stderr, "acquire M3 host journal owner: %v\n", err)
+		return 1
 	}
 	h.m3Config, h.m3Line = m3Config, m3Line
 
@@ -609,6 +628,56 @@ func (h *devHost) selectSurfaces(ctx context.Context, opts *devFlags) int {
 	h.groupConfig, h.groupLine, h.groupWriteLine = selectGroupHost(*opts.groupWorkspaceRoot, *opts.groupFileA, *opts.groupFileB,
 		h.backend, h.signalSink, h.model, h.startupGrant.Scope)
 	return 0
+}
+
+// buildM3JournalConfig assembles the ExecutionJournal-backed M3 surface pieces
+// owned by the composition root: the same JournalStore/access-scope fence the
+// M2 run path uses, a ControlledChange ChangeStore that commits domain rows and
+// case facts in one PostgreSQL transaction, and the run reader. The host-scope
+// fence is attached later by attachM3HostOwner only when the M3 surface is
+// actually enabled.
+func (h *devHost) buildM3JournalConfig() (*devhttp.M3JournalConfig, error) {
+	if h.journalStore == nil || h.journalPool == nil {
+		return nil, errors.New("the journal host is not assembled")
+	}
+	reader, ok := h.backend.(runflow.TurnReader)
+	if !ok {
+		return nil, errors.New("the PostgreSQL backend does not expose the run reader")
+	}
+	store, err := pgstore.NewChangeStore(h.journalPool, h.journalStore, h.journalFence)
+	if err != nil {
+		return nil, fmt.Errorf("build controlled-change journal store: %w", err)
+	}
+	return &devhttp.M3JournalConfig{
+		Journal: h.journalStore, Store: store,
+		RunReader: reader, CaseStreams: h.journalStore,
+		EnsureCaseStream: store,
+		Fence:            h.journalFence,
+		EnsureRunSession: store.EnsureRunSession,
+	}, nil
+}
+
+// attachM3HostOwner acquires the process-global vera-agent-host scope owner
+// fence for an enabled M3 journal surface and attaches it to the surface
+// config. It is a no-op when the M3 surface is disabled (nil config) or uses a
+// non-journal legacy path, so an M2-only devhost is never blocked on that
+// scope. Multiple M3 hosts in one PostgreSQL database are intentionally
+// mutually exclusive on the host scope (D8 single-writer host declaration).
+func (h *devHost) attachM3HostOwner(ctx context.Context, cfg *devhttp.M3HostConfig) error {
+	if cfg == nil || cfg.Journal == nil {
+		return nil
+	}
+	if h.journalStore == nil {
+		return errors.New("the journal-backed M3 surface requires the journal host")
+	}
+	ownerCtx, cancel := context.WithTimeout(ctx, journalStartupTimeout)
+	defer cancel()
+	fence, err := h.journalStore.AcquireOwner(ownerCtx, devhttp.M3PolicyHostScope)
+	if err != nil {
+		return fmt.Errorf("acquire M3 host journal owner: %w", err)
+	}
+	cfg.Journal.HostFence = fence
+	return nil
 }
 
 // listen opens the loopback listener and derives its Host allowlist. A

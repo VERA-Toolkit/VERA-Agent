@@ -462,6 +462,144 @@ var migrations = []migration{
 			`COMMENT ON CONSTRAINT journal_stream_terminal_chk ON agent.journal_streams IS 'Terminal state and terminal_seq are set or absent together; combined with journal_one_terminal_fact_uq this makes a second terminal fact impossible at the DDL layer.'`,
 		},
 	},
+	{
+		version: 11,
+		statements: []string{
+			// ExecutionJournal EJ-3: ControlledChange M3 domain rows. These are
+			// the same-transaction read-model rows of the task case stream: the
+			// PostgreSQL ControlledChange adapter writes them together with the
+			// case facts/outbox via TxJournal.AppendCaseTx, so there is one commit
+			// point. Pure addition; no existing table is altered.
+			`CREATE TABLE IF NOT EXISTS agent.cc_tasks (
+				task_id text NOT NULL,
+				generation bigint NOT NULL,
+				scope text NOT NULL,
+				target_repo text NOT NULL,
+				repo_ref text NOT NULL,
+				baseline_commit text NOT NULL,
+				write_set_digest text NOT NULL,
+				tiers text NOT NULL,
+				trace_id uuid NOT NULL REFERENCES agent.journal_traces(trace_id),
+				opened_at timestamptz NOT NULL,
+				closed_at timestamptz,
+				close_reason text NOT NULL DEFAULT '',
+				latest_run_id text NOT NULL DEFAULT '',
+				latest_operation_id text NOT NULL DEFAULT '',
+				gate jsonb NOT NULL DEFAULT '{}'::jsonb,
+				state text NOT NULL,
+				PRIMARY KEY (task_id, generation),
+				CONSTRAINT cc_tasks_state_chk CHECK (state IN ('open','closed')),
+				CONSTRAINT cc_tasks_open_closed_chk CHECK ((state = 'open') = (closed_at IS NULL)),
+				CONSTRAINT cc_tasks_generation_chk CHECK (generation >= 1),
+				CONSTRAINT cc_tasks_task_chk CHECK (task_id <> ''),
+				CONSTRAINT cc_tasks_scope_chk CHECK (scope <> ''),
+				CONSTRAINT cc_tasks_gate_object_chk CHECK (jsonb_typeof(gate) = 'object')
+			)`,
+			`CREATE UNIQUE INDEX cc_tasks_open_uq ON agent.cc_tasks (task_id) WHERE state = 'open'`,
+			`COMMENT ON TABLE agent.cc_tasks IS 'ControlledChange M3 task/gate domain rows, written in the same transaction as the task case-stream facts (task.opened/task.closed/gate.transitioned). Not a second journal: the ExecutionJournal case facts are the durable authority and these rows are the same-commit domain read model.'`,
+			`CREATE TABLE IF NOT EXISTS agent.cc_evidence (
+				task_id text NOT NULL,
+				generation bigint NOT NULL,
+				sequence bigint NOT NULL,
+				kind text NOT NULL,
+				record_sha256 text NOT NULL,
+				record text NOT NULL,
+				recorded_at timestamptz NOT NULL,
+				PRIMARY KEY (task_id, generation, sequence),
+				CONSTRAINT cc_evidence_kind_chk CHECK (kind IN ('precheck','verification')),
+				CONSTRAINT cc_evidence_seq_chk CHECK (sequence >= 1),
+				CONSTRAINT cc_evidence_record_uq UNIQUE (task_id, generation, record_sha256),
+				CONSTRAINT cc_evidence_record_chk CHECK (record <> '')
+			)`,
+			`COMMENT ON TABLE agent.cc_evidence IS 'ControlledChange append-only evidence records (exact canonical EvidenceRecord JSON incl. document content, stored as text so the record digest stays exact), written in the same transaction as the evidence.recorded case fact. The journal fact carries only the digest summary and opaque refs; the document body stays here.'`,
+			`CREATE TABLE IF NOT EXISTS agent.cc_review_bindings (
+				decision_id uuid PRIMARY KEY,
+				task_id text NOT NULL,
+				generation bigint NOT NULL,
+				operation_id text NOT NULL,
+				record_sha256 text NOT NULL,
+				binding jsonb NOT NULL,
+				recorded_at timestamptz NOT NULL,
+				CONSTRAINT cc_review_bindings_binding_object_chk CHECK (jsonb_typeof(binding) = 'object'),
+				CONSTRAINT cc_review_bindings_op_uq UNIQUE (task_id, generation, operation_id)
+			)`,
+			`CREATE INDEX cc_review_bindings_task_idx ON agent.cc_review_bindings (task_id, generation)`,
+			`COMMENT ON TABLE agent.cc_review_bindings IS 'ControlledChange review bindings written in the same transaction as the agent.review_decisions row and the review.decided case fact. ReviewBindings reads are rebuildable from the committed case facts; this table is the same-commit domain projection.'`,
+		},
+	},
+	{
+		version: 12,
+		statements: []string{
+			// ExecutionJournal EJ-3 follow-up: scope-isolate the ControlledChange
+			// domain rows. v11 is kept byte-for-byte as originally shipped; this
+			// migration upgrades existing v11 databases in place:
+			//   cc_tasks PK/open uniqueness become (scope, task_id[, generation]);
+			//   cc_evidence/cc_review_bindings gain scope backfilled from the
+			//   owning cc_tasks row (task_id, generation), then their PK/UQ/index
+			//   are rebuilt with scope. All old rows are preserved.
+			`ALTER TABLE agent.cc_tasks DROP CONSTRAINT IF EXISTS cc_tasks_pkey`,
+			`ALTER TABLE agent.cc_tasks ADD CONSTRAINT cc_tasks_pkey PRIMARY KEY (scope, task_id, generation)`,
+			`DROP INDEX IF EXISTS agent.cc_tasks_open_uq`,
+			`CREATE UNIQUE INDEX cc_tasks_open_uq ON agent.cc_tasks (scope, task_id) WHERE state = 'open'`,
+			`COMMENT ON TABLE agent.cc_tasks IS 'ControlledChange M3 task/gate domain rows, written in the same transaction as the task case-stream facts (task.opened/task.closed/gate.transitioned). Not a second journal: the ExecutionJournal case facts are the durable authority and these rows are the same-commit domain read model. Identity and the one-open-task uniqueness are scoped by the trusted access scope (scope, task_id).'`,
+			`ALTER TABLE agent.cc_evidence ADD COLUMN IF NOT EXISTS scope text`,
+			`UPDATE agent.cc_evidence e SET scope = t.scope FROM agent.cc_tasks t
+				WHERE e.scope IS NULL AND t.task_id = e.task_id AND t.generation = e.generation`,
+			// Old v11 had no FK from cc_evidence to cc_tasks: rows orphaned by a
+			// test/maintenance truncation of journal_traces CASCADE (or a direct
+			// cc_tasks cleanup) remain. Recover their scope from the surviving
+			// evidence.recorded case fact when possible (the fact's case stream
+			// carries the trusted scope; task_id/generation/sequence/record_sha
+			// identify the row). Rows that cannot be attributed are preserved in a
+			// non-empty per-task quarantine scope instead of failing the upgrade.
+			`UPDATE agent.cc_evidence e SET scope = s.scope
+				FROM agent.journal_facts f
+				JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+				WHERE e.scope IS NULL AND s.kind = 'case' AND f.kind = 'evidence.recorded'
+				  AND f.payload->>'task_id' = e.task_id
+				  AND f.payload->>'generation' = e.generation::text
+				  AND f.payload->>'sequence' = e.sequence::text
+				  AND f.payload->>'record_sha256' = e.record_sha256`,
+			`UPDATE agent.cc_evidence SET scope = 'legacy-orphan:' || task_id WHERE scope IS NULL`,
+			`ALTER TABLE agent.cc_evidence ALTER COLUMN scope SET NOT NULL`,
+			`DO $$ BEGIN
+				IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'agent.cc_evidence'::regclass AND conname = 'cc_evidence_scope_chk') THEN
+					ALTER TABLE agent.cc_evidence ADD CONSTRAINT cc_evidence_scope_chk CHECK (scope <> '');
+				END IF;
+			END $$`,
+			`ALTER TABLE agent.cc_evidence DROP CONSTRAINT IF EXISTS cc_evidence_pkey`,
+			`ALTER TABLE agent.cc_evidence ADD CONSTRAINT cc_evidence_pkey PRIMARY KEY (scope, task_id, generation, sequence)`,
+			`ALTER TABLE agent.cc_evidence DROP CONSTRAINT IF EXISTS cc_evidence_record_uq`,
+			`ALTER TABLE agent.cc_evidence ADD CONSTRAINT cc_evidence_record_uq UNIQUE (scope, task_id, generation, record_sha256)`,
+			`COMMENT ON TABLE agent.cc_evidence IS 'ControlledChange append-only evidence records (exact canonical EvidenceRecord JSON incl. document content, stored as text so the record digest stays exact), written in the same transaction as the evidence.recorded case fact. The journal fact carries only the digest summary and opaque refs; the document body stays here. Evidence chains are keyed by the trusted access scope (scope, task_id, generation, sequence).'`,
+			`ALTER TABLE agent.cc_review_bindings ADD COLUMN IF NOT EXISTS scope text`,
+			`UPDATE agent.cc_review_bindings b SET scope = t.scope FROM agent.cc_tasks t
+				WHERE b.scope IS NULL AND t.task_id = b.task_id AND t.generation = b.generation`,
+			// Same orphan handling for review bindings: recover from the
+			// review.decided case fact when its stream survived, else quarantine
+			// per task_id. No row is deleted and the NOT NULL/CHECK always holds.
+			`UPDATE agent.cc_review_bindings b SET scope = s.scope
+				FROM agent.journal_facts f
+				JOIN agent.journal_streams s ON s.stream_id = f.stream_id
+				WHERE b.scope IS NULL AND s.kind = 'case' AND f.kind = 'review.decided'
+				  AND f.payload->>'task_id' = b.task_id
+				  AND f.payload->>'generation' = b.generation::text
+				  AND f.payload->>'operation_id' = b.operation_id
+				  AND f.payload->>'decision_id' = b.decision_id::text`,
+			`UPDATE agent.cc_review_bindings SET scope = 'legacy-orphan:' || task_id WHERE scope IS NULL`,
+			`ALTER TABLE agent.cc_review_bindings ALTER COLUMN scope SET NOT NULL`,
+			`DO $$ BEGIN
+				IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'agent.cc_review_bindings'::regclass AND conname = 'cc_review_bindings_scope_chk') THEN
+					ALTER TABLE agent.cc_review_bindings ADD CONSTRAINT cc_review_bindings_scope_chk CHECK (scope <> '');
+				END IF;
+			END $$`,
+			`ALTER TABLE agent.cc_review_bindings DROP CONSTRAINT IF EXISTS cc_review_bindings_op_uq`,
+			`ALTER TABLE agent.cc_review_bindings ADD CONSTRAINT cc_review_bindings_op_uq UNIQUE (scope, task_id, generation, operation_id)`,
+			`DROP INDEX IF EXISTS agent.cc_review_bindings_task_idx`,
+			`CREATE INDEX cc_review_bindings_task_idx ON agent.cc_review_bindings (scope, task_id, generation)`,
+			`COMMENT ON TABLE agent.cc_review_bindings IS 'ControlledChange review bindings written in the same transaction as the agent.review_decisions row and the review.decided case fact. ReviewBindings reads are rebuildable from the committed case facts; this table is the same-commit domain projection, keyed by the trusted access scope (scope, task_id, generation, operation_id).'`,
+		},
+	},
 }
 
 // Migrate applies pending schema migrations under an advisory lock and records

@@ -56,6 +56,15 @@ const (
 const (
 	FactPolicyDecision     FactKind = "policy.decision"
 	FactPolicyTierDeclared FactKind = "policy.tier_declared"
+	// ControlledChange task-lifecycle facts (EJ-3). They live on the task case
+	// stream of one task generation (scope, external_key) and are written by the
+	// ControlledChange PostgreSQL adapter in the same transaction as its task,
+	// gate, evidence and review domain rows via TxJournal.AppendCaseTx.
+	FactTaskOpened       FactKind = "task.opened"
+	FactTaskClosed       FactKind = "task.closed"
+	FactGateTransitioned FactKind = "gate.transitioned"
+	FactEvidenceRecorded FactKind = "evidence.recorded"
+	FactReviewDecided    FactKind = "review.decided"
 )
 
 // State is the run stream state, owned by vera-core/contracts. Journal code
@@ -168,6 +177,13 @@ type CaseSpec struct {
 	ExternalKey string
 	Trace       TraceSpec
 	First       []FactDraft
+}
+
+// TaskCaseExternalKey is the identity of the M3 task case stream of one task
+// generation ((scope, external_key) is the case identity). The ControlledChange
+// PostgreSQL adapter and the M3 host policy adapter must spell it identically.
+func TaskCaseExternalKey(taskID string, generation int64) string {
+	return fmt.Sprintf("task:%s:gen:%d", taskID, generation)
 }
 
 // Outcome is the request to finish a run stream. OpKey is required for

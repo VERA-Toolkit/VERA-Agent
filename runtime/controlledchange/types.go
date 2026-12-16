@@ -13,6 +13,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
 )
 
 // SchemaVersion is the compiled schema version of the Task document.
@@ -90,6 +91,11 @@ type TaskSpec struct {
 	BaselineCommit string               `json:"baseline_commit"`
 	WriteSet       m3workspace.WriteSet `json:"write_set"`
 	Tiers          string               `json:"tiers"`
+	// TraceID is the pre-allocated ExecutionJournal trace of this task
+	// generation (one task, one trace). The M3 journal host allocates it before
+	// the task opens so the run stream and the task case stream share it. Empty
+	// on the legacy in-memory/file-store path.
+	TraceID string `json:"trace_id,omitempty"`
 }
 
 // Task is the durable record of one opened controlled change. Generation is the
@@ -112,6 +118,9 @@ type Task struct {
 	LatestRunID       string               `json:"latest_run_id,omitempty"`
 	LatestOperationID string               `json:"latest_operation_id,omitempty"`
 	Gate              Gate                 `json:"gate"`
+	// TraceID is the ExecutionJournal trace binding of this task generation on
+	// the journal-backed PostgreSQL path. Empty on the legacy store path.
+	TraceID string `json:"trace_id,omitempty"`
 	// Recovered is process-local: it marks a task replayed from the durable
 	// journal whose worktree handle belongs to a previous process. Adapters that
 	// can rehydrate the handle report HasTask=true; otherwise the task is
@@ -190,6 +199,11 @@ var (
 	ErrStorePoisoned          = errors.New("controlledchange: durable store failed an append and must be reopened")
 	ErrRollbackPending        = errors.New("controlledchange: a previous open rollback is still pending")
 	ErrReviewOriginUnproven   = errors.New("controlledchange: existing review decision cannot be proven module-produced for this task generation")
+	// ErrEvidenceStore marks an evidence record that could not be committed or
+	// read back from the durable store (including ambiguous-commit read-back
+	// failures). The automatic gate must treat it as a retryable storage fault,
+	// never as an ordinary precheck/verification host failure terminal.
+	ErrEvidenceStore = errors.New("controlledchange: evidence could not be committed or read back")
 )
 
 // WorkspaceHandle is the opaque identity of one process-local live worktree
@@ -258,6 +272,9 @@ type OpenRequest struct {
 	BaselineCommit string
 	WriteSet       m3workspace.WriteSet
 	Tiers          string
+	// TraceID is allocated by the host when the journal-backed path is active;
+	// the run stream and the task case stream join this trace.
+	TraceID string
 }
 
 // DecideRequest is one human review decision as supplied to the module. Actor
@@ -304,4 +321,45 @@ type ReviewBinding struct {
 	EvidenceSHA256 string            `json:"evidence_sha256,omitempty"`
 	Bound          bool              `json:"bound"`
 	RecordedAt     string            `json:"recorded_at"`
+	// EvidenceRefs are the opaque evidence references carried by the
+	// review.decided journal fact (the accept packet classes, or the candidate
+	// manifest reference of a task-bound rejection). They never carry the
+	// evidence content itself; the content stays in the review record.
+	EvidenceRefs []journal.EvidenceRef `json:"evidence_refs,omitempty"`
+}
+
+// ReviewCommitter is the optional same-transaction review seam of a durable
+// store adapter (PostgreSQL). CommitReviewDecision persists the review decision
+// row, its binding row and the review.decided case fact in ONE database
+// transaction with the journal. On replay it returns the stored binding so the
+// service read face stays rebuildable from committed facts.
+type ReviewCommitter interface {
+	CommitReviewDecision(ctx context.Context, scope sessioninput.Scope, record m3review.Record,
+		binding ReviewBinding) (stored m3review.Record, storedBinding ReviewBinding, replayed bool, err error)
+}
+
+// TaskOpenedReader is the optional replay seam of a durable store adapter: it
+// returns the committed task.opened payload of a task generation when one
+// exists, so Open can adopt the canonical Task after an ambiguous commit error
+// (original OpenedAt/TraceID, same generation) instead of conflicting or
+// publishing a divergent snapshot.
+type TaskOpenedReader interface {
+	CommittedTaskOpened(ctx context.Context, taskID string) (json.RawMessage, bool, error)
+}
+
+// EvidenceReader is the optional read-back seam of a durable store adapter: it
+// returns the committed append-only evidence records of one task generation in
+// sequence order. The service uses it to adopt already-committed evidence after
+// an ambiguous commit (retry) and to reconcile its in-memory evidence chain
+// before appending a new record, so a retry that produces a fresh result
+// timestamp/digest never conflicts with the committed record.
+type EvidenceReader interface {
+	CommittedEvidence(ctx context.Context, taskID string, generation int64) ([]EvidenceRecord, bool, error)
+}
+
+// NewJournalRecord builds one canonical hash-chained journal record. It is the
+// single implementation used by the service and by durable store adapters that
+// rebuild the chain from committed facts (no second digest implementation).
+func NewJournalRecord(sequence int64, previous string, kind EventKind, payload any) (JournalRecord, error) {
+	return newJournalRecord(sequence, previous, kind, payload)
 }

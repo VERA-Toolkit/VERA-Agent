@@ -158,10 +158,15 @@ func ej2InstallFaults(t *testing.T, p *Pool) *ej2Faults {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS agent.ej2_faults (kind text NOT NULL, decision text NOT NULL DEFAULT '')`,
 		`TRUNCATE agent.ej2_faults`,
+		// A sequence advances outside transaction rollback, so it is a durable
+		// test-visible witness that the armed trigger actually refused an insert
+		// (even though the refused write's transaction aborts).
+		`CREATE SEQUENCE IF NOT EXISTS agent.ej2_fault_hits`,
 		`CREATE OR REPLACE FUNCTION agent.ej2_fail_fact_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
 			IF EXISTS (SELECT 1 FROM agent.ej2_faults f
 				WHERE f.kind = NEW.kind AND (f.decision = '' OR f.decision = COALESCE(NEW.payload->>'decision', ''))) THEN
+				PERFORM nextval('agent.ej2_fault_hits');
 				RAISE EXCEPTION 'ej2 injected fact insert failure for kind %', NEW.kind;
 			END IF;
 			RETURN NEW;
@@ -179,6 +184,7 @@ func ej2InstallFaults(t *testing.T, p *Pool) *ej2Faults {
 		_, _ = p.pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS ej2_fail_fact_insert ON agent.journal_facts`)
 		_, _ = p.pool.Exec(context.Background(), `DROP FUNCTION IF EXISTS agent.ej2_fail_fact_insert()`)
 		_, _ = p.pool.Exec(context.Background(), `DROP TABLE IF EXISTS agent.ej2_faults`)
+		_, _ = p.pool.Exec(context.Background(), `DROP SEQUENCE IF EXISTS agent.ej2_fault_hits`)
 	})
 	return &ej2Faults{t: t, p: p}
 }
@@ -202,6 +208,23 @@ func (f *ej2Faults) clear() {
 	if _, err := f.p.pool.Exec(context.Background(), `TRUNCATE agent.ej2_faults`); err != nil {
 		f.t.Fatalf("clear faults: %v", err)
 	}
+}
+
+// hits reports how many armed fact inserts the trigger has actually refused.
+// The witness sequence is non-transactional, so a refusal remains visible even
+// though the refused write's transaction rolled back.
+func (f *ej2Faults) hits() int64 {
+	f.t.Helper()
+	var last int64
+	var called bool
+	if err := f.p.pool.QueryRow(context.Background(),
+		`SELECT last_value, is_called FROM agent.ej2_fault_hits`).Scan(&last, &called); err != nil {
+		f.t.Fatalf("read fault hit witness: %v", err)
+	}
+	if !called {
+		return 0
+	}
+	return last
 }
 
 // ej2Policy implements runflow.RecordedToolPolicy over a real journal case
@@ -679,6 +702,7 @@ func TestJournalPGAdmissionFailClosed(t *testing.T) {
 
 	t.Run("terminal_commit_failure_stays_non_terminal_and_fenced_recovery_marks_unknown", func(t *testing.T) {
 		faults.clear()
+		faultsBefore := faults.hits()
 		session := ej2SeedSession(t, p, scope)
 		faults.arm(string(journal.FactRunFailed), "")
 		model := &ej2ScriptModel{steps: []ej2ModelStep{{err: runflow.NewModelFailure("provider_error", nil)}}}
@@ -687,10 +711,16 @@ func TestJournalPGAdmissionFailClosed(t *testing.T) {
 		if err != nil {
 			t.Fatalf("StartTurn: %v", err)
 		}
-		// The run must stay non-terminal because both the failure and its
-		// terminal commit cannot be recorded.
+		// The run must stay non-terminal because the failure's terminal
+		// run.failed commit is refused while the fault is armed. Wait for the
+		// trigger's refusal witness (not merely for an early streaming view):
+		// clearing the fault before the terminal write is attempted would let
+		// the run finish failed and make RecoverOpen find nothing.
 		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
+		for faults.hits() <= faultsBefore {
+			if time.Now().After(deadline) {
+				t.Fatalf("run.failed insert was never attempted/refused (fault hits %d -> %d)", faultsBefore, faults.hits())
+			}
 			view, err := svc.GetRun(ctx, sv, started.Turn.RunID)
 			if err != nil {
 				t.Fatalf("GetRun: %v", err)
@@ -698,10 +728,10 @@ func TestJournalPGAdmissionFailClosed(t *testing.T) {
 			if view.Turn.State == runflow.StateFailed || view.Turn.State == runflow.StateCompleted {
 				t.Fatalf("terminal state %s persisted although run.failed insert was refused", view.Turn.State)
 			}
-			if len(ej2RunRefs(t, p, scope)) > 0 && view.Turn.State == runflow.StateStreaming {
-				break
-			}
 			time.Sleep(5 * time.Millisecond)
+		}
+		if view, err := svc.GetRun(ctx, sv, started.Turn.RunID); err != nil || view.Turn.State.Terminal() {
+			t.Fatalf("run after refused run.failed = %+v, %v; want still non-terminal", view.Turn, err)
 		}
 		faults.clear()
 		// Release the old owner, acquire the next epoch and recover.

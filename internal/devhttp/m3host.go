@@ -105,6 +105,12 @@ type M3HostConfig struct {
 	// previous no-configuration behaviour); a path makes task lifecycle facts,
 	// gates, evidence records and review bindings replay across a restart.
 	JournalPath string
+	// Journal is the ExecutionJournal-backed (PostgreSQL) M3 assembly (EJ-3).
+	// When set, the legacy Audit sink, JournalPath file store and MemoryStore are
+	// not used: run facts, policy decisions, tier declarations, ControlledChange
+	// domain rows and case facts all commit through the journal fence. Nil keeps
+	// the legacy non-PG path (SQLite bootstrap and the in-memory/file journal).
+	Journal *M3JournalConfig
 }
 
 // validate rejects an incomplete M3 configuration. A nil config is the disabled
@@ -137,6 +143,21 @@ func (c *M3HostConfig) validate() error {
 	if c.Tiers != nil {
 		if err := c.Tiers.ValidateForHost(); err != nil {
 			return fmt.Errorf("devhttp: M3 execution tiers are not usable: %w", err)
+		}
+	}
+	if j := c.Journal; j != nil {
+		if j.Journal == nil || j.Store == nil || j.RunReader == nil || j.CaseStreams == nil || j.EnsureCaseStream == nil {
+			return errors.New("devhttp: M3 journal assembly is incomplete")
+		}
+		if j.Fence.Scope == "" || j.Fence.Epoch <= 0 ||
+			j.HostFence.Scope != policyHostScope || j.HostFence.Epoch <= 0 {
+			return errors.New("devhttp: M3 journal fences are not usable")
+		}
+		if c.Audit != nil {
+			return errors.New("devhttp: M3 journal path must not also inject the legacy audit sink")
+		}
+		if c.JournalPath != "" {
+			return errors.New("devhttp: M3 journal path must not also inject a legacy file journal path")
 		}
 	}
 	return nil
@@ -479,6 +500,14 @@ func (h *handler) m3OpenTask(w http.ResponseWriter, r *http.Request) {
 		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_write_set")
 		return
 	}
+	traceID := ""
+	if h.journalMode() {
+		if h.m3TraceSalt == "" {
+			h.writeM3StorageUnknown(w, "m3-task")
+			return
+		}
+		traceID = m3TaskTraceID(h.m3TraceSalt, string(h.access(r).GrantedScope), req.TaskID)
+	}
 	task, err := h.cc.Open(r.Context(), controlledchange.OpenRequest{
 		TaskID:         req.TaskID,
 		TargetRepo:     h.cfg.M3.TargetRepo,
@@ -486,6 +515,7 @@ func (h *handler) m3OpenTask(w http.ResponseWriter, r *http.Request) {
 		WriteSet:       req.WriteSet,
 		Scope:          h.access(r).GrantedScope,
 		Tiers:          h.m3Tiers().String(),
+		TraceID:        traceID,
 	})
 	if err != nil {
 		switch {

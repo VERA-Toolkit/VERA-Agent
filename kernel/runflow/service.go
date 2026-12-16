@@ -57,6 +57,12 @@ type Config struct {
 	// is required when Journal is set; when it is nil the legacy Store (or a
 	// test reader) is used.
 	Reader TurnReader
+	// TraceID optionally joins an existing journal trace for every run of this
+	// service instead of allocating a fresh trace per turn. The M3 task-bound
+	// host sets it to the task's case-stream trace so the run stream and the
+	// task case stream (policy decisions, tier declaration, gate/evidence/review)
+	// share one trace. Empty keeps the M1/M2 model (a trace per turn).
+	TraceID string
 	// Model is required: the only provider seam M1-A1 exercises (deterministic
 	// fake).
 	Model Model
