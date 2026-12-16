@@ -15,6 +15,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // Counters is the injectable zero-call counter set the run increments for model
@@ -89,6 +90,17 @@ type Config struct {
 	// and the refusal is carried into the durable record. nil keeps the M2
 	// lifecycle exactly as it was.
 	ToolPolicy ToolPolicy
+	// Capability is the read-only capability authority of the tool surface. When
+	// ToolExecutor is non-nil it is required: every registered, permitted and
+	// shape-valid tool call is authorized before policy and re-authorized at the
+	// action admission point. The runflow kernel depends only on the neutral
+	// contracts interface; the authority implementation is injected by the
+	// composition root.
+	Capability contracts.CapabilityAuthorizer
+	// CapabilityCaller is the host-trusted caller identity (Subject/Roles) paired
+	// with Capability. Its Scope is filled by the runtime from the trusted turn
+	// scope and never from the model or a tool argument.
+	CapabilityCaller contracts.TrustedCaller
 	// ToolDefinitions are the provider-ready declarations of the permit-covered
 	// tools, built once by the host from the compiled tool table. They are
 	// carried to every model round so a continuing adapter can replay the Chat
@@ -160,11 +172,24 @@ type Service struct {
 
 // NewService validates cfg and returns a run service. It starts no goroutines.
 func NewService(cfg Config) (*Service, error) {
+	return newService(cfg, false)
+}
+
+// newService is the shared constructor. allowLegacyTools is only ever true for
+// the same-package legacy test helper; the exported NewService never admits a
+// tool executor without a capability gate.
+func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 	if (cfg.Store == nil) == (cfg.Journal == nil) {
 		return nil, fmt.Errorf("%w: exactly one of store or journal is required", ErrInvalid)
 	}
 	if cfg.Model == nil {
 		return nil, fmt.Errorf("%w: model is required", ErrInvalid)
+	}
+	if cfg.ToolExecutor != nil && !allowLegacyTools {
+		if err := validateCapabilityGate(cfg.Capability, cfg.CapabilityCaller); err != nil {
+			return nil, err
+		}
+		cfg.CapabilityCaller.Roles = append([]string(nil), cfg.CapabilityCaller.Roles...)
 	}
 	var journalBackend journalRunBackend
 	if cfg.Journal != nil {
@@ -232,6 +257,36 @@ func NewService(cfg Config) (*Service, error) {
 		cancel:               cancel,
 		live:                 make(map[RunID]*liveRun),
 	}, nil
+}
+
+// validateCapabilityGate rejects a tool-enabled configuration with a missing
+// or unusable capability gate. The error wraps ErrCapabilityRequired so callers
+// classify the refusal with errors.Is rather than by text.
+func validateCapabilityGate(authorizer contracts.CapabilityAuthorizer, caller contracts.TrustedCaller) error {
+	if authorizer == nil {
+		return fmt.Errorf("%w: capability authorizer is nil", ErrCapabilityRequired)
+	}
+	if strings.TrimSpace(caller.Subject) == "" {
+		return fmt.Errorf("%w: capability caller subject is empty", ErrCapabilityRequired)
+	}
+	if len(caller.Roles) == 0 {
+		return fmt.Errorf("%w: capability caller roles are empty", ErrCapabilityRequired)
+	}
+	for _, role := range caller.Roles {
+		if strings.TrimSpace(role) == "" {
+			return fmt.Errorf("%w: capability caller contains an empty role", ErrCapabilityRequired)
+		}
+	}
+	return nil
+}
+
+// capabilityGate returns the configured gate, or nil for the same-package
+// legacy test constructor (which never sets Capability).
+func (s *Service) capabilityGate() *CapabilityGate {
+	if s.cfg.Capability == nil {
+		return nil
+	}
+	return &CapabilityGate{Authorizer: s.cfg.Capability, Caller: s.cfg.CapabilityCaller}
 }
 
 // Close stops in-flight runs and waits for their goroutines. A run that was

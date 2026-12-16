@@ -779,6 +779,134 @@ NULL 根（外部请求信号）且可重建闭合；宿主不会让组自开 tr
 组 run 当前是**进程内同步**执行：一个 HTTP 请求跑完整个组；没有 `/runs/{id}/events` 面，读回一律
 走响应 JSON + `signal.signal_log` + `exec` 表。
 
+## CapabilityAuthority governed tool surfaces (CA-3/CA-4)
+
+All builtin tool surfaces of the dev host (M2 read-only tools, M3 task-bound
+read/write/shell tools and the group worker's read-only tools) are gated by the
+independent capability authority (`github.com/VERA-Toolkit/VERA-Capability`,
+PostgreSQL schema `capability`). Runtime code consumes only
+`contracts.CapabilityAuthorizer`; the composition root (`cmd/vera-agent-dev`)
+and the maintenance command are the only places that import the authority
+implementation. The static builtin adapter (`internal/capabilitybuiltin`)
+projects the seven compiled tools (`list_files`, `read_file`, `search_text`,
+`create_file`, `delete_file`, `patch_file`, `shell`) from the owner packages'
+exported read-only accessors and supplies the exact `CapabilityToolRef`,
+`sub_key=tool:<name>`, tool digest and Release digest. The digest covers the
+normalised compiled manifest (capability type, tool name, parameter schema,
+output schema where exported, declared error-code set, description, legacy
+compiled version and implementation binding); it is a content identity, **not**
+a binary-integrity or behavioural proof.
+
+### Required mode and startup
+
+`VERA_AGENT_CAPABILITY_MODE=required` is the only value that allows any tool
+surface to start. It also requires `VERA_AGENT_PG_DSN` (the same PostgreSQL
+instance; the capability schema is independent of the agent schema), a matching
+`capability` schema version and a constructible authority. A missing or
+different mode, missing/unreachable DSN, schema mismatch, or `required` without
+PostgreSQL fails startup before the listener opens. The SQLite bootstrap path
+never attaches the authority: a text-only host without tool surfaces may start
+and logs `capability: NOT GOVERNED (tool surfaces disabled; reason=...)`; a
+tool-flag host on SQLite fails startup. A governed host logs
+`capability: governed (mode=required, schema=2, releases=7)`.
+
+Schema migration and operator seeding (explicit, never automatic review or
+grant):
+
+```bash
+VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability migrate
+# optional: seed/idempotently register the compiled Releases outside startup
+VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability seed
+# explicit governance writes by the fixed maintenance actors:
+VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability review \
+  -tool read_file -review-id review-read-1 -verdict approved \
+  -rule-version builtin-review/v1 -evidence-digest sha256:<evidence>
+VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability grant \
+  -tool read_file -grant-id grant-read-1 -scope dev:local \
+  -subject-kind role -subject agent-runtime
+VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability revoke-grant \
+  -grant-id grant-read-1 -revocation-id revoke-grant-read-1 -reason 'operator revoke'
+VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability revoke-release \
+  -release-id builtin:read_file:builtin.v1 -revocation-id revoke-release-read-1 -reason 'operator revoke'
+```
+
+At governed startup the dev host runs migrate/check for the capability schema
+and idempotently `RegisterRelease`s the compiled builtin Releases with the
+trusted registrar actor (`builtin-compiler` / `capability-registrar`). It never
+writes a ReviewRecord or a Grant: with no review or grant every tool call is
+refused. The runtime caller identity is the host service identity
+`service:vera-agent` with role `agent-runtime`; the scope is the trusted
+turn/task access scope, never a model/request field. The `review`, `grant` and
+`revoke-*` maintenance subcommands use separate fixed governance actors.
+
+### Runtime enforcement order and evidence
+
+- `runflow.NewService` rejects a non-nil `ToolExecutor` without a capability
+  authorizer and a valid trusted caller with `ErrCapabilityRequired`.
+- `PrecheckToolCall` validates the compiled tool and arguments first, then (in
+  `executor.Validate` order, before `policy.Decide`) resolves the exact ref via
+  `ToolCapabilityResolver` and calls `Authorize` once. A missing/malformed
+  resolver, authority error or malformed allow decision fails closed as
+  `unavailable/capability_unavailable`; a closed `Allowed=false` decision is
+  `denied/capability_denied`. Neither calls the policy face nor the executor.
+  Only an allow reaches `ToolPolicy.Decide` and admission.
+- The permit (`ToolPermit.Tools`) stays an upper bound and is checked before the
+  authority. An authority allow never widens the permit, WriteSet, tiers or
+  sandbox policy.
+- At the action admission point (`settleToolCall`, before tool counters,
+  journal intent and `executeTool`) the same proposal ref/sub_key is authorized
+  again against current authority state. A grant/release revoked after precheck
+  refuses the dispatch with the dedicated `SettleCapabilityRefusal`
+  (`capability_denied`/`capability_unavailable`, no policy fields, no
+  output/success fields) and zero execution. An in-flight/already executed call
+  is not withdrawn.
+- `toolCallRecord` gains an optional `capability` evidence block (`ref`,
+  `sub_key`, `allowed`, `reason`, matched IDs when allowed or determined,
+  `observed_at`). Deny evidence never fabricates unmatched IDs; the
+  model-visible synthetic result never carries grant/release/review IDs.
+- `toolFingerprint` adds the canonical capability block (`server_id`, `version`,
+  `tool_name`, `digest`, `sub_key`) only when a non-empty ref was resolved.
+  Legacy/no-ref proposals keep the historical fingerprint bytes exactly.
+  Legacy nil-gate construction exists only behind a same-package
+  `kernel/runflow` `_test.go` helper; cross-package tests inject explicit fake
+  authorizers with fixture identities.
+- The legacy direct-write `POST /m3/tasks/{id}/tools/{tool}` route first checks
+  `GrantedScope == task.Scope` unconditionally (403 `scope_mismatch`, zero
+  execution, even with a valid scope-B grant) and is disabled by default in
+  capability mode (403 `direct_tool_route_disabled`, zero execution). It is not
+  closed-loop evidence.
+- M3 policy (`m3ToolPolicy` / `m3JournalPolicy`) still runs only after an
+  authority allow; authority denials produce no policy fact. Group worker
+  construction requires the same authority gate.
+
+### Tests and CI
+
+Unit/fixture legs: `TestBuiltinCatalogParityAndGolden`,
+`TestBuiltinDigestCoverageAndSensitivity`, `TestCapabilityImportDirection`,
+`TestNoDuplicatedCapabilityContractTypes`,
+`TestDirectToolRouteIsScopeCheckedAndDisabledInCapabilityMode` (package
+`internal/capabilitybuiltin`), the `TestCapability*`/`TestNewServiceRequiresCapabilityGate`
+tests in `kernel/runflow`, and `TestCapabilityMode*` in `cmd/vera-agent-dev`.
+
+Real PostgreSQL legs (each test creates and drops its own throwaway database
+from `VERA_TEST_PG_DSN`, so the shared agent test database is not mutated):
+`TestCapabilityM3RuntimeRealPGAllowDenyRevoke`,
+`TestCapabilityM3RuntimeRealPGReviewAndReleaseLifecycle`,
+`TestCapabilityM3RuntimeRealPGRevokeBeforeSettle`,
+`TestM3DirectRouteScopeAndDisabled`, `TestCapabilityM2RunServiceRealPG`
+(`internal/devhttp`) and `TestCapabilityModeStartupRealPGGoverned`
+(`cmd/vera-agent-dev`). Without `VERA_TEST_PG_DSN` these tests report an
+explicit `SKIP`; the CI `pg` job runs them by exact name with a real PostgreSQL
+service, rejects any `--- SKIP`, and requires every listed `--- PASS`. The CI
+`go` job still runs the full non-PG suite.
+
+Known boundaries: builtin review is a compile-time admission source, not an
+interactive approval UI; governance events are not projected into
+`signal_log`/audit chains yet; grants have no expiry/conditions; M3 task-run
+facts in the legacy test path remain process-local (durable EJ facts are
+unchanged); the compiled manifest digest is not binary attestation; `shell`
+requires both its host grant/tier/policy and a capability grant.
+
 ## Limits and non-goals
 
 - **Development-only**：无认证生命周期、无隔离、无多用户、无 TLS；只绑 loopback，access file 是唯一访问依据。

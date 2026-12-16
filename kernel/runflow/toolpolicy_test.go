@@ -51,7 +51,7 @@ func toolHarnessWithPolicy(t *testing.T, model Model, executor ToolExecutor, per
 	modelCalls := &atomic.Int64{}
 	toolCalls := &atomic.Int64{}
 	store := NewMemoryStore()
-	svc, err := NewService(Config{
+	svc, err := newLegacyServiceForTest(Config{
 		Store:                store,
 		Model:                model,
 		Counters:             Counters{ModelCalls: modelCalls, ToolCalls: toolCalls},
@@ -72,7 +72,7 @@ func toolHarnessWithPolicy(t *testing.T, model Model, executor ToolExecutor, per
 // denial and asserts the durable synthetic result carries every refusal field.
 func TestPolicyRefusalCarriesTheClosedFields(t *testing.T) {
 	executor, _ := readOnlyExecutor(t)
-	proposal, precheck := PrecheckToolCall(context.Background(),
+	proposal, precheck := legacyPrecheckToolCall(context.Background(),
 		readFileCall("call-1", "a.txt"), executor, readOnlyPermit(), testScope, 0, 1, denyToolNames(map[string]bool{"read_file": true}))
 	if precheck.Admitted {
 		t.Fatalf("precheck = %+v; want the policy denial", precheck)
@@ -107,7 +107,7 @@ func TestPolicyCannotMutateTheExecutedArguments(t *testing.T) {
 		proposal.Arguments[0] = 'X'
 		return nil
 	}}
-	proposal, precheck := PrecheckToolCall(context.Background(), original, executor, readOnlyPermit(), testScope, 0, 1, policy)
+	proposal, precheck := legacyPrecheckToolCall(context.Background(), original, executor, readOnlyPermit(), testScope, 0, 1, policy)
 	if !precheck.Admitted {
 		t.Fatalf("precheck = %+v; want admitted", precheck)
 	}
@@ -127,7 +127,7 @@ func TestInvalidPolicyRefusalFailsClosed(t *testing.T) {
 	policy := &scriptedPolicy{decide: func(ToolProposal) *ToolRefusal {
 		return &ToolRefusal{Code: "FORBIDDEN_TOOL"} // missing axis/action/...
 	}}
-	_, precheck := PrecheckToolCall(context.Background(), readFileCall("call-1", "a.txt"), executor, readOnlyPermit(), testScope, 0, 1, policy)
+	_, precheck := legacyPrecheckToolCall(context.Background(), readFileCall("call-1", "a.txt"), executor, readOnlyPermit(), testScope, 0, 1, policy)
 	if precheck.Admitted || precheck.Refusal == nil {
 		t.Fatalf("precheck = %+v; want a fail-closed denial", precheck)
 	}
@@ -148,7 +148,7 @@ func TestInventedPolicyRefusalCodeFailsClosed(t *testing.T) {
 			AuditEventID: "0f5f0a6e-1111-4222-8333-444455556666",
 		}
 	}}
-	_, precheck := PrecheckToolCall(context.Background(), readFileCall("call-1", "a.txt"), executor, readOnlyPermit(), testScope, 0, 1, policy)
+	_, precheck := legacyPrecheckToolCall(context.Background(), readFileCall("call-1", "a.txt"), executor, readOnlyPermit(), testScope, 0, 1, policy)
 	if precheck.Admitted || precheck.Refusal == nil || precheck.Refusal.Code != "REFUSED_UNKNOWN" {
 		t.Fatalf("precheck = %+v; want the closed-set fail-closed refusal", precheck)
 	}

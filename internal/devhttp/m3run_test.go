@@ -72,12 +72,14 @@ func newM3RunTestEnvWithReviewer(t *testing.T, model runflow.Model, reviewer m3p
 	verifier := m3verify.New(nil)
 	cfg := validConfig(t, &fakeGate{}, writeAccessFile(t, testScope, time.Now().Add(time.Hour)))
 	cfg.M3 = &M3HostConfig{
-		Host:           host,
-		TargetRepo:     repo,
-		Verifier:       verifier,
-		VerifyManifest: manifest,
-		Reviewer:       reviewer,
-		RunModel:       model,
+		Host:             host,
+		TargetRepo:       repo,
+		Verifier:         verifier,
+		VerifyManifest:   manifest,
+		Reviewer:         reviewer,
+		RunModel:         model,
+		Capability:       &fixtureCapabilityAuthorizer{},
+		CapabilityCaller: testTrustedCaller(),
 	}
 	handler, err := NewHandler(cfg)
 	if err != nil {
@@ -255,7 +257,7 @@ func TestM3RunExecutorBindsReadsAndWrites(t *testing.T) {
 		Tool:       m3workspace.ToolCreateFile,
 		Arguments:  json.RawMessage(`{"path":"artifact.txt","content":"artifact\n","expected_version":"absent"}`),
 	}
-	proposal, precheck := runflow.PrecheckToolCall(context.Background(), createCall, executor, permit, testScope, 0, 1, nil)
+	proposal, precheck := runflow.PrecheckToolCall(context.Background(), createCall, executor, permit, testScope, 0, 1, nil, allowCapabilityGate())
 	if !precheck.Admitted {
 		t.Fatalf("create_file was not admitted: %+v", precheck)
 	}
@@ -288,7 +290,7 @@ func TestM3RunExecutorBindsReadsAndWrites(t *testing.T) {
 		Tool:       m3workspace.ToolCreateFile,
 		Arguments:  json.RawMessage(`{"path":"../escape.txt","content":"x","expected_version":"absent"}`),
 	}
-	escapeProposal, escapePrecheck := runflow.PrecheckToolCall(context.Background(), escapeCall, executor, permit, testScope, 0, 2, nil)
+	escapeProposal, escapePrecheck := runflow.PrecheckToolCall(context.Background(), escapeCall, executor, permit, testScope, 0, 2, nil, allowCapabilityGate())
 	if !escapePrecheck.Admitted {
 		t.Fatalf("a decode-valid proposal must reach the action point: %+v", escapePrecheck)
 	}
@@ -306,7 +308,7 @@ func TestM3RunExecutorBindsReadsAndWrites(t *testing.T) {
 		Tool:       m3workspace.ToolCreateFile,
 		Arguments:  json.RawMessage(`{"path":"nested/missing.txt","content":"x","expected_version":"absent"}`),
 	}
-	unknownProposal, unknownPrecheck := runflow.PrecheckToolCall(context.Background(), unknownCall, executor, permit, testScope, 0, 3, nil)
+	unknownProposal, unknownPrecheck := runflow.PrecheckToolCall(context.Background(), unknownCall, executor, permit, testScope, 0, 3, nil, allowCapabilityGate())
 	if !unknownPrecheck.Admitted {
 		t.Fatalf("the write_failed proposal was not admitted: %+v", unknownPrecheck)
 	}
@@ -320,7 +322,7 @@ func TestM3RunExecutorBindsReadsAndWrites(t *testing.T) {
 
 	// A proposal with an unknown tool name never gets a version.
 	malformed := runflow.ToolCall{ToolCallID: "call-malformed", Tool: "delete_everything", Arguments: json.RawMessage(`{}`)}
-	if _, refused := runflow.PrecheckToolCall(context.Background(), malformed, executor, permit, testScope, 0, 4, nil); refused.Admitted || refused.Reason != runflow.ToolReasonToolUnregistered {
+	if _, refused := runflow.PrecheckToolCall(context.Background(), malformed, executor, permit, testScope, 0, 4, nil, allowCapabilityGate()); refused.Admitted || refused.Reason != runflow.ToolReasonToolUnregistered {
 		t.Fatalf("unknown tool precheck = %+v; want unregistered", refused)
 	}
 
@@ -905,11 +907,13 @@ func TestM3TaskBoundRunRequiresModelAndReviewer(t *testing.T) {
 			t.Fatalf("m3workspace.NewHost: %v", err)
 		}
 		cfg.M3 = &M3HostConfig{
-			Host:           host,
-			TargetRepo:     repo,
-			Verifier:       m3verify.New(nil),
-			VerifyManifest: m3verify.Manifest{Entries: []m3verify.Entry{m3HostHelperEntry(t)}},
-			RunModel:       runflow.NewFakeModel(),
+			Host:             host,
+			TargetRepo:       repo,
+			Verifier:         m3verify.New(nil),
+			VerifyManifest:   m3verify.Manifest{Entries: []m3verify.Entry{m3HostHelperEntry(t)}},
+			RunModel:         runflow.NewFakeModel(),
+			Capability:       &fixtureCapabilityAuthorizer{},
+			CapabilityCaller: testTrustedCaller(),
 		}
 		handler, err := NewHandler(cfg)
 		if err != nil {
@@ -930,11 +934,13 @@ func TestM2RunToolTableStaysReadOnly(t *testing.T) {
 	seam := mustToolSeam(t, root)
 	model := newE2EModel(e2eTextStep("answer"))
 	svc, err := runflow.NewService(runflow.Config{
-		Store:           runflow.NewMemoryStore(),
-		Model:           model,
-		ToolExecutor:    seam.Executor,
-		ToolPermit:      seam.Permit,
-		ToolDefinitions: seam.Definitions,
+		Store:            runflow.NewMemoryStore(),
+		Model:            model,
+		ToolExecutor:     seam.Executor,
+		ToolPermit:       seam.Permit,
+		ToolDefinitions:  seam.Definitions,
+		Capability:       seam.Capability,
+		CapabilityCaller: seam.CapabilityCaller,
 	})
 	if err != nil {
 		t.Fatalf("runflow.NewService: %v", err)

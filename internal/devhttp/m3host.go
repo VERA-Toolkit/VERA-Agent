@@ -50,6 +50,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/shelltool"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 	"github.com/VERA-Toolkit/VERA-Agent/runtime/controlledchange"
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // M3HostConfig is the host-only configuration of the /m3 surface. Every value is
@@ -111,6 +112,17 @@ type M3HostConfig struct {
 	// domain rows and case facts all commit through the journal fence. Nil keeps
 	// the legacy non-PG path (SQLite bootstrap and the in-memory/file journal).
 	Journal *M3JournalConfig
+	// Capability is the read-only capability authority injected by the
+	// composition root. When RunModel is configured it is required: every
+	// task-bound run authorizes reads, writes and shell through it. A non-nil
+	// Capability also marks capability mode, in which the legacy direct-write
+	// m3Tool route is disabled by default (it does not pass the runflow
+	// permit/policy/tier chain and must not be presented as governed).
+	Capability contracts.CapabilityAuthorizer
+	// CapabilityCaller is the host-trusted caller identity (Subject/Roles)
+	// paired with Capability; the task scope is filled from the task's trusted
+	// access scope per run.
+	CapabilityCaller contracts.TrustedCaller
 }
 
 // validate rejects an incomplete M3 configuration. A nil config is the disabled
@@ -138,6 +150,22 @@ func (c *M3HostConfig) validate() error {
 	if c.Shell != nil {
 		if err := shelltool.ValidateGrant(*c.Shell); err != nil {
 			return fmt.Errorf("devhttp: M3 shell grant is invalid: %w", err)
+		}
+	}
+	callerConfigured := c.CapabilityCaller.Subject != "" || len(c.CapabilityCaller.Roles) > 0
+	if c.RunModel != nil || c.Capability != nil || callerConfigured {
+		if c.RunModel != nil && c.Capability == nil {
+			return fmt.Errorf("devhttp: M3 task-bound runs require a capability authorizer: %w", runflow.ErrCapabilityRequired)
+		}
+		if c.Capability != nil {
+			if strings.TrimSpace(c.CapabilityCaller.Subject) == "" || len(c.CapabilityCaller.Roles) == 0 {
+				return fmt.Errorf("devhttp: M3 capability mode requires a trusted caller: %w", runflow.ErrCapabilityRequired)
+			}
+			for _, role := range c.CapabilityCaller.Roles {
+				if strings.TrimSpace(role) == "" {
+					return fmt.Errorf("devhttp: M3 capability caller contains an empty role: %w", runflow.ErrCapabilityRequired)
+				}
+			}
 		}
 	}
 	if c.Tiers != nil {
@@ -584,6 +612,21 @@ func (h *handler) m3CloseTask(w http.ResponseWriter, r *http.Request) {
 func (h *handler) m3Tool(w http.ResponseWriter, r *http.Request) {
 	state, ok := h.m3TaskState(w, r)
 	if !ok {
+		return
+	}
+	// Unconditional trusted-scope precheck: the direct write route never relies
+	// on a grant alone. A request access basis whose granted scope differs from
+	// the task's trusted scope is refused before any body handling or execution,
+	// even when a valid grant exists in the authority.
+	if h.access(r).GrantedScope != state.domain.Scope {
+		writeRefused(w, http.StatusForbidden, "denied", "scope_mismatch")
+		return
+	}
+	// Capability mode: the legacy direct-write route bypasses ToolPermit,
+	// ToolPolicy/tier/execpolicy and runflow, so it is disabled by default. It
+	// is never downgraded to a read-only or name-checked allow path.
+	if h.cfg.M3.Capability != nil {
+		writeRefused(w, http.StatusForbidden, "denied", "direct_tool_route_disabled")
 		return
 	}
 	tool := r.PathValue("tool")

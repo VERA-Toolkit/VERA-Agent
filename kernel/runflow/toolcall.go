@@ -12,6 +12,7 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // This file defines the M2-B tool lifecycle vocabulary on top of the tool
@@ -134,6 +135,13 @@ const (
 	ToolReasonResultUnknown       = "result_unknown"
 	ToolReasonRootOutside         = "root_outside"
 	ToolReasonTargetUnavailable   = "target_unavailable"
+	// ToolReasonCapabilityDenied and ToolReasonCapabilityUnavailable are the
+	// capability-authorization refusal vocabulary of the tool lifecycle. They
+	// are distinct from the authority's closed AuthorizationReason set and from
+	// the execution-policy refusal codes; a capability refusal never impersonates
+	// a policy refusal.
+	ToolReasonCapabilityDenied      = "capability_denied"
+	ToolReasonCapabilityUnavailable = "capability_unavailable"
 )
 
 // ToolPermit is the host-injected permission surface of a run: the exact tool
@@ -191,6 +199,12 @@ type ToolProposal struct {
 	Version       int
 	PermitVersion int
 	InputEpoch    int64
+	// Capability and CapabilitySubKey are the exact compiled capability identity
+	// resolved before authorization. Both are zero for a proposal that never
+	// entered capability evaluation (including early precheck refusals); only a
+	// resolved non-empty ref is added to the fingerprint payload.
+	Capability       contracts.CapabilityToolRef
+	CapabilitySubKey string
 }
 
 // ToolPrecheck is the precheck outcome of one proposal. Admitted=true means the
@@ -203,6 +217,10 @@ type ToolPrecheck struct {
 	Disposition ToolDisposition
 	Reason      string
 	Refusal     *ToolRefusal
+	// Capability is the optional capability decision evidence. It is nil for a
+	// proposal refused before capability evaluation; a deny/unavailable carries
+	// only determined objects (never fabricated matched IDs).
+	Capability *CapabilityEvidence
 	// Fatal is set when a recorded policy decision could not be committed.
 	// The call never executes and the run terminates fatally (never completed).
 	Fatal error
@@ -434,19 +452,20 @@ type ToolBatchSummary struct {
 // proposal fingerprint/version, tool_disposition, reason, output reference and
 // the batch-level partial fact, plus the paired synthetic result.
 type toolCallRecord struct {
-	ToolCallID      string          `json:"tool_call_id"`
-	Tool            string          `json:"tool"`
-	ToolVersion     int             `json:"tool_version,omitempty"`
-	Fingerprint     string          `json:"fingerprint,omitempty"`
-	ProposalVersion int             `json:"proposal_version,omitempty"`
-	PermitVersion   int             `json:"permit_version,omitempty"`
-	ToolDisposition ToolDisposition `json:"tool_disposition"`
-	Reason          string          `json:"reason,omitempty"`
-	OutputRef       string          `json:"output_ref,omitempty"`
-	OutputBytes     int             `json:"output_bytes,omitempty"`
-	BatchID         string          `json:"batch_id"`
-	Partial         bool            `json:"partial"`
-	Result          ToolCallResult  `json:"result"`
+	ToolCallID      string              `json:"tool_call_id"`
+	Tool            string              `json:"tool"`
+	ToolVersion     int                 `json:"tool_version,omitempty"`
+	Fingerprint     string              `json:"fingerprint,omitempty"`
+	ProposalVersion int                 `json:"proposal_version,omitempty"`
+	PermitVersion   int                 `json:"permit_version,omitempty"`
+	ToolDisposition ToolDisposition     `json:"tool_disposition"`
+	Reason          string              `json:"reason,omitempty"`
+	Capability      *CapabilityEvidence `json:"capability,omitempty"`
+	OutputRef       string              `json:"output_ref,omitempty"`
+	OutputBytes     int                 `json:"output_bytes,omitempty"`
+	BatchID         string              `json:"batch_id"`
+	Partial         bool                `json:"partial"`
+	Result          ToolCallResult      `json:"result"`
 }
 
 // toolBatchRecord is the durable per-batch record persisted as a
@@ -468,7 +487,15 @@ type toolBatchRecord struct {
 // refused. The policy runs only after the call is registered, canonical,
 // permitted and shape-valid, so a host decision never has to repeat those
 // lifecycle checks; it receives a detached arguments copy (ADR-059 Q6).
-func PrecheckToolCall(ctx context.Context, call ToolCall, executor ToolExecutor, permit *ToolPermit, scope sessioninput.Scope, inputEpoch int64, proposalVersion int, policy ToolPolicy) (ToolProposal, ToolPrecheck) {
+func PrecheckToolCall(ctx context.Context, call ToolCall, executor ToolExecutor, permit *ToolPermit, scope sessioninput.Scope, inputEpoch int64, proposalVersion int, policy ToolPolicy, gate CapabilityGate) (ToolProposal, ToolPrecheck) {
+	return precheckToolCall(ctx, call, executor, permit, scope, inputEpoch, proposalVersion, policy, &gate)
+}
+
+// precheckToolCall is the shared implementation. A nil gate is only reachable
+// from the same-package legacy test helper; the exported PrecheckToolCall and
+// every production Service always pass a gate, and a zero gate fails closed as
+// capability_unavailable rather than skipping authorization.
+func precheckToolCall(ctx context.Context, call ToolCall, executor ToolExecutor, permit *ToolPermit, scope sessioninput.Scope, inputEpoch int64, proposalVersion int, policy ToolPolicy, gate *CapabilityGate) (ToolProposal, ToolPrecheck) {
 	proposal := ToolProposal{
 		ToolCallID: boundField(call.ToolCallID, maxToolCallIDBytes),
 		Tool:       boundField(call.Tool, maxToolToolNameBytes),
@@ -510,6 +537,17 @@ func PrecheckToolCall(ctx context.Context, call ToolCall, executor ToolExecutor,
 	if !executor.Validate(proposal.Tool, proposal.Arguments) {
 		return refuse(ToolDenied, ToolReasonInvalidArguments)
 	}
+	var capabilityEvidence *CapabilityEvidence
+	if gate != nil {
+		outcome := resolveAndAuthorize(ctx, *gate, executor, scope, &proposal)
+		if !outcome.Allowed {
+			proposal.Fingerprint = toolFingerprint(proposal, permit)
+			return proposal, ToolPrecheck{
+				Disposition: outcome.Disposition, Reason: outcome.Reason, Capability: outcome.Evidence,
+			}
+		}
+		capabilityEvidence = outcome.Evidence
+	}
 	if policy != nil {
 		// ADR-059 Q6: the policy sees a detached copy of the canonical
 		// arguments, so a decision can never mutate the executed proposal; the
@@ -528,7 +566,7 @@ func PrecheckToolCall(ctx context.Context, call ToolCall, executor ToolExecutor,
 		if fatal != nil {
 			proposal.Fingerprint = toolFingerprint(proposal, permit)
 			return proposal, ToolPrecheck{
-				Disposition: ToolDenied, Reason: "POLICY_UNAVAILABLE", Fatal: fatal,
+				Disposition: ToolDenied, Reason: "POLICY_UNAVAILABLE", Fatal: fatal, Capability: capabilityEvidence,
 			}
 		}
 		if refusal != nil {
@@ -538,11 +576,12 @@ func PrecheckToolCall(ctx context.Context, call ToolCall, executor ToolExecutor,
 				Disposition: dispositionOfPolicyRefusal(refusal.Code),
 				Reason:      refusal.Code,
 				Refusal:     refusal,
+				Capability:  capabilityEvidence,
 			}
 		}
 	}
 	proposal.Fingerprint = toolFingerprint(proposal, permit)
-	return proposal, ToolPrecheck{Admitted: true}
+	return proposal, ToolPrecheck{Admitted: true, Capability: capabilityEvidence}
 }
 
 // sanitizedRefusal turns a malformed host refusal into the fail-closed
@@ -624,6 +663,31 @@ func SettlePolicyRefusal(proposal ToolProposal, disposition ToolDisposition, ref
 			AuditEventID: refusal.AuditEventID,
 			Enforcement:  refusal.Enforcement,
 		},
+	}
+}
+
+// SettleCapabilityRefusal closes a proposal refused by capability
+// authorization. It is deliberately distinct from SettlePolicyRefusal: the
+// synthetic result carries only the generic capability reason code and a
+// bounded message, with no policy axis/target/enforcement/audit fields and no
+// grant, release or review identifiers (which stay in the host-side record).
+func SettleCapabilityRefusal(proposal ToolProposal, disposition ToolDisposition, reason string) ToolCallResult {
+	message := "tool call was denied by capability authorization"
+	if disposition == ToolUnavailable || reason == ToolReasonCapabilityUnavailable {
+		disposition = ToolUnavailable
+		reason = ToolReasonCapabilityUnavailable
+		message = "tool call capability authorization is unavailable"
+	} else {
+		disposition = ToolDenied
+		reason = ToolReasonCapabilityDenied
+	}
+	return ToolCallResult{
+		ToolCallID:      proposal.ToolCallID,
+		Tool:            proposal.Tool,
+		ToolVersion:     proposal.ToolVersion,
+		ToolDisposition: disposition,
+		Reason:          reason,
+		Error:           &ToolCallError{Code: reason, Message: message},
 	}
 }
 
@@ -735,6 +799,16 @@ func classifyToolFailure(code string) (ToolDisposition, string) {
 // version and root reference, and the input epoch. A changed proposal or a new
 // supplementary input therefore yields a different fingerprint, so an old
 // approval cannot bind the new proposal.
+// capabilityFingerprint is the optional canonical capability block of the
+// proposal fingerprint. It is present only when a non-empty ref was resolved.
+type capabilityFingerprint struct {
+	ServerID string `json:"server_id"`
+	Version  string `json:"version"`
+	ToolName string `json:"tool_name"`
+	Digest   string `json:"digest"`
+	SubKey   string `json:"sub_key"`
+}
+
 func toolFingerprint(proposal ToolProposal, permit *ToolPermit) string {
 	permitVersion := 0
 	rootRef := ""
@@ -743,12 +817,13 @@ func toolFingerprint(proposal ToolProposal, permit *ToolPermit) string {
 		rootRef = permit.RootRef
 	}
 	payload := struct {
-		Tool        string          `json:"tool"`
-		ToolVersion int             `json:"tool_version"`
-		Arguments   json.RawMessage `json:"arguments"`
-		Permit      int             `json:"permit_version"`
-		Root        string          `json:"root_ref"`
-		InputEpoch  int64           `json:"input_epoch"`
+		Tool        string                 `json:"tool"`
+		ToolVersion int                    `json:"tool_version"`
+		Arguments   json.RawMessage        `json:"arguments"`
+		Permit      int                    `json:"permit_version"`
+		Root        string                 `json:"root_ref"`
+		InputEpoch  int64                  `json:"input_epoch"`
+		Capability  *capabilityFingerprint `json:"capability,omitempty"`
 	}{
 		Tool:        proposal.Tool,
 		ToolVersion: proposal.ToolVersion,
@@ -756,6 +831,15 @@ func toolFingerprint(proposal ToolProposal, permit *ToolPermit) string {
 		Permit:      permitVersion,
 		Root:        rootRef,
 		InputEpoch:  proposal.InputEpoch,
+	}
+	if proposal.Capability != (contracts.CapabilityToolRef{}) {
+		payload.Capability = &capabilityFingerprint{
+			ServerID: proposal.Capability.ServerID,
+			Version:  proposal.Capability.Version,
+			ToolName: proposal.Capability.ToolName,
+			Digest:   proposal.Capability.Digest,
+			SubKey:   proposal.CapabilitySubKey,
+		}
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -824,7 +908,8 @@ func boundField(text string, maxBytes int) string {
 // lives with the development host, which imports both tool tables. A test may
 // inject a scripted executor to exercise unknown, blocking and failing outcomes.
 type toolsExecutor struct {
-	table *tools.Table
+	table    *tools.Table
+	resolver ToolCapabilityResolver
 }
 
 // NewToolsExecutor binds a compiled M2-A read-only table as the lifecycle
@@ -835,6 +920,24 @@ func NewToolsExecutor(table *tools.Table) ToolExecutor {
 		return nil
 	}
 	return &toolsExecutor{table: table}
+}
+
+// NewToolsExecutorWithResolver binds a compiled read-only table and an explicit
+// capability resolver (normally the static builtin catalog). Without a resolver
+// a tool call under a capability gate fails closed as capability_unavailable.
+func NewToolsExecutorWithResolver(table *tools.Table, resolver ToolCapabilityResolver) ToolExecutor {
+	if table == nil {
+		return nil
+	}
+	return &toolsExecutor{table: table, resolver: resolver}
+}
+
+// ResolveCapability implements ToolCapabilityResolver over the injected catalog.
+func (e *toolsExecutor) ResolveCapability(tool string) (contracts.CapabilityToolRef, string, bool) {
+	if e.resolver == nil {
+		return contracts.CapabilityToolRef{}, "", false
+	}
+	return e.resolver.ResolveCapability(tool)
 }
 
 func (e *toolsExecutor) Lookup(tool string) (int, bool) {

@@ -52,7 +52,8 @@ func newGroupRunner(t *testing.T, workspaceRoot string, sink *GroupSignalSink, s
 		{ID: "worker-2", File: "b.txt"},
 	}
 	factory := func(member group.Member) (group.Worker, error) {
-		return group.NewRunflowWorker(groupReadModel{file: member.File}, testScope, workspaceRoot, store)
+		return group.NewRunflowWorker(groupReadModel{file: member.File}, testScope, workspaceRoot, store,
+			&fixtureCapabilityAuthorizer{}, testTrustedCaller())
 	}
 	runner, err := group.NewRunner(group.Config{
 		Roster:         roster,

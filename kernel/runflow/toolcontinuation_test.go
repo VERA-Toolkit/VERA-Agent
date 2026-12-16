@@ -17,7 +17,7 @@ func newContinuationHarness(t *testing.T, model Model, definitions []ToolDefinit
 	store := NewMemoryStore()
 	modelCalls := &atomic.Int64{}
 	toolCalls := &atomic.Int64{}
-	svc, err := NewService(Config{
+	svc, err := newLegacyServiceForTest(Config{
 		Store:           store,
 		Model:           model,
 		Counters:        Counters{ModelCalls: modelCalls, ToolCalls: toolCalls},

@@ -37,7 +37,7 @@ func commBuilders() map[string]commBuilder {
 		// turn reads the workspace file through the compiled M2 table.
 		"memory": func(t *testing.T, env *suiteEnv) (group.CloserComm, [2]string) {
 			factory := func(member group.Member) (group.Worker, error) {
-				return group.NewRunflowWorker(newReadFileModel(member.File), testScope, env.dir, env.exec)
+				return group.NewRunflowWorker(newReadFileModel(member.File), testScope, env.dir, env.exec, groupFixtureAuthorizerInstance, groupFixtureCaller)
 			}
 			comm, err := group.NewMemoryComm(env.roster, factory)
 			if err != nil {
@@ -588,9 +588,9 @@ func TestGroupRunRealWorkerTimeoutKeepsTwoSteps(t *testing.T) {
 		parked := newParkedModel()
 		factory := func(member group.Member) (group.Worker, error) {
 			if member.File == env.files[1] {
-				return group.NewRunflowWorker(parked, testScope, env.dir, env.exec)
+				return group.NewRunflowWorker(parked, testScope, env.dir, env.exec, groupFixtureAuthorizerInstance, groupFixtureCaller)
 			}
-			return group.NewRunflowWorker(newReadFileModel(member.File), testScope, env.dir, env.exec)
+			return group.NewRunflowWorker(newReadFileModel(member.File), testScope, env.dir, env.exec, groupFixtureAuthorizerInstance, groupFixtureCaller)
 		}
 		runner := newProductionRunner(t, env, factory, 150*time.Millisecond)
 		res, err := runner.Run(context.Background(), group.RunRequest{
@@ -610,7 +610,7 @@ func TestGroupRunRealWorkerTimeoutKeepsTwoSteps(t *testing.T) {
 		factory := func(member group.Member) (group.Worker, error) {
 			for index, file := range env.files {
 				if member.File == file {
-					return group.NewRunflowWorker(parked[index], testScope, env.dir, env.exec)
+					return group.NewRunflowWorker(parked[index], testScope, env.dir, env.exec, groupFixtureAuthorizerInstance, groupFixtureCaller)
 				}
 			}
 			return nil, group.ErrInvalid

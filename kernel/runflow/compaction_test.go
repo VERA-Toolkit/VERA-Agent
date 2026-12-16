@@ -593,7 +593,7 @@ func TestCompactionSnapshotFromToolRoundPreservesPairing(t *testing.T) {
 		return &segment, nil
 	}}
 	store := NewMemoryStore()
-	svc, err := NewService(Config{
+	svc, err := newLegacyServiceForTest(Config{
 		Store:           store,
 		Model:           model,
 		ToolExecutor:    executor,

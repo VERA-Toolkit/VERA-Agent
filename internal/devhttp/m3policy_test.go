@@ -63,15 +63,17 @@ func newM3PolicyRunTestEnv(t *testing.T, model runflow.Model, shell *shelltool.G
 	reviewer := m3precheck.NewFakeSemanticModel(m3precheck.VerdictAccept)
 	cfg := validConfig(t, &fakeGate{}, writeAccessFile(t, testScope, time.Now().Add(time.Hour)))
 	cfg.M3 = &M3HostConfig{
-		Host:           host,
-		TargetRepo:     repo,
-		Verifier:       verifier,
-		VerifyManifest: m3verify.Manifest{Entries: []m3verify.Entry{m3HostHelperEntry(t)}},
-		Reviewer:       reviewer,
-		RunModel:       model,
-		Shell:          shell,
-		Tiers:          tiers,
-		Audit:          audit,
+		Host:             host,
+		TargetRepo:       repo,
+		Verifier:         verifier,
+		VerifyManifest:   m3verify.Manifest{Entries: []m3verify.Entry{m3HostHelperEntry(t)}},
+		Reviewer:         reviewer,
+		RunModel:         model,
+		Capability:       &fixtureCapabilityAuthorizer{},
+		CapabilityCaller: testTrustedCaller(),
+		Shell:            shell,
+		Tiers:            tiers,
+		Audit:            audit,
 	}
 	handler, err := NewHandler(cfg)
 	if err != nil {
@@ -532,7 +534,7 @@ func TestM3PolicySymlinkEscapeIsDeniedAtTheExecutionBoundary(t *testing.T) {
 	call := m3ToolCall(t, "call-symlink", m3workspace.ToolCreateFile, map[string]string{
 		"path": "link-out/new.txt", "content": "escape", "expected_version": "absent",
 	})
-	proposal, precheck := runflow.PrecheckToolCall(context.Background(), call, executor, writePermitFor(task), testScope, 0, 1, policy)
+	proposal, precheck := runflow.PrecheckToolCall(context.Background(), call, executor, writePermitFor(task), testScope, 0, 1, policy, allowCapabilityGate())
 	if !precheck.Admitted {
 		t.Fatalf("precheck = %+v; the lexical policy path should be admitted (the real-path boundary decides)", precheck)
 	}

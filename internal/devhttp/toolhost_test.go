@@ -46,10 +46,13 @@ func TestBuildToolSeamDisabled(t *testing.T) {
 // non-secret root reference.
 func TestBuildToolSeamBindsRootPermitAndToolSet(t *testing.T) {
 	root := writableToolRoot(t)
+	authorizer, caller := fixtureToolHostCapability()
 	seam, err := BuildToolSeam(ToolHostConfig{
-		WorkspaceRoot: root,
-		PermitVersion: 7,
-		RootRef:       "workspace-ref-7",
+		WorkspaceRoot:    root,
+		PermitVersion:    7,
+		RootRef:          "workspace-ref-7",
+		Capability:       authorizer,
+		CapabilityCaller: caller,
 	}, testScope)
 	if err != nil {
 		t.Fatalf("BuildToolSeam: %v", err)
@@ -107,7 +110,8 @@ func TestBuildToolSeamBindsRootPermitAndToolSet(t *testing.T) {
 // resolve to the documented defaults instead of an unusable permit.
 func TestBuildToolSeamDefaults(t *testing.T) {
 	root := writableToolRoot(t)
-	seam, err := BuildToolSeam(ToolHostConfig{WorkspaceRoot: root}, testScope)
+	authorizer, caller := fixtureToolHostCapability()
+	seam, err := BuildToolSeam(ToolHostConfig{WorkspaceRoot: root, Capability: authorizer, CapabilityCaller: caller}, testScope)
 	if err != nil {
 		t.Fatalf("BuildToolSeam: %v", err)
 	}

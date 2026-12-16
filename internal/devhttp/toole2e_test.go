@@ -18,6 +18,7 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // This file is the M2-C1 host-wiring end-to-end proof (#275): the real
@@ -114,6 +115,16 @@ func (b *e2eBlockingExecutor) Validate(tool string, arguments json.RawMessage) b
 	return b.inner.Validate(tool, arguments)
 }
 
+// ResolveCapability delegates to the wrapped executor's capability resolver so
+// a test wrapper never drops the production tool identity mapping.
+func (b *e2eBlockingExecutor) ResolveCapability(tool string) (contracts.CapabilityToolRef, string, bool) {
+	resolver, ok := b.inner.(runflow.ToolCapabilityResolver)
+	if !ok {
+		return contracts.CapabilityToolRef{}, "", false
+	}
+	return resolver.ResolveCapability(tool)
+}
+
 func (b *e2eBlockingExecutor) Execute(tool string, arguments json.RawMessage) runflow.ToolExecution {
 	b.mu.Lock()
 	first := len(b.tools) == 0
@@ -157,7 +168,8 @@ func e2eToolRoot(t *testing.T) string {
 
 func mustToolSeam(t *testing.T, root string) ToolSeam {
 	t.Helper()
-	seam, err := BuildToolSeam(ToolHostConfig{WorkspaceRoot: root}, testScope)
+	authorizer, caller := fixtureToolHostCapability()
+	seam, err := BuildToolSeam(ToolHostConfig{WorkspaceRoot: root, Capability: authorizer, CapabilityCaller: caller}, testScope)
 	if err != nil {
 		t.Fatalf("BuildToolSeam: %v", err)
 	}
@@ -206,11 +218,13 @@ func newRunFlowEnvWithToolSeam(t *testing.T, model runflow.Model, executor runfl
 	modelCalls := &atomic.Int64{}
 	toolCalls := &atomic.Int64{}
 	svc, err := runflow.NewService(runflow.Config{
-		Store:        memory,
-		Model:        model,
-		Counters:     runflow.Counters{ModelCalls: modelCalls, ToolCalls: toolCalls},
-		ToolExecutor: executor,
-		ToolPermit:   permit,
+		Store:            memory,
+		Model:            model,
+		Counters:         runflow.Counters{ModelCalls: modelCalls, ToolCalls: toolCalls},
+		ToolExecutor:     executor,
+		ToolPermit:       permit,
+		Capability:       &fixtureCapabilityAuthorizer{},
+		CapabilityCaller: testTrustedCaller(),
 	})
 	if err != nil {
 		t.Fatalf("runflow.NewService: %v", err)

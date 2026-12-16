@@ -169,13 +169,15 @@ func newM3JournalPGEnv(t *testing.T, model runflow.Model, tiers *execpolicy.Tier
 	cfg := validConfig(t, &fakeGate{}, writeAccessFile(t, scope, time.Now().Add(time.Hour)))
 	cfg.Reviews = reader
 	cfg.M3 = &M3HostConfig{
-		Host:           host,
-		TargetRepo:     repo,
-		Verifier:       verifier,
-		VerifyManifest: m3verify.Manifest{Entries: []m3verify.Entry{m3HostHelperEntry(t)}},
-		Reviewer:       reviewer,
-		RunModel:       model,
-		Tiers:          tiers,
+		Host:             host,
+		TargetRepo:       repo,
+		Verifier:         verifier,
+		VerifyManifest:   m3verify.Manifest{Entries: []m3verify.Entry{m3HostHelperEntry(t)}},
+		Reviewer:         reviewer,
+		RunModel:         model,
+		Capability:       &fixtureCapabilityAuthorizer{},
+		CapabilityCaller: testTrustedCaller(),
+		Tiers:            tiers,
 		Journal: &M3JournalConfig{
 			Journal: js, Store: changeStore,
 			RunReader: reader, CaseStreams: js,

@@ -36,7 +36,7 @@ func (s *Service) executeToolRound(ctx context.Context, turn Turn, live *liveRun
 
 	pending := make([]pendingToolCall, 0, len(calls))
 	for index, call := range calls {
-		proposal, precheck := PrecheckToolCall(s.ctx, call, s.cfg.ToolExecutor, s.permit, turn.Scope, inputEpoch, live.nextProposalVersion(), s.cfg.ToolPolicy)
+		proposal, precheck := precheckToolCall(s.ctx, call, s.cfg.ToolExecutor, s.permit, turn.Scope, inputEpoch, live.nextProposalVersion(), s.cfg.ToolPolicy, s.capabilityGate())
 		if index >= maxToolCallsPerProposal {
 			// The bound is a precheck refusal: the call is never executed, but
 			// it still gets a record so no proposed call disappears.
@@ -156,6 +156,7 @@ func (s *Service) settleToolCall(ctx context.Context, turn Turn, live *liveRun, 
 		reason      string
 		result      ToolCallResult
 	)
+	recordCapability := call.precheck.Capability
 	switch {
 	case !call.precheck.Admitted:
 		disposition, reason = call.precheck.Disposition, call.precheck.Reason
@@ -163,6 +164,10 @@ func (s *Service) settleToolCall(ctx context.Context, turn Turn, live *liveRun, 
 			// The host policy decided this call before its action point; the
 			// durable record carries the full closed refusal, not just a code.
 			result = SettlePolicyRefusal(proposal, disposition, *call.precheck.Refusal)
+		} else if reason == ToolReasonCapabilityDenied || reason == ToolReasonCapabilityUnavailable {
+			// Capability refusals never impersonate a host-policy refusal: the
+			// synthetic result uses the dedicated capability shape and message.
+			result = SettleCapabilityRefusal(proposal, disposition, reason)
 		} else {
 			result = SettleRefused(proposal, disposition, reason)
 		}
@@ -185,14 +190,30 @@ func (s *Service) settleToolCall(ctx context.Context, turn Turn, live *liveRun, 
 		// call; the call still settles honestly (the shell tool reports its
 		// host-observed kill reason), and an executor that does not implement
 		// ContextToolExecutor keeps the previous run-to-completion behaviour.
-		if s.journalBacked() {
-			if err := s.recordToolIntent(turn, live, proposal); err != nil {
-				return toolCallRecord{}, fmt.Errorf("%w: %w", errToolIntentUnrecorded, err)
+		admitted := true
+		if gate := s.capabilityGate(); gate != nil {
+			// Action admission point: re-read current authority state with the
+			// same exact proposal ref/sub_key. A revoke committed after precheck
+			// and before this point refuses the call; an already executing call
+			// is never withdrawn.
+			outcome := reauthorizeProposal(ctx, *gate, proposal, turn.Scope)
+			recordCapability = outcome.Evidence
+			if !outcome.Allowed {
+				admitted = false
+				disposition, reason = outcome.Disposition, outcome.Reason
+				result = SettleCapabilityRefusal(proposal, disposition, reason)
 			}
 		}
-		s.cfg.Counters.addTool()
-		execution := s.executeTool(ctx, proposal.Tool, proposal.Arguments)
-		disposition, reason, result = SettleExecution(proposal, execution)
+		if admitted {
+			if s.journalBacked() {
+				if err := s.recordToolIntent(turn, live, proposal); err != nil {
+					return toolCallRecord{}, fmt.Errorf("%w: %w", errToolIntentUnrecorded, err)
+				}
+			}
+			s.cfg.Counters.addTool()
+			execution := s.executeTool(ctx, proposal.Tool, proposal.Arguments)
+			disposition, reason, result = SettleExecution(proposal, execution)
+		}
 	}
 	record := toolCallRecord{
 		ToolCallID:      proposal.ToolCallID,
@@ -203,6 +224,7 @@ func (s *Service) settleToolCall(ctx context.Context, turn Turn, live *liveRun, 
 		PermitVersion:   proposal.PermitVersion,
 		ToolDisposition: disposition,
 		Reason:          reason,
+		Capability:      recordCapability,
 		BatchID:         batchID,
 		Result:          result,
 	}

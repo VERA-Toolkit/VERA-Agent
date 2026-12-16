@@ -5,13 +5,16 @@ package group
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/capabilitybuiltin"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/execstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // workerPermitVersion is the fixed permit version of every group worker: one
@@ -38,7 +41,7 @@ const workerSessionPrefix = "group-worker"
 // every worker turn open its own trace (runflow.signals.go), which would split
 // the group's single trace subtree and violate AC2. Group audit is emitted by
 // the supervisor through GroupComm; the worker turn facts are process-local.
-func NewRunflowWorker(model runflow.Model, scope sessioninput.Scope, workspaceRoot string, steps execstore.Store) (Worker, error) {
+func NewRunflowWorker(model runflow.Model, scope sessioninput.Scope, workspaceRoot string, steps execstore.Store, capability contracts.CapabilityAuthorizer, caller contracts.TrustedCaller) (Worker, error) {
 	if model == nil {
 		return nil, fmt.Errorf("%w: worker model is required", ErrInvalid)
 	}
@@ -48,6 +51,21 @@ func NewRunflowWorker(model runflow.Model, scope sessioninput.Scope, workspaceRo
 	if steps == nil {
 		return nil, fmt.Errorf("%w: worker exec store is required (the executing agent appends its own step)", ErrInvalid)
 	}
+	// The worker's read-only tool surface requires a capability gate: the
+	// composition root injects the same authority the M2/M3 model paths use.
+	// There is no ungoverned worker construction.
+	if capability == nil {
+		return nil, fmt.Errorf("%w: worker capability authorizer is required", ErrInvalid)
+	}
+	if strings.TrimSpace(caller.Subject) == "" || len(caller.Roles) == 0 {
+		return nil, fmt.Errorf("%w: worker trusted capability caller is required", ErrInvalid)
+	}
+	for _, role := range caller.Roles {
+		if strings.TrimSpace(role) == "" {
+			return nil, fmt.Errorf("%w: worker capability caller contains an empty role", ErrInvalid)
+		}
+	}
+	caller.Roles = append([]string(nil), caller.Roles...)
 	root, err := tools.NewRoot(workspaceRoot)
 	if err != nil {
 		return nil, fmt.Errorf("%w: group workspace is not a readable root: %v", ErrInvalid, err)
@@ -68,8 +86,10 @@ func NewRunflowWorker(model runflow.Model, scope sessioninput.Scope, workspaceRo
 		model:       model,
 		scope:       scope,
 		exec:        steps,
-		executor:    runflow.NewToolsExecutor(table),
+		executor:    runflow.NewToolsExecutorWithResolver(table, capabilitybuiltin.Compiled()),
 		definitions: definitions,
+		capability:  capability,
+		caller:      caller,
 		permit: &runflow.ToolPermit{
 			Scope:   scope,
 			Version: workerPermitVersion,
@@ -90,6 +110,8 @@ type runflowWorker struct {
 	executor    runflow.ToolExecutor
 	definitions []runflow.ToolDefinition
 	permit      *runflow.ToolPermit
+	capability  contracts.CapabilityAuthorizer
+	caller      contracts.TrustedCaller
 }
 
 var _ Worker = (*runflowWorker)(nil)
@@ -134,11 +156,13 @@ func (w *runflowWorker) runTurn(ctx context.Context, task Task) Result {
 		return result
 	}
 	svc, err := runflow.NewService(runflow.Config{
-		Store:           runflow.NewMemoryStore(),
-		Model:           w.model,
-		ToolExecutor:    w.executor,
-		ToolPermit:      w.permit,
-		ToolDefinitions: w.definitions,
+		Store:            runflow.NewMemoryStore(),
+		Model:            w.model,
+		ToolExecutor:     w.executor,
+		ToolPermit:       w.permit,
+		ToolDefinitions:  w.definitions,
+		Capability:       w.capability,
+		CapabilityCaller: w.caller,
 	})
 	if err != nil {
 		result.Err = fmt.Errorf("group: build the worker run service: %w", err)

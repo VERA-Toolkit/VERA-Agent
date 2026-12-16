@@ -94,6 +94,20 @@ func builtinSpecs() []toolSpec {
 	return specs
 }
 
+// CompiledTools returns a deep copy of the compiled read-only table
+// descriptions without binding a workspace root. It is the read-only
+// projection a static capability adapter uses to describe the compiled tools
+// without constructing a table or touching the filesystem. The returned slice
+// and every schema are copies, so a caller cannot mutate the compiled table.
+func CompiledTools() []ToolInfo {
+	specs := builtinSpecs()
+	infos := make([]ToolInfo, len(specs))
+	for index, spec := range specs {
+		infos[index] = spec.info.clone()
+	}
+	return infos
+}
+
 // Tools returns a deep copy of the tool descriptions in name order.
 func (t *Table) Tools() []ToolInfo {
 	infos := make([]ToolInfo, len(t.specs))
