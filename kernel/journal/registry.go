@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // FactSpec declares one closed-registry fact kind: which stream it belongs to,
@@ -16,6 +18,9 @@ import (
 type FactSpec struct {
 	CountsAs    StreamKind
 	WireVisible bool
+	// WireEvent is the contracts-owned run event wire spelling when this fact
+	// has a run-event read-face representation (empty for audit-only/case facts).
+	WireEvent contracts.EventType
 	// StartOnly facts may only be submitted in StartSpec.First. Record,
 	// OpenCase and AppendCaseTx refuse them, so the two opening facts can
 	// never be replayed into an already-open stream.
@@ -66,7 +71,7 @@ var factRegistry = map[FactKind]FactSpec{
 		},
 	},
 	FactRunStarted: {
-		CountsAs: KindRun, WireVisible: true, StartOnly: true,
+		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventTurnStarted, StartOnly: true,
 		Audit: &AuditSpec{
 			Event: "turn_started", Status: "started", Topic: "turn",
 			Source: "vera-agent", Destination: "vera-agent",
@@ -74,19 +79,19 @@ var factRegistry = map[FactKind]FactSpec{
 		},
 	},
 	FactMessageStarted: {
-		CountsAs: KindRun, WireVisible: true,
+		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventMessageStarted,
 		FromStates: []State{StateTurnStarted}, ToState: StateStreaming,
 		FactKeys: []string{"message_id"},
 	},
 	FactMessageDelta: {
-		CountsAs: KindRun, WireVisible: true,
+		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventMessageDelta,
 		FromStates: []State{StateStreaming, StateStopping},
 		FactKeys:   []string{"message_id", "text"},
 		// S5: message deltas are never projected; body text stays on the fact plane.
 		Audit: nil,
 	},
 	FactMessageCompleted: {
-		CountsAs: KindRun, WireVisible: true,
+		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventMessageCompleted,
 		FromStates: []State{StateStreaming, StateStopping},
 		FactKeys:   []string{"message_id", "digest", "length", "text"},
 		Audit: &AuditSpec{
@@ -121,7 +126,7 @@ var factRegistry = map[FactKind]FactSpec{
 		},
 	},
 	FactToolCallSettled: {
-		CountsAs: KindRun, WireVisible: true,
+		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventToolCallSettled,
 		FromStates: []State{StateStreaming, StateStopping},
 		FactKeys: []string{
 			"tool_call_id", "tool", "tool_version", "fingerprint", "proposal_version",
@@ -130,12 +135,12 @@ var factRegistry = map[FactKind]FactSpec{
 		},
 	},
 	FactToolBatchSettled: {
-		CountsAs: KindRun, WireVisible: true,
+		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventToolBatchSettled,
 		FromStates: []State{StateStreaming, StateStopping},
 		FactKeys:   []string{"batch_id", "round", "calls", "executed", "partial", "dispositions"},
 	},
 	FactContextCompacted: {
-		CountsAs: KindRun, WireVisible: true,
+		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventContextCompacted,
 		FromStates: []State{StateStreaming, StateStopping},
 		FactKeys: []string{
 			"session_id", "turn_id", "kind", "duration_ms", "content_length", "content_sha256",
@@ -152,7 +157,7 @@ var factRegistry = map[FactKind]FactSpec{
 		},
 	},
 	FactContextCompactionFailed: {
-		CountsAs: KindRun, WireVisible: true,
+		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventContextCompactionFailed,
 		FromStates: []State{StateStreaming, StateStopping},
 		FactKeys:   []string{"session_id", "turn_id", "reason", "duration_ms"},
 		Audit: &AuditSpec{
@@ -164,7 +169,7 @@ var factRegistry = map[FactKind]FactSpec{
 		},
 	},
 	FactRunStopping: {
-		CountsAs: KindRun, WireVisible: true,
+		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventTurnStopping,
 		FromStates: []State{StateTurnStarted, StateStreaming}, ToState: StateStopping,
 		Audit: &AuditSpec{
 			Event: "turn_stopping", Status: "stopping", Topic: "turn",
@@ -173,7 +178,7 @@ var factRegistry = map[FactKind]FactSpec{
 		},
 	},
 	FactRunCompleted: {
-		CountsAs: KindRun, WireVisible: true,
+		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventTurnCompleted,
 		FromStates: []State{StateStreaming, StateStopping}, ToState: StateCompleted,
 		FactKeys: []string{"reason", "summary"},
 		Audit: &AuditSpec{
@@ -183,7 +188,7 @@ var factRegistry = map[FactKind]FactSpec{
 		},
 	},
 	FactRunStopped: {
-		CountsAs: KindRun, WireVisible: true,
+		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventTurnStopped,
 		FromStates: []State{StateStopping}, ToState: StateStopped,
 		FactKeys: []string{"reason", "summary"},
 		Audit: &AuditSpec{
@@ -193,7 +198,7 @@ var factRegistry = map[FactKind]FactSpec{
 		},
 	},
 	FactRunFailed: {
-		CountsAs: KindRun, WireVisible: true,
+		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventTurnFailed,
 		FromStates: []State{StateTurnStarted, StateStreaming, StateStopping}, ToState: StateFailed,
 		FactKeys: []string{"reason", "summary"},
 		Audit: &AuditSpec{
@@ -203,7 +208,7 @@ var factRegistry = map[FactKind]FactSpec{
 		},
 	},
 	FactRunUnknown: {
-		CountsAs: KindRun, WireVisible: true,
+		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventTurnUnknown,
 		FromStates: []State{StateTurnStarted, StateStreaming, StateStopping}, ToState: StateUnknown,
 		FactKeys: []string{"reason", "summary"},
 		Audit: &AuditSpec{
@@ -427,7 +432,47 @@ func normalizePayload(kind FactKind, spec FactSpec, raw any) (map[string]any, er
 	if err := scanForbiddenKeys(object); err != nil {
 		return nil, fmt.Errorf("%w: fact %s payload: %w", ErrInvalid, kind, err)
 	}
+	if err := validateFactSemantics(kind, object); err != nil {
+		return nil, err
+	}
 	return object, nil
+}
+
+// validateFactSemantics applies the contracts-owned structured fact checks
+// that cannot be expressed by the flat key set alone.
+func validateFactSemantics(kind FactKind, payload map[string]any) error {
+	if kind != FactPolicyDecision {
+		return nil
+	}
+	rawRef, ok := payload["capability_ref"]
+	if !ok {
+		return fmt.Errorf("%w: policy.decision requires capability_ref", ErrInvalid)
+	}
+	encoded, err := json.Marshal(rawRef)
+	if err != nil {
+		return fmt.Errorf("%w: capability_ref is not JSON encodable: %v", ErrInvalid, err)
+	}
+	var ref contracts.CapabilityToolRef
+	if err := json.Unmarshal(encoded, &ref); err != nil {
+		return fmt.Errorf("%w: capability_ref does not match contracts.CapabilityToolRef: %v", ErrInvalid, err)
+	}
+	if err := ref.Validate(); err != nil {
+		return fmt.Errorf("%w: capability_ref: %v", ErrInvalid, err)
+	}
+	digest, _ := payload["capability_digest"].(string)
+	if digest == "" || digest != ref.Digest {
+		return fmt.Errorf("%w: capability_digest must equal capability_ref.digest", ErrInvalid)
+	}
+	if rawTool, present := payload["tool"]; present {
+		tool, ok := rawTool.(string)
+		if !ok || tool != ref.ToolName {
+			return fmt.Errorf("%w: tool must equal capability_ref.tool_name", ErrInvalid)
+		}
+	}
+	if decision, _ := payload["decision"].(string); decision == "" {
+		return fmt.Errorf("%w: policy.decision requires a non-empty decision", ErrInvalid)
+	}
+	return nil
 }
 
 // scanForbiddenKeys recursively refuses credential-shaped keys in nested
@@ -464,8 +509,8 @@ func validateEvidence(kind FactKind, spec FactSpec, refs []EvidenceRef) ([]Evide
 	}
 	out := make([]EvidenceRef, 0, len(refs))
 	for i, ref := range refs {
-		if strings.TrimSpace(ref.Kind) == "" || strings.TrimSpace(ref.Ref) == "" {
-			return nil, fmt.Errorf("%w: fact %s evidence[%d] requires kind and ref", ErrInvalid, kind, i)
+		if !ref.Kind.Valid() || strings.TrimSpace(ref.Ref) == "" {
+			return nil, fmt.Errorf("%w: fact %s evidence[%d] requires a contracts EvidenceKind and non-empty ref", ErrInvalid, kind, i)
 		}
 		out = append(out, ref)
 	}

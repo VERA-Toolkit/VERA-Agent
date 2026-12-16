@@ -171,6 +171,112 @@ func TestJournalPGStopCancel(t *testing.T) {
 	if err != nil || receipt3.Outcome != journal.StopStopped {
 		t.Fatalf("Stop after stopped = %+v, %v", receipt3, err)
 	}
+
+	// Concurrent Stop vs Finish(completed): the row lock serializes them; a
+	// completed winner is never rewritten and only one terminal fact/outbox
+	// pair exists. If Stop committed first, it recorded stop-requested and
+	// completion still wins; if Finish committed first, Stop sees already-finished.
+	run3 := mustStart(t, js, newStartSpec(scope, fence, at))
+	ref3 := journal.StreamRef{Kind: journal.KindRun, ID: run3.ID}
+	mustStreaming(t, js, fence, ref3, at)
+	var (
+		wg          sync.WaitGroup
+		stopReceipt journal.StopReceipt
+		stopErr     error
+		finRes3     journal.FinishResult
+		finErr3     error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		stopReceipt, stopErr = js.RequestStop(ctx, fence, ref3, "race-stop")
+	}()
+	go func() {
+		defer wg.Done()
+		finRes3, finErr3 = js.Finish(ctx, fence, ref3, journal.Outcome{
+			Terminal: journal.TerminalCompleted, Reason: "done", OpKey: "race-finish",
+		})
+	}()
+	wg.Wait()
+	if stopErr != nil {
+		t.Fatalf("concurrent RequestStop error: %v", stopErr)
+	}
+	if finErr3 != nil || finRes3.State != journal.StateCompleted {
+		t.Fatalf("concurrent Finish(completed) = %+v, %v", finRes3, finErr3)
+	}
+	if stopReceipt.Outcome != journal.StopRequested && stopReceipt.Outcome != journal.StopAlreadyFinished {
+		t.Fatalf("concurrent Stop outcome = %q; want stop-requested or already-finished", stopReceipt.Outcome)
+	}
+	view3, _ := js.Get(ctx, ref3)
+	if view3.State != journal.StateCompleted {
+		t.Fatalf("state after concurrent Stop/completed = %s; want completed", view3.State)
+	}
+	stopping3 := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid AND kind='run.stopping'`, run3.ID)
+	if stopReceipt.Outcome == journal.StopRequested && stopping3 != 1 {
+		t.Fatalf("stop-requested receipt but stopping facts = %d; want 1", stopping3)
+	}
+	if stopReceipt.Outcome == journal.StopAlreadyFinished && stopping3 != 0 {
+		t.Fatalf("already-finished receipt but stopping facts = %d; want 0", stopping3)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid AND kind IN ('run.completed','run.stopped','run.failed','run.unknown')`, run3.ID); got != 1 {
+		t.Fatalf("concurrent terminal facts = %d; want 1", got)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_outbox o JOIN agent.journal_facts f ON f.stream_id=o.stream_id AND f.seq=o.fact_seq WHERE o.stream_id=$1::uuid AND f.kind IN ('run.completed','run.stopped','run.failed','run.unknown')`, run3.ID); got != 1 {
+		t.Fatalf("concurrent terminal outbox rows = %d; want 1", got)
+	}
+
+	// A Stop request whose cancellation is never confirmed is recovered by a
+	// fenced new owner as unknown, never as stopped.
+	scopeCancel := ej1Scope(t)
+	jsA2 := NewJournal(p, WithJournalClock(clock.Now), WithOwnerHealthInterval(20*time.Millisecond))
+	t.Cleanup(func() { _ = jsA2.Close() })
+	fenceA2 := mustAcquire(t, jsA2, scopeCancel)
+	run4 := mustStart(t, jsA2, newStartSpec(scopeCancel, fenceA2, at))
+	ref4 := journal.StreamRef{Kind: journal.KindRun, ID: run4.ID}
+	mustStreaming(t, jsA2, fenceA2, ref4, at)
+	if _, err := jsA2.RequestStop(ctx, fenceA2, ref4, "cancel-unconfirmed"); err != nil {
+		t.Fatalf("RequestStop before owner loss: %v", err)
+	}
+	if err := jsA2.Close(); err != nil {
+		t.Fatalf("close owner before recovery: %v", err)
+	}
+	jsB2 := NewJournal(p, WithJournalClock(clock.Now), WithOwnerHealthInterval(20*time.Millisecond))
+	t.Cleanup(func() { _ = jsB2.Close() })
+	fenceB2, err := jsB2.AcquireOwner(ctx, scopeCancel)
+	if err != nil {
+		t.Fatalf("AcquireOwner for recovery: %v", err)
+	}
+	if n, err := jsB2.RecoverOpen(ctx, fenceB2, at); err != nil || n != 1 {
+		t.Fatalf("RecoverOpen after unconfirmed cancel = %d, %v; want 1", n, err)
+	}
+	view4, _ := jsB2.Get(ctx, ref4)
+	if view4.State != journal.StateUnknown {
+		t.Fatalf("unconfirmed cancel recovered state = %s; want unknown", view4.State)
+	}
+	facts4, _ := jsB2.Facts(ctx, ref4, 0)
+	last4 := facts4[len(facts4)-1]
+	if last4.Kind != journal.FactRunUnknown {
+		t.Fatalf("recovered terminal kind = %s; want run.unknown", last4.Kind)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid AND kind='run.stopped'`, run4.ID); got != 0 {
+		t.Fatalf("unconfirmed cancel produced run.stopped facts: %d", got)
+	}
+	factsAfterUnknown := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, run4.ID)
+	opsBeforeStop := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_ops WHERE stream_id=$1::uuid`, run4.ID)
+	// The recovered stream still carries the old owner_epoch, so a write from
+	// the new epoch owner other than RecoverOpen remains fenced (R1/D8).
+	if _, err := jsB2.RequestStop(ctx, fenceB2, ref4, "stop-after-unknown"); !errors.Is(err, journal.ErrFenced) {
+		t.Fatalf("Stop on old-epoch recovered stream = %v; want ErrFenced", err)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, run4.ID); got != factsAfterUnknown {
+		t.Fatalf("fenced Stop after unknown appended facts: %d -> %d", factsAfterUnknown, got)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_ops WHERE stream_id=$1::uuid`, run4.ID); got != opsBeforeStop {
+		t.Fatalf("fenced Stop after unknown appended ops: %d -> %d", opsBeforeStop, got)
+	}
+	if view4b, _ := jsB2.Get(ctx, ref4); view4b.State != journal.StateUnknown {
+		t.Fatalf("Stop receipt rewrote unknown state: %s", view4b.State)
+	}
 }
 
 func TestJournalPGUnknownRecovery(t *testing.T) {
@@ -292,11 +398,19 @@ func TestJournalPGFencing(t *testing.T) {
 	at := clock.Now()
 	scope := ej1Scope(t)
 	fenceA := mustAcquire(t, jsA, scope)
-	runA := mustStart(t, jsA, newStartSpec(scope, fenceA, at))
+	startSpecA := newStartSpec(scope, fenceA, at)
+	runA := mustStart(t, jsA, startSpecA)
+	if replay, err := jsA.Start(ctx, startSpecA); err != nil || !replay.Replayed || replay.Stream.ID != runA.ID {
+		t.Fatalf("same-epoch Start replay = %+v, %v", replay, err)
+	}
 	refA := journal.StreamRef{Kind: journal.KindRun, ID: runA.ID}
-	caseA, err := jsA.OpenCase(ctx, journal.CaseSpec{Fence: fenceA, Scope: scope, ExternalKey: "case-" + ej1UUID(t)})
+	caseSpecA := journal.CaseSpec{Fence: fenceA, Scope: scope, ExternalKey: "case-" + ej1UUID(t)}
+	caseA, err := jsA.OpenCase(ctx, caseSpecA)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if replay, err := jsA.OpenCase(ctx, caseSpecA); err != nil || !replay.Replayed || replay.Stream.ID != caseA.Stream.ID {
+		t.Fatalf("same-epoch OpenCase replay = %+v, %v", replay, err)
 	}
 	caseRefA := journal.StreamRef{Kind: journal.KindCase, ID: caseA.Stream.ID}
 	mustRecord(t, jsA, fenceA, caseRefA, "tier-a", journal.FactDraft{Kind: journal.FactPolicyTierDeclared, At: at,
@@ -380,6 +494,20 @@ func TestJournalPGFencing(t *testing.T) {
 	_, err = jsB.AppendCaseTx(ctx, tx, fenceB, caseRefA, "b-tx", tierFact)
 	_ = tx.Rollback(ctx)
 	assertFenced("new owner AppendCaseTx on old-epoch case", err)
+	// Replaying an old-epoch Start/OpenCase under the new owner fence must not
+	// report Replayed=true: the existing stream's owner_epoch is stale.
+	tracesBefore := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_traces`)
+	replayStartB := startSpecA
+	replayStartB.Fence = fenceB
+	_, err = jsB.Start(ctx, replayStartB)
+	assertFenced("new owner replay of old-epoch Start", err)
+	replayCaseB := caseSpecA
+	replayCaseB.Fence = fenceB
+	_, err = jsB.OpenCase(ctx, replayCaseB)
+	assertFenced("new owner replay of old-epoch OpenCase", err)
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_traces`); got != tracesBefore {
+		t.Fatalf("failed replay created traces: %d -> %d", tracesBefore, got)
+	}
 	if got := snapshot(refA.ID); got != beforeRun {
 		t.Fatalf("new owner changed old run rows: %v -> %v", beforeRun, got)
 	}
@@ -412,23 +540,16 @@ func TestJournalPGFencing(t *testing.T) {
 		t.Fatal("dedicated owner connection not found")
 	}
 	pid := entry.conn.PgConn().PID()
+	beforeD := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, runD.ID)
 	if _, err := p.pool.Exec(ctx, `SELECT pg_terminate_backend($1)`, int32(pid)); err != nil {
 		t.Fatalf("terminate owner backend: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	var lostErr error
-	for time.Now().Before(deadline) {
-		_, lostErr = jsD.Record(ctx, fenceD, refD, "", journal.FactDraft{Kind: journal.FactModelDispatched, At: at, Payload: map[string]any{"attempt": 1}})
-		if lostErr != nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	// Wait for the server to confirm the session lock is gone, then the very
+	// first write must fail closed (never retry-loop until the watcher catches up).
+	waitOwnerLockReleased(t, p, int32(pid))
+	if _, err := jsD.Record(ctx, fenceD, refD, "", journal.FactDraft{Kind: journal.FactModelDispatched, At: at, Payload: map[string]any{"attempt": 1}}); !errors.Is(err, journal.ErrFenced) {
+		t.Fatalf("first write after server lock release = %v; want ErrFenced", err)
 	}
-	if !errors.Is(lostErr, journal.ErrFenced) {
-		t.Fatalf("write after lock loss = %v; want ErrFenced", lostErr)
-	}
-	beforeD := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, runD.ID)
-	time.Sleep(60 * time.Millisecond)
 	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, runD.ID); got != beforeD {
 		t.Fatal("lost owner kept writing")
 	}
@@ -442,6 +563,38 @@ func TestJournalPGFencing(t *testing.T) {
 	runD2 := mustStart(t, jsD, newStartSpec(scope2, fenceD2, at))
 	if runD2.OwnerEpoch != fenceD2.Epoch {
 		t.Fatalf("stream after re-acquire owner_epoch=%d; want %d", runD2.OwnerEpoch, fenceD2.Epoch)
+	}
+
+	// AcquireOwner early-return path: no watcher tick (long interval) and the
+	// dedicated connection's server lock is gone. The next AcquireOwner must
+	// verify synchronously and return a fresh epoch, never the stale fence.
+	scope5 := ej1Scope(t)
+	jsG := NewJournal(p, WithJournalClock(clock.Now), WithOwnerHealthInterval(time.Hour))
+	t.Cleanup(func() { _ = jsG.Close() })
+	fenceG := mustAcquire(t, jsG, scope5)
+	runG := mustStart(t, jsG, newStartSpec(scope5, fenceG, at))
+	refG := journal.StreamRef{Kind: journal.KindRun, ID: runG.ID}
+	jsG.mu.Lock()
+	entryG := jsG.owners[scope5]
+	jsG.mu.Unlock()
+	if entryG == nil || entryG.conn == nil {
+		t.Fatal("dedicated owner connection not found for scope5")
+	}
+	pidG := entryG.conn.PgConn().PID()
+	beforeG := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, runG.ID)
+	if _, err := p.pool.Exec(ctx, `SELECT pg_terminate_backend($1)`, int32(pidG)); err != nil {
+		t.Fatalf("terminate owner backend (scope5): %v", err)
+	}
+	waitOwnerLockReleased(t, p, int32(pidG))
+	fenceG2, err := jsG.AcquireOwner(ctx, scope5)
+	if err != nil || fenceG2.Epoch <= fenceG.Epoch {
+		t.Fatalf("AcquireOwner after lock loss = %+v, %v; want fresh epoch > %d", fenceG2, err, fenceG.Epoch)
+	}
+	if _, err := jsG.Record(ctx, fenceG, refG, "", journal.FactDraft{Kind: journal.FactModelDispatched, At: at, Payload: map[string]any{"attempt": 1}}); !errors.Is(err, journal.ErrFenced) {
+		t.Fatalf("Record with stale fence after lock loss = %v; want ErrFenced", err)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, runG.ID); got != beforeG {
+		t.Fatalf("stale owner wrote after lock loss: %d -> %d", beforeG, got)
 	}
 
 	// DB-level fencing branch: the local owner still believes it is live, but
@@ -487,6 +640,29 @@ func TestJournalPGFencing(t *testing.T) {
 	}
 	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, runF.ID); got != beforeF {
 		t.Fatalf("stream owner_epoch mismatch wrote facts: %d -> %d", beforeF, got)
+	}
+}
+
+// waitOwnerLockReleased polls the server-side pg_locks view until the given
+// backend holds no granted advisory lock, or fails after a bounded wait.
+func waitOwnerLockReleased(t *testing.T, p *Pool, pid int32) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var stillLocked bool
+		if err := p.pool.QueryRow(context.Background(), `SELECT EXISTS (
+			SELECT 1 FROM pg_locks
+			WHERE pid = $1 AND locktype = 'advisory' AND granted
+		)`, pid).Scan(&stillLocked); err != nil {
+			t.Fatalf("poll server advisory lock: %v", err)
+		}
+		if !stillLocked {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("backend %d still holds its advisory lock after 3s", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

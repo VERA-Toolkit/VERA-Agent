@@ -28,7 +28,7 @@ func (s *JournalStore) Start(ctx context.Context, spec journal.StartSpec) (journ
 		return journal.StartResult{}, err
 	}
 	digest := journal.DigestStart(spec, validated)
-	if err := s.requireOwnerFence(spec.Fence); err != nil {
+	if err := s.requireOwnerFence(ctx, spec.Fence); err != nil {
 		return journal.StartResult{}, err
 	}
 	tx, err := s.pool.pool.Begin(ctx)
@@ -142,6 +142,9 @@ func (s *JournalStore) replayStart(ctx context.Context, tx pgx.Tx, spec journal.
 	if !ok || view.Kind != journal.KindRun {
 		return journal.StartResult{}, journal.ErrConflict
 	}
+	if view.OwnerEpoch != spec.Fence.Epoch {
+		return journal.StartResult{}, journal.ErrFenced
+	}
 	return journal.StartResult{Stream: view, Replayed: true}, nil
 }
 
@@ -159,7 +162,7 @@ func (s *JournalStore) OpenCase(ctx context.Context, spec journal.CaseSpec) (jou
 		return journal.OpenResult{}, err
 	}
 	digest := journal.DigestOpenCase(spec, validated)
-	if err := s.requireOwnerFence(spec.Fence); err != nil {
+	if err := s.requireOwnerFence(ctx, spec.Fence); err != nil {
 		return journal.OpenResult{}, err
 	}
 	tx, err := s.pool.pool.Begin(ctx)
@@ -201,6 +204,9 @@ func (s *JournalStore) OpenCase(ctx context.Context, spec journal.CaseSpec) (jou
 			return journal.OpenResult{}, err
 		}
 		lastSeq = plan.NextSeq - 1
+		if _, err := tx.Exec(ctx, updateStreamSeqSQL, streamID, lastSeq, ""); err != nil {
+			return journal.OpenResult{}, fmt.Errorf("%w: update case stream seq: %w", journal.ErrStore, err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return journal.OpenResult{}, fmt.Errorf("%w: commit open case: %w", journal.ErrStore, err)
@@ -235,6 +241,9 @@ func (s *JournalStore) replayOpenCase(ctx context.Context, tx pgx.Tx, spec journ
 	if !ok || view.Kind != journal.KindCase {
 		return journal.OpenResult{}, journal.ErrConflict
 	}
+	if view.OwnerEpoch != spec.Fence.Epoch {
+		return journal.OpenResult{}, journal.ErrFenced
+	}
 	return journal.OpenResult{Stream: view, Replayed: true}, nil
 }
 
@@ -255,7 +264,7 @@ func (s *JournalStore) Record(ctx context.Context, fence journal.OwnerFence, str
 		return journal.CommitResult{}, err
 	}
 	digest := journal.DigestRecord(validated)
-	if err := s.requireOwnerFence(fence); err != nil {
+	if err := s.requireOwnerFence(ctx, fence); err != nil {
 		return journal.CommitResult{}, err
 	}
 	tx, err := s.pool.pool.Begin(ctx)
@@ -368,7 +377,7 @@ func (s *JournalStore) AppendCaseTx(ctx context.Context, rawTx journal.Tx, fence
 		return journal.CommitResult{}, err
 	}
 	digest := journal.DigestRecord(validated)
-	if err := s.requireOwnerFence(fence); err != nil {
+	if err := s.requireOwnerFence(ctx, fence); err != nil {
 		return journal.CommitResult{}, err
 	}
 	return s.recordInTx(ctx, tx, fence, stream, string(op), digest, validated)
@@ -394,7 +403,7 @@ func (s *JournalStore) Finish(ctx context.Context, fence journal.OwnerFence, str
 		return journal.FinishResult{}, err
 	}
 	digest := journal.DigestFinish(out)
-	if err := s.requireOwnerFence(fence); err != nil {
+	if err := s.requireOwnerFence(ctx, fence); err != nil {
 		return journal.FinishResult{}, err
 	}
 	tx, err := s.pool.pool.Begin(ctx)

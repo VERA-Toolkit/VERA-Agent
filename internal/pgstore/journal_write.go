@@ -118,7 +118,10 @@ type lockedStream struct {
 // resolveTrace returns the trace id for a Start/OpenCase command and inserts
 // the trace row if it does not exist yet. It intentionally does not lock the
 // trace row: the global lock order is owners -> streams -> traces, so the
-// trace row is locked only after the stream row exists.
+// trace row is locked only after the stream row exists. The INSERT ... ON
+// CONFLICT DO NOTHING only ensures the trace row exists; it takes no FOR UPDATE
+// row lock, so a concurrent same-trace Start/OpenCase still acquires rows in
+// owners -> streams -> traces order.
 func resolveTrace(ctx context.Context, tx pgx.Tx, spec journal.TraceSpec, now time.Time) (string, error) {
 	traceID := spec.ID
 	if traceID == "" {
@@ -372,8 +375,8 @@ type finishOpResult struct {
 	State        string `json:"state"`
 }
 
-func (s *JournalStore) requireOwnerFence(fence journal.OwnerFence) error {
-	_, err := s.requireOwned(fence)
+func (s *JournalStore) requireOwnerFence(ctx context.Context, fence journal.OwnerFence) error {
+	_, err := s.requireOwned(ctx, fence)
 	return err
 }
 

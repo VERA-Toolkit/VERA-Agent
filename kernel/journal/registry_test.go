@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 var testAt = time.Date(2026, 12, 16, 10, 0, 0, 123456000, time.UTC)
@@ -361,7 +363,7 @@ func TestCanonicalDigestsAreStable(t *testing.T) {
 	if DigestRecord(f1) == DigestRecord(f3) {
 		t.Fatal("different payload produced the same digest")
 	}
-	out := Outcome{Terminal: TerminalCompleted, Reason: "done", Summary: "s", OpKey: "op", Evidence: []EvidenceRef{{Kind: "k", Ref: "r"}}}
+	out := Outcome{Terminal: TerminalCompleted, Reason: "done", Summary: "s", OpKey: "op", Evidence: []EvidenceRef{{Kind: contracts.EvidencePrecheck, Ref: "r"}}}
 	if DigestFinish(out) != DigestFinish(out) {
 		t.Fatal("Finish digest is not stable")
 	}

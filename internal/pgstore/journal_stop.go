@@ -31,7 +31,7 @@ func (s *JournalStore) RequestStop(ctx context.Context, fence journal.OwnerFence
 		return journal.StopReceipt{}, fmt.Errorf("%w: operation id is required", journal.ErrInvalid)
 	}
 	digest := journal.DigestStop(operationID)
-	if err := s.requireOwnerFence(fence); err != nil {
+	if err := s.requireOwnerFence(ctx, fence); err != nil {
 		return journal.StopReceipt{}, err
 	}
 	tx, err := s.pool.pool.Begin(ctx)
@@ -149,6 +149,14 @@ func stopOutcomeForTerminal(state journal.State) journal.StopOutcome {
 // current owner epoch and that are still active; each stream is its own
 // transaction (terminal fact + outbox). Case streams, current-epoch streams
 // and already-terminal streams are never touched.
+//
+// This is a system path without a caller operation key: it writes no
+// journal_ops receipt and returns only the recovered count. After recovery the
+// stream still carries the old owner_epoch: Finish is refused as already
+// terminal (after the fence check), and any other new-epoch write, including
+// RequestStop, remains fenced with ErrFenced under R1. RequestStop stores a
+// stop-unknown receipt only for a terminal unknown stream owned by the
+// current fence.
 func (s *JournalStore) RecoverOpen(ctx context.Context, fence journal.OwnerFence, at time.Time) (int, error) {
 	if err := s.requireConnected(); err != nil {
 		return 0, err
@@ -156,7 +164,7 @@ func (s *JournalStore) RecoverOpen(ctx context.Context, fence journal.OwnerFence
 	if at.IsZero() {
 		return 0, fmt.Errorf("%w: RecoverOpen requires a non-zero at timestamp", journal.ErrInvalid)
 	}
-	if err := s.requireOwnerFence(fence); err != nil {
+	if err := s.requireOwnerFence(ctx, fence); err != nil {
 		return 0, err
 	}
 	var epoch int64

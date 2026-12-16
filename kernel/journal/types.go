@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // StreamKind is the closed stream population: run streams have the run state
@@ -51,59 +53,38 @@ const (
 	FactPolicyTierDeclared FactKind = "policy.tier_declared"
 )
 
-// State is the run stream state. The spellings match the frozen run wire
-// vocabulary; terminal states are completed, stopped, failed and unknown.
-type State string
+// State is the run stream state, owned by vera-core/contracts. Journal code
+// uses the contracts type and constants directly (alias, not a second
+// vocabulary); terminal states are completed, stopped, failed and unknown.
+type State = contracts.RunState
 
 const (
-	StateTurnStarted State = "turn-started"
-	StateStreaming   State = "streaming"
-	StateStopping    State = "stopping"
-	StateCompleted   State = "completed"
-	StateStopped     State = "stopped"
-	StateFailed      State = "failed"
-	StateUnknown     State = "unknown"
+	StateTurnStarted = contracts.RunStateTurnStarted
+	StateStreaming   = contracts.RunStateStreaming
+	StateStopping    = contracts.RunStateStopping
+	StateCompleted   = contracts.RunStateCompleted
+	StateStopped     = contracts.RunStateStopped
+	StateFailed      = contracts.RunStateFailed
+	StateUnknown     = contracts.RunStateUnknown
 )
-
-// Valid reports whether s is one of the seven run states.
-func (s State) Valid() bool {
-	switch s {
-	case StateTurnStarted, StateStreaming, StateStopping, StateCompleted, StateStopped, StateFailed, StateUnknown:
-		return true
-	default:
-		return false
-	}
-}
-
-// Terminal reports whether s is a terminal run state.
-func (s State) Terminal() bool {
-	switch s {
-	case StateCompleted, StateStopped, StateFailed, StateUnknown:
-		return true
-	default:
-		return false
-	}
-}
-
-// Active reports whether s is a non-terminal run state.
-func (s State) Active() bool { return s.Valid() && !s.Terminal() }
 
 // Terminal outcomes accepted by Finish.
 const (
-	TerminalCompleted = "completed"
-	TerminalStopped   = "stopped"
-	TerminalFailed    = "failed"
-	TerminalUnknown   = "unknown"
+	TerminalCompleted = string(contracts.RunStateCompleted)
+	TerminalStopped   = string(contracts.RunStateStopped)
+	TerminalFailed    = string(contracts.RunStateFailed)
+	TerminalUnknown   = string(contracts.RunStateUnknown)
 )
 
-// StopOutcome is the honest outcome of one idempotent Stop request.
-type StopOutcome string
+// StopOutcome is the honest outcome of one idempotent Stop request, owned by
+// vera-core/contracts.
+type StopOutcome = contracts.StopOutcome
 
 const (
-	StopRequested       StopOutcome = "stop-requested"
-	StopAlreadyFinished StopOutcome = "already-finished"
-	StopStopped         StopOutcome = "stopped"
-	StopUnknown         StopOutcome = "stop-unknown"
+	StopRequested       = contracts.StopOutcomeRequested
+	StopAlreadyFinished = contracts.StopOutcomeAlreadyFinished
+	StopStopped         = contracts.StopOutcomeStopped
+	StopUnknown         = contracts.StopOutcomeUnknown
 )
 
 // TraceID is the canonical lowercase UUID of an audit trace.
@@ -118,11 +99,16 @@ type StreamRef struct {
 	ID   string
 }
 
+// EvidenceKind is the closed evidence vocabulary owned by contracts.
+type EvidenceKind = contracts.EvidenceKind
+
 // EvidenceRef is an opaque reference to evidence, never evidence body text.
+// Kind uses the contracts EvidenceKind vocabulary; SHA256 is the journal's
+// optional content digest for the referenced evidence, not evidence content.
 type EvidenceRef struct {
-	Kind   string `json:"kind"`
-	Ref    string `json:"ref"`
-	SHA256 string `json:"sha256,omitempty"`
+	Kind   contracts.EvidenceKind `json:"kind"`
+	Ref    string                 `json:"ref"`
+	SHA256 string                 `json:"sha256,omitempty"`
 }
 
 // FactDraft is one fact a caller asks the journal to append. At must be
@@ -138,7 +124,11 @@ type FactDraft struct {
 // TraceSpec creates a new trace when ID is empty, or joins (or creates) the
 // trace named by ID. ParentSignalID optionally overrides the default causal
 // parent (the previous committed outbox signal of the trace) for the first
-// projected fact of this command.
+// projected fact of this command; later facts always default to the previous
+// outbox signal. ParentSignalID is trusted causal metadata (an earlier outbox
+// signal of the same trace or an external pre-existing signal such as a group
+// dispatch); EJ-1 validates its UUID syntax but does not cross-check that it
+// already exists in signal_log.
 type TraceSpec struct {
 	ID             string
 	ParentSignalID string

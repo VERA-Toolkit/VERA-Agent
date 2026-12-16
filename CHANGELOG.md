@@ -14,10 +14,19 @@
   implements the PostgreSQL adapter, fenced recovery and dedicated-connection
   ownership lock, and `internal/journalaudit` projects committed outbox rows
   onto the existing `signal.signal_log` writer with the frozen signal id,
-  timestamp and payload. Real PostgreSQL tests cover atomic commit, terminal
-  uniqueness, Stop/Cancel, fenced unknown recovery, stale fences and lock loss,
+  timestamp and payload. The journal core consumes the merged public
+  `github.com/VERA-Toolkit/VERA-Core/contracts` module
+  (`v0.0.0-20261216020036-104c61269ea0`): run state and stop outcome constants
+  are contracts aliases, evidence kinds are contracts `EvidenceKind`, registry
+  wire events are contracts `EventType`s, and `policy.decision` validates
+  `capability_ref` against `contracts.CapabilityToolRef`. Real PostgreSQL tests
+  cover atomic commit including mid-transaction rollback, terminal uniqueness,
+  Stop/Cancel concurrency, fenced unknown recovery, stale fences (including
+  replay and DB/stream epoch mismatch) and immediate lock-loss fail-closed,
   audit gap/retry, projection crash/ambiguous commit, policy decision audit
-  ids, idempotency conflicts, concurrent lock order and delta non-projection;
+  ids, idempotency conflicts, concurrent lock order, delta non-projection and
+  host/task policy tier declarations; `TestJournalPGParentSignalBoundary`
+  pins explicit-parent boundaries;
   `TestJournalPGAppRoleGrants` additionally exercises the restricted app-role
   journal write/read grants and proves facts/ops UPDATE/DELETE are denied.
 

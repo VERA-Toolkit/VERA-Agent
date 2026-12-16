@@ -349,6 +349,55 @@ func TestJournalPGAtomicCommit(t *testing.T) {
 	if got, _ := js.Get(ctx, run); got.State != journal.StateStreaming {
 		t.Fatalf("rejected opener changed state: %s", got.State)
 	}
+	// Mid-transaction failure after the fact row is inserted but before its
+	// outbox row commits: the trigger rejects the outbox INSERT, so stream,
+	// fact, evidence and outbox must all roll back together (no partial seq).
+	if _, err := p.pool.Exec(ctx, `CREATE OR REPLACE FUNCTION agent.ej1_fail_model_outbox()
+		RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+			IF NEW.topic = 'model' THEN RAISE EXCEPTION 'injected outbox insert failure'; END IF;
+			RETURN NEW;
+		END $$`); err != nil {
+		t.Fatalf("create outbox failure function: %v", err)
+	}
+	if _, err := p.pool.Exec(ctx, `CREATE TRIGGER ej1_fail_model_outbox BEFORE INSERT ON agent.journal_outbox
+		FOR EACH ROW EXECUTE FUNCTION agent.ej1_fail_model_outbox()`); err != nil {
+		t.Fatalf("create outbox failure trigger: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = p.pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS ej1_fail_model_outbox ON agent.journal_outbox`)
+		_, _ = p.pool.Exec(context.Background(), `DROP FUNCTION IF EXISTS agent.ej1_fail_model_outbox()`)
+	})
+	beforeMidFacts := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, stream.ID)
+	beforeMidOutbox := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_outbox WHERE stream_id=$1::uuid`, stream.ID)
+	beforeMidOrdinal := traceNextOrdinal(t, p, stream.TraceID)
+	_, midErr := js.Record(ctx, fence, run, "mid-fail", journal.FactDraft{
+		Kind: journal.FactModelDispatched, At: at, Payload: map[string]any{"attempt": 9},
+		Evidence: []journal.EvidenceRef{{Kind: "precheck", Ref: "rollback-ref"}},
+	})
+	if !errors.Is(midErr, journal.ErrStore) {
+		t.Fatalf("mid-transaction outbox failure = %v; want ErrStore", midErr)
+	}
+	if _, err := p.pool.Exec(ctx, `DROP TRIGGER ej1_fail_model_outbox ON agent.journal_outbox`); err != nil {
+		t.Fatalf("drop outbox failure trigger: %v", err)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid`, stream.ID); got != beforeMidFacts {
+		t.Fatalf("mid-transaction rollback left facts: %d -> %d", beforeMidFacts, got)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_outbox WHERE stream_id=$1::uuid`, stream.ID); got != beforeMidOutbox {
+		t.Fatalf("mid-transaction rollback left outbox rows: %d -> %d", beforeMidOutbox, got)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_facts WHERE stream_id=$1::uuid AND evidence::text LIKE '%rollback-ref%'`, stream.ID); got != 0 {
+		t.Fatalf("mid-transaction rollback left evidence refs: %d", got)
+	}
+	if got := traceNextOrdinal(t, p, stream.TraceID); got != beforeMidOrdinal {
+		t.Fatalf("mid-transaction rollback consumed ordinal: %d -> %d", beforeMidOrdinal, got)
+	}
+	if got, _ := js.Get(ctx, run); got.LastSeq != 4 || got.State != journal.StateStreaming {
+		t.Fatalf("mid-transaction rollback changed stream: %+v", got)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_ops WHERE stream_id=$1::uuid AND op_key='mid-fail'`, stream.ID); got != 0 {
+		t.Fatalf("mid-transaction rollback left op receipt: %d", got)
+	}
 	fin, err := js.Finish(ctx, fence, run, journal.Outcome{
 		Terminal: journal.TerminalCompleted, Reason: "done", Summary: "summary", OpKey: "fin-1",
 		Evidence: []journal.EvidenceRef{{Kind: "verification", Ref: "v-1"}},
@@ -381,6 +430,19 @@ func TestJournalPGAtomicCommit(t *testing.T) {
 		t.Fatal("terminal state without terminal_seq was accepted")
 	} else if !containsText(err.Error(), "journal_stream_terminal_chk") {
 		t.Fatalf("terminal state CHECK error = %v", err)
+	}
+	// FK branch: terminal state with a terminal_seq that does not exist in this
+	// stream (first stream's seq 5 belongs to another stream) is refused by the
+	// composite foreign key, not just the terminal CHECK.
+	if _, err := p.pool.Exec(ctx, `UPDATE agent.journal_streams SET state = 'failed', terminal_seq = 5 WHERE stream_id = $1::uuid`, second.ID); err == nil {
+		t.Fatal("terminal_seq referencing another stream's fact was accepted")
+	} else if !containsText(err.Error(), "journal_stream_terminal_fk") {
+		t.Fatalf("terminal_seq FK error = %v; want journal_stream_terminal_fk", err)
+	}
+	if _, err := p.pool.Exec(ctx, `UPDATE agent.journal_streams SET state = 'failed', terminal_seq = 999 WHERE stream_id = $1::uuid`, second.ID); err == nil {
+		t.Fatal("terminal_seq referencing a nonexistent fact was accepted")
+	} else if !containsText(err.Error(), "journal_stream_terminal_fk") {
+		t.Fatalf("terminal_seq FK error = %v; want journal_stream_terminal_fk", err)
 	}
 	if _, err := p.pool.Exec(ctx, `UPDATE agent.journal_facts SET payload = '{}'::jsonb WHERE stream_id = $1::uuid AND seq = 1`, stream.ID); err == nil || !containsText(err.Error(), "append-only") {
 		t.Fatalf("facts UPDATE trigger did not fire: %v", err)

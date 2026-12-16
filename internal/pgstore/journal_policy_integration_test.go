@@ -282,6 +282,7 @@ func TestJournalPGConcurrentLockOrder(t *testing.T) {
 	caseRef := journal.StreamRef{Kind: journal.KindCase, ID: opened.Stream.ID}
 	ctxTimeout, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	started := time.Now()
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
 	wg.Add(2)
@@ -298,7 +299,6 @@ func TestJournalPGConcurrentLockOrder(t *testing.T) {
 		_, err := js.Record(ctxTimeout, fence, caseRef, "case-r", tierFactDraft(at, scope))
 		errs <- err
 	}()
-	started := time.Now()
 	wg.Wait()
 	elapsed := time.Since(started)
 	close(errs)
@@ -307,8 +307,8 @@ func TestJournalPGConcurrentLockOrder(t *testing.T) {
 			t.Fatalf("concurrent Record failed: %v", err)
 		}
 	}
-	if elapsed > 5*time.Second {
-		t.Fatalf("concurrent same-trace commits took %s", elapsed)
+	if elapsed > 3*time.Second || ctxTimeout.Err() != nil {
+		t.Fatalf("concurrent same-trace commits took %s (ctx err=%v); want a bounded lock wait, not a timeout", elapsed, ctxTimeout.Err())
 	}
 	outbox := allOutboxRows(t, p, run.TraceID)
 	if len(outbox) != 4 {
