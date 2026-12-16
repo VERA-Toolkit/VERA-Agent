@@ -81,6 +81,10 @@ type M3HostConfig struct {
 	// RunCounters exposes the task-bound run model/tool calls through GET
 	// /health. They are the same shared counters the M1 service reports.
 	RunCounters runflow.Counters
+	// Thinking is the trusted host thinking policy of the task-bound runs
+	// (model.replied reasoning capture/binding, SL2-a). The zero value is the
+	// contract default disabled; an enabled snapshot requires low/high/max.
+	Thinking runflow.ThinkingSnapshot
 	// Shell is the optional bounded shell-tool grant of the task-bound runs.
 	// nil means the shell tool is not exposed at all (the default): the model
 	// never sees it and the permit never lists it. A non-nil grant is explicit
@@ -146,6 +150,9 @@ func (c *M3HostConfig) validate() error {
 	}
 	if err := c.VerifyManifest.Validate(); err != nil {
 		return fmt.Errorf("devhttp: M3 verification manifest is invalid: %w", err)
+	}
+	if _, err := c.Thinking.Normalized(); err != nil {
+		return fmt.Errorf("devhttp: M3 thinking configuration is invalid: %w", err)
 	}
 	if c.Shell != nil {
 		if err := shelltool.ValidateGrant(*c.Shell); err != nil {
@@ -346,13 +353,16 @@ func (h *handler) m3TaskState(w http.ResponseWriter, r *http.Request) (*m3TaskSt
 	}
 	if handle == nil {
 		// A task recovered from a durable journal has no process-local worktree
-		// handle after a restart. Retire it explicitly and report the same
-		// unknown_task gap as before instead of pretending it is live.
+		// handle when the startup recovery pass could not rebuild it. A read
+		// never retires the task: report an explicit recovery_unavailable gap
+		// with the bounded process-local reason and leave durable facts intact.
 		if domain.Recovered {
-			if err := h.cc.Abandon(r.Context(), id); err != nil {
-				h.writeM3StorageUnknown(w, "m3-task")
-				return nil, false
+			reason, ok := h.cc.RecoveryUnavailable(id)
+			if !ok || reason == "" {
+				reason = "recovery_unavailable"
 			}
+			writeM3RecoveryUnavailable(w, reason)
+			return nil, false
 		}
 		writeM3UnknownTask(w)
 		return nil, false
@@ -371,6 +381,20 @@ func writeM3UnknownTask(w http.ResponseWriter) {
 	writeJSON(w, http.StatusNotFound, m3GapResponse{
 		Outcome: "gap",
 		Gap:     m3GapJSON{Reason: "unknown_task"},
+	})
+}
+
+// writeM3RecoveryUnavailable writes the explicit "open but not rebuilt" gap.
+// It is distinct from unknown_task: the task is still open in the durable
+// journal and its facts were not changed; the bounded detail names the failed
+// recovery validation (worktree_missing, worktree_head_changed, ...).
+func writeM3RecoveryUnavailable(w http.ResponseWriter, reason string) {
+	if reason == "" {
+		reason = "recovery_unavailable"
+	}
+	writeJSON(w, http.StatusServiceUnavailable, m3GapResponse{
+		Outcome: "gap",
+		Gap:     m3GapJSON{Reason: "recovery_unavailable", Detail: reason},
 	})
 }
 
@@ -871,6 +895,8 @@ type m3GapResponse struct {
 
 type m3GapJSON struct {
 	Reason string `json:"reason"`
+	// Detail is the optional bounded machine-readable recovery failure class.
+	Detail string `json:"detail,omitempty"`
 }
 
 // m3EvidenceResponse is the bounded five-class evidence read.

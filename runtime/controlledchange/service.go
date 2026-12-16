@@ -86,6 +86,10 @@ type Service struct {
 	ending         map[runKey]*runCompletion
 	pendingGates   map[runKey]preparedGate
 	rollbacks      map[string]WorkspaceHandle
+	// recoveryReasons is process-local only: the bounded reason a recovered
+	// task could not be reattached to a live worktree/run handle. It is never a
+	// durable fact and never changes the replayed task snapshot.
+	recoveryReasons map[string]string
 }
 
 // reviewIntent is the durable module-side proof that a review decision record
@@ -124,17 +128,18 @@ func NewService(cfg Config) (*Service, error) {
 		cfg.Now = time.Now
 	}
 	service := &Service{
-		cfg:            cfg,
-		tasks:          make(map[string]*taskState),
-		opening:        make(map[string]bool),
-		evidence:       make(map[evidenceKey][]EvidenceRecord),
-		latest:         make(map[evidenceKey]map[EvidenceRecordKind]EvidenceRecord),
-		boundDecisions: make(map[string]bool),
-		bindingsByID:   make(map[string]ReviewBinding),
-		reviewIntents:  make(map[string]reviewIntent),
-		ending:         make(map[runKey]*runCompletion),
-		pendingGates:   make(map[runKey]preparedGate),
-		rollbacks:      make(map[string]WorkspaceHandle),
+		cfg:             cfg,
+		tasks:           make(map[string]*taskState),
+		opening:         make(map[string]bool),
+		evidence:        make(map[evidenceKey][]EvidenceRecord),
+		latest:          make(map[evidenceKey]map[EvidenceRecordKind]EvidenceRecord),
+		boundDecisions:  make(map[string]bool),
+		bindingsByID:    make(map[string]ReviewBinding),
+		reviewIntents:   make(map[string]reviewIntent),
+		ending:          make(map[runKey]*runCompletion),
+		pendingGates:    make(map[runKey]preparedGate),
+		rollbacks:       make(map[string]WorkspaceHandle),
+		recoveryReasons: make(map[string]string),
 	}
 	records, err := cfg.Store.Replay(context.Background())
 	if err != nil {
@@ -249,6 +254,7 @@ func (s *Service) replayTaskClosed(record JournalRecord) error {
 		return fmt.Errorf("task.closed does not match an open task generation")
 	}
 	delete(s.tasks, event.TaskID)
+	delete(s.recoveryReasons, event.TaskID)
 	return nil
 }
 

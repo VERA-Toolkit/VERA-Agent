@@ -66,12 +66,30 @@ var runTransitions = map[State][]State{
 var factRegistry = map[FactKind]FactSpec{
 	FactInputAccepted: {
 		CountsAs: KindRun, WireVisible: false, StartOnly: true,
-		FactKeys: []string{"kind", "content_length", "content_sha256"},
+		FactKeys: []string{
+			"kind", "content_length", "content_sha256",
+			// Controlled input binding and text (C4). Fact-plane only: the
+			// AuditSpec.Keys below is unchanged, so the admitted text and the
+			// model/protocol/thinking/tool binding never reach signal_log,
+			// run_events or the client wire.
+			"text", "history_schema", "model", "protocol_version", "thinking_mode",
+			"reasoning_effort", "tool_defs_digest", "prompt_version", "binding_digest",
+		},
 		Audit: &AuditSpec{
 			Event: "client_input_accepted", Status: "accepted", Topic: "input",
 			Source: "client", Destination: "vera-agent",
 			Keys: []string{"event", "status", "kind", "content_length"},
 		},
+	},
+	FactRunResumed: {
+		CountsAs: KindRun, WireVisible: false, StartOnly: true,
+		FromStates: []State{StateTurnStarted},
+		FactKeys: []string{
+			"from_run_id", "from_stream_id", "from_terminal_seq", "from_rounds",
+			"checkpoint_digest", "binding_digest", "root_run_id",
+		},
+		// Lineage is fact-plane only: no audit projection and no wire event.
+		Audit: nil,
 	},
 	FactRunStarted: {
 		CountsAs: KindRun, WireVisible: true, WireEvent: contracts.EventTurnStarted, StartOnly: true,
@@ -281,6 +299,9 @@ var factRegistry = map[FactKind]FactSpec{
 			"baseline_commit", "write_set", "write_set_digest", "tiers", "state",
 			"opened_at", "closed_at", "latest_run_id", "latest_operation_id", "gate",
 			"trace_id",
+			// Optional persisted worktree locator and synthetic run session (C4).
+			// Old task.opened payloads lack them and read as empty (unavailable).
+			"worktree_dir", "run_session_id",
 		},
 	},
 	FactTaskClosed: {
@@ -506,7 +527,11 @@ func normalizePayload(kind FactKind, spec FactSpec, raw any) (map[string]any, er
 // validateFactSemantics applies the contracts-owned structured fact checks
 // that cannot be expressed by the flat key set alone.
 func validateFactSemantics(kind FactKind, payload map[string]any) error {
-	if kind != FactPolicyDecision {
+	switch kind {
+	case FactRunResumed:
+		return validateRunResumedSemantics(payload)
+	case FactPolicyDecision:
+	default:
 		return nil
 	}
 	rawRef, ok := payload["capability_ref"]
@@ -543,6 +568,98 @@ func validateFactSemantics(kind FactKind, payload map[string]any) error {
 		return fmt.Errorf("%w: policy.decision requires a non-empty decision", ErrInvalid)
 	}
 	return nil
+}
+
+// validateRunResumedSemantics checks the bounded shape of the run.resumed
+// lineage fact: UUID identities, non-negative counts and sha256 digests. The
+// lineage consistency itself (predecessor stream, checkpoint, binding) is
+// verified by runflow from committed facts before any successor is started.
+func validateRunResumedSemantics(payload map[string]any) error {
+	for _, key := range []string{"from_run_id", "from_stream_id"} {
+		value, _ := payload[key].(string)
+		if !isCanonicalUUIDText(value) {
+			return fmt.Errorf("%w: run.resumed requires a canonical UUID %s", ErrInvalid, key)
+		}
+	}
+	if root, present := payload["root_run_id"]; present {
+		text, _ := root.(string)
+		if !isCanonicalUUIDText(text) {
+			return fmt.Errorf("%w: run.resumed root_run_id must be a canonical UUID when present", ErrInvalid)
+		}
+	}
+	terminalSeq, ok := nonNegativeInteger(payload["from_terminal_seq"])
+	if !ok || terminalSeq < 1 {
+		return fmt.Errorf("%w: run.resumed requires a positive from_terminal_seq", ErrInvalid)
+	}
+	if _, ok := nonNegativeInteger(payload["from_rounds"]); !ok {
+		return fmt.Errorf("%w: run.resumed requires a non-negative integer from_rounds", ErrInvalid)
+	}
+	for _, key := range []string{"checkpoint_digest", "binding_digest"} {
+		value, _ := payload[key].(string)
+		if !isSHA256DigestText(value) {
+			return fmt.Errorf("%w: run.resumed requires a sha256 %s", ErrInvalid, key)
+		}
+	}
+	return nil
+}
+
+// isCanonicalUUIDText reports whether s has the canonical 8-4-4-4-12 lowercase
+// hex UUID spelling (the journal validates the same shape at the adapter).
+func isCanonicalUUIDText(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch i {
+		case 8, 13, 18, 23:
+			if s[i] != '-' {
+				return false
+			}
+		default:
+			c := s[i]
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isSHA256DigestText reports whether s is "sha256:" followed by 64 lowercase
+// hex characters.
+func isSHA256DigestText(s string) bool {
+	const prefix = "sha256:"
+	if len(s) != len(prefix)+64 || s[:len(prefix)] != prefix {
+		return false
+	}
+	for i := len(prefix); i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// nonNegativeInteger reads a JSON number (json.Number or float64) as a
+// non-negative integer; fractional or negative values are refused.
+func nonNegativeInteger(v any) (int64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		value, err := n.Int64()
+		return value, err == nil && value >= 0
+	case float64:
+		if n < 0 || n != float64(int64(n)) {
+			return 0, false
+		}
+		return int64(n), true
+	case int:
+		return int64(n), n >= 0
+	case int64:
+		return n, n >= 0
+	default:
+		return 0, false
+	}
 }
 
 // scanForbiddenKeys recursively refuses credential-shaped keys in nested

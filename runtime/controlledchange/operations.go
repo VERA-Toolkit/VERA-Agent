@@ -178,6 +178,9 @@ func (s *Service) publishOpened(ctx context.Context, request OpenRequest, handle
 		Gate:           Gate{},
 		TraceID:        request.TraceID,
 	}
+	if locator, ok := handle.(TaskLocator); ok && locator != nil {
+		task.WorktreeDir, task.RunSessionID = locator.LocateTask()
+	}
 	if _, err := s.appendEventLocked(ctx, EventTaskOpened, task); err != nil {
 		// Ambiguous-commit recovery: the store may have committed task.opened but
 		// returned an error. A durable store that exposes the committed task.opened
@@ -311,7 +314,98 @@ func (s *Service) Close(ctx context.Context, taskID string) error {
 	}
 	s.forgetPreparedGatesLocked(taskID, generation)
 	delete(s.tasks, taskID)
+	delete(s.recoveryReasons, taskID)
 	return nil
+}
+
+// OpenTasks returns detached copies of every open task currently replayed or
+// opened in this service, ordered by task id. It is a pure read used by the
+// host's startup recovery pass; it never writes or retires a task.
+func (s *Service) OpenTasks() []Task {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Task, 0, len(s.tasks))
+	for _, state := range s.tasks {
+		if state == nil || state.workspaceClosed {
+			continue
+		}
+		out = append(out, cloneTask(state.task))
+	}
+	slices.SortFunc(out, func(a, b Task) int {
+		switch {
+		case a.TaskID < b.TaskID:
+			return -1
+		case a.TaskID > b.TaskID:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return out
+}
+
+// AttachRecoveredHandle binds a handle rebuilt by the new owner's recovery pass
+// to a replayed open task. It validates the generation and handle identity and
+// only changes process-local state: no fact is appended and the durable task
+// snapshot is untouched. Attaching the same handle twice is idempotent; a
+// different handle for an already attached task is a conflict.
+func (s *Service) AttachRecoveredHandle(taskID string, generation int64, handle WorkspaceHandle) (Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.tasks[taskID]
+	if state == nil || state.workspaceClosed {
+		return Task{}, ErrTaskNotFound
+	}
+	if state.task.Generation != generation {
+		return Task{}, fmt.Errorf("%w: recovered task generation does not match", ErrConflict)
+	}
+	if !state.task.Recovered {
+		if state.handle == handle && handle != nil {
+			return cloneTask(state.task), nil
+		}
+		return Task{}, fmt.Errorf("%w: only a recovered task accepts a recovered handle", ErrInvalid)
+	}
+	if handle == nil || handle.HandleTaskID() != taskID {
+		return Task{}, fmt.Errorf("%w: handle does not belong to the recovered task", ErrInvalid)
+	}
+	if state.handle != nil && state.handle != handle {
+		return Task{}, fmt.Errorf("%w: recovered task already has a different live handle", ErrConflict)
+	}
+	state.handle = handle
+	delete(s.recoveryReasons, taskID)
+	return cloneTask(state.task), nil
+}
+
+// MarkRecoveryUnavailable records the process-local bounded reason a recovered
+// task could not be rebuilt (missing locator, failed worktree validation,
+// unreadable run, ...). It never writes a task.closed fact, never deletes the
+// task and never changes its durable snapshot.
+func (s *Service) MarkRecoveryUnavailable(taskID string, generation int64, reason string) {
+	if strings.TrimSpace(reason) == "" {
+		reason = "recovery_unavailable"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.tasks[taskID]
+	if state == nil || state.workspaceClosed || state.handle != nil || !state.task.Recovered ||
+		state.task.Generation != generation {
+		return
+	}
+	s.recoveryReasons[taskID] = reason
+}
+
+// RecoveryUnavailable reports the bounded process-local recovery failure reason
+// of an open recovered task that has no live handle. The second result is
+// false when no failure was recorded.
+func (s *Service) RecoveryUnavailable(taskID string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.tasks[taskID]
+	if state == nil || state.handle != nil {
+		return "", false
+	}
+	reason, ok := s.recoveryReasons[taskID]
+	return reason, ok
 }
 
 // Abandon retires a task recovered from a previous process whose process-local
@@ -333,6 +427,7 @@ func (s *Service) Abandon(ctx context.Context, taskID string) error {
 	}
 	s.forgetPreparedGatesLocked(taskID, state.task.Generation)
 	delete(s.tasks, taskID)
+	delete(s.recoveryReasons, taskID)
 	return nil
 }
 

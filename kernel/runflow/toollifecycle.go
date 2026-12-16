@@ -153,6 +153,12 @@ func (b *toolRoundBudget) record(stats toolRoundStats) bool {
 	return b.executed >= b.maxExecuted || b.refused >= b.maxRefused
 }
 
+// exhausted reports whether the lineage already consumed one of the bounds
+// before a resumed round. A successor never resets the budget.
+func (b *toolRoundBudget) exhausted() bool {
+	return b.executed >= b.maxExecuted || b.refused >= b.maxRefused
+}
+
 // settleToolCall closes one prechecked proposal. The order of the checks is the
 // action admission ordering point: precheck outcome, Stop, supplementary input,
 // replay, then execution. A call that reaches execution is allowed to settle

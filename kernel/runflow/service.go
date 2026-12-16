@@ -271,6 +271,7 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 		ThinkingMode:          thinking.Mode,
 		ReasoningEffort:       thinking.Effort,
 		ToolDefinitionsDigest: ToolDefinitionsDigest(cfg.ToolDefinitions),
+		PromptVersion:         ModelPromptVersionV1,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
@@ -472,7 +473,7 @@ func (s *Service) launchTurn(ctx context.Context, turn Turn, started EventDraft,
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.execute(created, live, input, chain)
+		s.execute(created, live, input, chain, nil)
 	}()
 	return StartResult{Turn: created}, nil
 }
@@ -514,10 +515,23 @@ func (s *Service) nextTurnStart() time.Time {
 	return now
 }
 
+// resumeState is the reconstructed clean-checkpoint prefix a successor run
+// continues: the accumulated assistant rounds, the paired settled tool batches
+// and the tool-round budget already consumed by the lineage.
+type resumeState struct {
+	roundBase      int
+	toolBatches    []ToolBatchSummary
+	executedRounds int
+	refusedRounds  int
+}
+
 // execute runs one turn to a terminal state. input is the admitted value the
 // turn reuses; it is passed to the model adapter verbatim. chain is the turn's
-// audit chain (nil when the signal sink is not configured).
-func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *signalChain) {
+// audit chain (nil when the signal sink is not configured). A nil resume is a
+// fresh run (round 0, empty history); a non-nil resume starts the model loop at
+// the accumulated round count with the full preceding tool batches attached,
+// without replaying any settled tool call.
+func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *signalChain, resume *resumeState) {
 	defer s.finishLive(turn.RunID)
 
 	if s.stopRequested(turn.RunID) {
@@ -555,10 +569,25 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		// budget tracks the executed-round and refusal-round bounds; a refused
 		// round does not consume the retry budget (ADR-059 Q3), while an
 		// expired replay, cancellation or unconfirmed execution does.
-		budget = toolRoundBudget{maxExecuted: s.maxToolRounds, maxRefused: s.maxRefusedToolRounds}
+		budget    = toolRoundBudget{maxExecuted: s.maxToolRounds, maxRefused: s.maxRefusedToolRounds}
+		roundBase = 0
+		// newToolRounds counts only the tool rounds executed by this successor
+		// stream; the completed-message text rule must not treat replayed
+		// predecessor batches as deltas of this stream's message.
+		newToolRounds = 0
 	)
-	for round := 0; ; round++ {
+	if resume != nil {
+		roundBase = resume.roundBase
+		toolBatches = append([]ToolBatchSummary(nil), resume.toolBatches...)
+		budget.executed = resume.executedRounds
+		budget.refused = resume.refusedRounds
+	}
+	for round := roundBase; ; round++ {
 		attempt := round + 1
+		if budget.exhausted() {
+			genErr = NewModelFailure(ToolReasonRoundLimit, nil)
+			break
+		}
 		if err := s.recordDispatch(turn, live, chain, attempt); err != nil {
 			// A round that cannot be audited is not dispatched: the turn fails
 			// with the explicit audit reason instead of running untraced.
@@ -631,6 +660,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 			break
 		}
 		toolBatches = append(toolBatches, batches...)
+		newToolRounds += len(batches)
 		if s.stopRequested(turn.RunID) {
 			genErr = ErrStopRequested
 			break
@@ -646,7 +676,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 	// same assistant message spans several model calls, so its completed text
 	// is everything streamed into it; the intermediate round text is not
 	// dropped from the message the client already received as deltas.
-	finalText := finalAssistantText(result, text.String(), len(toolBatches))
+	finalText := finalAssistantText(result, text.String(), newToolRounds)
 	if !s.publishCompletedMessage(turn, live, msg, finalText) {
 		return
 	}

@@ -127,12 +127,26 @@ func mapJournalError(err error) error {
 // journalInputPayload is the fact-plane payload of input.accepted. It mirrors
 // the bounded metadata the legacy signal chain carried: a content kind and,
 // for body content, its byte length; the admitted text never enters the fact.
-func journalInputPayload(content sessioninput.Content) map[string]any {
+func journalInputPayload(content sessioninput.Content, binding ModelBinding) map[string]any {
 	payload := map[string]any{"kind": "reference"}
 	if content.Kind == sessioninput.ContentKindBody {
 		payload["kind"] = "body"
 		payload["content_length"] = len(content.Text)
+		// Controlled input text (C4): fact-plane only, never audited.
+		payload["text"] = content.Text
 	}
+	// Controlled input binding (C4): the model, protocol, thinking mode/effort,
+	// tool-definition digest, prompt version and binding digest the run was
+	// opened under. These stay on the fact plane; AuditSpec.Keys of
+	// input.accepted is unchanged.
+	payload["history_schema"] = ModelHistorySchemaV1
+	payload["model"] = binding.RequestedModel
+	payload["protocol_version"] = binding.Protocol
+	payload["thinking_mode"] = string(binding.ThinkingMode)
+	payload["reasoning_effort"] = string(binding.ReasoningEffort)
+	payload["tool_defs_digest"] = binding.ToolDefinitionsDigest
+	payload["prompt_version"] = binding.PromptVersion
+	payload["binding_digest"] = binding.Digest()
 	return payload
 }
 
@@ -168,7 +182,7 @@ func (s *Service) launchJournalTurn(ctx context.Context, turn Turn, started Even
 		InputOperationID:   turn.InputOperationID,
 		Trace:              journal.TraceSpec{ID: s.cfg.TraceID},
 		First: []journal.FactDraft{
-			{Kind: journal.FactInputAccepted, At: turn.CreatedAt, Payload: journalInputPayload(input.Content)},
+			{Kind: journal.FactInputAccepted, At: turn.CreatedAt, Payload: journalInputPayload(input.Content, s.binding)},
 			{Kind: journal.FactRunStarted, At: turn.CreatedAt},
 		},
 	})
@@ -212,7 +226,7 @@ func (s *Service) launchJournalTurn(ctx context.Context, turn Turn, started Even
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.execute(turn, live, input, nil)
+		s.execute(turn, live, input, nil, nil)
 	}()
 	return StartResult{Turn: turn}, nil
 }

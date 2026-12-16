@@ -72,6 +72,10 @@ type TaskSpec struct {
 	BaselineCommit string
 	// WriteSet is the per-task write-set manifest bound to this worktree.
 	WriteSet WriteSet
+	// WriteSetDigest is the optional persisted digest of WriteSet (task.opened).
+	// Reattach refuses a manifest whose digest does not equal it; Open ignores
+	// it because it derives the digest from WriteSet itself.
+	WriteSetDigest string
 }
 
 // Task is one live task workspace: a detached worktree at the recorded baseline,

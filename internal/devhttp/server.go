@@ -284,6 +284,13 @@ func (h *handler) setupM3() error {
 		return fmt.Errorf("devhttp: assemble the M3 controlled-change module: %w", err)
 	}
 	h.cc = service
+	if c.M3.Journal != nil {
+		// Rebuild process-local worktree/run handles of still-open journal
+		// tasks before the handler starts serving. Per-task failures are
+		// marked recovery_unavailable; they never fail host startup and never
+		// write task.closed.
+		h.recoverM3Handles()
+	}
 	return nil
 }
 

@@ -120,6 +120,26 @@ type ModelBinding struct {
 	ThinkingMode          ThinkingMode    `json:"thinking_mode"`
 	ReasoningEffort       ReasoningEffort `json:"reasoning_effort,omitempty"`
 	ToolDefinitionsDigest string          `json:"tool_definitions_digest"`
+	// PromptVersion is the compiled prompt-template version of this run
+	// snapshot. It participates in binding equality and is persisted on
+	// input.accepted and every controlled model round.
+	PromptVersion string `json:"prompt_version,omitempty"`
+}
+
+// ModelPromptVersionV1 is the compiled prompt-template version bound into every
+// new run snapshot. A prompt change bumps it, so recovery refuses to continue a
+// run whose persisted prompt version differs.
+const ModelPromptVersionV1 = "vera.model-prompt/v1"
+
+// Digest returns the stable sha256 digest of the full binding. It pins the
+// history prefix a successor run continues.
+func (b ModelBinding) Digest() string {
+	encoded, err := json.Marshal(b)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(encoded)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // Validate checks the binding's thinking rule consistency.

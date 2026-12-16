@@ -150,6 +150,7 @@ func PrepareStart(facts []FactDraft) ([]ValidatedFact, error) {
 		return nil, err
 	}
 	inputIndex, startedIndex, inputCount, startedCount := -1, -1, 0, 0
+	resumedIndex, resumedCount := -1, 0
 	for i, fact := range validated {
 		switch fact.Kind {
 		case FactInputAccepted:
@@ -161,6 +162,11 @@ func PrepareStart(facts []FactDraft) ([]ValidatedFact, error) {
 			startedCount++
 			if startedIndex < 0 {
 				startedIndex = i
+			}
+		case FactRunResumed:
+			resumedCount++
+			if resumedIndex < 0 {
+				resumedIndex = i
 			}
 		}
 		if fact.Spec.ToState != "" {
@@ -175,6 +181,12 @@ func PrepareStart(facts []FactDraft) ([]ValidatedFact, error) {
 	}
 	if inputIndex > startedIndex {
 		return nil, fmt.Errorf("%w: Start requires input.accepted before run.started", ErrInvalid)
+	}
+	if resumedCount > 1 {
+		return nil, fmt.Errorf("%w: Start allows at most one run.resumed", ErrInvalid)
+	}
+	if resumedCount == 1 && resumedIndex < startedIndex {
+		return nil, fmt.Errorf("%w: Start requires run.resumed after run.started", ErrInvalid)
 	}
 	return validated, nil
 }

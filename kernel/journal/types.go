@@ -29,8 +29,14 @@ type FactKind string
 
 // Run-stream fact kinds.
 const (
-	FactInputAccepted    FactKind = "input.accepted"
-	FactRunStarted       FactKind = "run.started"
+	FactInputAccepted FactKind = "input.accepted"
+	FactRunStarted    FactKind = "run.started"
+	// FactRunResumed is the StartOnly run-lineage fact of an explicit successor
+	// run: it names the predecessor run stream, its terminal sequence and round
+	// count, the checkpoint digest of the history prefix it continues and the
+	// binding digest that prefix was produced under. It is fact-plane only and
+	// has no audit projection; the predecessor stream is never rewritten.
+	FactRunResumed       FactKind = "run.resumed"
 	FactMessageStarted   FactKind = "message.started"
 	FactMessageDelta     FactKind = "message.delta"
 	FactMessageCompleted FactKind = "message.completed"

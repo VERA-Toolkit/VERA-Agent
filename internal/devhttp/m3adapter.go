@@ -42,6 +42,20 @@ type m3LiveHandle struct {
 // HandleTaskID implements the module's opaque WorkspaceHandle identity.
 func (h *m3LiveHandle) HandleTaskID() string { return h.taskID }
 
+// LocateTask implements controlledchange.TaskLocator: the resolved worktree
+// path and the synthetic run session are persisted in task.opened so a new
+// owner process can validate and reattach them.
+func (h *m3LiveHandle) LocateTask() (string, string) {
+	if h == nil || h.task == nil {
+		return "", ""
+	}
+	sessionID := ""
+	if h.run != nil {
+		sessionID = string(h.run.session)
+	}
+	return h.task.Worktree(), sessionID
+}
+
 // m3Adapters implements controlledchange.Workspace, Prechecker and Verifier over
 // the concrete m3 packages and the task-bound runflow host.
 type m3Adapters struct {
@@ -100,8 +114,8 @@ func (a *m3Adapters) OpenTask(ctx context.Context, spec controlledchange.TaskSpe
 				},
 			}
 		}
-		runHost, runErr := buildM3RunHost(ctx, task, spec.Scope, a.h.cfg.M3.RunModel, a.h.cfg.M3.RunCounters,
-			tiers, a.h.m3Audit, a.h.cfg.M3.Shell, runJournal, a.h.cfg.M3.Capability, a.h.cfg.M3.CapabilityCaller)
+		runHost, runErr := buildM3RunHostWithSession(ctx, task, spec.Scope, "", a.h.cfg.M3.RunModel, a.h.cfg.M3.RunCounters,
+			tiers, a.h.m3Audit, a.h.cfg.M3.Shell, runJournal, a.h.cfg.M3.Thinking, a.h.cfg.M3.Capability, a.h.cfg.M3.CapabilityCaller)
 		if runErr != nil {
 			_ = m3CleanupUnboundTask(task, ctx)
 			return nil, fmt.Errorf("%w: %v", errM3RunAssembly, runErr)

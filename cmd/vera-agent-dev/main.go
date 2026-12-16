@@ -665,6 +665,12 @@ func (h *devHost) selectSurfaces(ctx context.Context, opts *devFlags) int {
 	if m3Config != nil {
 		m3Config.Capability = h.capabilityAuthorizer
 		m3Config.CapabilityCaller = h.capabilityCaller
+		thinking, thinkErr := runflow.LoadThinkingSnapshot(os.Getenv)
+		if thinkErr != nil {
+			fmt.Fprintf(os.Stderr, "thinking configuration: %v\n", thinkErr)
+			return 2
+		}
+		m3Config.Thinking = thinking
 	}
 	h.m3Config, h.m3Line = m3Config, m3Line
 

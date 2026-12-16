@@ -121,6 +121,13 @@ type Task struct {
 	// TraceID is the ExecutionJournal trace binding of this task generation on
 	// the journal-backed PostgreSQL path. Empty on the legacy store path.
 	TraceID string `json:"trace_id,omitempty"`
+	// WorktreeDir and RunSessionID are the persisted task locator of the
+	// journal-backed M3 path: the resolved worktree path created at open and
+	// the synthetic run session of the task-bound run service. They are
+	// optional and empty on legacy task.opened payloads; recovery refuses to
+	// guess a worktree or a session when they are missing.
+	WorktreeDir  string `json:"worktree_dir,omitempty"`
+	RunSessionID string `json:"run_session_id,omitempty"`
 	// Recovered is process-local: it marks a task replayed from the durable
 	// journal whose worktree handle belongs to a previous process. Adapters that
 	// can rehydrate the handle report HasTask=true; otherwise the task is
@@ -234,6 +241,16 @@ type TaskPresence interface {
 // be abandoned or closed as a recovered record.
 type TaskHandleLookup interface {
 	LookupTaskHandle(taskID string) WorkspaceHandle
+}
+
+// TaskLocator is the optional workspace-handle probe that exposes the durable
+// task locator of a live handle at open time: the resolved worktree path and
+// the synthetic run session bound to the handle. The Task snapshot published
+// to task.opened records them so a new owner process can validate and
+// reattach the same worktree and run session. A handle that does not expose
+// a locator (legacy/non-PG paths) yields empty fields and is not recoverable.
+type TaskLocator interface {
+	LocateTask() (worktreeDir, runSessionID string)
 }
 
 // Prechecker is the injected same-candidate precheck adapter.
