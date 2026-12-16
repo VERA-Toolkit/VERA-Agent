@@ -255,7 +255,9 @@ M2 主 service（`POST /sessions/{id}/turns`）在 PostgreSQL 路径上为每个
 
 ## M3 controlled-change host (development only)
 
-显式传入 `--m3-worktree-base`、`--m3-target-repo`、`--m3-verify-manifest`、`--m3-precheck-reviewer` 才启用 `/m3` 命名空间；任一不可用则整面 `503 refused/not_configured`，不半启用。任务与证据为进程内状态，重启即丢。该面的确定性 precheck reviewer 是开发测试 seam。
+显式传入 `--m3-worktree-base`、`--m3-target-repo`、`--m3-verify-manifest`、`--m3-precheck-reviewer` 才启用 `/m3` 命名空间；任一不可用则整面 `503 refused/not_configured`，不半启用。该面的确定性 precheck reviewer 是开发测试 seam。
+
+**ControlledChange 深 module（2026-12-16）**：`/m3` 的生命周期事实由 `runtime/controlledchange` 拥有：Task（含 generation）、CandidateKey、gate 状态机（只允许最新 run 推进，终态不可改写）、append-only 且按 generation 哈希链的 EvidenceRecord、人审决定到 module 生成证据的绑定，以及 append-only durable Store。`internal/devhttp` 仅保留 adapter/鉴权/wire；worktree、precheck、verify、task-bound runflow 是注入 adapter。devhost 默认仍用进程内 `MemoryStore`（重启丢任务与证据，与此前行为一致）；`M3HostConfig.JournalPath` 非空时改用 module 的 fsync JSONL `FileStore`，重启可回放 Task/gate/证据链/review 绑定；进程内 worktree 与 run 句柄尚不跨重启重建，回放出的旧任务在路由上读作 `unknown_task` 并在显式 retire 后允许同 id 重开为新 generation。对打开的 M3 任务，`POST /review-decisions` 的 accept 证据包由 module 从当前五类证据生成并绑定到精确 candidate key；请求省略 `evidence` 即使用该包，传入的 `evidence` 必须与之一致，否则 `409 refused/conflict/evidence_not_current`，候选变更/证据不全同样拒绝。未打开任务沿用原 free-standing review 行为（调用方证据仅结构校验）。CLI 尚未暴露 journal path 参数，由宿主装配方通过 `M3HostConfig.JournalPath` 接线。
 
 每个打开的 M3 任务还绑定一个任务专属 run service：`POST /m3/tasks/{id}/turns` 起一个 turn（复用 runflow 状态机），`/m3/tasks/{id}/runs/{rid}`、`/events`、`/stop` 读/停该 run。该 run 的模型工具表 = 任务的 3 个只读工具 + 3 个编译写工具（写窗口即该任务的 detached worktree 与写域，模型不可选）；写提案先过 permit + 参数校验，结果按既有 disposition + paired synthetic result 回填，`write_failed` 按 unknown 如实上报。模型结束编辑后宿主自动对同一 candidate 跑前核：通过则自动固定验证并留下证据等待人审决定；未通过时 run gate 的 `status` 仍为 `precheck_failed`，`reason` 用有界三值区分 `precheck_failed`（机械/语义拒绝）、`precheck_needs_human`（需人工签字，D4）、`precheck_unknown`（语义结果未确认），不再回显失败 checklist id，前核证据仍保留。M2 主 service、`/sessions|/runs` 路由与 P00-01 不受影响；模型没有前核/验证工具，不能跳过。
 

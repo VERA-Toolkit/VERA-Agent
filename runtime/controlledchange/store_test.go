@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package controlledchange
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
+)
+
+func TestFileStoreDurableAppendOnlyAndReplay(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "journal.jsonl")
+	store, err := OpenFileStore(path)
+	if err != nil {
+		t.Fatalf("OpenFileStore: %v", err)
+	}
+	f := newFixture(t, store)
+	openTestTask(t, f.service)
+	f.prechecker.result = &m3precheck.Result{Outcome: m3precheck.OutcomeFailed, ResultSHA256: "sha256:" + strings.Repeat("01", 32)}
+	if _, err := f.service.Precheck(ctx, "task-1"); err != nil {
+		t.Fatalf("first Precheck: %v", err)
+	}
+	f.prechecker.result = nil
+	if _, err := f.service.Precheck(ctx, "task-1"); err != nil {
+		t.Fatalf("second Precheck: %v", err)
+	}
+	if _, err := f.service.Verify(ctx, "task-1", "attempt-1", "agent-host"); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	records, err := f.service.EvidenceRecords(ctx, "task-1")
+	if err != nil || len(records) != 3 {
+		t.Fatalf("evidence records = %d, %v; want 3", len(records), err)
+	}
+	if records[0].Digest == records[1].Digest || records[1].PrevSHA256 != records[0].RecordSHA256 ||
+		records[2].PrevSHA256 != records[1].RecordSHA256 {
+		t.Fatalf("evidence chain = %+v", records)
+	}
+	firstDigest := records[0].RecordSHA256
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+	reopenedStore, err := OpenFileStore(path)
+	if err != nil {
+		t.Fatalf("reopen file store: %v", err)
+	}
+	t.Cleanup(func() { _ = reopenedStore.Close() })
+	replayed := newFixture(t, reopenedStore)
+	restored, err := replayed.service.Get(ctx, "task-1")
+	if err != nil || !restored.Recovered || restored.TaskID != "task-1" {
+		t.Fatalf("restored task = %+v, %v", restored, err)
+	}
+	replayedRecords, err := replayed.service.EvidenceRecords(ctx, "task-1")
+	if err != nil || len(replayedRecords) != 3 || replayedRecords[0].RecordSHA256 != firstDigest {
+		t.Fatalf("replayed evidence = %+v, %v", replayedRecords, err)
+	}
+}
+
+func TestFileStoreDetectsTamperingAndTruncatesIncompleteTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.jsonl")
+	store, err := OpenFileStore(path)
+	if err != nil {
+		t.Fatalf("OpenFileStore: %v", err)
+	}
+	f := newFixture(t, store)
+	openTestTask(t, f.service)
+	if _, err := f.service.Precheck(context.Background(), "task-1"); err != nil {
+		t.Fatalf("Precheck: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+	valid, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read journal: %v", err)
+	}
+	// An incomplete trailing line is crash residue and is truncated.
+	partial := append(append([]byte(nil), valid...), []byte(`{"schema_version":1,"sequence":`)...)
+	if err := os.WriteFile(path, partial, 0o644); err != nil {
+		t.Fatalf("write partial journal: %v", err)
+	}
+	trimmed, err := OpenFileStore(path)
+	if err != nil {
+		t.Fatalf("reopen with incomplete tail: %v", err)
+	}
+	records, _ := trimmed.Replay(context.Background())
+	if len(records) != 2 {
+		t.Fatalf("records after trimming tail = %d; want 2", len(records))
+	}
+	_ = trimmed.Close()
+	// A complete line whose bytes were rewritten is corrupt, never skipped.
+	tampered := bytes.Replace(valid, []byte(`"sequence":1`), []byte(`"sequence":9`), 1)
+	if err := os.WriteFile(path, tampered, 0o644); err != nil {
+		t.Fatalf("write tampered journal: %v", err)
+	}
+	if _, err := OpenFileStore(path); !errors.Is(err, ErrStoreCorrupt) {
+		t.Fatalf("tampered journal = %v; want ErrStoreCorrupt", err)
+	}
+	// Reordering complete records breaks the hash chain as well.
+	lines := bytes.Split(bytes.TrimSuffix(valid, []byte("\n")), []byte("\n"))
+	if len(lines) < 2 {
+		t.Fatalf("fixture journal has %d lines; want at least two events", len(lines))
+	}
+	reordered := append(append(append([]byte(nil), lines[1]...), '\n'), lines[0]...)
+	reordered = append(reordered, '\n')
+	if err := os.WriteFile(path, reordered, 0o644); err != nil {
+		t.Fatalf("write reordered journal: %v", err)
+	}
+	if _, err := OpenFileStore(path); !errors.Is(err, ErrStoreCorrupt) {
+		t.Fatalf("reordered journal = %v; want ErrStoreCorrupt", err)
+	}
+}
+
+func TestStoreRejectsOutOfSequenceAppend(t *testing.T) {
+	ctx := context.Background()
+	memory := NewMemoryStore()
+	record, err := newJournalRecord(2, "", EventTaskClosed, taskClosedEvent{TaskID: "task-1", Generation: 1})
+	if err != nil {
+		t.Fatalf("newJournalRecord: %v", err)
+	}
+	if err := memory.Append(ctx, record); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("out-of-sequence memory append = %v; want ErrStoreInvalid", err)
+	}
+	store, err := OpenFileStore(filepath.Join(t.TempDir(), "journal.jsonl"))
+	if err != nil {
+		t.Fatalf("OpenFileStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.Append(ctx, record); !errors.Is(err, ErrStoreInvalid) {
+		t.Fatalf("out-of-sequence file append = %v; want ErrStoreInvalid", err)
+	}
+}

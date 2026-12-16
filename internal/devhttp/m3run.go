@@ -44,6 +44,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/storeid"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/runtime/controlledchange"
 )
 
 // Bounds and fixed values of the task-bound run wire. They are local development
@@ -60,7 +61,7 @@ const (
 	m3MaxRunOperationIDBytes = 200
 	// m3AutoVerifyOwner is the owner recorded on the automatic fixed
 	// verification attempt. It is host configuration, never model input.
-	m3AutoVerifyOwner = "m3-task-run-host"
+	m3AutoVerifyOwner = controlledchange.AutoVerifyOwner
 )
 
 // m3RunGate status vocabulary. The gate is the host-side outcome of the
@@ -69,24 +70,24 @@ const (
 const (
 	// m3GateRunning means the latest run is still executing or its automatic
 	// precheck/verification step is still in progress.
-	m3GateRunning = "running"
+	m3GateRunning = string(controlledchange.GateRunning)
 	// m3GatePrecheckFailed means the same-candidate precheck refused the
 	// candidate, so it never reached fixed verification or review.
-	m3GatePrecheckFailed = "precheck_failed"
+	m3GatePrecheckFailed = string(controlledchange.GatePrecheckFailed)
 	// m3GatePrecheckError means the host could not produce a precheck result.
-	m3GatePrecheckError = "precheck_error"
+	m3GatePrecheckError = string(controlledchange.GatePrecheckError)
 	// m3GateAwaitingReview means the precheck passed and the fixed
 	// verification result was recorded; the task is waiting for the existing
 	// human review_decision.
-	m3GateAwaitingReview = "awaiting_review"
+	m3GateAwaitingReview = string(controlledchange.GateAwaitingReview)
 	// m3GateVerificationError means the precheck passed but the host could not
 	// record a fixed-verification result.
-	m3GateVerificationError = "verification_error"
+	m3GateVerificationError = string(controlledchange.GateVerificationError)
 	// m3GateRunStopped, m3GateRunFailed and m3GateRunUnknown mean the run itself
 	// ended without an editing completion, so no precheck was run.
-	m3GateRunStopped = "run_stopped"
-	m3GateRunFailed  = "run_failed"
-	m3GateRunUnknown = "run_unknown"
+	m3GateRunStopped = string(controlledchange.GateRunStopped)
+	m3GateRunFailed  = string(controlledchange.GateRunFailed)
+	m3GateRunUnknown = string(controlledchange.GateRunUnknown)
 )
 
 // m3PrecheckReason* is the closed gate reason vocabulary of a non-passed
@@ -96,9 +97,9 @@ const (
 // finding text never become the gate reason, so the wire stays bounded and a
 // reader can branch on it without walking the evidence document.
 const (
-	m3PrecheckReasonFailed     = m3GatePrecheckFailed
-	m3PrecheckReasonNeedsHuman = "precheck_needs_human"
-	m3PrecheckReasonUnknown    = "precheck_unknown"
+	m3PrecheckReasonFailed     = controlledchange.PrecheckReasonFailed
+	m3PrecheckReasonNeedsHuman = controlledchange.PrecheckReasonNeedsHuman
+	m3PrecheckReasonUnknown    = controlledchange.PrecheckReasonUnknown
 )
 
 // m3RunGate verification vocabulary. Every gate carries exactly one of these
@@ -107,24 +108,15 @@ const (
 // (#369). Passed and failed reuse the m3verify outcome spelling.
 const (
 	// m3VerificationNotRun means fixed verification was not reached.
-	m3VerificationNotRun = "not_run"
+	m3VerificationNotRun = controlledchange.VerificationNotRun
 	// m3VerificationError means the host could not run fixed verification.
-	m3VerificationError = "error"
+	m3VerificationError = controlledchange.VerificationError
 )
 
-// m3RunGate is the host-side fact of the automatic precheck -> verification step.
-// Reason is a bounded machine-readable code, never model or provider text.
-// Verification is the closed enum above and is always set.
-type m3RunGate struct {
-	Status       string
-	Reason       string
-	Verification string
-}
-
-// m3RunHost is the task-bound runflow service plus the gate fact of its latest
-// run. The service is created at task open and destroyed at task close; it is
-// shared by every route under /m3/tasks/{task_id}/runs and is safe for
-// concurrent use.
+// m3RunHost is the task-bound runflow service adapter. The service is created at
+// task open and destroyed at task close; it is shared by every route under
+// /m3/tasks/{task_id}/runs and is safe for concurrent use. The gate of the
+// latest run and the run binding live in the ControlledChange module, not here.
 type m3RunHost struct {
 	svc   *runflow.Service
 	scope sessioninput.Scope
@@ -137,11 +129,8 @@ type m3RunHost struct {
 	// not granted.
 	shellCancel context.CancelFunc
 
-	mu            sync.Mutex
-	closed        bool
-	lastRunID     runflow.RunID
-	lastOperation string
-	gate          m3RunGate
+	mu     sync.Mutex
+	closed bool
 }
 
 // close stops every in-flight task-bound run and releases the service. It is
@@ -162,22 +151,6 @@ func (r *m3RunHost) close() {
 		r.shellCancel()
 	}
 	r.svc.Close()
-}
-
-// setGate publishes a gate fact for runID. It refuses to overwrite a newer run's
-// gate, so a late completion of an old run can never relabel the current one. A
-// gate without an explicit verification value is a not_run gate: only the
-// completed-run path can record a passed or failed verification.
-func (r *m3RunHost) setGate(runID runflow.RunID, gate m3RunGate) {
-	if gate.Verification == "" {
-		gate.Verification = m3VerificationNotRun
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.lastRunID != runID {
-		return
-	}
-	r.gate = gate
 }
 
 // buildM3RunHost assembles the task-bound run service: the compiled read-only
@@ -638,7 +611,7 @@ func (h *handler) m3StartTaskTurn(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	started, replayed, gate, ok := h.m3LaunchTaskTurn(w, r, run, req, content)
+	started, replayed, gate, ok := h.m3LaunchTaskTurn(w, r, state, run, req, content)
 	if !ok {
 		return
 	}
@@ -691,17 +664,23 @@ func m3DecodeTurnRequest(w http.ResponseWriter, r *http.Request) (m3TurnRequest,
 // records the in-flight gate fact. It refuses a closed service and a second
 // concurrent turn itself. A replayed turn returns the original run and its gate
 // without starting a second watcher.
-func (h *handler) m3LaunchTaskTurn(w http.ResponseWriter, r *http.Request, run *m3RunHost, req m3TurnRequest, content sessioninput.Content) (runflow.StartResult, bool, m3RunGate, bool) {
+func (h *handler) m3LaunchTaskTurn(w http.ResponseWriter, r *http.Request, state *m3TaskState, run *m3RunHost, req m3TurnRequest, content sessioninput.Content) (runflow.StartResult, bool, controlledchange.Gate, bool) {
 	run.mu.Lock()
 	if run.closed {
 		run.mu.Unlock()
 		writeRefused(w, http.StatusServiceUnavailable, "not_configured", "m3_task_closed")
-		return runflow.StartResult{}, false, m3RunGate{}, false
+		return runflow.StartResult{}, false, controlledchange.Gate{}, false
 	}
-	if run.lastRunID != "" && run.gate.Status == m3GateRunning && run.lastOperation != req.OperationID {
+	task, err := h.cc.Get(r.Context(), state.domain.TaskID)
+	if err != nil {
+		run.mu.Unlock()
+		h.writeM3StorageUnknown(w, "m3-run")
+		return runflow.StartResult{}, false, controlledchange.Gate{}, false
+	}
+	if task.LatestRunID != "" && task.Gate.Status == controlledchange.GateRunning && task.LatestOperationID != req.OperationID {
 		run.mu.Unlock()
 		writeRefused(w, http.StatusConflict, "conflict", "run_in_progress")
-		return runflow.StartResult{}, false, m3RunGate{}, false
+		return runflow.StartResult{}, false, controlledchange.Gate{}, false
 	}
 	started, err := run.svc.StartTurn(r.Context(), run.scope, run.session, req.OperationID, runflow.AdmittedInput{
 		OperationID: m3RunInputOperationID(req.OperationID),
@@ -712,14 +691,23 @@ func (h *handler) m3LaunchTaskTurn(w http.ResponseWriter, r *http.Request, run *
 	if err != nil {
 		run.mu.Unlock()
 		h.writeM3RunError(w, err)
-		return runflow.StartResult{}, false, m3RunGate{}, false
+		return runflow.StartResult{}, false, controlledchange.Gate{}, false
 	}
+	var gate controlledchange.Gate
 	if !started.Replayed {
-		run.lastRunID = started.Turn.RunID
-		run.lastOperation = req.OperationID
-		run.gate = m3RunGate{Status: m3GateRunning}
+		gate, err = h.cc.BeginTurn(r.Context(), state.domain.TaskID, string(started.Turn.RunID), req.OperationID)
+		if err != nil {
+			run.mu.Unlock()
+			if errors.Is(err, controlledchange.ErrRunInProgress) {
+				writeRefused(w, http.StatusConflict, "conflict", "run_in_progress")
+			} else {
+				h.writeM3StorageUnknown(w, "m3-run")
+			}
+			return runflow.StartResult{}, false, controlledchange.Gate{}, false
+		}
+	} else {
+		gate, _ = h.cc.RunGate(state.domain.TaskID, string(started.Turn.RunID))
 	}
-	gate := run.gate
 	run.mu.Unlock()
 	return started, started.Replayed, gate, true
 }
@@ -741,12 +729,15 @@ func (h *handler) m3GetTaskRun(w http.ResponseWriter, r *http.Request) {
 		h.writeM3RunReadError(w, err)
 		return
 	}
-	gate := m3RunGate{}
-	run.mu.Lock()
-	if run.lastRunID == runflow.RunID(runID) {
-		gate = run.gate
+	gate, gateErr := h.cc.RunGate(state.domain.TaskID, runID)
+	if gateErr != nil {
+		if errors.Is(gateErr, controlledchange.ErrTaskNotFound) {
+			writeM3UnknownTask(w)
+		} else {
+			h.writeM3StorageUnknown(w, "m3-run")
+		}
+		return
 	}
-	run.mu.Unlock()
 	writeJSON(w, http.StatusOK, m3RunGetResponse{
 		Outcome:  "found",
 		Run:      m3RunViewOf(state.task.ID(), view, gate),
@@ -845,9 +836,10 @@ func (h *handler) writeM3RunError(w http.ResponseWriter, err error) {
 }
 
 // m3WatchTaskRun waits for one task-bound run to reach its terminal event and
-// then, only for an editing completion, runs the automatic precheck -> fixed
-// verification gate. The watcher owns no request context: the client may already
-// be gone, and the gate fact must still be recorded.
+// hands the bounded terminal fact to the ControlledChange module. The module
+// owns the gate transition and, only for an editing completion, the automatic
+// precheck -> fixed verification pipeline. The watcher owns no request context:
+// the client may already be gone and the gate fact must still be recorded.
 func (h *handler) m3WatchTaskRun(state *m3TaskState, run *m3RunHost, runID runflow.RunID) {
 	ctx := context.Background()
 	if stream, err := run.svc.OpenStream(ctx, run.scope, runID, 0, false); err == nil {
@@ -861,115 +853,48 @@ func (h *handler) m3WatchTaskRun(state *m3TaskState, run *m3RunHost, runID runfl
 	}
 	view, err := run.svc.GetRun(ctx, run.scope, runID)
 	if err != nil {
-		run.setGate(runID, m3RunGate{Status: m3GatePrecheckError, Reason: "run_read_failed"})
+		h.m3EndRun(state, runID, controlledchange.RunEnd{Kind: controlledchange.RunEndReadFailed})
 		return
 	}
+	kind := controlledchange.RunEndNotTerminal
 	switch view.Turn.State {
 	case runflow.StateCompleted:
-		h.m3GateCompletedRun(ctx, state, run, runID)
+		kind = controlledchange.RunEndCompleted
 	case runflow.StateStopped:
-		run.setGate(runID, m3RunGate{Status: m3GateRunStopped})
+		kind = controlledchange.RunEndStopped
 	case runflow.StateFailed:
-		run.setGate(runID, m3RunGate{Status: m3GateRunFailed})
+		kind = controlledchange.RunEndFailed
 	case runflow.StateUnknown:
-		run.setGate(runID, m3RunGate{Status: m3GateRunUnknown})
-	default:
-		// A service close can release a run before it reaches a terminal state.
-		// The gate never claims a precheck happened for such a run.
-		run.setGate(runID, m3RunGate{Status: m3GateRunUnknown, Reason: "run_not_terminal"})
+		kind = controlledchange.RunEndUnknown
+	}
+	h.m3EndRun(state, runID, controlledchange.RunEnd{Kind: kind})
+}
+
+// m3EndRun reports one bounded run end to the ControlledChange module. A task
+// that already closed (a service close can release its run before a terminal
+// state) is not an error: its gate is simply gone with the task.
+func (h *handler) m3EndRun(state *m3TaskState, runID runflow.RunID, end controlledchange.RunEnd) {
+	if _, err := h.cc.EndRun(context.Background(), state.domain.TaskID, string(runID), end); err != nil &&
+		!errors.Is(err, controlledchange.ErrTaskNotFound) {
+		log.Printf("devhttp: M3 run gate could not be recorded (kind=%s)", end.Kind)
 	}
 }
 
-// m3GateCompletedRun is the automatic precheck -> fixed verification step. It
-// runs on the same live candidate: the precheck must pass before the candidate
-// can reach verification, and the verification result is recorded as the task's
-// evidence for the existing human review_decision. A failed precheck keeps its
-// result as evidence but never reaches verification.
-func (h *handler) m3GateCompletedRun(ctx context.Context, state *m3TaskState, run *m3RunHost, runID runflow.RunID) {
-	reviewer := h.cfg.M3.Reviewer
-	if reviewer == nil {
-		run.setGate(runID, m3RunGate{Status: m3GatePrecheckError, Reason: "precheck_reviewer_not_configured"})
-		return
-	}
-	candidate, err := state.task.Candidate(ctx)
-	if err != nil {
-		run.setGate(runID, m3RunGate{Status: m3GatePrecheckError, Reason: "candidate_unavailable"})
-		return
-	}
-	precheck, err := m3precheck.Run(ctx, m3precheck.Request{
-		Task:      state.task,
-		Candidate: candidate,
-		Reviewer:  reviewer,
-		Now:       h.now,
-	})
-	if err != nil {
-		run.setGate(runID, m3RunGate{Status: m3GatePrecheckError, Reason: "precheck_host_error"})
-		return
-	}
-	h.m3.recordPrecheck(state.task.ID(), state, precheck, h.now())
-	if !precheck.Passed() {
-		run.setGate(runID, m3RunGate{Status: m3GatePrecheckFailed, Reason: m3RunPrecheckReason(precheck)})
-		return
-	}
-	verified, err := h.cfg.M3.Verifier.Verify(ctx, m3verify.Request{
-		Task:      state.task,
-		Candidate: candidate,
-		Manifest:  h.cfg.M3.VerifyManifest,
-		AttemptID: m3AutoAttemptID(runID),
-		Owner:     m3AutoVerifyOwner,
-	})
-	if err != nil {
-		run.setGate(runID, m3RunGate{Status: m3GateVerificationError, Reason: "verify_host_error", Verification: m3VerificationError})
-		return
-	}
-	h.m3.recordVerify(state.task.ID(), state, verified, h.now())
-	reason := ""
-	if !verified.Passed() {
-		reason = string(verified.Outcome)
-	}
-	run.setGate(runID, m3RunGate{Status: m3GateAwaitingReview, Reason: reason, Verification: m3VerificationOf(verified)})
-}
-
-// m3VerificationOf maps one recorded fixed-verification result to the gate's
-// verification dimension. Every non-passing outcome (failed, cancelled, timed
-// out) maps to failed: the gate only distinguishes "verification ran and the
-// candidate did not pass" from not_run and error, while /evidence keeps the exact
-// outcome.
+// m3VerificationOf keeps the previous test-facing name as a thin call into the
+// module's gate vocabulary.
 func m3VerificationOf(result *m3verify.Result) string {
-	if result == nil {
-		return m3VerificationError
-	}
-	if result.Passed() {
-		return string(m3verify.OutcomePassed)
-	}
-	return string(m3verify.OutcomeFailed)
+	return controlledchange.VerificationOf(result)
 }
 
-// m3RunPrecheckReason maps one non-passed precheck result onto the closed gate
-// reason vocabulary. The precheck outcome decides the reason; a nil result is
-// the same bounded refusal as a failed one. The result's Reasons carry failed
-// checklist ids and semantic detail, so they are deliberately not forwarded.
+// m3RunPrecheckReason keeps the previous test-facing name as a thin call into
+// the module's gate vocabulary.
 func m3RunPrecheckReason(result *m3precheck.Result) string {
-	switch {
-	case result == nil:
-		return m3PrecheckReasonFailed
-	case result.Outcome == m3precheck.OutcomeNeedsHuman:
-		return m3PrecheckReasonNeedsHuman
-	case result.Outcome == m3precheck.OutcomeUnknown:
-		return m3PrecheckReasonUnknown
-	default:
-		return m3PrecheckReasonFailed
-	}
+	return controlledchange.PrecheckFailedReason(result)
 }
 
-// m3AutoAttemptID is the host-assigned attempt id of the automatic verification.
-// It is derived from the run identity and is a valid m3verify attempt token.
+// m3AutoAttemptID keeps the previous helper name available to tests.
 func m3AutoAttemptID(runID runflow.RunID) string {
-	compact := strings.ReplaceAll(string(runID), "-", "")
-	if len(compact) > 12 {
-		compact = compact[:12]
-	}
-	return "run-" + compact
+	return controlledchange.AutoAttemptID(string(runID))
 }
 
 // m3RunInputOperationID derives the admitted-input operation id of one turn from
@@ -992,7 +917,7 @@ func m3ValidRunOperationID(value string) bool {
 }
 
 // m3RunViewOf renders the bounded run view. Only the latest run carries a gate.
-func m3RunViewOf(taskID string, view runflow.TurnView, gate m3RunGate) m3RunView {
+func m3RunViewOf(taskID string, view runflow.TurnView, gate controlledchange.Gate) m3RunView {
 	doc := m3RunView{
 		RunID:     string(view.Turn.RunID),
 		TaskID:    taskID,
@@ -1005,7 +930,7 @@ func m3RunViewOf(taskID string, view runflow.TurnView, gate m3RunGate) m3RunView
 		if verification == "" {
 			verification = m3VerificationNotRun
 		}
-		doc.Gate = &m3RunGateView{Status: gate.Status, Reason: gate.Reason, Verification: verification}
+		doc.Gate = &m3RunGateView{Status: string(gate.Status), Reason: gate.Reason, Verification: verification}
 	}
 	if !view.Turn.EndedAt.IsZero() {
 		endedAt := formatTime(view.Turn.EndedAt)

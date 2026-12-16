@@ -11,6 +11,7 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3review"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
+	"github.com/VERA-Toolkit/VERA-Agent/runtime/controlledchange"
 )
 
 // maxReviewCreateBodyBytes bounds one POST /review-decisions body. The Client
@@ -73,6 +74,10 @@ func (h *handler) createReviewDecision(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	grant := h.accessGrant(r)
+	if h.cc != nil {
+		h.createBoundReviewDecision(w, r, req, evidence, grant)
+		return
+	}
 	record, err := m3review.NewRecord(m3review.CreateRequest{
 		OperationID:       req.OperationID,
 		CandidateManifest: req.CandidateManifest,
@@ -109,6 +114,47 @@ func (h *handler) createReviewDecision(w http.ResponseWriter, r *http.Request) {
 		outcome = "replayed"
 	}
 	writeJSON(w, status, reviewDecisionResponse{Outcome: outcome, Decision: stored})
+}
+
+// createBoundReviewDecision records a decision through the ControlledChange
+// module when the /m3 surface is enabled. For an open controlled-change task
+// the module derives the evidence packet from its own recorded evidence for the
+// exact candidate key; a legacy task that is not open keeps the previous
+// free-standing review behaviour.
+func (h *handler) createBoundReviewDecision(w http.ResponseWriter, r *http.Request, req createReviewDecisionRequest,
+	evidence []m3review.EvidenceRef, grant AccessGrant) {
+	result, err := h.cc.Decide(r.Context(), controlledchange.DecideRequest{
+		Scope:             grant.Scope,
+		OperationID:       req.OperationID,
+		CandidateManifest: []byte(req.CandidateManifest),
+		Evidence:          evidence,
+		Decision:          m3review.Decision(req.Decision),
+		Reason:            req.Reason,
+		Actor:             grant.Subject,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, controlledchange.ErrScopeMismatch):
+			writeRefused(w, http.StatusForbidden, "denied", "scope_mismatch")
+		case errors.Is(err, controlledchange.ErrEvidenceNotCurrent):
+			writeRefused(w, http.StatusConflict, "conflict", "evidence_not_current")
+		case errors.Is(err, m3review.ErrConflict):
+			writeRefused(w, http.StatusConflict, "conflict", "operation_mismatch")
+		case errors.Is(err, m3review.ErrStoreInvalid), errors.Is(err, m3review.ErrInvalid),
+			errors.Is(err, controlledchange.ErrInvalid):
+			writeRefused(w, http.StatusBadRequest, "invalid", "invalid_review_decision")
+		default:
+			h.writeReviewStorageUnavailable(w)
+		}
+		return
+	}
+	status := http.StatusCreated
+	outcome := "created"
+	if result.Replayed {
+		status = http.StatusOK
+		outcome = "replayed"
+	}
+	writeJSON(w, status, reviewDecisionResponse{Outcome: outcome, Decision: result.Record})
 }
 
 // readReviewDecisions reads durable review decisions. With manifest_sha256 it

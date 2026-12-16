@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package controlledchange
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
+)
+
+// cleanupTimeout bounds the detached rollback of an open whose durable append
+// failed after the worktree was created.
+const cleanupTimeout = 15 * time.Second
+
+// Open validates the request, reserves the task id, opens the injected worktree
+// and journals the new Task generation. The reservation is released on every
+// failure; a failed open leaves no half-open task.
+func (s *Service) Open(ctx context.Context, request OpenRequest) (Task, error) {
+	if err := validateOpenRequest(request); err != nil {
+		return Task{}, err
+	}
+	if err := s.reserveOpen(ctx, request.TaskID); err != nil {
+		return Task{}, err
+	}
+	spec := TaskSpec{
+		TaskID:         request.TaskID,
+		Scope:          request.Scope,
+		TargetRepo:     request.TargetRepo,
+		BaselineCommit: request.BaselineCommit,
+		WriteSet:       request.WriteSet.Clone(),
+		Tiers:          request.Tiers,
+	}
+	if err := s.cfg.Workspace.OpenTask(ctx, spec); err != nil {
+		s.releaseOpen(request.TaskID)
+		return Task{}, err
+	}
+	task, err := s.publishOpened(ctx, request)
+	if err != nil {
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+		_ = s.cfg.Workspace.CloseTask(rollbackCtx, request.TaskID)
+		return Task{}, err
+	}
+	return cloneTask(task), nil
+}
+
+// validateOpenRequest re-checks the host request bounds owned by the module.
+func validateOpenRequest(request OpenRequest) error {
+	if !m3workspace.ValidTaskID(request.TaskID) {
+		return fmt.Errorf("%w: invalid task id", ErrInvalid)
+	}
+	if strings.TrimSpace(request.BaselineCommit) == "" || len(request.BaselineCommit) > 256 {
+		return fmt.Errorf("%w: invalid baseline commit", ErrInvalid)
+	}
+	if strings.TrimSpace(request.TargetRepo) == "" || !filepath.IsAbs(request.TargetRepo) {
+		return fmt.Errorf("%w: target repository must be an absolute path", ErrInvalid)
+	}
+	if err := request.WriteSet.Validate(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// reserveOpen marks one task id as opening. A recovered task from a previous
+// process that has no live workspace handle is retired first so the same id can
+// be opened as a new generation.
+func (s *Service) reserveOpen(ctx context.Context, taskID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.opening[taskID] {
+		return ErrConflict
+	}
+	if existing := s.tasks[taskID]; existing != nil {
+		if !existing.task.Recovered || s.workspaceHasTask(taskID) {
+			return ErrConflict
+		}
+		event := taskClosedEvent{TaskID: taskID, Generation: existing.task.Generation, ClosedAt: s.stamp(), Reason: "workspace_missing"}
+		if _, err := s.appendEventLocked(ctx, EventTaskClosed, event); err != nil {
+			return err
+		}
+		delete(s.tasks, taskID)
+	}
+	s.opening[taskID] = true
+	return nil
+}
+
+func (s *Service) releaseOpen(taskID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.opening, taskID)
+}
+
+// workspaceHasTask probes the optional presence adapter.
+func (s *Service) workspaceHasTask(taskID string) bool {
+	presence, ok := s.cfg.Workspace.(TaskPresence)
+	if !ok {
+		return false
+	}
+	return presence.HasTask(taskID)
+}
+
+// publishOpened journals the new Task generation and publishes it.
+func (s *Service) publishOpened(ctx context.Context, request OpenRequest) (Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	task := Task{
+		SchemaVersion:  SchemaVersion,
+		TaskID:         request.TaskID,
+		Generation:     s.lastSequence + 1,
+		Scope:          request.Scope,
+		TargetRepo:     request.TargetRepo,
+		RepoRef:        filepath.Base(request.TargetRepo),
+		BaselineCommit: request.BaselineCommit,
+		WriteSet:       request.WriteSet.Clone(),
+		WriteSetDigest: request.WriteSet.Digest(),
+		Tiers:          request.Tiers,
+		State:          TaskStateOpen,
+		OpenedAt:       s.stamp(),
+		Gate:           Gate{},
+	}
+	if _, err := s.appendEventLocked(ctx, EventTaskOpened, task); err != nil {
+		delete(s.opening, request.TaskID)
+		return Task{}, err
+	}
+	delete(s.opening, request.TaskID)
+	s.tasks[request.TaskID] = &taskState{task: task}
+	return task, nil
+}
+
+// Get returns the open Task snapshot.
+func (s *Service) Get(_ context.Context, taskID string) (Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.tasks[taskID]
+	if state == nil {
+		return Task{}, ErrTaskNotFound
+	}
+	return cloneTask(state.task), nil
+}
+
+// Close closes the live worktree through the injected adapter and journals the
+// task.closed event. A failed adapter cleanup leaves the task open and
+// retryable, exactly like the previous host behaviour.
+func (s *Service) Close(ctx context.Context, taskID string) error {
+	s.mu.Lock()
+	state := s.tasks[taskID]
+	if state == nil {
+		s.mu.Unlock()
+		return ErrTaskNotFound
+	}
+	generation := state.task.Generation
+	s.mu.Unlock()
+	if err := s.cfg.Workspace.CloseTask(ctx, taskID); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state = s.tasks[taskID]
+	if state == nil || state.task.Generation != generation {
+		return ErrTaskNotFound
+	}
+	event := taskClosedEvent{TaskID: taskID, Generation: generation, ClosedAt: s.stamp()}
+	if _, err := s.appendEventLocked(ctx, EventTaskClosed, event); err != nil {
+		return err
+	}
+	delete(s.tasks, taskID)
+	return nil
+}
+
+// Abandon retires a task recovered from a previous process whose process-local
+// workspace handle no longer exists. A task opened in this process is never
+// abandoned: it must go through Close and its adapter cleanup.
+func (s *Service) Abandon(ctx context.Context, taskID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.tasks[taskID]
+	if state == nil {
+		return ErrTaskNotFound
+	}
+	if !state.task.Recovered {
+		return fmt.Errorf("%w: only a recovered task can be abandoned", ErrInvalid)
+	}
+	event := taskClosedEvent{TaskID: taskID, Generation: state.task.Generation, ClosedAt: s.stamp(), Reason: "workspace_missing"}
+	if _, err := s.appendEventLocked(ctx, EventTaskClosed, event); err != nil {
+		return err
+	}
+	delete(s.tasks, taskID)
+	return nil
+}
+
+// classifyCandidateError maps a failed live candidate read onto the module's
+// closed error classes. A cancelled request is not a storage fault.
+func (s *Service) classifyCandidateError(ctx context.Context, err error) error {
+	if errors.Is(err, m3workspace.ErrTaskClosed) {
+		return ErrTaskNotFound
+	}
+	if ctx.Err() != nil {
+		return ErrRequestCancelled
+	}
+	return fmt.Errorf("%w: %w", ErrCandidateRead, err)
+}
+
+// Precheck runs the injected same-candidate precheck on the live candidate and
+// appends the result as the task generation's latest precheck evidence.
+func (s *Service) Precheck(ctx context.Context, taskID string) (*m3precheck.Result, error) {
+	if s.cfg.Prechecker == nil {
+		return nil, ErrNotConfigured
+	}
+	task, err := s.Get(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	candidate, err := s.cfg.Workspace.Candidate(ctx, taskID)
+	if err != nil {
+		return nil, s.classifyCandidateError(ctx, err)
+	}
+	result, err := s.cfg.Prechecker.Precheck(ctx, taskID, candidate)
+	if err != nil {
+		if errors.Is(err, m3workspace.ErrTaskClosed) {
+			return nil, ErrTaskNotFound
+		}
+		return nil, err
+	}
+	if err := s.recordPrecheckResult(ctx, task, result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *Service) recordPrecheckResult(ctx context.Context, task Task, result *m3precheck.Result) error {
+	if result == nil {
+		return fmt.Errorf("%w: precheck returned no result", ErrInvalid)
+	}
+	if result.TaskID != "" && result.TaskID != task.TaskID {
+		return fmt.Errorf("%w: precheck result is for another task", ErrInvalid)
+	}
+	document, err := json.Marshal(result)
+	if err != nil {
+		return fmt.Errorf("controlledchange: encode precheck result: %w", err)
+	}
+	_, err = s.recordEvidence(ctx, task.TaskID, task.Generation, EvidencePrecheck, result.Candidate, result.ResultSHA256, document, s.now())
+	return err
+}
+
+// Verify runs the injected fixed verification on the live candidate and
+// appends the result as the task generation's latest verification evidence. A
+// request cancelled before the candidate could be read still records the
+// not_run attempt fact (no candidate binding) before returning
+// ErrRequestCancelled.
+func (s *Service) Verify(ctx context.Context, taskID, attemptID, owner string) (*m3verify.Result, error) {
+	task, err := s.Get(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	candidate, err := s.cfg.Workspace.Candidate(ctx, taskID)
+	if err != nil {
+		if errors.Is(err, m3workspace.ErrTaskClosed) {
+			return nil, ErrTaskNotFound
+		}
+		if ctx.Err() != nil {
+			return s.recordCancelledVerify(ctx, task, attemptID)
+		}
+		return nil, fmt.Errorf("%w: %w", ErrCandidateRead, err)
+	}
+	result, err := s.cfg.Verifier.Verify(ctx, taskID, candidate, attemptID, owner)
+	if err != nil {
+		if errors.Is(err, m3workspace.ErrTaskClosed) {
+			return nil, ErrTaskNotFound
+		}
+		return nil, err
+	}
+	if result == nil {
+		return nil, fmt.Errorf("%w: verification returned no result", ErrInvalid)
+	}
+	if result.TaskID != "" && result.TaskID != task.TaskID {
+		return nil, fmt.Errorf("%w: verification result is for another task", ErrInvalid)
+	}
+	document, err := json.Marshal(result)
+	if err != nil {
+		return nil, fmt.Errorf("controlledchange: encode verification result: %w", err)
+	}
+	if _, err := s.recordEvidence(ctx, task.TaskID, task.Generation, EvidenceVerification, result.Candidate, result.ResultSHA256, document, s.now()); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// recordCancelledVerify records the not_run attempt of a request the host
+// cancelled before reading a candidate. The document carries no candidate
+// binding.
+func (s *Service) recordCancelledVerify(ctx context.Context, task Task, attemptID string) (*m3verify.Result, error) {
+	observedAt := s.now()
+	notRun := m3verify.NewNotRunResult(task.TaskID, attemptID, CancelledBeforeCandidateReason, observedAt)
+	document, err := json.Marshal(notRun)
+	if err != nil {
+		return nil, fmt.Errorf("controlledchange: encode cancelled verification: %w", err)
+	}
+	if _, err := s.recordEvidence(ctx, task.TaskID, task.Generation, EvidenceVerification, notRun.Candidate, notRun.ResultSHA256, document, observedAt); err != nil {
+		return nil, err
+	}
+	return notRun, ErrRequestCancelled
+}
+
+// recordEvidence appends one immutable EvidenceRecord for the open task
+// generation.
+func (s *Service) recordEvidence(ctx context.Context, taskID string, generation int64, kind EvidenceRecordKind, candidate CandidateKey, digest string, document []byte, observedAt time.Time) (EvidenceRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.tasks[taskID]
+	if state == nil || state.task.Generation != generation {
+		return EvidenceRecord{}, ErrTaskNotFound
+	}
+	key := evidenceKey{taskID: taskID, generation: generation}
+	list := s.evidence[key]
+	previous := ""
+	next := int64(1)
+	if n := len(list); n > 0 {
+		previous = list[n-1].RecordSHA256
+		next = list[n-1].Sequence + 1
+	}
+	record := EvidenceRecord{
+		SchemaVersion: EvidenceSchemaVersion,
+		TaskID:        taskID,
+		Generation:    generation,
+		Sequence:      next,
+		Kind:          kind,
+		Candidate:     candidate,
+		Digest:        digest,
+		Document:      append(json.RawMessage(nil), document...),
+		RecordedAt:    observedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano),
+		PrevSHA256:    previous,
+	}
+	record.RecordSHA256 = record.digest()
+	if _, err := s.appendEventLocked(ctx, EventEvidenceAppended, record); err != nil {
+		return EvidenceRecord{}, err
+	}
+	if err := s.applyEvidenceRecordLocked(record); err != nil {
+		return EvidenceRecord{}, err
+	}
+	return cloneEvidenceRecord(record), nil
+}
+
+// EvidenceRecords returns a copy of the append-only evidence history of the open
+// task's current generation, in chain order.
+func (s *Service) EvidenceRecords(_ context.Context, taskID string) ([]EvidenceRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.tasks[taskID]
+	if state == nil {
+		return nil, ErrTaskNotFound
+	}
+	list := s.evidence[evidenceKey{taskID: taskID, generation: state.task.Generation}]
+	out := make([]EvidenceRecord, len(list))
+	for i := range list {
+		out[i] = cloneEvidenceRecord(list[i])
+	}
+	return out, nil
+}
+
+// Evidence assembles the bounded five-class evidence read from the live
+// candidate and the latest append-only evidence records. It never re-runs the
+// precheck, verification or semantic model.
+func (s *Service) Evidence(ctx context.Context, taskID string) (EvidenceView, error) {
+	task, err := s.Get(ctx, taskID)
+	if err != nil {
+		return EvidenceView{}, err
+	}
+	live, liveErr := s.cfg.Workspace.Candidate(ctx, taskID)
+	if liveErr != nil && errors.Is(liveErr, m3workspace.ErrTaskClosed) {
+		return EvidenceView{}, ErrTaskNotFound
+	}
+	liveOK := liveErr == nil && live != nil
+	s.mu.Lock()
+	state := s.tasks[taskID]
+	if state == nil || state.task.Generation != task.Generation {
+		s.mu.Unlock()
+		return EvidenceView{}, ErrTaskNotFound
+	}
+	key := evidenceKey{taskID: taskID, generation: state.task.Generation}
+	latest := s.latest[key]
+	precheckRecord, hasPrecheck := latest[EvidencePrecheck]
+	verifyRecord, hasVerify := latest[EvidenceVerification]
+	s.mu.Unlock()
+	var precheck *m3precheck.Result
+	if hasPrecheck {
+		parsed := &m3precheck.Result{}
+		if err := decodeEvidenceDocument(precheckRecord, parsed); err != nil {
+			return EvidenceView{}, err
+		}
+		precheck = parsed
+	}
+	var verification *m3verify.Result
+	if hasVerify {
+		parsed := &m3verify.Result{}
+		if err := decodeEvidenceDocument(verifyRecord, parsed); err != nil {
+			return EvidenceView{}, err
+		}
+		verification = parsed
+	}
+	return assembleEvidence(evidenceInput{
+		task:         task,
+		live:         live,
+		liveOK:       liveOK,
+		precheck:     precheck,
+		verification: verification,
+		unresolved:   s.cfg.Verifier.Unresolved(taskID),
+		manifest:     s.cfg.VerifyManifest,
+	}), nil
+}
