@@ -121,7 +121,7 @@ func (s *JournalStore) appendStoppingFact(ctx context.Context, tx pgx.Tx, stream
 	if err != nil {
 		return 0, err
 	}
-	parent, err := lastOutboxSignal(ctx, tx, locked.TraceID)
+	parent, err := traceParentOrLastSignal(ctx, tx, locked.TraceID)
 	if err != nil {
 		return 0, err
 	}
@@ -269,7 +269,7 @@ func (s *JournalStore) recoverOne(ctx context.Context, fence journal.OwnerFence,
 	if err != nil {
 		return false, err
 	}
-	parent, err := lastOutboxSignal(ctx, tx, traceID)
+	parent, err := traceParentOrLastSignal(ctx, tx, traceID)
 	if err != nil {
 		return false, err
 	}

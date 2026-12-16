@@ -40,7 +40,7 @@ import "errors"
 // domain rows agent.cc_tasks, cc_evidence and cc_review_bindings, written in the
 // same transaction as the task case-stream facts via AppendCaseTx (pure
 // addition; no existing table is altered).
-const SchemaVersion = 12
+const SchemaVersion = 13
 
 // WireSchemaVersion is the schema_version the P00-01 HTTP contract reserves for
 // the agent-postgres backend. It is frozen by docs/contracts/p00-01 (receipts and

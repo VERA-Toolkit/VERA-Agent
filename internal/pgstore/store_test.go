@@ -168,10 +168,10 @@ func TestSessionTitleFormat(t *testing.T) {
 }
 
 func TestSchemaVersionAndMigrations(t *testing.T) {
-	if SchemaVersion != 12 {
-		t.Fatalf("SchemaVersion = %d; want 12", SchemaVersion)
+	if SchemaVersion != 13 {
+		t.Fatalf("SchemaVersion = %d; want 13", SchemaVersion)
 	}
-	var v2, v3, v4, v5, v6, v7, v9, v10, v11, v12 *migration
+	var v2, v3, v4, v5, v6, v7, v9, v10, v11, v12, v13 *migration
 	for i := range migrations {
 		switch migrations[i].version {
 		case 2:
@@ -194,6 +194,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 			v11 = &migrations[i]
 		case 12:
 			v12 = &migrations[i]
+		case 13:
+			v13 = &migrations[i]
 		}
 	}
 	if v2 == nil {
@@ -205,8 +207,8 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	if v4 == nil {
 		t.Fatal("v4 migration not found")
 	}
-	if migrations[len(migrations)-1].version != 12 {
-		t.Fatalf("last migration version = %d; want 12", migrations[len(migrations)-1].version)
+	if migrations[len(migrations)-1].version != 13 {
+		t.Fatalf("last migration version = %d; want 13", migrations[len(migrations)-1].version)
 	}
 
 	joinedV2 := strings.Join(v2.statements, "\n")
@@ -474,6 +476,22 @@ func TestSchemaVersionAndMigrations(t *testing.T) {
 	for _, forbidden := range []string{"DROP TABLE", "DROP COLUMN", "TRUNCATE", "DELETE FROM"} {
 		if strings.Contains(strings.ToUpper(joinedV12), forbidden) {
 			t.Fatalf("v12 migration destructively contains %q (old v11 data must be preserved):\n%s", forbidden, joinedV12)
+		}
+	}
+	if v13 == nil {
+		t.Fatal("v13 migration not found")
+	}
+	joinedV13 := strings.Join(v13.statements, "\n")
+	for _, want := range []string{
+		"ALTER TABLE agent.journal_traces ADD COLUMN IF NOT EXISTS parent_signal_id uuid",
+	} {
+		if !strings.Contains(joinedV13, want) {
+			t.Fatalf("v13 migration missing %q:\n%s", want, joinedV13)
+		}
+	}
+	for _, forbidden := range []string{"DROP TABLE", "DROP COLUMN", "TRUNCATE", "DELETE FROM", "NOT NULL", "UPDATE "} {
+		if strings.Contains(strings.ToUpper(joinedV13), forbidden) {
+			t.Fatalf("v13 migration must be a pure nullable addition; contains %q:\n%s", forbidden, joinedV13)
 		}
 	}
 }

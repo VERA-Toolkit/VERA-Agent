@@ -99,7 +99,7 @@ func (s *JournalStore) planAfterStream(ctx context.Context, tx pgx.Tx, streamID,
 	}
 	parent := explicitParent
 	if parent == "" {
-		parent, err = lastOutboxSignal(ctx, tx, traceID)
+		parent, err = traceParentOrLastSignal(ctx, tx, traceID)
 		if err != nil {
 			return writePlan{}, err
 		}
@@ -371,7 +371,7 @@ func (s *JournalStore) recordInTx(ctx context.Context, tx pgx.Tx, fence journal.
 	if err != nil {
 		return journal.CommitResult{}, err
 	}
-	parent, err := lastOutboxSignal(ctx, tx, locked.TraceID)
+	parent, err := traceParentOrLastSignal(ctx, tx, locked.TraceID)
 	if err != nil {
 		return journal.CommitResult{}, err
 	}
@@ -514,7 +514,7 @@ func (s *JournalStore) finish(ctx context.Context, fence journal.OwnerFence, str
 	if err != nil {
 		return journal.FinishResult{}, err
 	}
-	parent, err := lastOutboxSignal(ctx, tx, locked.TraceID)
+	parent, err := traceParentOrLastSignal(ctx, tx, locked.TraceID)
 	if err != nil {
 		return journal.FinishResult{}, err
 	}
