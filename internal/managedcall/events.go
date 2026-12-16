@@ -314,17 +314,19 @@ func decodeDispatchEvent(frame sseFrame, want callIdentity) (*dispatchEventJSON,
 }
 
 // validateProjectionExtras enforces the additive semantic field contract:
-// reasoning_content and transport metadata belong only to call.completed,
-// usage only to call.completed, and bounded diagnostics only to terminal
-// failures/interruptions.
+// reasoning_content belongs only to call.completed; usage and transport
+// metadata belong to call.completed or to the provider-finish
+// call.interrupted projection (bounded diagnostics only to terminal
+// failures/interruptions).
 func validateProjectionExtras(ev *dispatchEventJSON) error {
 	if ev.ReasoningContent != nil && ev.Type != eventCallCompleted {
 		return fmt.Errorf("event type %q carries reasoning_content", ev.Type)
 	}
-	if (ev.RequestedModel != "" || ev.ServedModel != "" || ev.SystemFingerprint != "") && ev.Type != eventCallCompleted {
-		return fmt.Errorf("event type %q carries completed-only transport metadata", ev.Type)
+	completedOrInterrupted := ev.Type == eventCallCompleted || ev.Type == eventCallInterrupted
+	if (ev.RequestedModel != "" || ev.ServedModel != "" || ev.SystemFingerprint != "") && !completedOrInterrupted {
+		return fmt.Errorf("event type %q carries completed/interrupted-only transport metadata", ev.Type)
 	}
-	if ev.Usage != nil && ev.Type != eventCallCompleted {
+	if ev.Usage != nil && !completedOrInterrupted {
 		return fmt.Errorf("event type %q carries usage", ev.Type)
 	}
 	if len(ev.Diagnostics) > 0 {
@@ -588,7 +590,24 @@ func readDispatchStreamWithReasoning(r io.Reader, want callIdentity, reasoningEn
 			case "request_canceled":
 				return fail(errCanceledStream)
 			}
-			return fail(modelFailure(terminalFailureReason(ev), diagnosticCause(ev.Diagnostics)))
+			// A provider-finish interruption (for example aborted or
+			// insufficient_system_resource) may carry the facts already
+			// observed before the interruption: usage, non-settled local price
+			// estimate and requested/served model metadata. Preserve them on
+			// the projection; reasoning is never completed here, so partial
+			// reasoning deltas remain dropped. Knowledge axes are carried
+			// verbatim (content=interrupted, cost=pending/unknown).
+			interrupted := dispatchProjection{
+				Text: text.String(), FinishReason: ev.FinishReason,
+				Knowledge: ev.Knowledge, CostEstimate: ev.LocalPriceEstimate,
+				RequestedModel: ev.RequestedModel, ServedModel: ev.ServedModel,
+				SystemFingerprint: ev.SystemFingerprint,
+			}
+			if ev.Usage != nil {
+				interrupted.Usage = *ev.Usage
+				interrupted.UsageReported = true
+			}
+			return interrupted, modelFailure(terminalFailureReason(ev), diagnosticCause(ev.Diagnostics))
 		}
 	}
 }

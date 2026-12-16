@@ -53,6 +53,12 @@ type Scenario struct {
 	Usage map[string]any
 	// Diagnostics are attached to a failed/interrupted terminal event.
 	Diagnostics []ScenarioDiagnostic
+	// InterruptedFacts models the provider-finish call.interrupted projection
+	// (aborted / insufficient_system_resource): the usage, non-settled local
+	// price estimate and requested/served model metadata already observed are
+	// carried on the interrupted terminal event. It is never set for
+	// stop_requested/canceled interruptions.
+	InterruptedFacts bool
 	// ToolCalls are projected tool-call fragments sent after the text deltas, in
 	// stream order. Index may interleave. Empty fields are omitted from the
 	// frame, mirroring the Router projection.
@@ -537,6 +543,31 @@ func (r *Router) handleDispatch(w http.ResponseWriter, rq *http.Request) {
 		}
 		if len(sc.Diagnostics) > 0 {
 			interrupted["diagnostics"] = sc.Diagnostics
+		}
+		if sc.InterruptedFacts {
+			if !sc.OmitUsage {
+				if sc.Usage != nil {
+					interrupted["usage"] = sc.Usage
+				} else {
+					interrupted["usage"] = map[string]any{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+				}
+			}
+			if sc.RequestedModel != "" {
+				interrupted["requested_model"] = sc.RequestedModel
+			}
+			if sc.ServedModel != "" {
+				interrupted["served_model"] = sc.ServedModel
+			}
+			if sc.SystemFingerprint != "" {
+				interrupted["system_fingerprint"] = sc.SystemFingerprint
+			}
+			if !sc.OmitPriceEstimate {
+				interrupted["local_price_estimate"] = map[string]any{
+					"currency": "USD", "unit": "micro-USD", "input_tokens": 3, "output_tokens": 5,
+					"input_micro_usd": 1, "output_micro_usd": 2, "total_micro_usd": 3,
+					"basis": "fixed-local-price, not a provider bill", "settled": false,
+				}
+			}
 		}
 		writeSSEFrame(w, fl, "call.interrupted", eventData(call, "call.interrupted", knowledge("committed", "started", "interrupted", "unknown"), interrupted))
 	}

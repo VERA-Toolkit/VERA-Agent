@@ -475,6 +475,62 @@ func TestFinishReasonNewValuesMapToExplicitIncomplete(t *testing.T) {
 	}
 }
 
+func TestInterruptedCarriesReportedUsageAndModelFacts(t *testing.T) {
+	for _, reason := range []string{"aborted", "insufficient_system_resource"} {
+		t.Run(reason, func(t *testing.T) {
+			router := managedtest.New()
+			defer router.Close()
+			router.Configure(managedtest.Scenario{
+				Terminal: "interrupted", InterruptReason: reason, FinishReason: reason,
+				InterruptedFacts: true,
+				ReasoningDeltas:  []string{"partial reasoning must be dropped"},
+				RequestedModel:   testModel, ServedModel: "deepseek-flash-served", SystemFingerprint: "fp-int",
+				Usage: map[string]any{
+					"prompt_tokens": 10, "completion_tokens": 7, "total_tokens": 17,
+					"prompt_tokens_details":     map[string]any{"cached_tokens": 0},
+					"completion_tokens_details": map[string]any{"reasoning_tokens": 2},
+					"prompt_cache_hit_tokens":   0,
+					"prompt_cache_miss_tokens":  10,
+				},
+			})
+			result, err, _ := runAdapter(t, router, thinkingRequest(testRunID, enabledSnapshot(runflow.ReasoningEffortLow)))
+			if err == nil || runflow.ModelErrorReason(err) != reason {
+				t.Fatalf("interrupted result err = %v; want explicit %q failure (not protocol_error)", err, reason)
+			}
+			if result.FinishReason != reason || result.RequestedModel != testModel ||
+				result.ServedModel != "deepseek-flash-served" || result.SystemFingerprint != "fp-int" {
+				t.Fatalf("interrupted metadata = %+v; want reported finish/model facts preserved", result)
+			}
+			if result.ReasoningPresent || result.ReasoningContent != "" || result.ReasoningProvenance != "" {
+				t.Fatalf("interrupted result kept partial reasoning: %+v", result)
+			}
+			if result.UsageStatus != runflow.UsageStatusReported || result.Usage == nil {
+				t.Fatalf("interrupted usage status = %q / %+v; want reported observed usage", result.UsageStatus, result.Usage)
+			}
+			usage := result.Usage
+			if usage.PromptTokens == nil || *usage.PromptTokens != 10 ||
+				usage.CompletionTokens == nil || *usage.CompletionTokens != 7 ||
+				usage.TotalTokens == nil || *usage.TotalTokens != 17 ||
+				usage.ReasoningTokens == nil || *usage.ReasoningTokens != 2 ||
+				usage.CachedTokens == nil || *usage.CachedTokens != 0 ||
+				usage.PromptCacheHitTokens == nil || *usage.PromptCacheHitTokens != 0 ||
+				usage.PromptCacheMissTokens == nil || *usage.PromptCacheMissTokens != 10 {
+				t.Fatalf("interrupted usage = %+v; observed pointer fields must survive", usage)
+			}
+		})
+	}
+	// An interrupted projection without reported facts stays unsettled/unknown
+	// (never zero-filled) and still fails with the exact reason.
+	router := managedtest.New()
+	defer router.Close()
+	router.Configure(managedtest.Scenario{Terminal: "interrupted", InterruptReason: "aborted", FinishReason: "aborted"})
+	result, err, _ := runAdapter(t, router, thinkingRequest(testRunID, enabledSnapshot(runflow.ReasoningEffortLow)))
+	if err == nil || runflow.ModelErrorReason(err) != "aborted" || result.Usage != nil ||
+		result.UsageStatus != runflow.UsageStatusUnsettled {
+		t.Fatalf("interrupted without facts = %+v, %v; want unsettled/no usage with aborted reason", result, err)
+	}
+}
+
 func TestUsagePresenceExplicitZeroVsMissingAndUnsettled(t *testing.T) {
 	router := managedtest.New()
 	defer router.Close()

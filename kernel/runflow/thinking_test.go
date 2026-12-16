@@ -885,6 +885,73 @@ func TestUsageUnknownAndUnsettledNeverZeroFilled(t *testing.T) {
 	}
 }
 
+func TestInterruptedObservedUsageAndModelFactsPersisted(t *testing.T) {
+	snapshot := ThinkingSnapshot{Mode: ThinkingEnabled, Effort: ReasoningEffortLow}
+	model := newScriptedModel(func(GenerateRequest, func(string) error) (GenerateResult, error) {
+		return GenerateResult{
+			Text: "partial", FinishReason: "aborted", ServedModel: "deepseek-flash-served",
+			SystemFingerprint: "fp-int",
+			Usage: &TokenUsage{
+				PromptTokens: int64Ptr(10), CompletionTokens: int64Ptr(7), TotalTokens: int64Ptr(17),
+				ReasoningTokens: int64Ptr(2), CachedTokens: int64Ptr(0),
+			},
+			UsageStatus: UsageStatusReported,
+		}, NewModelFailure("aborted", nil)
+	})
+	h := newJournalThinkingHarness(t, model, snapshot, false)
+	turn := h.harness.start(t, testSession, "request-1", "input-1")
+	view := h.harness.waitTerminal(t, turn.RunID)
+	if view.Turn.State != StateFailed {
+		t.Fatalf("state = %s; want failed for aborted interruption", view.Turn.State)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	history, err := h.svc.ReadModelHistory(ctx, testScope, turn.RunID)
+	if err != nil {
+		t.Fatalf("ReadModelHistory: %v", err)
+	}
+	if len(history.Rounds) != 1 {
+		t.Fatalf("rounds = %d; want 1", len(history.Rounds))
+	}
+	round := history.Rounds[0]
+	if round.Status != SignalStatusFailed || round.Reason != "aborted" || round.FinishReason != "aborted" {
+		t.Fatalf("interrupted round status/reason/finish = %+v", round)
+	}
+	if round.UsageStatus != UsageStatusReported || round.Usage == nil ||
+		round.Usage.PromptTokens == nil || *round.Usage.PromptTokens != 10 ||
+		round.Usage.CompletionTokens == nil || *round.Usage.CompletionTokens != 7 ||
+		round.Usage.TotalTokens == nil || *round.Usage.TotalTokens != 17 ||
+		round.Usage.ReasoningTokens == nil || *round.Usage.ReasoningTokens != 2 ||
+		round.Usage.CachedTokens == nil || *round.Usage.CachedTokens != 0 {
+		t.Fatalf("interrupted observed usage = %+v status %q; want reported/preserved", round.Usage, round.UsageStatus)
+	}
+	if round.ServedModel != "deepseek-flash-served" || round.SystemFingerprint != "fp-int" {
+		t.Fatalf("interrupted model facts = %+v; want served/fingerprint preserved", round)
+	}
+	if round.ReasoningState != ReasoningStateAbsent || round.ReasoningPresent || round.ReasoningContent != "" {
+		t.Fatalf("interrupted round reasoning = %+v; partial reasoning must stay absent", round)
+	}
+	for _, fact := range h.journal.factsForRun(t, turn.RunID) {
+		if fact.Kind != journal.FactModelReplied {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(fact.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		usage, ok := payload["usage"].(map[string]any)
+		if !ok {
+			t.Fatalf("interrupted model.replied persisted no observed usage: %v", payload)
+		}
+		if usage["prompt_tokens"] != float64(10) || usage["reasoning_tokens"] != float64(2) {
+			t.Fatalf("interrupted persisted usage = %v", usage)
+		}
+		if payload["usage_status"] != string(UsageStatusReported) || payload["served_model"] != "deepseek-flash-served" {
+			t.Fatalf("interrupted model.replied metadata = %v", payload)
+		}
+	}
+}
+
 type countingCompactor struct{ calls int }
 
 func (c *countingCompactor) Compact(context.Context, ContextSnapshot) (*DerivedSegment, error) {
