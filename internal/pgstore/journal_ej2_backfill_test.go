@@ -704,6 +704,81 @@ func seedMixedJournalTurn(t *testing.T, p *Pool, clock *ej1Clock) (runID, stream
 	return spec.RunID, res.Stream.ID
 }
 
+// TestJournalPGMigrationBackfillConflict proves a conflicting journal stream
+// that claims one of a legacy turn's run identity unique keys (scope+request
+// operation) but belongs to another run_id is reported as ErrConflict instead
+// of being silently skipped. The whole batch rolls back (no partial backfill).
+func TestJournalPGMigrationBackfillConflict(t *testing.T) {
+	ctx := context.Background()
+	p := freshBackfillTestDB(t, testDSN(t))
+	clock := &ej1Clock{now: time.Now().UTC().Truncate(time.Second)}
+	migrateUpTo(t, p, 9)
+	ensureJournalPartition(t, p, clock.Now())
+	base := clock.Now().Add(-time.Hour)
+	fx := seedLegacyBackfillFixture(t, p, base)
+	if err := p.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	// One extra legacy turn whose (scope, request_operation_id) unique key is
+	// already claimed by a journal stream of a different run_id.
+	sessionID := ej1UUID(t)
+	turnID := ej1UUID(t)
+	legacyRunID := ej1UUID(t)
+	legacyRequest := "conflict-request-" + turnID
+	conflictAt := base.Add(time.Hour)
+	if _, err := p.pool.Exec(ctx, `INSERT INTO agent.sessions
+		(session_id, original_operation_id, scope, title, title_source, title_version, title_updated_at)
+		VALUES ($1::uuid, $2, $3, 'Session conflict', 'server', 0, now())`,
+		sessionID, "conflict-session-op-"+sessionID, fx.scope); err != nil {
+		t.Fatalf("seed conflict session: %v", err)
+	}
+	if _, err := p.pool.Exec(ctx, `INSERT INTO agent.turns
+		(turn_id, run_id, session_id, scope, input_operation_id, request_operation_id, state, message_id, last_seq, summary, created_at, started_at, ended_at)
+		VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, 'streaming', $7::uuid, 2, '', $8, $8, NULL)`,
+		turnID, legacyRunID, sessionID, fx.scope, "conflict-input-"+turnID, legacyRequest,
+		ej1UUID(t), conflictAt); err != nil {
+		t.Fatalf("seed conflict turn: %v", err)
+	}
+	for seq, eventType := range []string{"turn.started", "message.started"} {
+		if _, err := p.pool.Exec(ctx, `INSERT INTO agent.run_events (run_id, scope, seq, event_id, type, at, payload)
+			VALUES ($1::uuid, $2, $3, $4, $5, $6, '{}'::jsonb)`,
+			legacyRunID, fx.scope, seq+1, legacyRunID+":"+fmt.Sprint(seq+1), eventType,
+			conflictAt.Add(time.Duration(seq)*time.Millisecond)); err != nil {
+			t.Fatalf("seed conflict event %d: %v", seq, err)
+		}
+	}
+	// A journal-owned stream of a DIFFERENT run claims the same scope+request key.
+	otherStream := ej1UUID(t)
+	otherTrace := ej1UUID(t)
+	if _, err := p.pool.Exec(ctx, `INSERT INTO agent.journal_traces (trace_id, next_ordinal, created_at)
+		VALUES ($1::uuid, 1, now())`, otherTrace); err != nil {
+		t.Fatalf("seed conflict trace: %v", err)
+	}
+	if _, err := p.pool.Exec(ctx, `INSERT INTO agent.journal_streams
+		(stream_id, kind, scope, session_id, turn_id, run_id, message_id, external_key,
+		 request_operation_id, input_operation_id, trace_id, state, last_seq, terminal_seq,
+		 owner_epoch, summary, created_at, started_at, ended_at, request_sha256)
+		VALUES ($1::uuid, 'run', $2, $3::uuid, $4::uuid, $5::uuid, $6::uuid, NULL,
+		 $7, $8, $9::uuid, 'turn-started', 0, NULL, 0, '', now(), now(), NULL, 'sha-conflict')`,
+		otherStream, fx.scope, ej1UUID(t), ej1UUID(t), ej1UUID(t), ej1UUID(t),
+		legacyRequest, "other-input-"+otherStream, otherTrace); err != nil {
+		t.Fatalf("seed conflicting journal stream: %v", err)
+	}
+	before := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_streams`)
+	_, err := p.BackfillJournal(ctx, BackfillOptions{BatchSize: 50})
+	if !errors.Is(err, journal.ErrConflict) {
+		t.Fatalf("backfill with conflicting run identity err = %v; want ErrConflict", err)
+	}
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_streams`); got != before {
+		t.Fatalf("failed conflict batch committed streams: %d -> %d (want whole batch rollback)", before, got)
+	}
+	deterministic := formatUUID(uuidV5(backfillNamespace, "run:"+legacyRunID))
+	if got := countJournalRows(t, p, `SELECT count(*) FROM agent.journal_streams WHERE stream_id = $1::uuid`, deterministic); got != 0 {
+		t.Fatalf("conflicting legacy turn still got a deterministic stream: %d", got)
+	}
+	_ = fx
+}
+
 func readJournalFacts(ctx context.Context, p *Pool, streamID string) ([]journal.Fact, error) {
 	rows, err := p.pool.Query(ctx, `SELECT seq, fact_id, kind, at, payload::text, evidence::text
 		FROM agent.journal_facts WHERE stream_id = $1::uuid ORDER BY seq ASC`, streamID)

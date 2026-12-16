@@ -188,6 +188,7 @@ jobs:
             TestJournalPGAdmissionFailClosed \
             TestJournalPGM2CutoverParity \
             TestJournalPGMigrationBackfill \
+            TestJournalPGMigrationBackfillConflict \
             TestJournalPGStopDuringTurnStartWindow \
             TestJournalPGPolicyFatalBeatsStop \
             TestJournalPGFinishUnknownContract \

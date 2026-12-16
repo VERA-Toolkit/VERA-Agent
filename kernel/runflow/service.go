@@ -783,9 +783,18 @@ func (s *Service) Stop(ctx context.Context, scope sessioninput.Scope, runID RunI
 		if event != nil {
 			live.publish(*event)
 		}
+		// Close the Stop signal while still holding the per-run publish lock: a
+		// concurrently executing run cannot pass from "entry check saw no Stop"
+		// to "record message.started" between the unlock and this signal. That
+		// window would otherwise let message.started be refused from stopping
+		// while stopRequested still reads false, leaving a run with no terminal
+		// state. signalStop takes only s.mu/liveRun internal state (never
+		// publishMu), so this ordering cannot deadlock.
+		if receipt.Outcome == StopRequested {
+			s.signalStop(runID)
+		}
 		live.publishMu.Unlock()
-	}
-	if receipt.Outcome == StopRequested {
+	} else if receipt.Outcome == StopRequested {
 		s.signalStop(runID)
 	}
 	return receipt, nil

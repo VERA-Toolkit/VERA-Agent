@@ -248,7 +248,7 @@ type legacyStopRow struct {
 func backfillOneRunTx(ctx context.Context, tx pgx.Tx, turn legacyTurnRow) (BackfillReport, error) {
 	var report BackfillReport
 	streamID := formatUUID(uuidV5(backfillNamespace, "run:"+turn.runID))
-	existing, found, err := findBackfillStreamConflictTx(ctx, tx, turn, streamID)
+	found, err := findBackfillStreamConflictTx(ctx, tx, turn, streamID)
 	if err != nil {
 		return report, err
 	}
@@ -259,7 +259,6 @@ func backfillOneRunTx(ctx context.Context, tx pgx.Tx, turn legacyTurnRow) (Backf
 		// inserting facts under a stream id that was not inserted would violate
 		// the facts foreign key, and a second stream for the same run is never
 		// allowed.
-		_ = existing
 		report.TurnsSkipped = 1
 		return report, nil
 	}
@@ -291,25 +290,44 @@ func backfillOneRunTx(ctx context.Context, tx pgx.Tx, turn legacyTurnRow) (Backf
 // represents the legacy turn: the deterministic stream id, the run identity,
 // or either run unique key (session+input / scope+request). It is the guard
 // that makes backfill idempotent on a mixed v10 database where post-upgrade
-// journal turns use random stream ids.
-func findBackfillStreamConflictTx(ctx context.Context, tx pgx.Tx, turn legacyTurnRow, streamID string) (string, bool, error) {
-	var existing string
-	err := tx.QueryRow(ctx, `SELECT stream_id::text FROM agent.journal_streams
+// journal turns use random stream ids. A candidate whose identity belongs to a
+// different run is a conflict (returned as ErrConflict), never a silent skip.
+func findBackfillStreamConflictTx(ctx context.Context, tx pgx.Tx, turn legacyTurnRow, streamID string) (bool, error) {
+	var cand struct {
+		streamID, runID, scope, sessionID, inputOp, requestOp string
+	}
+	err := tx.QueryRow(ctx, `SELECT stream_id::text, run_id::text, scope,
+			COALESCE(session_id::text, ''), COALESCE(input_operation_id, ''),
+			COALESCE(request_operation_id, '')
+		FROM agent.journal_streams
 		WHERE kind = 'run'
 		  AND (stream_id = $1::uuid
 		    OR (scope = $2 AND run_id = $3::uuid)
 		    OR (session_id = $4::uuid AND input_operation_id = $5)
 		    OR (scope = $2 AND request_operation_id = $6))
-		ORDER BY (stream_id = $1::uuid) DESC
+		ORDER BY (stream_id = $1::uuid) DESC, (run_id = $3::uuid) DESC
 		LIMIT 1`,
-		streamID, turn.scope, turn.runID, turn.sessionID, turn.inputOp, turn.requestOp).Scan(&existing)
+		streamID, turn.scope, turn.runID, turn.sessionID, turn.inputOp, turn.requestOp).Scan(
+		&cand.streamID, &cand.runID, &cand.scope, &cand.sessionID, &cand.inputOp, &cand.requestOp)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", false, nil
+		return false, nil
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("%w: backfill check existing stream: %w", journal.ErrStore, err)
+		return false, fmt.Errorf("%w: backfill check existing stream: %w", journal.ErrStore, err)
 	}
-	return existing, true, nil
+	if cand.runID != turn.runID || cand.scope != turn.scope {
+		return false, fmt.Errorf("%w: journal stream %s claimed the legacy run identity for run %s, not %s",
+			journal.ErrConflict, cand.streamID, cand.runID, turn.runID)
+	}
+	if cand.streamID != streamID {
+		// Same run, random journal-owned stream id: the post-upgrade mirrored
+		// turn must also carry the same identity columns as the legacy row.
+		if cand.sessionID != turn.sessionID || cand.inputOp != turn.inputOp || cand.requestOp != turn.requestOp {
+			return false, fmt.Errorf("%w: journal stream %s for run %s has a different run identity than the legacy turn",
+				journal.ErrConflict, cand.streamID, turn.runID)
+		}
+	}
+	return true, nil
 }
 
 // loadBackfillFactsTx reads the legacy events/messages of one turn and maps
@@ -374,14 +392,13 @@ func insertBackfilledStreamTx(ctx context.Context, tx pgx.Tx, turn legacyTurnRow
 		// concurrent journal Start claimed one of the run identity unique keys
 		// between the pre-check and this insert. Re-check explicitly and skip:
 		// never insert facts under a stream id that was not inserted.
-		existing, found, qerr := findBackfillStreamConflictTx(ctx, tx, turn, streamID)
+		found, qerr := findBackfillStreamConflictTx(ctx, tx, turn, streamID)
 		if qerr != nil {
 			return report, qerr
 		}
 		if !found {
 			return report, fmt.Errorf("%w: backfill stream insert conflicted without any existing stream", journal.ErrConflict)
 		}
-		_ = existing
 		report.TurnsSkipped = 1
 		return report, nil
 	}

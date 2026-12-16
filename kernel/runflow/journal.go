@@ -542,14 +542,21 @@ func (s *Service) journalStop(ctx context.Context, scope sessioninput.Scope, run
 		if _, perr := s.publishJournalEvents(turn, live); perr != nil {
 			log.Printf("runflow: stop fact committed but the live event fan-out failed (class=storage)")
 		}
+		// Signal the Stop while the per-run publish lock is still held so a run
+		// at the turn-start window cannot observe stopRequested=false after the
+		// stopping fact committed and then hit the refused message.started path
+		// without closing with a terminal state (same TOCTOU fix as the legacy
+		// Stop path). signalStop acquires s.mu only, never publishMu.
+		if receipt.Outcome == journal.StopRequested {
+			s.signalStop(runID)
+		}
 		live.publishMu.Unlock()
+	} else if receipt.Outcome == journal.StopRequested {
+		s.signalStop(runID)
 	}
 	result := StopReceipt{
 		RunID: runID, OperationID: operationID,
 		Outcome: StopOutcome(receipt.Outcome), RequestedAt: receipt.RequestedAt,
-	}
-	if receipt.Outcome == journal.StopRequested {
-		s.signalStop(runID)
 	}
 	return result, nil
 }
