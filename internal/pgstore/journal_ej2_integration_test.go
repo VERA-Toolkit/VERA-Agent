@@ -16,6 +16,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
+	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
 // ej2Setup builds a journal adapter with the legacy mirror and the real audit
@@ -334,6 +335,30 @@ type ej2ToolExecutor struct {
 	failResult bool
 }
 
+// ResolveCapability supplies the fixture identity of the deterministic tool the
+// ej2 tests execute, so the real capability gate runs in journal-backed tests.
+func (e *ej2ToolExecutor) ResolveCapability(tool string) (contracts.CapabilityToolRef, string, bool) {
+	if tool != "list_files" {
+		return contracts.CapabilityToolRef{}, "", false
+	}
+	return contracts.CapabilityToolRef{ServerID: "builtin", Version: "fixture", ToolName: "list_files", Digest: "sha256:ej2-fixture"},
+		"tool:list_files", true
+}
+
+// ej2TestAuthorizer is the explicit cross-package test fake of the read-side
+// authority contract. Production NewService still requires the real gate.
+type ej2TestAuthorizer struct{}
+
+func (ej2TestAuthorizer) Authorize(_ context.Context, _ contracts.TrustedCaller, ref contracts.CapabilityToolRef, subKey string) (contracts.AuthorizationDecision, error) {
+	return contracts.AuthorizationDecision{
+		Allowed: true, Reason: contracts.AuthorizationReasonAllowed,
+		GrantID: "ej2-fixture-grant", ReleaseID: "ej2-fixture-release", ReviewID: "ej2-fixture-review",
+		ObservedAt: time.Now().UTC(), Ref: ref, SubKey: subKey,
+	}, nil
+}
+
+var ej2TestCaller = contracts.TrustedCaller{Subject: "service:pgstore-test", Roles: []string{"agent-runtime"}}
+
 func (e *ej2ToolExecutor) Lookup(tool string) (int, bool) { return 1, tool == "list_files" }
 func (e *ej2ToolExecutor) Validate(string, json.RawMessage) bool {
 	return true
@@ -366,6 +391,8 @@ func ej2NewService(t *testing.T, js *JournalStore, p *Pool, fence journal.OwnerF
 	if toolExec != nil {
 		cfg.ToolExecutor = toolExec
 		cfg.ToolPermit = ej2Permit(fence.Scope)
+		cfg.Capability = ej2TestAuthorizer{}
+		cfg.CapabilityCaller = ej2TestCaller
 	}
 	if policy != nil {
 		cfg.ToolPolicy = policy

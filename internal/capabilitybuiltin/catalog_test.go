@@ -4,6 +4,8 @@ package capabilitybuiltin
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -185,9 +187,34 @@ func TestBuiltinDigestCoverageAndSensitivity(t *testing.T) {
 }
 
 func TestBuiltinCatalogDoesNotImportAuthorityImplementation(t *testing.T) {
-	// The adapter is projected from owner declarations only; the authority
-	// implementation is injected by the composition root. This pins the import
-	// direction at compile time for the production package.
-	// (Catalog compiles without importing VERA-Capability at all.)
-	_ = contracts.CapabilityToolRef{}
+	root := moduleRoot(t)
+	body, err := os.ReadFile(filepath.Join(root, "internal", "capabilitybuiltin", "catalog.go"))
+	if err != nil {
+		t.Fatalf("read catalog.go: %v", err)
+	}
+	text := string(body)
+	for _, banned := range []string{
+		`"reflect"`, `"unsafe"`, "github.com/VERA-Toolkit/VERA-Capability",
+	} {
+		if strings.Contains(text, banned) {
+			t.Errorf("catalog.go contains forbidden %q; the static adapter must use exported owner projections only", banned)
+		}
+	}
+	for _, required := range []string{
+		"tools.CompiledTools()", "m3workspace.WriteToolSpecs()", "shelltool.CompiledSpec()",
+	} {
+		if !strings.Contains(text, required) {
+			t.Errorf("catalog.go does not use the exported owner projection %q", required)
+		}
+	}
+	for _, pf := range productionFiles(t) {
+		if !strings.HasPrefix(pf.rel, "internal/capabilitybuiltin/") {
+			continue
+		}
+		for _, imp := range pf.imports {
+			if strings.HasPrefix(imp, "github.com/VERA-Toolkit/VERA-Capability") {
+				t.Errorf("%s imports the authority implementation %q", pf.rel, imp)
+			}
+		}
+	}
 }

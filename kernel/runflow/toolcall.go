@@ -509,79 +509,113 @@ func precheckToolCall(ctx context.Context, call ToolCall, executor ToolExecutor,
 		proposal.Fingerprint = toolFingerprint(proposal, permit)
 		return proposal, ToolPrecheck{Disposition: disposition, Reason: reason}
 	}
+	gateResult := validateAndAuthorizePrecheck(ctx, call, executor, permit, scope, canonical, gate, &proposal)
+	if !gateResult.ok {
+		if gateResult.evidence != nil {
+			proposal.Fingerprint = toolFingerprint(proposal, permit)
+			return proposal, ToolPrecheck{
+				Disposition: gateResult.disposition, Reason: gateResult.reason, Capability: gateResult.evidence,
+			}
+		}
+		return refuse(gateResult.disposition, gateResult.reason)
+	}
+	if precheck := decidePrecheckPolicy(ctx, policy, proposal, scope, gateResult.evidence); precheck != nil {
+		proposal.Fingerprint = toolFingerprint(proposal, permit)
+		return proposal, *precheck
+	}
+	proposal.Fingerprint = toolFingerprint(proposal, permit)
+	return proposal, ToolPrecheck{Admitted: true, Capability: gateResult.evidence}
+}
 
+// precheckGateResult is the outcome of lifecycle validation plus the single
+// capability authorization step. ok=true means the proposal may reach the
+// policy face; evidence may carry a capability allow even when ok=true.
+type precheckGateResult struct {
+	disposition ToolDisposition
+	reason      string
+	evidence    *CapabilityEvidence
+	ok          bool
+}
+
+// validateAndAuthorizePrecheck runs the ordered lifecycle checks
+// (id/executor/permit/lookup/canonical/permit membership/arguments validate)
+// and then the unique capability Authorize step. It never calls policy or the
+// executor.
+func validateAndAuthorizePrecheck(ctx context.Context, call ToolCall, executor ToolExecutor, permit *ToolPermit, scope sessioninput.Scope, canonical bool, gate *CapabilityGate, proposal *ToolProposal) precheckGateResult {
 	if !validToolCallID(call.ToolCallID) {
-		return refuse(ToolDenied, ToolReasonInvalidToolCallID)
+		return precheckGateResult{disposition: ToolDenied, reason: ToolReasonInvalidToolCallID}
 	}
 	if executor == nil {
-		return refuse(ToolUnavailable, ToolReasonExecutorUnavailable)
+		return precheckGateResult{disposition: ToolUnavailable, reason: ToolReasonExecutorUnavailable}
 	}
 	if permit == nil {
-		return refuse(ToolUnavailable, ToolReasonPermitUnavailable)
+		return precheckGateResult{disposition: ToolUnavailable, reason: ToolReasonPermitUnavailable}
 	}
 	proposal.PermitVersion = permit.Version
 	if permit.Scope != scope {
-		return refuse(ToolDenied, ToolReasonPermitScope)
+		return precheckGateResult{disposition: ToolDenied, reason: ToolReasonPermitScope}
 	}
 	version, registered := executor.Lookup(proposal.Tool)
 	if !registered {
-		return refuse(ToolUnavailable, ToolReasonToolUnregistered)
+		return precheckGateResult{disposition: ToolUnavailable, reason: ToolReasonToolUnregistered}
 	}
 	proposal.ToolVersion = version
 	if !canonical {
-		return refuse(ToolDenied, ToolReasonInvalidArguments)
+		return precheckGateResult{disposition: ToolDenied, reason: ToolReasonInvalidArguments}
 	}
 	if !permit.allows(proposal.Tool) {
-		return refuse(ToolDenied, ToolReasonToolNotPermitted)
+		return precheckGateResult{disposition: ToolDenied, reason: ToolReasonToolNotPermitted}
 	}
 	if !executor.Validate(proposal.Tool, proposal.Arguments) {
-		return refuse(ToolDenied, ToolReasonInvalidArguments)
+		return precheckGateResult{disposition: ToolDenied, reason: ToolReasonInvalidArguments}
 	}
-	var capabilityEvidence *CapabilityEvidence
 	if gate != nil {
-		outcome := resolveAndAuthorize(ctx, *gate, executor, scope, &proposal)
+		outcome := resolveAndAuthorize(ctx, *gate, executor, scope, proposal)
 		if !outcome.Allowed {
-			proposal.Fingerprint = toolFingerprint(proposal, permit)
-			return proposal, ToolPrecheck{
-				Disposition: outcome.Disposition, Reason: outcome.Reason, Capability: outcome.Evidence,
+			return precheckGateResult{
+				disposition: outcome.Disposition, reason: outcome.Reason, evidence: outcome.Evidence,
 			}
 		}
-		capabilityEvidence = outcome.Evidence
+		return precheckGateResult{evidence: outcome.Evidence, ok: true}
 	}
-	if policy != nil {
-		// ADR-059 Q6: the policy sees a detached copy of the canonical
-		// arguments, so a decision can never mutate the executed proposal; the
-		// fingerprint below still covers the canonical bytes only.
-		checkProposal := proposal
-		checkProposal.Arguments = append(json.RawMessage(nil), proposal.Arguments...)
-		var (
-			refusal *ToolRefusal
-			fatal   error
-		)
-		if recorded, ok := policy.(RecordedToolPolicy); ok {
-			refusal, fatal = recorded.DecideRecorded(ctx, checkProposal)
-		} else {
-			refusal = policy.Decide(ctx, checkProposal)
-		}
-		if fatal != nil {
-			proposal.Fingerprint = toolFingerprint(proposal, permit)
-			return proposal, ToolPrecheck{
-				Disposition: ToolDenied, Reason: "POLICY_UNAVAILABLE", Fatal: fatal, Capability: capabilityEvidence,
-			}
-		}
-		if refusal != nil {
-			refusal = sanitizedRefusal(*refusal, proposal, scope)
-			proposal.Fingerprint = toolFingerprint(proposal, permit)
-			return proposal, ToolPrecheck{
-				Disposition: dispositionOfPolicyRefusal(refusal.Code),
-				Reason:      refusal.Code,
-				Refusal:     refusal,
-				Capability:  capabilityEvidence,
-			}
+	return precheckGateResult{ok: true}
+}
+
+// decidePrecheckPolicy runs the optional host policy face on a detached
+// canonical argument copy. It returns nil when the proposal may be admitted.
+func decidePrecheckPolicy(ctx context.Context, policy ToolPolicy, proposal ToolProposal, scope sessioninput.Scope, capabilityEvidence *CapabilityEvidence) *ToolPrecheck {
+	if policy == nil {
+		return nil
+	}
+	// ADR-059 Q6: the policy sees a detached copy of the canonical arguments,
+	// so a decision can never mutate the executed proposal; the fingerprint
+	// still covers the canonical bytes only.
+	checkProposal := proposal
+	checkProposal.Arguments = append(json.RawMessage(nil), proposal.Arguments...)
+	var (
+		refusal *ToolRefusal
+		fatal   error
+	)
+	if recorded, ok := policy.(RecordedToolPolicy); ok {
+		refusal, fatal = recorded.DecideRecorded(ctx, checkProposal)
+	} else {
+		refusal = policy.Decide(ctx, checkProposal)
+	}
+	if fatal != nil {
+		return &ToolPrecheck{
+			Disposition: ToolDenied, Reason: "POLICY_UNAVAILABLE", Fatal: fatal, Capability: capabilityEvidence,
 		}
 	}
-	proposal.Fingerprint = toolFingerprint(proposal, permit)
-	return proposal, ToolPrecheck{Admitted: true, Capability: capabilityEvidence}
+	if refusal != nil {
+		sanitized := sanitizedRefusal(*refusal, proposal, scope)
+		return &ToolPrecheck{
+			Disposition: dispositionOfPolicyRefusal(sanitized.Code),
+			Reason:      sanitized.Code,
+			Refusal:     sanitized,
+			Capability:  capabilityEvidence,
+		}
+	}
+	return nil
 }
 
 // sanitizedRefusal turns a malformed host refusal into the fail-closed

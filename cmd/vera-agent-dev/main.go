@@ -464,20 +464,9 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 		return 2
 	}
 	h.titleLine = titleLine
-	var titleScheduler devhttp.TitleScheduler
-	if titleGen != nil {
-		titleService, err := titlegen.NewService(h.backend, titleGen, titlegen.Config{
-			OnModelCall: func() { h.modelCalls.Add(1) },
-		})
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "title LLM: %v\n", err)
-			return 1
-		}
-		// Close before the backend closes: close() releases the run service
-		// first, then the title service, then the backend that was opened
-		// earlier by run.
-		h.titleService = titleService
-		titleScheduler = titleService
+	titleScheduler, code := h.assembleTitleService(titleGen)
+	if code != 0 {
+		return code
 	}
 	h.titleScheduler = titleScheduler
 	compactionConfig, compactionLine, err := selectCompaction(*opts.compaction, *opts.compactionThreshold, func() { h.modelCalls.Add(1) })
@@ -524,6 +513,23 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 		h.startJournalDispatcher()
 	}
 	return 0
+}
+
+// assembleTitleService builds the optional automatic-title service. The close
+// order stays: run service first, then the title service, then the backend.
+func (h *devHost) assembleTitleService(titleGen titlegen.Generator) (devhttp.TitleScheduler, int) {
+	if titleGen == nil {
+		return nil, 0
+	}
+	titleService, err := titlegen.NewService(h.backend, titleGen, titlegen.Config{
+		OnModelCall: func() { h.modelCalls.Add(1) },
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "title LLM: %v\n", err)
+		return nil, 1
+	}
+	h.titleService = titleService
+	return titleService, 0
 }
 
 // buildJournalRunConfig assembles the journal-backed M2/M1 run configuration:

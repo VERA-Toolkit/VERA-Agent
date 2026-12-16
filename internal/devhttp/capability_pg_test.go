@@ -12,6 +12,7 @@ package devhttp
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -31,6 +32,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3precheck"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3verify"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/m3workspace"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/tools"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
@@ -57,6 +59,16 @@ func randomCapDBSuffix(t *testing.T) string {
 // returns its DSN after migrating the independent capability schema. It skips
 // explicitly without a DSN and drops the database on cleanup.
 func capabilityTestPGDSN(t *testing.T) string {
+	return capabilityTestPGDSNWithAgentSchema(t, false)
+}
+
+// capabilityJournalTestDSN additionally prepares the agent schema so the same
+// throwaway database can host both the capability authority and the journal.
+func capabilityJournalTestDSN(t *testing.T) string {
+	return capabilityTestPGDSNWithAgentSchema(t, true)
+}
+
+func capabilityTestPGDSNWithAgentSchema(t *testing.T, withAgentSchema bool) string {
 	t.Helper()
 	admin := strings.TrimSpace(os.Getenv("VERA_TEST_PG_DSN"))
 	if admin == "" {
@@ -96,6 +108,21 @@ func capabilityTestPGDSN(t *testing.T) string {
 	dsn := testURL.String()
 	if _, err := capability.Migrate(ctx, dsn); err != nil {
 		t.Fatalf("migrate capability schema in throwaway database: %v", err)
+	}
+	if withAgentSchema {
+		pool, err := pgstore.NewPool(dsn)
+		if err != nil {
+			t.Fatalf("pgstore.NewPool: %v", err)
+		}
+		if err := pool.Connect(ctx); err != nil {
+			pool.Close()
+			t.Fatalf("pgstore.Connect: %v", err)
+		}
+		if err := pool.Migrate(ctx); err != nil {
+			pool.Close()
+			t.Fatalf("pgstore.Migrate: %v", err)
+		}
+		pool.Close()
 	}
 	return dsn
 }
@@ -461,6 +488,48 @@ func TestCapabilityM3RuntimeRealPGAllowDenyRevoke(t *testing.T) {
 	if block["allowed"] != true || block["grant_id"] != "grant-create-1" || block["review_id"] != "review-create-1" ||
 		block["release_id"] != string(createManifest.ReleaseID) || block["reason"] != "allowed" {
 		t.Fatalf("write allow capability block = %v", block)
+	}
+
+	// 5b) patch_file is also covered through the real worktree and authority:
+	// reviewed but ungranted is denied with the file unchanged; after an explicit
+	// grant the real patch executes and the file carries the new bytes.
+	patchManifest := manifests["patch_file"]
+	sum := sha256.Sum256([]byte("hello\n"))
+	helloToken := "sha256:" + hex.EncodeToString(sum[:])
+	recordCapReview(t, store, patchManifest, "review-patch-1", capability.VerdictApproved, nil)
+	patchCall := func(t *testing.T, id string) runflow.ToolCall {
+		return m3ToolCall(t, id, "patch_file", map[string]string{
+			"path": "readme.txt", "expected_version": helloToken, "old": "hello", "new": "patched",
+		})
+	}
+	model = m3RunToolModel(t, []runflow.ToolCall{patchCall(t, "call-patch-denied")}, "done")
+	results, runID = runCapTurn(t, env, sw, model, "task-patch-denied", []string{"readme.txt"})
+	if results[0].ToolDisposition != runflow.ToolDenied || results[0].Reason != runflow.ToolReasonCapabilityDenied {
+		t.Fatalf("patch deny result = %+v; want capability_denied", results[0])
+	}
+	block = capabilityBlockOf(t, capabilityToolRecords(t, env, "task-patch-denied", runID), "call-patch-denied")
+	if block["allowed"] != false || block["reason"] != "capability_grant_missing" {
+		t.Fatalf("patch deny capability block = %v", block)
+	}
+	assertDeterminedIDs(t, block, "patch-deny", true, true, false)
+	worktree = capabilityM3Worktree(t, env, "task-patch-denied")
+	if content, err := os.ReadFile(filepath.Join(worktree, "readme.txt")); err != nil || string(content) != "hello\n" {
+		t.Fatalf("denied patch_file changed the file: %q, %v", content, err)
+	}
+	grantCapBuiltin(t, store, patchManifest, "grant-patch-1", scope)
+	model = m3RunToolModel(t, []runflow.ToolCall{patchCall(t, "call-patch-allow")}, "done")
+	results, runID = runCapTurn(t, env, sw, model, "task-patch-allow", []string{"readme.txt"})
+	if results[0].ToolDisposition != runflow.ToolExecuted || results[0].Output == nil {
+		t.Fatalf("patch allow result = %+v; want executed", results[0])
+	}
+	worktree = capabilityM3Worktree(t, env, "task-patch-allow")
+	if content, err := os.ReadFile(filepath.Join(worktree, "readme.txt")); err != nil || string(content) != "patched\n" {
+		t.Fatalf("allowed patch_file content = %q, %v; want patched\\n", content, err)
+	}
+	block = capabilityBlockOf(t, capabilityToolRecords(t, env, "task-patch-allow", runID), "call-patch-allow")
+	if block["allowed"] != true || block["grant_id"] != "grant-patch-1" || block["review_id"] != "review-patch-1" ||
+		block["release_id"] != string(patchManifest.ReleaseID) || block["reason"] != "allowed" {
+		t.Fatalf("patch allow capability block = %v", block)
 	}
 
 	// 6) Revoke the create_file grant: the next dispatch is denied with

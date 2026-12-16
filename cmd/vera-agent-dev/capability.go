@@ -121,14 +121,11 @@ func (h *devHost) initCapability(ctx context.Context, opts *devFlags) error {
 	if !ok || pool == nil {
 		return errors.New("capability mode required needs the PostgreSQL backend (the SQLite bootstrap path has no authority)")
 	}
-	if _, err := capability.Migrate(ctx, dsn); err != nil {
-		// A pre-migrated schema with an app role that lacks DDL privileges is
-		// acceptable; Open below (which runs CheckSchema) decides. Any real
-		// schema problem still fails closed.
-		if _, openErr := capability.Open(ctx, dsn); openErr != nil {
-			return fmt.Errorf("capability schema migrate/check failed: migrate: %v; open: %w", err, openErr)
-		}
-	}
+	// Startup never migrates or upgrades the capability schema: missing schema,
+	// a different ledger version or an unreachable DSN must fail closed before
+	// listening. Migrations are an explicit operator action through
+	// `vera-agent-maintain capability migrate`. Open runs CheckSchema after the
+	// connection ping.
 	store, err := capability.Open(ctx, dsn)
 	if err != nil {
 		return fmt.Errorf("capability schema/authority: %w", err)

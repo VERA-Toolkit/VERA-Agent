@@ -36,7 +36,7 @@ func (s *Service) executeToolRound(ctx context.Context, turn Turn, live *liveRun
 
 	pending := make([]pendingToolCall, 0, len(calls))
 	for index, call := range calls {
-		proposal, precheck := precheckToolCall(s.ctx, call, s.cfg.ToolExecutor, s.permit, turn.Scope, inputEpoch, live.nextProposalVersion(), s.cfg.ToolPolicy, s.capabilityGate())
+		proposal, precheck := precheckToolCall(ctx, call, s.cfg.ToolExecutor, s.permit, turn.Scope, inputEpoch, live.nextProposalVersion(), s.cfg.ToolPolicy, s.capabilityGate())
 		if index >= maxToolCallsPerProposal {
 			// The bound is a precheck refusal: the call is never executed, but
 			// it still gets a record so no proposed call disappears.
@@ -160,17 +160,7 @@ func (s *Service) settleToolCall(ctx context.Context, turn Turn, live *liveRun, 
 	switch {
 	case !call.precheck.Admitted:
 		disposition, reason = call.precheck.Disposition, call.precheck.Reason
-		if call.precheck.Refusal != nil {
-			// The host policy decided this call before its action point; the
-			// durable record carries the full closed refusal, not just a code.
-			result = SettlePolicyRefusal(proposal, disposition, *call.precheck.Refusal)
-		} else if reason == ToolReasonCapabilityDenied || reason == ToolReasonCapabilityUnavailable {
-			// Capability refusals never impersonate a host-policy refusal: the
-			// synthetic result uses the dedicated capability shape and message.
-			result = SettleCapabilityRefusal(proposal, disposition, reason)
-		} else {
-			result = SettleRefused(proposal, disposition, reason)
-		}
+		result = settlePrecheckRefusal(proposal, call.precheck)
 	case s.stopRequested(turn.RunID):
 		// Stop won the race to the action admission point: the call never runs.
 		disposition, reason = ToolCancelled, ToolReasonStopBeforeAction
@@ -184,35 +174,10 @@ func (s *Service) settleToolCall(ctx context.Context, turn Turn, live *liveRun, 
 		disposition, reason = ToolExpired, ToolReasonProposalSettled
 		result = SettleRefused(proposal, disposition, reason)
 	default:
-		// The action admission point was crossed: the call runs, but under the
-		// run's cancellation context. A Stop accepted from here on cancels that
-		// context so a cancellation-aware executor can abort the in-flight
-		// call; the call still settles honestly (the shell tool reports its
-		// host-observed kill reason), and an executor that does not implement
-		// ContextToolExecutor keeps the previous run-to-completion behaviour.
-		admitted := true
-		if gate := s.capabilityGate(); gate != nil {
-			// Action admission point: re-read current authority state with the
-			// same exact proposal ref/sub_key. A revoke committed after precheck
-			// and before this point refuses the call; an already executing call
-			// is never withdrawn.
-			outcome := reauthorizeProposal(ctx, *gate, proposal, turn.Scope)
-			recordCapability = outcome.Evidence
-			if !outcome.Allowed {
-				admitted = false
-				disposition, reason = outcome.Disposition, outcome.Reason
-				result = SettleCapabilityRefusal(proposal, disposition, reason)
-			}
-		}
-		if admitted {
-			if s.journalBacked() {
-				if err := s.recordToolIntent(turn, live, proposal); err != nil {
-					return toolCallRecord{}, fmt.Errorf("%w: %w", errToolIntentUnrecorded, err)
-				}
-			}
-			s.cfg.Counters.addTool()
-			execution := s.executeTool(ctx, proposal.Tool, proposal.Arguments)
-			disposition, reason, result = SettleExecution(proposal, execution)
+		var err error
+		disposition, reason, result, recordCapability, err = s.settleAdmittedToolCall(ctx, turn, live, proposal)
+		if err != nil {
+			return toolCallRecord{}, err
 		}
 	}
 	record := toolCallRecord{
@@ -233,6 +198,63 @@ func (s *Service) settleToolCall(ctx context.Context, turn Turn, live *liveRun, 
 		record.OutputBytes = len(result.Output)
 	}
 	return record, nil
+}
+
+// settlePrecheckRefusal maps a non-admitted precheck to its synthetic result
+// without ever letting a capability refusal impersonate a policy refusal.
+func settlePrecheckRefusal(proposal ToolProposal, precheck ToolPrecheck) ToolCallResult {
+	if precheck.Refusal != nil {
+		// The host policy decided this call before its action point; the
+		// durable record carries the full closed refusal, not just a code.
+		return SettlePolicyRefusal(proposal, precheck.Disposition, *precheck.Refusal)
+	}
+	if precheck.Reason == ToolReasonCapabilityDenied || precheck.Reason == ToolReasonCapabilityUnavailable {
+		return SettleCapabilityRefusal(proposal, precheck.Disposition, precheck.Reason)
+	}
+	return SettleRefused(proposal, precheck.Disposition, precheck.Reason)
+}
+
+// settleAdmittedToolCall crosses the action admission point: it re-authorizes
+// the exact proposal against current authority state, then records the tool
+// intent (journal path), increments the tool counter and executes. A capability
+// refusal returns before any of those side effects.
+func (s *Service) settleAdmittedToolCall(ctx context.Context, turn Turn, live *liveRun, proposal ToolProposal) (ToolDisposition, string, ToolCallResult, *CapabilityEvidence, error) {
+	var (
+		disposition ToolDisposition
+		reason      string
+		result      ToolCallResult
+	)
+	var recordCapability *CapabilityEvidence
+	admitted := true
+	if gate := s.capabilityGate(); gate != nil {
+		// Action admission point: re-read current authority state with the same
+		// exact proposal ref/sub_key. A revoke committed after precheck and
+		// before this point refuses the call; an already executing call is
+		// never withdrawn.
+		outcome := reauthorizeProposal(ctx, *gate, proposal, turn.Scope)
+		recordCapability = outcome.Evidence
+		if !outcome.Allowed {
+			admitted = false
+			disposition, reason = outcome.Disposition, outcome.Reason
+			result = SettleCapabilityRefusal(proposal, disposition, reason)
+		}
+	}
+	if !admitted {
+		return disposition, reason, result, recordCapability, nil
+	}
+	// The action admission point was crossed: the call runs under the run's
+	// cancellation context. A Stop accepted from here on cancels that context
+	// so a cancellation-aware executor can abort an in-flight call; the call
+	// still settles honestly.
+	if s.journalBacked() {
+		if err := s.recordToolIntent(turn, live, proposal); err != nil {
+			return "", "", ToolCallResult{}, nil, fmt.Errorf("%w: %w", errToolIntentUnrecorded, err)
+		}
+	}
+	s.cfg.Counters.addTool()
+	execution := s.executeTool(ctx, proposal.Tool, proposal.Arguments)
+	disposition, reason, result = SettleExecution(proposal, execution)
+	return disposition, reason, result, recordCapability, nil
 }
 
 // executeTool invokes one admitted call through the cancellation-aware seam when

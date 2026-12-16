@@ -124,6 +124,11 @@ func authorizeProposal(ctx context.Context, gate CapabilityGate, scope sessionin
 		// carries fields. Do not copy any decision field into the evidence.
 		return unavailableOutcome(&CapabilityEvidence{Ref: ref, SubKey: subKey})
 	}
+	// A decision must echo the exact request identity; a mismatched or missing
+	// echo is malformed authority output and fails closed as unavailable.
+	if decision.Ref != ref || decision.SubKey != subKey {
+		return unavailableOutcome(&CapabilityEvidence{Ref: ref, SubKey: subKey})
+	}
 	if decision.Allowed {
 		// A malformed allow (missing matched IDs, wrong reason or zero evidence
 		// time) is an unavailable authority, never an allow.

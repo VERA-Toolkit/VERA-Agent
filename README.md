@@ -348,9 +348,16 @@ M3 host surface: enabled (...); execution policy: tiers file=workspace-write net
 
 ```bash
 # 在 VERA 主仓根执行；agent 仓 = modules/vera-agent，target repo = modules/vera-router。
-# 前置：podman machine 已启动，alpine digest-pinned 镜像已存在；access.json / verify-manifest.json 由 owner 注入。
+# 前置（治理）：capability schema 需显式迁移；启动会幂等 seed 7 个 Release，但不会自动 review/grant：
+#   VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability migrate
+#   VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability review -tool read_file -review-id ... -verdict approved -rule-version ... -evidence-digest ...
+#   VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability grant -tool read_file -grant-id ... -scope dev:local -subject-kind role -subject agent-runtime
+#   （create_file/patch_file/delete_file/shell 等同理；shell 还需 host grant/tier/policy）
+# 前置（设备）：podman machine 已启动，alpine digest-pinned 镜像已存在；access.json / verify-manifest.json 由 owner 注入。
+# 工具面只有在 VERA_AGENT_CAPABILITY_MODE=required + PG DSN 下才可启动；否则启动前即拒绝。
 VERA_ROOT="$PWD"
 cd "$VERA_ROOT/modules/vera-agent"
+VERA_AGENT_CAPABILITY_MODE='required' \
 VERA_AGENT_PG_DSN='postgres://user@127.0.0.1:5432/vera_dev?sslmode=disable' \
 VERA_AGENT_ROUTER_BASE_URL='http://127.0.0.1:8080' \
 VERA_AGENT_ROUTER_CREDENTIAL='<owner-injected>' \
@@ -634,6 +641,7 @@ dispatch → 执行 → collect → 聚合，并把组内每条消息写进**调
 | worker-1 读的 workspace 相对文件 | `--group-file-a` |
 | worker-2 读的 workspace 相对文件 | `--group-file-b` |
 | PostgreSQL 后端（signal_log 写入 + `exec` 层） | `VERA_AGENT_PG_DSN` + `vera-agent-maintain -migrate`（schema v8） |
+| 能力治理（worker 只读工具同样需要 grant） | `VERA_AGENT_CAPABILITY_MODE=required` + 同一 PG 的 `capability` schema 显式 `capability migrate` + 对 `read_file`（及暴露的 `list_files`/`search_text`）显式 `capability review` / `capability grant`（scope 必须等于 access file 的 scope，例如 `dev:local`） |
 | 模型调用 | 既有 Router 环境变量（`VERA_AGENT_ROUTER_*`），由 managedcall 适配 |
 
 - **SQLite bootstrap 路径显式不启用**：bootstrap 没有 `exec` 层也没有 signal schema，组无法
@@ -760,8 +768,12 @@ NULL 根（外部请求信号）且可重建闭合；宿主不会让组自开 tr
 ### S3 驱动契约（不改 Go 也能写 `scripts/acceptance/real_group.py`）
 
 1. 建一次性 Agent PG 库（不要复用共享库），`vera-agent-maintain -migrate` 到 v8 并 `-check`。
+   同时执行 `vera-agent-maintain capability migrate`，并以固定治理 actor 显式 `capability review`/`capability grant`
+   授权 `read_file` 等 worker 工具（scope 与 access file 一致）；启动只幂等注册 Release，不自动授权。
 2. 用既有 realstack 骨架起栈，Agent 追加宿主参数：`--group-workspace-root <绝对目录>
-   --group-file-a <文件名> --group-file-b <文件名>`；Agent 用 PostgreSQL 与真实 Router 环境变量。
+   --group-file-a <文件名> --group-file-b <文件名>`；Agent 环境变量必须含
+   `VERA_AGENT_CAPABILITY_MODE=required` 与 PostgreSQL DSN，并用真实 Router 环境变量；
+   否则带工具面的 host 会在监听前启动失败。
    断言 Agent 日志出现 `group run: enabled`；`--setup-only` 阶段 `exec.task_plans`/`task_steps` 计数应不变。
 3. 建临时 workspace 目录并放两个文件（例如 `a.txt`/`b.txt`），文件内容就是两个 worker 的预期终答。
 4. 调用方生成 trace UUID，`POST <agent_url>/group/runs`，body 仅 `{"trace_id","goal"}`；读响应 JSON，
@@ -830,8 +842,10 @@ VERA_AGENT_PG_DSN=... go run ./cmd/vera-agent-maintain capability revoke-release
   -release-id builtin:read_file:builtin.v1 -revocation-id revoke-release-read-1 -reason 'operator revoke'
 ```
 
-At governed startup the dev host runs migrate/check for the capability schema
-and idempotently `RegisterRelease`s the compiled builtin Releases with the
+At governed startup the dev host opens the capability schema and checks it
+(missing schema, ledger/version mismatch or an unreachable DSN fails startup;
+startup never migrates or upgrades the schema) and idempotently
+`RegisterRelease`s the compiled builtin Releases with the
 trusted registrar actor (`builtin-compiler` / `capability-registrar`). It never
 writes a ReviewRecord or a Grant: with no review or grant every tool call is
 refused. The runtime caller identity is the host service identity
@@ -887,6 +901,13 @@ Unit/fixture legs: `TestBuiltinCatalogParityAndGolden`,
 `TestDirectToolRouteIsScopeCheckedAndDisabledInCapabilityMode` (package
 `internal/capabilitybuiltin`), the `TestCapability*`/`TestNewServiceRequiresCapabilityGate`
 tests in `kernel/runflow`, and `TestCapabilityMode*` in `cmd/vera-agent-dev`.
+Constructor-guard direct tests live in
+`internal/devhttp/capability_guard_test.go`; the strict-mode consumer inventory
+(README examples + cross-package fixtures) is
+`TestCapabilityStrictModeConsumers`. The fact-plane `capability` key is
+allowed only on `tool_call.settled` (`kernel/journal/registry.go`) and is not
+an `AuditSpec`/signal_log whitelist key; journal replay/backfill accept it
+without changing old records.
 
 Real PostgreSQL legs (each test creates and drops its own throwaway database
 from `VERA_TEST_PG_DSN`, so the shared agent test database is not mutated):
@@ -895,7 +916,13 @@ from `VERA_TEST_PG_DSN`, so the shared agent test database is not mutated):
 `TestCapabilityM3RuntimeRealPGRevokeBeforeSettle`,
 `TestM3DirectRouteScopeAndDisabled`, `TestCapabilityM2RunServiceRealPG`
 (`internal/devhttp`) and `TestCapabilityModeStartupRealPGGoverned`
-(`cmd/vera-agent-dev`). Without `VERA_TEST_PG_DSN` these tests report an
+(`cmd/vera-agent-dev`, together with the missing-schema / version-mismatch /
+unreachable-DSN negative legs in `TestCapabilityModeStartupRealPGNegative`),
+plus the journal-backed + real-authority combination
+`TestCapabilityJournalPGM3RealAuthority` and
+`TestCapabilityJournalPGM3SettleRevokeNoIntent` (real ExecutionJournal and
+real capability authority on the same throwaway database; the settle-revoke
+leg asserts zero `tool_call.intent` facts). Without `VERA_TEST_PG_DSN` these tests report an
 explicit `SKIP`; the CI `pg` job runs them by exact name with a real PostgreSQL
 service, rejects any `--- SKIP`, and requires every listed `--- PASS`. The CI
 `go` job still runs the full non-PG suite.

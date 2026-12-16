@@ -18,6 +18,7 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/capabilitybuiltin"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
+	capability "github.com/VERA-Toolkit/VERA-Capability"
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
@@ -144,7 +145,7 @@ func TestCapabilityModeRequiredRefusesNonPostgresBackend(t *testing.T) {
 	}
 }
 
-func capabilityThrowawayDSN(t *testing.T) string {
+func capabilityThrowawayDSN(t *testing.T, migrateCapability bool) string {
 	t.Helper()
 	admin := strings.TrimSpace(os.Getenv("VERA_TEST_PG_DSN"))
 	if admin == "" {
@@ -196,17 +197,22 @@ func capabilityThrowawayDSN(t *testing.T) string {
 		t.Fatalf("pgstore migrate: %v", err)
 	}
 	pool.Close()
+	if migrateCapability {
+		if _, err := capability.Migrate(ctx, dsn); err != nil {
+			t.Fatalf("capability migrate in test setup: %v", err)
+		}
+	}
 	return dsn
 }
 
 // TestCapabilityModeStartupRealPGGoverned covers the governed composition root
-// with real PostgreSQL: openStore opens the agent backend, initCapability
-// migrates/checks the capability schema, seeds exactly the seven compiled
+// with real PostgreSQL: openStore opens the agent backend, initCapability checks
+// the explicitly migrated capability schema, seeds exactly the seven compiled
 // builtin Releases and writes NO review/grant (Authorize reports
 // capability_review_missing). Re-running the seed on a second host is
 // idempotent and the startup line is the frozen governed line.
 func TestCapabilityModeStartupRealPGGoverned(t *testing.T) {
-	dsn := capabilityThrowawayDSN(t)
+	dsn := capabilityThrowawayDSN(t, true)
 	t.Setenv(dsnEnv, dsn)
 	t.Setenv(capabilityModeEnv, capabilityModeRequired)
 	workspace := t.TempDir()
@@ -262,4 +268,96 @@ func TestCapabilityModeStartupRealPGGoverned(t *testing.T) {
 	if line := h2.capabilityStatusLine(); line != wantLine {
 		t.Fatalf("second governed startup line = %q; want %q", line, wantLine)
 	}
+}
+
+// TestCapabilityModeStartupRealPGNegative pins the fail-closed startup arms
+// against real PostgreSQL: a missing capability schema, a mismatched schema
+// ledger and an unreachable DSN all fail startup before listening. Startup must
+// not migrate or upgrade the schema itself.
+func TestCapabilityModeStartupRealPGNegative(t *testing.T) {
+	workspace := t.TempDir()
+	version := 0
+	opts := &devFlags{workspaceRoot: &workspace, toolPermitVersion: &version}
+
+	t.Run("missing capability schema fails without migrating", func(t *testing.T) {
+		dsn := capabilityThrowawayDSN(t, false)
+		t.Setenv(dsnEnv, dsn)
+		t.Setenv(capabilityModeEnv, capabilityModeRequired)
+		h := &devHost{}
+		defer h.close()
+		if code := h.openStore(context.Background()); code != 0 {
+			t.Fatalf("openStore = %d; want 0", code)
+		}
+		err := h.initCapability(context.Background(), opts)
+		if err == nil {
+			t.Fatal("initCapability on a database without the capability schema = nil; want startup failure")
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "schema") {
+			t.Fatalf("initCapability error = %v; want a schema failure", err)
+		}
+		if h.capabilityStore != nil {
+			t.Fatal("missing schema still constructed an authority store")
+		}
+		// Startup must not have created the schema: the ledger still does not exist.
+		ctx := context.Background()
+		conn, connErr := pgx.Connect(ctx, dsn)
+		if connErr != nil {
+			t.Fatalf("connect throwaway db: %v", connErr)
+		}
+		defer func() { _ = conn.Close(ctx) }()
+		var exists bool
+		if err := conn.QueryRow(ctx, `SELECT to_regclass('capability.schema_migrations') IS NOT NULL`).Scan(&exists); err != nil {
+			t.Fatalf("check capability ledger: %v", err)
+		}
+		if exists {
+			t.Fatal("startup created the capability schema/ledger; migration must be explicit maintenance only")
+		}
+	})
+
+	t.Run("schema version mismatch fails", func(t *testing.T) {
+		dsn := capabilityThrowawayDSN(t, true)
+		ctx := context.Background()
+		conn, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatalf("connect throwaway db: %v", err)
+		}
+		if _, err := conn.Exec(ctx, `INSERT INTO capability.schema_migrations (version, name) VALUES (999, 'future')`); err != nil {
+			_ = conn.Close(ctx)
+			t.Fatalf("corrupt capability ledger: %v", err)
+		}
+		_ = conn.Close(ctx)
+		t.Setenv(dsnEnv, dsn)
+		t.Setenv(capabilityModeEnv, capabilityModeRequired)
+		h := &devHost{}
+		defer h.close()
+		if code := h.openStore(context.Background()); code != 0 {
+			t.Fatalf("openStore = %d; want 0", code)
+		}
+		err = h.initCapability(context.Background(), opts)
+		if err == nil {
+			t.Fatal("initCapability with a mismatched capability schema version = nil; want startup failure")
+		}
+		if h.capabilityStore != nil {
+			t.Fatal("schema mismatch still constructed an authority store")
+		}
+	})
+
+	t.Run("unreachable DSN fails before listening", func(t *testing.T) {
+		t.Setenv(dsnEnv, "postgres://vera:ci_only@127.0.0.1:1/vera_agent?sslmode=disable&connect_timeout=1")
+		t.Setenv(capabilityModeEnv, capabilityModeRequired)
+		accessPath := writeCapabilityAccessFile(t)
+		args := []string{"--dev-unauthenticated", "--addr", "127.0.0.1:0", "--access-file", accessPath, "--workspace-root", workspace}
+		stderr := captureStderr(t)
+		code := run(args)
+		output := stderr()
+		if code == 0 {
+			t.Fatal("run with an unreachable PostgreSQL DSN = 0; want startup failure")
+		}
+		if strings.Contains(output, "listening on http") {
+			t.Fatalf("host listened with an unreachable DSN: %q", output)
+		}
+		if !strings.Contains(output, "store:") && !strings.Contains(output, "capability:") {
+			t.Fatalf("stderr = %q; want the store/capability startup failure named", output)
+		}
+	})
 }

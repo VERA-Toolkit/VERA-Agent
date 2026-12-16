@@ -172,20 +172,8 @@ func (r *m3RunHost) close() {
 // documented refusal set. A read-only tier therefore keeps fail-closed behaviour
 // while the refusal is decided at the policy face.
 func buildM3RunHost(ctx context.Context, task *m3workspace.Task, scope sessioninput.Scope, model runflow.Model, counters runflow.Counters, tiers execpolicy.Tiers, audit execpolicy.AuditSink, shellGrant *shelltool.Grant, runJournal *m3RunJournal, capability contracts.CapabilityAuthorizer, caller contracts.TrustedCaller) (*m3RunHost, error) {
-	if task == nil {
-		return nil, errors.New("devhttp: M3 task is required")
-	}
-	if model == nil {
-		return nil, errors.New("devhttp: M3 run model is required")
-	}
-	if scope == "" {
-		return nil, errors.New("devhttp: M3 run permit needs the trusted access scope")
-	}
-	if capability == nil {
-		return nil, fmt.Errorf("devhttp: M3 task-bound runs require a capability authorizer: %w", runflow.ErrCapabilityRequired)
-	}
-	if strings.TrimSpace(caller.Subject) == "" || len(caller.Roles) == 0 {
-		return nil, fmt.Errorf("devhttp: M3 task-bound runs require a trusted caller: %w", runflow.ErrCapabilityRequired)
+	if err := validateM3RunHostInputs(task, model, scope, capability, caller); err != nil {
+		return nil, err
 	}
 	root, err := tools.NewRoot(task.Worktree())
 	if err != nil {
@@ -199,19 +187,13 @@ func buildM3RunHost(ctx context.Context, task *m3workspace.Task, scope sessionin
 	if len(writeSpecs) == 0 {
 		return nil, errors.New("devhttp: the compiled M3 write table is empty")
 	}
-
-	readDefinitions, err := runflow.ToolDefinitions(readTable.Tools())
+	readDefinitions, writeDefinitions, err := m3RunDefinitions(readTable, writeSpecs)
 	if err != nil {
-		return nil, fmt.Errorf("devhttp: project the M3 task read-only declarations: %w", err)
-	}
-	writeDefinitions, err := runflow.ToolDefinitionsFromSpecs(m3RunToolSpecs(writeSpecs))
-	if err != nil {
-		return nil, fmt.Errorf("devhttp: project the M3 task write declarations: %w", err)
+		return nil, err
 	}
 	definitions := make([]runflow.ToolDefinition, 0, len(readDefinitions)+len(writeDefinitions)+1)
 	definitions = append(definitions, readDefinitions...)
 	definitions = append(definitions, writeDefinitions...)
-
 	shellTool, shellCtx, shellCancel, shellDefinition, err := buildM3ShellTool(task, shellGrant)
 	if err != nil {
 		return nil, err
@@ -225,7 +207,6 @@ func buildM3RunHost(ctx context.Context, task *m3workspace.Task, scope sessionin
 		shellName = shellTool.Name()
 	}
 	policy := m3PolicyForTask(task, tiers, audit, shellTool, readDefinitions, writeDefinitions, runJournal)
-
 	sessionRef, err := newM3RunSession()
 	if err != nil {
 		if shellCancel != nil {
@@ -252,6 +233,41 @@ func buildM3RunHost(ctx context.Context, task *m3workspace.Task, scope sessionin
 		return nil, fmt.Errorf("devhttp: build the M3 task-bound run service: %w", err)
 	}
 	return &m3RunHost{svc: svc, scope: scope, session: sessionRef, shellCancel: shellCancel}, nil
+}
+
+// validateM3RunHostInputs checks the mandatory host-side inputs of a
+// task-bound run host, including the capability authority/caller gate.
+func validateM3RunHostInputs(task *m3workspace.Task, model runflow.Model, scope sessioninput.Scope, capability contracts.CapabilityAuthorizer, caller contracts.TrustedCaller) error {
+	if task == nil {
+		return errors.New("devhttp: M3 task is required")
+	}
+	if model == nil {
+		return errors.New("devhttp: M3 run model is required")
+	}
+	if scope == "" {
+		return errors.New("devhttp: M3 run permit needs the trusted access scope")
+	}
+	if capability == nil {
+		return fmt.Errorf("devhttp: M3 task-bound runs require a capability authorizer: %w", runflow.ErrCapabilityRequired)
+	}
+	if strings.TrimSpace(caller.Subject) == "" || len(caller.Roles) == 0 {
+		return fmt.Errorf("devhttp: M3 task-bound runs require a trusted caller: %w", runflow.ErrCapabilityRequired)
+	}
+	return nil
+}
+
+// m3RunDefinitions projects the read and write tool declarations of one task
+// run from the same compiled tables the executor validates and executes.
+func m3RunDefinitions(readTable *tools.Table, writeSpecs []m3workspace.WriteToolSpec) (readDefinitions, writeDefinitions []runflow.ToolDefinition, err error) {
+	readDefinitions, err = runflow.ToolDefinitions(readTable.Tools())
+	if err != nil {
+		return nil, nil, fmt.Errorf("devhttp: project the M3 task read-only declarations: %w", err)
+	}
+	writeDefinitions, err = runflow.ToolDefinitionsFromSpecs(m3RunToolSpecs(writeSpecs))
+	if err != nil {
+		return nil, nil, fmt.Errorf("devhttp: project the M3 task write declarations: %w", err)
+	}
+	return readDefinitions, writeDefinitions, nil
 }
 
 // m3PolicyForTask builds the single policy decision face of one task-bound run:

@@ -143,6 +143,10 @@ var factRegistry = map[FactKind]FactSpec{
 			"tool_call_id", "tool", "tool_version", "fingerprint", "proposal_version",
 			"permit_version", "tool_disposition", "reason", "output_ref", "output_bytes",
 			"batch_id", "partial", "result",
+			// Fact-plane capability evidence (optional; never projected into
+			// AuditSpec/signal_log). It binds the settled call to the exact
+			// capability identity and decision without changing the wire event.
+			"capability",
 		},
 	},
 	FactToolBatchSettled: {
