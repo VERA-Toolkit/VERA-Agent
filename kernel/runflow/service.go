@@ -126,6 +126,12 @@ type Config struct {
 	// explicitly with a Compactor, a positive byte threshold and a governance
 	// version.
 	Compaction *CompactionConfig
+	// Thinking is the trusted host's immutable thinking policy for every run
+	// of this service. The zero value is the contract default disabled:
+	// enabled requires one of low/high/max and the journal-backed controlled
+	// model history (PostgreSQL is the authority). A run never lets the model
+	// choose or change the snapshot.
+	Thinking ThinkingSnapshot
 }
 
 // Service owns the turn/run state machine, the live event fan-out and the
@@ -144,6 +150,10 @@ type Service struct {
 
 	mu   sync.Mutex
 	live map[RunID]*liveRun
+	// continueMu guards continueLocks: one per-predecessor lock serializes
+	// explicit ContinueTurn validation/Start in this process.
+	continueMu    sync.Mutex
+	continueLocks map[string]*sync.Mutex
 
 	// clockMu serializes start-time assignment so consecutive turns get strictly
 	// increasing CreatedAt values. History orders by (created_at, turn_id); with
@@ -162,6 +172,11 @@ type Service struct {
 	permit *ToolPermit
 	// compaction is the opted-in auto-compaction configuration; nil means off.
 	compaction *CompactionConfig
+	// thinking is the normalized immutable thinking snapshot of every run.
+	thinking ThinkingSnapshot
+	// binding is the immutable model binding persisted with every controlled
+	// model round and checked by history readers before reuse.
+	binding ModelBinding
 
 	// compactionMu serializes the check-then-compact-then-append step inside
 	// this process so two concurrent live runs of one session cannot both pass
@@ -191,47 +206,25 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 		}
 		cfg.CapabilityCaller.Roles = append([]string(nil), cfg.CapabilityCaller.Roles...)
 	}
-	var journalBackend journalRunBackend
-	if cfg.Journal != nil {
-		if cfg.Signals != nil {
-			return nil, fmt.Errorf("%w: a journal-backed service must not inject a legacy signal sink", ErrInvalid)
-		}
-		backend, ok := cfg.Journal.(journalRunBackend)
-		if !ok {
-			return nil, fmt.Errorf("%w: the journal adapter does not support runflow operations", ErrInvalid)
-		}
-		if cfg.Reader == nil {
-			return nil, fmt.Errorf("%w: a journal-backed service requires a turn reader", ErrInvalid)
-		}
-		if cfg.Fence.Scope == "" || cfg.Fence.Holder == "" || cfg.Fence.Epoch <= 0 {
-			return nil, fmt.Errorf("%w: a journal-backed service requires a valid owner fence", ErrInvalid)
-		}
-		journalBackend = backend
+	journalBackend, err := journalRunBackendOf(cfg)
+	if err != nil {
+		return nil, err
 	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
 	}
-	replayLimit := cfg.ReplayLimit
-	if replayLimit == 0 {
-		replayLimit = DefaultReplayLimit
+	replayLimit, err := positiveLimitOrDefault(cfg.ReplayLimit, DefaultReplayLimit, "replay limit")
+	if err != nil {
+		return nil, err
 	}
-	if replayLimit < 1 {
-		return nil, fmt.Errorf("%w: replay limit must be positive", ErrInvalid)
+	maxToolRounds, err := positiveLimitOrDefault(cfg.MaxToolRounds, DefaultMaxToolRounds, "max tool rounds")
+	if err != nil {
+		return nil, err
 	}
-	maxToolRounds := cfg.MaxToolRounds
-	if maxToolRounds == 0 {
-		maxToolRounds = DefaultMaxToolRounds
-	}
-	if maxToolRounds < 1 {
-		return nil, fmt.Errorf("%w: max tool rounds must be positive", ErrInvalid)
-	}
-	maxRefusedToolRounds := cfg.MaxRefusedToolRounds
-	if maxRefusedToolRounds == 0 {
-		maxRefusedToolRounds = DefaultMaxRefusedToolRounds
-	}
-	if maxRefusedToolRounds < 1 {
-		return nil, fmt.Errorf("%w: max refused tool rounds must be positive", ErrInvalid)
+	maxRefusedToolRounds, err := positiveLimitOrDefault(cfg.MaxRefusedToolRounds, DefaultMaxRefusedToolRounds, "max refused tool rounds")
+	if err != nil {
+		return nil, err
 	}
 	permit := cfg.ToolPermit.clone()
 	if permit != nil {
@@ -243,6 +236,22 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	thinking, err := cfg.Thinking.Normalized()
+	if err != nil {
+		return nil, err
+	}
+	if thinking.Enabled() && cfg.Journal == nil {
+		return nil, fmt.Errorf("%w: enabled thinking requires the journal-backed controlled model history", ErrInvalid)
+	}
+	binding := modelBindingOf(cfg, thinking)
+	if cfg.Journal != nil {
+		// Controlled journal history is replayed by binding; every
+		// journal-backed run must have the transport identity of its model
+		// (requested model + protocol), never an empty binding.
+		if err := binding.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: journal-backed run requires a model identity source with requested model and protocol", err)
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
 		cfg:                  cfg,
@@ -252,11 +261,63 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 		maxRefusedToolRounds: maxRefusedToolRounds,
 		permit:               permit,
 		compaction:           compaction,
+		thinking:             thinking,
+		binding:              binding,
 		journal:              journalBackend,
 		ctx:                  ctx,
 		cancel:               cancel,
 		live:                 make(map[RunID]*liveRun),
 	}, nil
+}
+
+// journalRunBackendOf returns the journal adapter view of a journal-backed
+// config and validates the reader/fence/signals invariants in one place.
+func journalRunBackendOf(cfg Config) (journalRunBackend, error) {
+	if cfg.Journal == nil {
+		return nil, nil
+	}
+	if cfg.Signals != nil {
+		return nil, fmt.Errorf("%w: a journal-backed service must not inject a legacy signal sink", ErrInvalid)
+	}
+	backend, ok := cfg.Journal.(journalRunBackend)
+	if !ok {
+		return nil, fmt.Errorf("%w: the journal adapter does not support runflow operations", ErrInvalid)
+	}
+	if cfg.Reader == nil {
+		return nil, fmt.Errorf("%w: a journal-backed service requires a turn reader", ErrInvalid)
+	}
+	if cfg.Fence.Scope == "" || cfg.Fence.Holder == "" || cfg.Fence.Epoch <= 0 {
+		return nil, fmt.Errorf("%w: a journal-backed service requires a valid owner fence", ErrInvalid)
+	}
+	return backend, nil
+}
+
+// positiveLimitOrDefault applies the zero-value default of a positive bound.
+func positiveLimitOrDefault(value, fallback int, name string) (int, error) {
+	if value == 0 {
+		value = fallback
+	}
+	if value < 1 {
+		return 0, fmt.Errorf("%w: %s must be positive", ErrInvalid, name)
+	}
+	return value, nil
+}
+
+// modelBindingOf builds the immutable run binding from the host model identity,
+// the validated thinking snapshot and the projected tool declarations.
+func modelBindingOf(cfg Config, thinking ThinkingSnapshot) ModelBinding {
+	identity := ModelIdentity{}
+	if source, ok := cfg.Model.(ModelIdentitySource); ok {
+		identity = source.ModelIdentity()
+	}
+	return ModelBinding{
+		RequestedModel:        identity.RequestedModel,
+		Protocol:              identity.Protocol,
+		ThinkingMode:          thinking.Mode,
+		ReasoningEffort:       thinking.Effort,
+		ToolDefinitionsDigest: ToolDefinitionsDigest(cfg.ToolDefinitions),
+		PromptVersion:         ModelPromptVersionV1,
+	}
 }
 
 // validateCapabilityGate rejects a tool-enabled configuration with a missing
@@ -441,7 +502,7 @@ func (s *Service) launchTurn(ctx context.Context, turn Turn, started EventDraft,
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.execute(created, live, input, chain)
+		s.execute(created, live, input, chain, nil)
 	}()
 	return StartResult{Turn: created}, nil
 }
@@ -483,10 +544,23 @@ func (s *Service) nextTurnStart() time.Time {
 	return now
 }
 
+// resumeState is the reconstructed clean-checkpoint prefix a successor run
+// continues: the accumulated assistant rounds, the paired settled tool batches
+// and the tool-round budget already consumed by the lineage.
+type resumeState struct {
+	roundBase      int
+	toolBatches    []ToolBatchSummary
+	executedRounds int
+	refusedRounds  int
+}
+
 // execute runs one turn to a terminal state. input is the admitted value the
 // turn reuses; it is passed to the model adapter verbatim. chain is the turn's
-// audit chain (nil when the signal sink is not configured).
-func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *signalChain) {
+// audit chain (nil when the signal sink is not configured). A nil resume is a
+// fresh run (round 0, empty history); a non-nil resume starts the model loop at
+// the accumulated round count with the full preceding tool batches attached,
+// without replaying any settled tool call.
+func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *signalChain, resume *resumeState) {
 	defer s.finishLive(turn.RunID)
 
 	if s.stopRequested(turn.RunID) {
@@ -524,10 +598,25 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		// budget tracks the executed-round and refusal-round bounds; a refused
 		// round does not consume the retry budget (ADR-059 Q3), while an
 		// expired replay, cancellation or unconfirmed execution does.
-		budget = toolRoundBudget{maxExecuted: s.maxToolRounds, maxRefused: s.maxRefusedToolRounds}
+		budget    = toolRoundBudget{maxExecuted: s.maxToolRounds, maxRefused: s.maxRefusedToolRounds}
+		roundBase = 0
+		// newToolRounds counts only the tool rounds executed by this successor
+		// stream; the completed-message text rule must not treat replayed
+		// predecessor batches as deltas of this stream's message.
+		newToolRounds = 0
 	)
-	for round := 0; ; round++ {
+	if resume != nil {
+		roundBase = resume.roundBase
+		toolBatches = append([]ToolBatchSummary(nil), resume.toolBatches...)
+		budget.executed = resume.executedRounds
+		budget.refused = resume.refusedRounds
+	}
+	for round := roundBase; ; round++ {
 		attempt := round + 1
+		if budget.exhausted() {
+			genErr = NewModelFailure(ToolReasonRoundLimit, nil)
+			break
+		}
 		if err := s.recordDispatch(turn, live, chain, attempt); err != nil {
 			// A round that cannot be audited is not dispatched: the turn fails
 			// with the explicit audit reason instead of running untraced.
@@ -547,6 +636,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 			ToolBatches:      toolBatches,
 			ToolDefinitions:  s.cfg.ToolDefinitions,
 			DerivedSegments:  derivedSegments,
+			Thinking:         s.thinking,
 		}, func(delta string) error {
 			if s.stopRequested(turn.RunID) {
 				return ErrStopRequested
@@ -564,7 +654,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		// broken audit write fails the turn rather than letting it complete
 		// untraced.
 		repliedAt := s.now()
-		if err := s.recordReply(turn, live, chain, attempt, repliedAt.Sub(dispatchedAt), result.Text, genErr); err != nil {
+		if err := s.recordReply(turn, live, chain, attempt, repliedAt.Sub(dispatchedAt), result, genErr); err != nil {
 			genErr = NewModelFailure(s.admissionFailureReason(reasonProviderReplyUnrecorded), err)
 			break
 		}
@@ -573,7 +663,14 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 		if genErr != nil || len(result.ToolCalls) == 0 {
 			break
 		}
-		batches, stats, err := s.executeToolRound(live.ctx, turn, live, round, result.Text, result.ToolCalls)
+		if s.thinking.Enabled() && !usableProviderReasoning(result) {
+			// C5/C6: enabled thinking with tool continuation cannot be replayed
+			// without this round's non-empty provider-provenance reasoning.
+			// Fail before any tool executes or another request is built.
+			genErr = NewModelFailure(reasonReasoningHistoryUnavailable, nil)
+			break
+		}
+		batches, stats, err := s.executeToolRound(live.ctx, turn, live, round, result)
 		if err != nil {
 			// A tool call whose durable record cannot be written must not be
 			// reported to the model as executable. Fail closed; the call's
@@ -592,6 +689,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 			break
 		}
 		toolBatches = append(toolBatches, batches...)
+		newToolRounds += len(batches)
 		if s.stopRequested(turn.RunID) {
 			genErr = ErrStopRequested
 			break
@@ -607,7 +705,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 	// same assistant message spans several model calls, so its completed text
 	// is everything streamed into it; the intermediate round text is not
 	// dropped from the message the client already received as deltas.
-	finalText := finalAssistantText(result, text.String(), len(toolBatches))
+	finalText := finalAssistantText(result, text.String(), newToolRounds)
 	if !s.publishCompletedMessage(turn, live, msg, finalText) {
 		return
 	}

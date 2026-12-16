@@ -134,6 +134,13 @@ type m3RunHost struct {
 
 	mu     sync.Mutex
 	closed bool
+
+	// watchMu guards watched: at most one gate watcher goroutine is registered
+	// per run id for the lifetime of this run host. A replay or duplicate
+	// continue request never spawns a second watcher; m3WatchTaskRun/EndRun are
+	// themselves idempotent.
+	watchMu sync.Mutex
+	watched map[runflow.RunID]bool
 }
 
 // close stops every in-flight task-bound run and releases the service. It is
@@ -156,6 +163,32 @@ func (r *m3RunHost) close() {
 	r.svc.Close()
 }
 
+// watchRunOnce starts the gate watcher of runID only if this run host has not
+// already registered one for that run. It reports whether a new goroutine was
+// started.
+func (r *m3RunHost) watchRunOnce(h *handler, state *m3TaskState, runID runflow.RunID) bool {
+	r.watchMu.Lock()
+	if r.watched == nil {
+		r.watched = make(map[runflow.RunID]bool)
+	}
+	if r.watched[runID] {
+		r.watchMu.Unlock()
+		return false
+	}
+	r.watched[runID] = true
+	r.watchMu.Unlock()
+	go h.m3WatchTaskRun(state, r, runID)
+	return true
+}
+
+// watcherCount reports how many distinct runs of this host have a registered
+// watcher (test/diagnostic read).
+func (r *m3RunHost) watcherCount() int {
+	r.watchMu.Lock()
+	defer r.watchMu.Unlock()
+	return len(r.watched)
+}
+
 // buildM3RunHost assembles the task-bound run service: the compiled read-only
 // table rooted at the task worktree plus the task's compiled write table and,
 // when the host granted it, the bounded shell tool (one more tool name behind
@@ -172,6 +205,14 @@ func (r *m3RunHost) close() {
 // documented refusal set. A read-only tier therefore keeps fail-closed behaviour
 // while the refusal is decided at the policy face.
 func buildM3RunHost(ctx context.Context, task *m3workspace.Task, scope sessioninput.Scope, model runflow.Model, counters runflow.Counters, tiers execpolicy.Tiers, audit execpolicy.AuditSink, shellGrant *shelltool.Grant, runJournal *m3RunJournal, capability contracts.CapabilityAuthorizer, caller contracts.TrustedCaller) (*m3RunHost, error) {
+	return buildM3RunHostWithSession(ctx, task, scope, "", model, counters, tiers, audit, shellGrant, runJournal, runflow.ThinkingSnapshot{}, capability, caller)
+}
+
+// buildM3RunHostWithSession is buildM3RunHost with an optional explicit synthetic
+// run session: empty allocates a fresh session for a new task open; recovery
+// passes the persisted task.RunSessionID so the rebuilt host reads and writes
+// the same session's run streams.
+func buildM3RunHostWithSession(ctx context.Context, task *m3workspace.Task, scope sessioninput.Scope, sessionID string, model runflow.Model, counters runflow.Counters, tiers execpolicy.Tiers, audit execpolicy.AuditSink, shellGrant *shelltool.Grant, runJournal *m3RunJournal, thinking runflow.ThinkingSnapshot, capability contracts.CapabilityAuthorizer, caller contracts.TrustedCaller) (*m3RunHost, error) {
 	if err := validateM3RunHostInputs(task, model, scope, capability, caller); err != nil {
 		return nil, err
 	}
@@ -207,7 +248,7 @@ func buildM3RunHost(ctx context.Context, task *m3workspace.Task, scope sessionin
 		shellName = shellTool.Name()
 	}
 	policy := m3PolicyForTask(task, tiers, audit, shellTool, readDefinitions, writeDefinitions, runJournal)
-	sessionRef, err := newM3RunSession()
+	sessionRef, err := m3RunSessionOf(sessionID)
 	if err != nil {
 		if shellCancel != nil {
 			shellCancel()
@@ -224,7 +265,7 @@ func buildM3RunHost(ctx context.Context, task *m3workspace.Task, scope sessionin
 	}
 	runConfig := m3RunConfig(model, counters, executor, policy,
 		m3RunPermit(task, scope, readDefinitions, writeDefinitions, shellName), definitions, runJournal,
-		capability, caller)
+		capability, caller, thinking)
 	svc, err := runflow.NewService(runConfig)
 	if err != nil {
 		if shellCancel != nil {
@@ -233,6 +274,18 @@ func buildM3RunHost(ctx context.Context, task *m3workspace.Task, scope sessionin
 		return nil, fmt.Errorf("devhttp: build the M3 task-bound run service: %w", err)
 	}
 	return &m3RunHost{svc: svc, scope: scope, session: sessionRef, shellCancel: shellCancel}, nil
+}
+
+// m3RunSessionOf returns the existing validated run session id or allocates a
+// fresh synthetic one for a new task open.
+func m3RunSessionOf(sessionID string) (sessioninput.SessionRef, error) {
+	if sessionID == "" {
+		return newM3RunSession()
+	}
+	if _, err := storeid.ParseSessionID(sessioninput.SessionRef(sessionID)); err != nil {
+		return "", fmt.Errorf("devhttp: persisted M3 run session id is invalid: %v", err)
+	}
+	return sessioninput.SessionRef(sessionID), nil
 }
 
 // validateM3RunHostInputs checks the mandatory host-side inputs of a
@@ -293,11 +346,13 @@ func m3PolicyForTask(task *m3workspace.Task, tiers execpolicy.Tiers, audit execp
 func m3RunConfig(model runflow.Model, counters runflow.Counters, executor runflow.ToolExecutor,
 	policy runflow.ToolPolicy, permit *runflow.ToolPermit, definitions []runflow.ToolDefinition,
 	runJournal *m3RunJournal, capability contracts.CapabilityAuthorizer, caller contracts.TrustedCaller,
+	thinking runflow.ThinkingSnapshot,
 ) runflow.Config {
 	cfg := runflow.Config{
 		Model: model, Counters: counters, ToolExecutor: executor, ToolPolicy: policy,
 		ToolPermit: permit, ToolDefinitions: definitions,
 		Capability: capability, CapabilityCaller: caller,
+		Thinking: thinking,
 	}
 	if runJournal != nil {
 		cfg.Journal = runJournal.Journal
@@ -662,6 +717,194 @@ func (h *handler) registerM3RunRoutes(mux *http.ServeMux, prefix string) {
 	mux.HandleFunc("GET "+base+"/{task_id}/runs/{run_id}", h.m3GetTaskRun)
 	mux.HandleFunc("GET "+base+"/{task_id}/runs/{run_id}/events", h.m3StreamTaskRunEvents)
 	mux.HandleFunc("POST "+base+"/{task_id}/runs/{run_id}/stop", h.m3StopTaskRun)
+	mux.HandleFunc("POST "+base+"/{task_id}/runs/{run_id}/continue", h.m3ContinueTaskRun)
+}
+
+// m3ContinueRequest is the only body accepted by the explicit successor-run
+// route: a caller-supplied idempotency key. Model, tools, permissions and the
+// worktree are never accepted from the request.
+type m3ContinueRequest struct {
+	OperationID string `json:"operation_id"`
+}
+
+// m3ContinueTaskRun creates an explicit successor run of the task's latest
+// terminal unknown(interrupted) run at a clean checkpoint. The old stream is
+// never modified; the successor is a new run stream of the current epoch in the
+// same task session. No model is called and no tool runs here: the resumed
+// execution loop is the same runflow loop the regular turn path uses.
+func (h *handler) m3ContinueTaskRun(w http.ResponseWriter, r *http.Request) {
+	state, run, ok := h.m3TaskRunSeam(w, r)
+	if !ok {
+		return
+	}
+	if h.cfg.M3.Reviewer == nil {
+		writeRefused(w, http.StatusServiceUnavailable, "not_configured", "precheck_reviewer_not_configured")
+		return
+	}
+	runID := r.PathValue("run_id")
+	if !validUUID(runID) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_run_id")
+		return
+	}
+	var req m3ContinueRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeRefused(w, http.StatusBadRequest, "invalid", decodeErrorReason(err))
+		return
+	}
+	if !m3ValidRunOperationID(req.OperationID) {
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_operation_id")
+		return
+	}
+	inputOperationID := m3RunInputOperationID(req.OperationID)
+	run.mu.Lock()
+	if run.closed {
+		run.mu.Unlock()
+		writeRefused(w, http.StatusServiceUnavailable, "not_configured", "m3_task_closed")
+		return
+	}
+	task, err := h.cc.Get(r.Context(), state.domain.TaskID)
+	if err != nil {
+		run.mu.Unlock()
+		h.writeM3StorageUnknown(w, "m3-run")
+		return
+	}
+	started, foundReplay, ok := h.m3ResolveContinue(w, r, task, run, runID, req, inputOperationID)
+	if !ok {
+		run.mu.Unlock()
+		return
+	}
+	gate, ok := h.m3BindContinuedRun(w, r, task, started, req.OperationID, runflow.RunID(runID))
+	run.mu.Unlock()
+	if !ok {
+		return
+	}
+	if _, err := run.svc.ActivateContinuedRun(r.Context(), run.scope, started.Turn.RunID); err != nil {
+		h.writeM3ContinueError(w, err)
+		return
+	}
+	run.watchRunOnce(h, state, started.Turn.RunID)
+	view, err := run.svc.GetRun(r.Context(), run.scope, started.Turn.RunID)
+	if err != nil {
+		h.writeM3RunError(w, err)
+		return
+	}
+	status, outcome := http.StatusCreated, "started"
+	if foundReplay || started.Replayed {
+		status, outcome = http.StatusOK, "replayed"
+	}
+	writeJSON(w, status, m3RunStartResponse{Outcome: outcome, Run: m3RunViewOf(state.task.ID(), view, gate)})
+}
+
+// m3ResolveContinue runs the replay lookup, fresh-run preconditions, worktree
+// revalidation and ContinueTurn call while the caller holds run.mu. It writes
+// refusals itself and reports false when no successor is ready to bind.
+func (h *handler) m3ResolveContinue(w http.ResponseWriter, r *http.Request, task controlledchange.Task, run *m3RunHost, runID string, req m3ContinueRequest, inputOperationID string) (runflow.StartResult, bool, bool) {
+	replayed, foundReplay, err := run.svc.LookupContinueReplay(r.Context(), run.scope, run.session,
+		req.OperationID, inputOperationID, runflow.RunID(runID))
+	if err != nil {
+		h.writeM3ContinueError(w, err)
+		return runflow.StartResult{}, false, false
+	}
+	started := replayed
+	if !foundReplay && !m3ContinuePreconditions(w, task, runID, req.OperationID) {
+		return runflow.StartResult{}, false, false
+	}
+	// A new successor or a committed-but-not-yet-activated successor must pass
+	// the full worktree validation again; a startup pass does not freeze HEAD,
+	// the write set or the branch state.
+	needsWorktreeCheck := !foundReplay || started.Turn.State == runflow.StateTurnStarted
+	if needsWorktreeCheck {
+		if err := h.m3RevalidateWorktree(r.Context(), task); err != nil {
+			writeM3RecoveryUnavailable(w, m3RecoveryReason(err))
+			return runflow.StartResult{}, false, false
+		}
+	}
+	if !foundReplay {
+		started, err = run.svc.ContinueTurn(r.Context(), run.scope, run.session, req.OperationID,
+			inputOperationID, runflow.RunID(runID))
+		if err != nil {
+			h.writeM3ContinueError(w, err)
+			return runflow.StartResult{}, false, false
+		}
+	}
+	return started, foundReplay, true
+}
+
+// m3ContinuePreconditions checks the task-bound latest-run and gate checks that
+// must pass before a successor is committed. It writes the refusal itself.
+func m3ContinuePreconditions(w http.ResponseWriter, task controlledchange.Task, runID, operationID string) bool {
+	if task.LatestRunID == "" || task.LatestRunID != runID {
+		writeRefused(w, http.StatusConflict, "conflict", "not_latest_run")
+		return false
+	}
+	if task.Gate.Status == controlledchange.GateRunning && task.LatestOperationID != operationID {
+		writeRefused(w, http.StatusConflict, "conflict", "run_in_progress")
+		return false
+	}
+	return true
+}
+
+// m3BindContinuedRun records the in-flight gate fact for the successor run and
+// returns the gate of the run view. It runs while the run host lock is held and
+// before the successor execution is activated. A replay after a crash between
+// Start and BeginTurn binds the gate now; a replay after BeginTurn reuses the
+// running gate or the terminal gate of the same successor.
+func (h *handler) m3BindContinuedRun(w http.ResponseWriter, r *http.Request, task controlledchange.Task, started runflow.StartResult, operationID string, fromRunID runflow.RunID) (controlledchange.Gate, bool) {
+	var gate controlledchange.Gate
+	var err error
+	successorID := string(started.Turn.RunID)
+	if task.LatestRunID == successorID {
+		if task.Gate.Status == controlledchange.GateRunning {
+			if task.LatestOperationID != operationID {
+				writeRefused(w, http.StatusConflict, "conflict", "run_in_progress")
+				return controlledchange.Gate{}, false
+			}
+			gate = task.Gate
+		} else {
+			gate, err = h.cc.RunGate(task.TaskID, successorID)
+		}
+	} else if task.LatestRunID == string(fromRunID) || task.LatestRunID == "" {
+		gate, err = h.cc.BeginTurn(r.Context(), task.TaskID, string(started.Turn.RunID), operationID)
+	} else {
+		writeRefused(w, http.StatusConflict, "conflict", "not_latest_run")
+		return controlledchange.Gate{}, false
+	}
+	if err == nil {
+		return gate, true
+	}
+	if errors.Is(err, controlledchange.ErrRunInProgress) {
+		writeRefused(w, http.StatusConflict, "conflict", "run_in_progress")
+	} else if errors.Is(err, controlledchange.ErrTaskNotFound) {
+		writeM3UnknownTask(w)
+	} else {
+		h.writeM3StorageUnknown(w, "m3-run")
+	}
+	return controlledchange.Gate{}, false
+}
+
+// writeM3ContinueError maps the closed continue rejection classes onto the
+// bounded conflict reasons of the dev-only M3 wire.
+func (h *handler) writeM3ContinueError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, runflow.ErrBindingMismatch):
+		writeRefused(w, http.StatusConflict, "conflict", "binding_mismatch")
+	case errors.Is(err, runflow.ErrLegacyHistoryUnavailable):
+		writeRefused(w, http.StatusConflict, "conflict", "legacy_history_unavailable")
+	case errors.Is(err, runflow.ErrUncleanCheckpoint):
+		writeRefused(w, http.StatusConflict, "conflict", "unclean_checkpoint")
+	case errors.Is(err, runflow.ErrNotContinuable):
+		writeRefused(w, http.StatusConflict, "conflict", "not_continuable")
+	case errors.Is(err, runflow.ErrLineageMismatch):
+		writeRefused(w, http.StatusConflict, "conflict", "history_corrupt")
+	case errors.Is(err, runflow.ErrRecoveryBound):
+		writeRefused(w, http.StatusConflict, "conflict", "history_bounds_exceeded")
+	case errors.Is(err, runflow.ErrConflict):
+		writeRefused(w, http.StatusConflict, "conflict", "operation_mismatch")
+	case errors.Is(err, runflow.ErrInvalid):
+		writeRefused(w, http.StatusBadRequest, "invalid", "invalid_continue_request")
+	default:
+		h.writeM3RunReadError(w, err)
+	}
 }
 
 // m3TaskRunSeam resolves the open task and its task-bound run service. It writes
@@ -704,9 +947,7 @@ func (h *handler) m3StartTaskTurn(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !replayed {
-		go h.m3WatchTaskRun(state, run, started.Turn.RunID)
-	}
+	run.watchRunOnce(h, state, started.Turn.RunID)
 	view, err := run.svc.GetRun(r.Context(), run.scope, started.Turn.RunID)
 	if err != nil {
 		h.writeM3RunError(w, err)

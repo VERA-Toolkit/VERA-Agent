@@ -475,6 +475,15 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 		return 2
 	}
 	h.compactionLine = compactionLine
+	// Thinking is trusted host configuration: the default is disabled and an
+	// enabled mode requires a valid effort from the closed low/high/max set.
+	// Invalid values fail startup before any run can reach a provider; the run
+	// service binds the normalized snapshot immutably for every round.
+	thinking, thinkErr := runflow.LoadThinkingSnapshot(os.Getenv)
+	if thinkErr != nil {
+		fmt.Fprintf(os.Stderr, "thinking configuration: %v\n", thinkErr)
+		return 2
+	}
 	runConfig := runflow.Config{
 		Model:            h.model,
 		Counters:         h.runCounters(),
@@ -484,6 +493,7 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 		Capability:       h.toolSeam.Capability,
 		CapabilityCaller: h.toolSeam.CapabilityCaller,
 		Compaction:       compactionConfig,
+		Thinking:         thinking,
 	}
 	if pool, ok := h.signalDB.(*pgstore.Pool); ok && pool != nil {
 		// M2/M1 PostgreSQL path: ExecutionJournal owns the run facts and the
@@ -655,6 +665,12 @@ func (h *devHost) selectSurfaces(ctx context.Context, opts *devFlags) int {
 	if m3Config != nil {
 		m3Config.Capability = h.capabilityAuthorizer
 		m3Config.CapabilityCaller = h.capabilityCaller
+		thinking, thinkErr := runflow.LoadThinkingSnapshot(os.Getenv)
+		if thinkErr != nil {
+			fmt.Fprintf(os.Stderr, "thinking configuration: %v\n", thinkErr)
+			return 2
+		}
+		m3Config.Thinking = thinking
 	}
 	h.m3Config, h.m3Line = m3Config, m3Line
 

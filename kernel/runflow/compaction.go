@@ -126,6 +126,13 @@ func cloneToolBatches(in []ToolBatchSummary) ([]ToolBatchSummary, error) {
 	out := make([]ToolBatchSummary, len(in))
 	for i := range in {
 		batch := &in[i]
+		// Reasoning is protected content and is never part of the frozen
+		// context snapshot encoding (v1) or its prefix hash/SizeBytes. A
+		// reasoning-bearing batch is refused fail-closed; the canonical v1
+		// bytes of non-reasoning batches stay unchanged (omitempty zero).
+		if batch.ReasoningPresent || batch.ReasoningContent != "" || batch.ReasoningProvenance != "" {
+			return nil, fmt.Errorf("%w: compaction snapshot refuses reasoning-bearing tool batch %q", ErrInvalid, batch.BatchID)
+		}
 		if len(batch.Calls) != len(batch.Results) {
 			return nil, fmt.Errorf("%w: tool batch %q has %d calls and %d results", ErrInvalid, batch.BatchID, len(batch.Calls), len(batch.Results))
 		}

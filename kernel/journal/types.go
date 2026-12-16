@@ -29,8 +29,14 @@ type FactKind string
 
 // Run-stream fact kinds.
 const (
-	FactInputAccepted    FactKind = "input.accepted"
-	FactRunStarted       FactKind = "run.started"
+	FactInputAccepted FactKind = "input.accepted"
+	FactRunStarted    FactKind = "run.started"
+	// FactRunResumed is the StartOnly run-lineage fact of an explicit successor
+	// run: it names the predecessor run stream, its terminal sequence and round
+	// count, the checkpoint digest of the history prefix it continues and the
+	// binding digest that prefix was produced under. It is fact-plane only and
+	// has no audit projection; the predecessor stream is never rewritten.
+	FactRunResumed       FactKind = "run.resumed"
 	FactMessageStarted   FactKind = "message.started"
 	FactMessageDelta     FactKind = "message.delta"
 	FactMessageCompleted FactKind = "message.completed"
@@ -336,4 +342,11 @@ var (
 	ErrProjectorRejected = errors.New("journal: projector rejected signal")
 	ErrStore             = errors.New("journal: store failed")
 	ErrNotConfigured     = errors.New("journal: projector is not configured")
+	// ErrTooLarge means a bounded journal read refused to return the requested
+	// page because its payload bytes exceeded the caller's bound. The oversized
+	// payload is never transferred from PostgreSQL.
+	ErrTooLarge = errors.New("journal: bounded read limit exceeded")
+	// ErrAlreadyContinued means a run.resumed Start tried to create a second
+	// successor of a predecessor stream that already has one.
+	ErrAlreadyContinued = errors.New("journal: predecessor run already has a successor")
 )

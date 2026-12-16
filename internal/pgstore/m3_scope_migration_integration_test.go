@@ -17,8 +17,8 @@ func TestJournalPGM3ScopeMigrationFreshV12(t *testing.T) {
 		t.Fatalf("Migrate fresh database: %v", err)
 	}
 	var version int
-	if err := p.pool.QueryRow(ctx, `SELECT max(version) FROM agent.schema_migrations`).Scan(&version); err != nil || version != 12 {
-		t.Fatalf("fresh schema version = %d, %v; want 12", version, err)
+	if err := p.pool.QueryRow(ctx, `SELECT max(version) FROM agent.schema_migrations`).Scan(&version); err != nil || version != SchemaVersion {
+		t.Fatalf("fresh schema version = %d, %v; want %d", version, err, SchemaVersion)
 	}
 	for _, tc := range []struct {
 		table      string
@@ -114,8 +114,8 @@ func TestJournalPGM3ScopeMigrationFromV11(t *testing.T) {
 	if err := p.Migrate(ctx); err != nil {
 		t.Fatalf("second Migrate (idempotent re-run) old v11 -> v12: %v", err)
 	}
-	if err := p.pool.QueryRow(ctx, `SELECT max(version), count(*) FROM agent.schema_migrations`).Scan(&version, new(int)); err != nil || version != 12 {
-		t.Fatalf("schema after upgrade = %d, %v; want 12", version, err)
+	if err := p.pool.QueryRow(ctx, `SELECT max(version), count(*) FROM agent.schema_migrations`).Scan(&version, new(int)); err != nil || version != SchemaVersion {
+		t.Fatalf("schema after upgrade = %d, %v; want %d", version, err, SchemaVersion)
 	}
 	var appliedTwelve int
 	if err := p.pool.QueryRow(ctx, `SELECT count(*) FROM agent.schema_migrations WHERE version=12`).Scan(&appliedTwelve); err != nil || appliedTwelve != 1 {
@@ -324,8 +324,8 @@ func TestJournalPGM3ScopeMigrationFromV11(t *testing.T) {
 			t.Fatalf("second Migrate on orphan-upgraded database: %v", err)
 		}
 		var version int
-		if err := op.pool.QueryRow(octx, `SELECT max(version) FROM agent.schema_migrations`).Scan(&version); err != nil || version != 12 {
-			t.Fatalf("orphan upgrade schema version = %d, %v; want 12", version, err)
+		if err := op.pool.QueryRow(octx, `SELECT max(version) FROM agent.schema_migrations`).Scan(&version); err != nil || version != SchemaVersion {
+			t.Fatalf("orphan upgrade schema version = %d, %v; want %d", version, err, SchemaVersion)
 		}
 		var evCount, bindCount, taskCount int
 		if err := op.pool.QueryRow(octx, `SELECT count(*) FROM agent.cc_evidence`).Scan(&evCount); err != nil || evCount != 2 {

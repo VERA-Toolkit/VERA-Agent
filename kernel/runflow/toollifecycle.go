@@ -30,10 +30,42 @@ type pendingToolCall struct {
 // budget"), while a round that executed anything — or that contains an expired
 // replay, a cancellation or an unconfirmed execution — does. The absolute
 // refusal-round bound in the run loop still terminates a refused-call loop.
-func (s *Service) executeToolRound(ctx context.Context, turn Turn, live *liveRun, round int, text string, calls []ToolCall) ([]ToolBatchSummary, toolRoundStats, error) {
+func (s *Service) executeToolRound(ctx context.Context, turn Turn, live *liveRun, round int, result GenerateResult) ([]ToolBatchSummary, toolRoundStats, error) {
 	batchID := fmt.Sprintf("%s:tool:%d", turn.RunID, round+1)
 	inputEpoch := live.inputEpochValue()
+	pending, err := s.precheckProposedCalls(ctx, turn, live, result.ToolCalls, inputEpoch)
+	if err != nil {
+		return nil, toolRoundStats{}, err
+	}
+	records, stats, err := s.settleProposedCalls(ctx, turn, live, batchID, inputEpoch, pending)
+	if err != nil {
+		return nil, toolRoundStats{}, err
+	}
+	// partial is a batch-level fact only: a multi-call batch that executed some
+	// calls and did not execute others (or could not confirm one) is partial. A
+	// single call is never partial, and an all-refused batch is not partial.
+	partial := len(records) > 1 && stats.Executed > 0 && stats.Executed < len(records)
+	dispositions := make(map[string]int, len(records))
+	results := make([]ToolCallResult, 0, len(records))
+	for index := range records {
+		records[index].Partial = partial
+		dispositions[string(records[index].ToolDisposition)]++
+		results = append(results, records[index].Result)
+	}
+	if err := s.persistToolRound(turn, live, round, batchID, records, partial, dispositions); err != nil {
+		return nil, toolRoundStats{}, err
+	}
+	summary := ToolBatchSummary{
+		BatchID: batchID, Partial: partial, Text: result.Text,
+		Calls: append([]ToolCall(nil), result.ToolCalls...), Results: results,
+	}
+	s.attachRoundReasoning(&summary, result)
+	return []ToolBatchSummary{summary}, stats, nil
+}
 
+// precheckProposedCalls validates every proposal of one model round before any
+// call reaches its own action admission point.
+func (s *Service) precheckProposedCalls(ctx context.Context, turn Turn, live *liveRun, calls []ToolCall, inputEpoch int64) ([]pendingToolCall, error) {
 	pending := make([]pendingToolCall, 0, len(calls))
 	for index, call := range calls {
 		proposal, precheck := precheckToolCall(ctx, call, s.cfg.ToolExecutor, s.permit, turn.Scope, inputEpoch, live.nextProposalVersion(), s.cfg.ToolPolicy, s.capabilityGate())
@@ -52,9 +84,14 @@ func (s *Service) executeToolRound(ctx context.Context, turn Turn, live *liveRun
 	// A final policy decision that could not be committed is fatal: no other
 	// call in the batch may execute and the run must not complete.
 	if err := firstFatalPrecheck(pending); err != nil {
-		return nil, toolRoundStats{}, err
+		return nil, err
 	}
+	return pending, nil
+}
 
+// settleProposedCalls serially settles every prechecked proposal and returns
+// its durable record plus the honest round stats.
+func (s *Service) settleProposedCalls(ctx context.Context, turn Turn, live *liveRun, batchID string, inputEpoch int64, pending []pendingToolCall) ([]toolCallRecord, toolRoundStats, error) {
 	records := make([]toolCallRecord, 0, len(pending))
 	stats := toolRoundStats{Calls: len(pending)}
 	for _, call := range pending {
@@ -70,23 +107,22 @@ func (s *Service) executeToolRound(ctx context.Context, turn Turn, live *liveRun
 		}
 		records = append(records, record)
 	}
+	return records, stats, nil
+}
 
-	// partial is a batch-level fact only: a multi-call batch that executed some
-	// calls and did not execute others (or could not confirm one) is partial. A
-	// single call is never partial, and an all-refused batch is not partial.
-	partial := len(records) > 1 && stats.Executed > 0 && stats.Executed < len(records)
-	dispositions := make(map[string]int, len(records))
-	results := make([]ToolCallResult, 0, len(records))
-	for index := range records {
-		records[index].Partial = partial
-		dispositions[string(records[index].ToolDisposition)]++
-		results = append(results, records[index].Result)
+// persistToolRound appends the settled call records and the batch summary with
+// partial marked on every call record of a partial batch.
+func (s *Service) persistToolRound(turn Turn, live *liveRun, round int, batchID string, records []toolCallRecord, partial bool, dispositions map[string]int) error {
+	stats := toolRoundStats{Calls: len(records)}
+	for _, record := range records {
+		if record.ToolDisposition == ToolExecuted {
+			stats.Executed++
+		}
 	}
-
 	for _, record := range records {
 		draft := EventDraft{Type: EventToolCallSettled, At: s.now(), Payload: record}
 		if _, err := s.appendAndPublish(turn, live, draft, nil); err != nil {
-			return nil, toolRoundStats{}, fmt.Errorf("runflow: persist tool call record: %w", err)
+			return fmt.Errorf("runflow: persist tool call record: %w", err)
 		}
 	}
 	batchRecord := toolBatchRecord{
@@ -99,15 +135,19 @@ func (s *Service) executeToolRound(ctx context.Context, turn Turn, live *liveRun
 	}
 	draft := EventDraft{Type: EventToolBatchSettled, At: s.now(), Payload: batchRecord}
 	if _, err := s.appendAndPublish(turn, live, draft, nil); err != nil {
-		return nil, toolRoundStats{}, fmt.Errorf("runflow: persist tool batch record: %w", err)
+		return fmt.Errorf("runflow: persist tool batch record: %w", err)
 	}
-	return []ToolBatchSummary{{
-		BatchID: batchID,
-		Partial: partial,
-		Text:    text,
-		Calls:   append([]ToolCall(nil), calls...),
-		Results: results,
-	}}, stats, nil
+	return nil
+}
+
+// attachRoundReasoning keeps reasoning only for an enabled run with provider
+// provenance; a disabled run discards any stray reasoning even if supplied.
+func (s *Service) attachRoundReasoning(summary *ToolBatchSummary, result GenerateResult) {
+	if s.thinking.Enabled() && usableProviderReasoning(result) {
+		summary.ReasoningContent = result.ReasoningContent
+		summary.ReasoningPresent = true
+		summary.ReasoningProvenance = result.ReasoningProvenance
+	}
 }
 
 // firstFatalPrecheck returns the first fatal recorded-policy failure of a
@@ -140,6 +180,12 @@ func (b *toolRoundBudget) record(stats toolRoundStats) bool {
 	} else {
 		b.executed++
 	}
+	return b.executed >= b.maxExecuted || b.refused >= b.maxRefused
+}
+
+// exhausted reports whether the lineage already consumed one of the bounds
+// before a resumed round. A successor never resets the budget.
+func (b *toolRoundBudget) exhausted() bool {
 	return b.executed >= b.maxExecuted || b.refused >= b.maxRefused
 }
 

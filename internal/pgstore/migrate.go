@@ -600,6 +600,20 @@ var migrations = []migration{
 			`COMMENT ON TABLE agent.cc_review_bindings IS 'ControlledChange review bindings written in the same transaction as the agent.review_decisions row and the review.decided case fact. ReviewBindings reads are rebuildable from the committed case facts; this table is the same-commit domain projection, keyed by the trusted access scope (scope, task_id, generation, operation_id).'`,
 		},
 	},
+	{
+		version: 13,
+		statements: []string{
+			// ExecutionJournal EJ-3 errata / C4 minimal run recovery (D-5):
+			// pure additive nullable column recording the TraceSpec.ParentSignalID
+			// given when a trace is created. A new-epoch continuation trace has
+			// no outbox rows yet, so its first projected fact's outbox row takes
+			// this parent; once the trace has an outbox row the per-trace tail
+			// chain is unchanged. Old rows keep NULL and old traces behave as
+			// before (their first outbox row has no parent).
+			`ALTER TABLE agent.journal_traces ADD COLUMN IF NOT EXISTS parent_signal_id uuid`,
+			`COMMENT ON COLUMN agent.journal_traces.parent_signal_id IS 'Optional causal parent signal given at trace creation (TraceSpec.ParentSignalID). Used only for the first outbox row of a trace that has no outbox row yet; NULL preserves the legacy no-parent first signal behavior.'`,
+		},
+	},
 }
 
 // Migrate applies pending schema migrations under an advisory lock and records

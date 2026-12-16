@@ -46,6 +46,10 @@ type e2eModel struct {
 
 func newE2EModel(steps ...e2eStep) *e2eModel { return &e2eModel{steps: steps} }
 
+func (m *e2eModel) ModelIdentity() runflow.ModelIdentity {
+	return runflow.ModelIdentity{RequestedModel: "e2e-test-model", Protocol: runflow.ModelProtocolOpenAIChat}
+}
+
 func (m *e2eModel) Generate(_ context.Context, req runflow.GenerateRequest, emit func(string) error) (runflow.GenerateResult, error) {
 	m.mu.Lock()
 	index := m.calls

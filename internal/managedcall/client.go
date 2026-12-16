@@ -30,7 +30,15 @@ const (
 )
 
 const (
-	protocolOpenAIChat = "openai-chat"
+	protocolOpenAIChat = runflow.ModelProtocolOpenAIChat
+	// projectionVersionHeader negotiates the Router->Agent SSE projection
+	// version. The Agent always sends 2 on every dispatch POST (including
+	// explicitly disabled title/summary calls): v2 carries reasoning.delta,
+	// reasoning_content, transport metadata, pointer usage and diagnostics.
+	// The zero value of a Router that ignores this header still answers the
+	// original v1 envelope, which the Agent also accepts.
+	projectionVersionHeader = "X-VERA-Projection-Version"
+	projectionVersionV2     = "2"
 
 	// deadlineLayout is the exact managed-call wire deadline form: UTC RFC3339
 	// with millisecond precision and a trailing Z.
@@ -134,8 +142,9 @@ type stopEnvelopeJSON struct {
 
 // chatRequestJSON is the whitelisted OpenAI Chat Completions request the Agent
 // builds from the admitted input and the earlier tool rounds. The Router
-// strictly decodes these bytes, requires streaming, stream usage and explicitly
-// disabled thinking, and sends them to the provider verbatim.
+// strictly decodes these bytes, requires streaming, stream usage and an
+// explicit thinking switch (disabled by default; enabled with a closed
+// low/high/max reasoning_effort), and sends them to the provider verbatim.
 type chatRequestJSON struct {
 	Model         string             `json:"model"`
 	Messages      []chatMessageJSON  `json:"messages"`
@@ -143,6 +152,9 @@ type chatRequestJSON struct {
 	Stream        bool               `json:"stream"`
 	StreamOptions *streamOptionsJSON `json:"stream_options,omitempty"`
 	Thinking      *thinkingJSON      `json:"thinking,omitempty"`
+	// ReasoningEffort is sent only when thinking.type is enabled and is one of
+	// the closed VERA vocabulary low/high/max. It is never sent when disabled.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 // chatMessageJSON is one Chat message. Every round starts with the fixed
@@ -150,10 +162,15 @@ type chatRequestJSON struct {
 // replays the assistant tool_calls and the paired role=tool results in the
 // order the model produced them.
 type chatMessageJSON struct {
-	Role       string             `json:"role"`
-	Content    string             `json:"content"`
-	ToolCalls  []chatToolCallJSON `json:"tool_calls,omitempty"`
-	ToolCallID string             `json:"tool_call_id,omitempty"`
+	Role    string `json:"role"`
+	Content string `json:"content"`
+	// ReasoningContent is the sibling assistant reasoning field. It is only
+	// set for a replayed assistant tool round of an enabled-thinking run with
+	// provider provenance; it is never concatenated into Content and never
+	// synthesized as an empty string.
+	ReasoningContent string             `json:"reasoning_content,omitempty"`
+	ToolCalls        []chatToolCallJSON `json:"tool_calls,omitempty"`
+	ToolCallID       string             `json:"tool_call_id,omitempty"`
 }
 
 // chatToolJSON is one provider tool declaration.
@@ -192,6 +209,23 @@ type thinkingJSON struct {
 // toolTypeFunction is the only Chat tool type this adapter builds.
 const toolTypeFunction = "function"
 
+// serverToolNames are provider-hosted tools outside the SL2-a contract. They
+// are refused here so a host misconfiguration can never declare automatic
+// provider-side networking. The Agent builds only host function tools.
+var serverToolNames = map[string]bool{
+	"deepseek_web_search": true,
+	"deepseek_read_url":   true,
+}
+
+// errInvalidThinking marks an invalid thinking snapshot; prepare maps it to a
+// bounded model failure before any Router request is sent.
+var errInvalidThinking = errors.New("managedcall: invalid thinking snapshot")
+
+// errReasoningHistoryUnavailable marks enabled thinking + tools history that
+// cannot be replayed legally (missing, empty, absent flag or non-provider
+// provenance reasoning). It fails closed before any Router request.
+var errReasoningHistoryUnavailable = errors.New("managedcall: reasoning history unavailable")
+
 // buildChatRequest builds the one provider request of a model round. The
 // baseline system prompt is always first and the admitted input text is the
 // first user message after it; the earlier tool rounds are then replayed as the
@@ -200,28 +234,43 @@ const toolTypeFunction = "function"
 // are built once; the envelope carries them base64-encoded and both admission
 // and dispatch re-submit that same envelope.
 func buildChatRequest(model, text string, batches []runflow.ToolBatchSummary, definitions []runflow.ToolDefinition, derived []runflow.DerivedSegment) ([]byte, error) {
+	return buildChatRequestWithThinking(model, text, batches, definitions, derived, runflow.ThinkingSnapshot{})
+}
+
+// buildChatRequestWithThinking is buildChatRequest with the immutable run
+// thinking snapshot. Disabled is the zero-snapshot default and keeps the M1
+// request bytes unchanged: thinking.type=disabled and no reasoning_effort.
+func buildChatRequestWithThinking(model, text string, batches []runflow.ToolBatchSummary, definitions []runflow.ToolDefinition, derived []runflow.DerivedSegment, thinking runflow.ThinkingSnapshot) ([]byte, error) {
 	if model == "" {
 		return nil, errors.New("managedcall: model is not configured")
 	}
 	if text == "" {
 		return nil, errors.New("managedcall: admitted input text is empty")
 	}
+	snapshot, err := thinking.Normalized()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errInvalidThinking, err)
+	}
 	tools, err := chatTools(definitions)
 	if err != nil {
 		return nil, err
 	}
-	messages, err := chatMessages(text, batches, definitions, derived)
+	messages, err := chatMessagesWithThinking(text, batches, definitions, derived, snapshot)
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(chatRequestJSON{
+	request := chatRequestJSON{
 		Model:         model,
 		Messages:      messages,
 		Tools:         tools,
 		Stream:        true,
 		StreamOptions: &streamOptionsJSON{IncludeUsage: true},
-		Thinking:      &thinkingJSON{Type: "disabled"},
-	})
+		Thinking:      &thinkingJSON{Type: string(snapshot.Mode)},
+	}
+	if snapshot.Enabled() {
+		request.ReasoningEffort = string(snapshot.Effort)
+	}
+	return json.Marshal(request)
 }
 
 // chatTools projects the host tool declarations into the Chat tools array. The
@@ -235,6 +284,9 @@ func chatTools(definitions []runflow.ToolDefinition) ([]chatToolJSON, error) {
 	for _, definition := range definitions {
 		if definition.Name == "" {
 			return nil, errors.New("managedcall: tool definition has an empty name")
+		}
+		if serverToolNames[definition.Name] {
+			return nil, fmt.Errorf("managedcall: provider server tool %q is not declared by this contract", definition.Name)
 		}
 		parameters := definition.Parameters
 		if len(parameters) > 0 && !json.Valid(parameters) {
@@ -261,6 +313,15 @@ func chatTools(definitions []runflow.ToolDefinition) ([]chatToolJSON, error) {
 // proposal that cannot be replayed as a valid Chat tool call fails the request
 // closed rather than inventing a pairing.
 func chatMessages(text string, batches []runflow.ToolBatchSummary, definitions []runflow.ToolDefinition, derived []runflow.DerivedSegment) ([]chatMessageJSON, error) {
+	return chatMessagesWithThinking(text, batches, definitions, derived, runflow.ThinkingSnapshot{Mode: runflow.ThinkingDisabled})
+}
+
+// chatMessagesWithThinking builds the Chat history of one model round. Under
+// enabled thinking every replayed assistant tool round must carry non-empty
+// provider-provenance reasoning; a missing, empty or foreign value fails closed
+// before the request is built. Under disabled thinking any reasoning on a
+// batch is ignored and never replayed.
+func chatMessagesWithThinking(text string, batches []runflow.ToolBatchSummary, definitions []runflow.ToolDefinition, derived []runflow.DerivedSegment, thinking runflow.ThinkingSnapshot) ([]chatMessageJSON, error) {
 	messages := make([]chatMessageJSON, 0, 2+len(derived)+2*len(batches))
 	messages = append(messages, chatMessageJSON{Role: "system", Content: systemMessage(definitions)})
 	messages = append(messages, chatMessageJSON{Role: "user", Content: text})
@@ -272,6 +333,13 @@ func chatMessages(text string, batches []runflow.ToolBatchSummary, definitions [
 			continue
 		}
 		assistant := chatMessageJSON{Role: "assistant", Content: batch.Text}
+		if thinking.Enabled() {
+			if !batch.ReasoningPresent || batch.ReasoningContent == "" ||
+				batch.ReasoningProvenance != runflow.ReasoningProvenanceProvider {
+				return nil, fmt.Errorf("%w: tool batch %q has no usable provider-provided reasoning", errReasoningHistoryUnavailable, batch.BatchID)
+			}
+			assistant.ReasoningContent = batch.ReasoningContent
+		}
 		results := make([]chatMessageJSON, 0, len(batch.Results))
 		for index, call := range batch.Calls {
 			if call.ToolCallID == "" || call.Tool == "" {
@@ -461,6 +529,9 @@ func (a *Adapter) send(ctx context.Context, path string, body []byte, accept str
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", accept)
+	if path == pathDispatch {
+		req.Header.Set(projectionVersionHeader, projectionVersionV2)
+	}
 	// The #262 development entry point authenticates a fixed development
 	// principal and ignores this value; the header is the one place a real
 	// controlled authentication channel would carry the Agent credential.

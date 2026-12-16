@@ -72,6 +72,10 @@ type TaskSpec struct {
 	BaselineCommit string
 	// WriteSet is the per-task write-set manifest bound to this worktree.
 	WriteSet WriteSet
+	// WriteSetDigest is the optional persisted digest of WriteSet (task.opened).
+	// Reattach refuses a manifest whose digest does not equal it; Open ignores
+	// it because it derives the digest from WriteSet itself.
+	WriteSetDigest string
 }
 
 // Task is one live task workspace: a detached worktree at the recorded baseline,
@@ -208,6 +212,9 @@ func (h *Host) resolveBaseline(ctx context.Context, repo, commit string) (string
 // success, so a fallback that actually cleaned everything up is not reported as
 // a failure and a retry of Close is meaningful.
 func (h *Host) removeWorktree(ctx context.Context, repo, directory string) error {
+	if err := h.validateRemovalTarget(repo, directory); err != nil {
+		return err
+	}
 	var problems []error
 	if _, err := h.git.run(ctx, repo, "worktree", "remove", "--force", directory); err != nil {
 		if removeErr := os.RemoveAll(directory); removeErr != nil {
@@ -239,6 +246,34 @@ func (h *Host) removeWorktree(ctx context.Context, repo, directory string) error
 		}
 	}
 	return errors.Join(problems...)
+}
+
+// validateRemovalTarget refuses to remove anything that is not a worktree
+// directory created by this host under its base. In particular the target
+// repository root (a main worktree), the base itself, paths outside the base
+// and arbitrary directories are never touched by the fallback RemoveAll.
+func (h *Host) validateRemovalTarget(repo, directory string) error {
+	if strings.TrimSpace(directory) == "" || !filepath.IsAbs(directory) {
+		return fmt.Errorf("%w: refusing to remove a non-absolute worktree path", ErrWorktreeCleanupFailed)
+	}
+	clean := filepath.Clean(directory)
+	repoClean := filepath.Clean(repo)
+	if strings.EqualFold(clean, repoClean) {
+		return fmt.Errorf("%w: refusing to remove the target repository root", ErrWorktreeCleanupFailed)
+	}
+	if !pathWithin(h.base, clean) || strings.EqualFold(clean, h.base) {
+		return fmt.Errorf("%w: refusing to remove a path outside the host worktree base", ErrWorktreeCleanupFailed)
+	}
+	if !strings.HasPrefix(filepath.Base(clean), "m3-") {
+		return fmt.Errorf("%w: refusing to remove a directory not created by this host", ErrWorktreeCleanupFailed)
+	}
+	if real, err := filepath.EvalSymlinks(clean); err == nil {
+		real = filepath.Clean(real)
+		if strings.EqualFold(real, repoClean) || !pathWithin(h.base, real) || strings.EqualFold(real, h.base) {
+			return fmt.Errorf("%w: refusing to remove a path that resolves to the repository root or outside the host base", ErrWorktreeCleanupFailed)
+		}
+	}
+	return nil
 }
 
 // containsRegisteredPath compares Git-printed worktree paths with one host path.

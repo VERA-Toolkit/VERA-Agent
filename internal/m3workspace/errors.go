@@ -159,4 +159,28 @@ var (
 	// ErrGitlinkInCandidate means the candidate contains a submodule gitlink
 	// change. A main-repository gitlink bump is never part of an M3 candidate.
 	ErrGitlinkInCandidate = errors.New("m3workspace: candidate contains a gitlink change")
+	// ErrWorktreeReattachFailed is the bounded parent class of every failed
+	// Reattach validation. Recovery refuses to reattach and never creates,
+	// deletes or modifies a worktree on failure.
+	ErrWorktreeReattachFailed = errors.New("m3workspace: detached worktree could not be reattached")
+	// ErrWorktreeMissing means the persisted worktree locator does not exist.
+	ErrWorktreeMissing = errors.New("m3workspace: persisted worktree directory is missing")
+	// ErrWorktreeOutsideBase means the locator is not a resolved path below the
+	// host worktree base (including a symlink escape).
+	ErrWorktreeOutsideBase = errors.New("m3workspace: persisted worktree is outside the host worktree base")
+	// ErrWorktreeNotRegistered means the directory is not a registered Git
+	// worktree of the persisted target repository.
+	ErrWorktreeNotRegistered = errors.New("m3workspace: persisted worktree is not registered with the target repository")
+	// ErrWorktreeNotDetached means the worktree HEAD is on a branch, not detached.
+	ErrWorktreeNotDetached = errors.New("m3workspace: persisted worktree is not detached")
+	// ErrWorktreeNotLinked means the persisted path is the target repository's
+	// main worktree (or another non-linked worktree), never a worktree created
+	// by Host.Open; reattach refuses it so Close can never remove the repo root.
+	ErrWorktreeNotLinked = errors.New("m3workspace: persisted worktree is not a linked worktree")
+	// ErrTargetRepoMismatch means the persisted task target repository does not
+	// match the host configuration.
+	ErrTargetRepoMismatch = errors.New("m3workspace: persisted target repository does not match the host configuration")
+	// ErrWriteSetMismatch means the persisted write-set digest does not match the
+	// write-set manifest supplied to Reattach.
+	ErrWriteSetMismatch = errors.New("m3workspace: persisted write-set digest does not match")
 )

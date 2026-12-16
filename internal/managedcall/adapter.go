@@ -30,7 +30,13 @@ const (
 	reasonStorageError       = "storage_error"
 	reasonStopUnconfirmed    = "stop_unconfirmed"
 	reasonCanceled           = "canceled"
-	maxRecordedCalls         = 1024
+	reasonThinkingInvalid    = "thinking_config_invalid"
+	// reasonReasoningHistoryUnavailable is the local fail-closed reason for an
+	// enabled-thinking tool history with missing, empty or non-provenance
+	// reasoning.
+	reasonReasoningHistoryUnavailable = "reasoning_history_unavailable"
+	reasonModelBindingMismatch        = "model_binding_mismatch"
+	maxRecordedCalls                  = 1024
 )
 
 // Adapter is the Agent's runflow.Model implementation for the Router managed
@@ -49,6 +55,14 @@ type Adapter struct {
 }
 
 var _ runflow.Model = (*Adapter)(nil)
+
+// ModelIdentity exposes the configured requested model and protocol to the run
+// service so the immutable binding is persisted with every controlled round.
+func (a *Adapter) ModelIdentity() runflow.ModelIdentity {
+	return runflow.ModelIdentity{RequestedModel: a.cfg.Model, Protocol: runflow.ModelProtocolOpenAIChat}
+}
+
+var _ runflow.ModelIdentitySource = (*Adapter)(nil)
 
 // NewAdapter validates the fixed Router connection configuration and returns a
 // fail-closed adapter. It performs no I/O.
@@ -70,6 +84,7 @@ func NewAdapter(cfg Config) (*Adapter, error) {
 type preparedTurn struct {
 	call     callIdentity
 	envelope []byte
+	thinking runflow.ThinkingSnapshot
 }
 
 // Generate implements runflow.Model over the Router managed-call surface:
@@ -120,12 +135,64 @@ func (a *Adapter) Generate(ctx context.Context, req runflow.GenerateRequest, emi
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	projection, streamErr := readDispatchStream(resp.Body, prepared.call, emit)
+	projection, streamErr := readDispatchStreamWithReasoning(resp.Body, prepared.call, prepared.thinking.Enabled(), emit)
 	// ToolCalls is non-empty only when the completed stream proved complete
 	// proposals. A partial, truncated or interrupted stream keeps the slice
 	// empty and classifyStream reports the unconfirmed outcome instead.
-	result := runflow.GenerateResult{Text: projection.Text, ToolCalls: projection.ToolCalls}
+	result := runflow.GenerateResult{
+		Text: projection.Text, ToolCalls: projection.ToolCalls,
+		FinishReason: projection.FinishReason, RequestedModel: a.cfg.Model,
+		ServedModel: projection.ServedModel, SystemFingerprint: projection.SystemFingerprint,
+	}
+	if projection.ReasoningPresent {
+		result.ReasoningContent = projection.ReasoningContent
+		result.ReasoningPresent = true
+		result.ReasoningProvenance = runflow.ReasoningProvenanceProvider
+	}
+	switch {
+	case projection.UsageReported:
+		result.Usage = tokenUsageFrom(projection.Usage)
+		if !prepared.thinking.Enabled() {
+			// C8: a disabled run carries no reasoning metadata even if the
+			// upstream injected reasoning or a reasoning-token breakdown.
+			result.Usage.ReasoningTokens = nil
+		}
+		result.UsageStatus = runflow.UsageStatusReported
+	case streamErr != nil:
+		result.UsageStatus = runflow.UsageStatusUnsettled
+	default:
+		result.UsageStatus = runflow.UsageStatusUnknown
+	}
+	if streamErr == nil && projection.RequestedModel != "" && projection.RequestedModel != a.cfg.Model {
+		return result, modelFailure(reasonModelBindingMismatch, nil)
+	}
 	return result, a.classifyStream(ctx, prepared.call, req.Stop, progress, streamErr)
+}
+
+// tokenUsageFrom maps the projected usage with pointer presence preserved:
+// an unreported field stays nil and an explicit zero stays zero.
+// reasoning_tokens is a breakdown of completion_tokens and is not added again.
+func tokenUsageFrom(usage eventUsageJSON) *runflow.TokenUsage {
+	out := &runflow.TokenUsage{}
+	copyCount := func(src *int64) *int64 {
+		if src == nil {
+			return nil
+		}
+		value := *src
+		return &value
+	}
+	out.PromptTokens = copyCount(usage.PromptTokens)
+	out.CompletionTokens = copyCount(usage.CompletionTokens)
+	out.TotalTokens = copyCount(usage.TotalTokens)
+	out.PromptCacheHitTokens = copyCount(usage.PromptCacheHitTokens)
+	out.PromptCacheMissTokens = copyCount(usage.PromptCacheMissTokens)
+	if usage.PromptTokensDetails != nil {
+		out.CachedTokens = copyCount(usage.PromptTokensDetails.CachedTokens)
+	}
+	if usage.CompletionTokensDetails != nil {
+		out.ReasoningTokens = copyCount(usage.CompletionTokensDetails.ReasoningTokens)
+	}
+	return out
 }
 
 // prepare validates the admitted input value and builds the one provider request
@@ -143,11 +210,22 @@ func (a *Adapter) prepare(req runflow.GenerateRequest) (preparedTurn, error) {
 		// reference machinery; it is refused, never guessed.
 		return preparedTurn{}, modelFailure(reasonUnsupportedContent, nil)
 	}
-	// The first round is exactly the M1 request. A continued round replays the
-	// earlier assistant tool_calls and their paired results so the provider
-	// receives a valid Chat history rather than the admitted text alone.
-	chatRequest, err := buildChatRequest(a.cfg.Model, input.Content.Text, req.ToolBatches, req.ToolDefinitions, req.DerivedSegments)
+	thinking, err := req.Thinking.Normalized()
 	if err != nil {
+		return preparedTurn{}, modelFailure(reasonThinkingInvalid, err)
+	}
+	// The first round is exactly the M1 request when thinking is disabled. A
+	// continued round replays the earlier assistant tool_calls and their paired
+	// results (plus reasoning under enabled thinking) so the provider receives
+	// a valid Chat history rather than the admitted text alone.
+	chatRequest, err := buildChatRequestWithThinking(a.cfg.Model, input.Content.Text, req.ToolBatches, req.ToolDefinitions, req.DerivedSegments, thinking)
+	if err != nil {
+		if errors.Is(err, errInvalidThinking) {
+			return preparedTurn{}, modelFailure(reasonThinkingInvalid, err)
+		}
+		if errors.Is(err, errReasoningHistoryUnavailable) {
+			return preparedTurn{}, modelFailure(reasonReasoningHistoryUnavailable, err)
+		}
 		return preparedTurn{}, modelFailure(reasonRequestBuild, err)
 	}
 	call := callIdentity{
@@ -168,7 +246,7 @@ func (a *Adapter) prepare(req runflow.GenerateRequest) (preparedTurn, error) {
 	if err != nil {
 		return preparedTurn{}, modelFailure(reasonRequestBuild, err)
 	}
-	return preparedTurn{call: call, envelope: envelope}, nil
+	return preparedTurn{call: call, envelope: envelope, thinking: thinking}, nil
 }
 
 // claim takes the per-call single-flight slot. It keeps a bounded memory of used
@@ -208,6 +286,11 @@ func (a *Adapter) classifyStream(ctx context.Context, call callIdentity, stop <-
 	if isModelError(streamErr) {
 		// The Router delivered a terminal failure or an unconfirmed outcome.
 		return streamErr
+	}
+	if errors.Is(streamErr, errProtocol) {
+		// A malformed projection is an explicit local protocol failure, never
+		// a silent success and never an unconfirmed provider outcome.
+		return modelFailure(reasonProtocolError, streamErr)
 	}
 	// A stopped dispatch can end as a lost stream before the stop response is
 	// processed locally. Give the single in-flight stop request a bounded moment

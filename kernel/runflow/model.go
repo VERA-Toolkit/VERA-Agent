@@ -68,6 +68,10 @@ type GenerateRequest struct {
 	// The original admitted input, tool batches and baseline system prompt stay
 	// intact. Empty keeps the pre-compaction request unchanged.
 	DerivedSegments []DerivedSegment
+	// Thinking is the trusted host's immutable thinking snapshot of this run.
+	// It is identical on every round of the run; a model adapter builds the
+	// provider thinking switch from it and never from model output.
+	Thinking ThinkingSnapshot
 }
 
 // GenerateResult is what one model call produced. Text is the final assistant
@@ -78,6 +82,26 @@ type GenerateRequest struct {
 type GenerateResult struct {
 	Text      string
 	ToolCalls []ToolCall
+	// ReasoningContent is the assistant reasoning of this round. It is a
+	// first-class field separate from Text: the adapter never concatenates,
+	// substitutes or synthesizes it. ReasoningPresent distinguishes an
+	// upstream-returned value from absence; ReasoningProvenance is the
+	// provider marker set only by the transport adapter that received it.
+	ReasoningContent    string
+	ReasoningPresent    bool
+	ReasoningProvenance string
+	// Usage is the provider usage of this round; nil means no usage object
+	// was reported. UsageStatus records reported/unknown/unsettled so a
+	// missing or interrupted call is never persisted as zero usage.
+	Usage       *TokenUsage
+	UsageStatus UsageStatus
+	// FinishReason is the provider finish_reason of this round.
+	FinishReason string
+	// Transport metadata of this round: configured requested model and
+	// provider-reported served model / fingerprint when available.
+	RequestedModel    string
+	ServedModel       string
+	SystemFingerprint string
 }
 
 // Model is the model transport seam. Generate streams text deltas through emit;
@@ -189,6 +213,14 @@ type FakeModel struct {
 
 // NewFakeModel returns a fake model with no delay and no failure.
 func NewFakeModel() *FakeModel { return &FakeModel{} }
+
+// ModelIdentity gives the deterministic fake a stable requested model/protocol
+// for journal-backed binding in tests.
+func (m *FakeModel) ModelIdentity() ModelIdentity {
+	return ModelIdentity{RequestedModel: "fake-model", Protocol: ModelProtocolOpenAIChat}
+}
+
+var _ ModelIdentitySource = (*FakeModel)(nil)
 
 // Calls reports how many Generate calls this model received.
 func (m *FakeModel) Calls() int64 {

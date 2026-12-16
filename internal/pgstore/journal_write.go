@@ -31,8 +31,8 @@ const (
 			NULL, NULL, $4::uuid, '', 0, NULL, $5, '', $6, $6, NULL, $7)
 		ON CONFLICT DO NOTHING
 		RETURNING stream_id::text`
-	insertTraceSQL = `INSERT INTO agent.journal_traces (trace_id, next_ordinal, created_at)
-		VALUES ($1::uuid, 1, $2)
+	insertTraceSQL = `INSERT INTO agent.journal_traces (trace_id, next_ordinal, created_at, parent_signal_id)
+		VALUES ($1::uuid, 1, $2, $3::uuid)
 		ON CONFLICT (trace_id) DO NOTHING`
 	lockTraceSQL = `SELECT next_ordinal FROM agent.journal_traces
 		WHERE trace_id = $1::uuid FOR UPDATE`
@@ -40,6 +40,8 @@ const (
 		SELECT signal_id::text FROM agent.journal_outbox
 		WHERE trace_id = $1::uuid ORDER BY ordinal DESC LIMIT 1
 	), '')`
+	traceParentSignalSQL = `SELECT COALESCE(parent_signal_id::text, '')
+		FROM agent.journal_traces WHERE trace_id = $1::uuid`
 	updateTraceOrdinalSQL = `UPDATE agent.journal_traces SET next_ordinal = $2 WHERE trace_id = $1::uuid`
 	updateStreamSeqSQL    = `UPDATE agent.journal_streams SET last_seq = $2, state = $3
 		WHERE stream_id = $1::uuid`
@@ -138,7 +140,7 @@ func resolveTrace(ctx context.Context, tx pgx.Tx, spec journal.TraceSpec, now ti
 			return "", fmt.Errorf("%w: parent signal id: %w", journal.ErrInvalid, err)
 		}
 	}
-	if _, err := tx.Exec(ctx, insertTraceSQL, traceID, now); err != nil {
+	if _, err := tx.Exec(ctx, insertTraceSQL, traceID, now, nullableUUID(spec.ParentSignalID)); err != nil {
 		return "", fmt.Errorf("%w: insert trace: %w", journal.ErrStore, err)
 	}
 	return traceID, nil
@@ -165,6 +167,22 @@ func lastOutboxSignal(ctx context.Context, tx pgx.Tx, traceID string) (string, e
 		return "", fmt.Errorf("%w: read last outbox signal: %w", journal.ErrStore, err)
 	}
 	return id, nil
+}
+
+// traceParentOrLastSignal returns the parent of the next outbox row of a trace:
+// the previous outbox signal when the trace already has one, otherwise the
+// trace's persisted creation-time parent_signal_id (v13). A trace created
+// without a parent or by an older schema keeps the legacy empty parent.
+func traceParentOrLastSignal(ctx context.Context, tx pgx.Tx, traceID string) (string, error) {
+	parent, err := lastOutboxSignal(ctx, tx, traceID)
+	if err != nil || parent != "" {
+		return parent, err
+	}
+	var fromTrace string
+	if err := tx.QueryRow(ctx, traceParentSignalSQL, traceID).Scan(&fromTrace); err != nil {
+		return "", fmt.Errorf("%w: read trace parent signal: %w", journal.ErrStore, err)
+	}
+	return fromTrace, nil
 }
 
 func updateTraceOrdinal(ctx context.Context, tx pgx.Tx, traceID string, next int64) error {

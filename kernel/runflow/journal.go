@@ -59,6 +59,10 @@ const (
 	reasonProviderReplyUnrecorded  = "provider_reply_unrecorded"
 	reasonToolIntentUnrecorded     = "tool_intent_unrecorded"
 	reasonPolicyDecisionUnrecorded = "policy_decision_unrecorded"
+	// reasonReasoningHistoryUnavailable is the bounded fail-closed reason for
+	// enabled thinking + tools when an assistant round lacks non-empty
+	// provider-provenance reasoning that can legally be replayed.
+	reasonReasoningHistoryUnavailable = "reasoning_history_unavailable"
 )
 
 var (
@@ -113,6 +117,8 @@ func mapJournalError(err error) error {
 		return fmt.Errorf("%w: %w", ErrInvalid, err)
 	case errors.Is(err, journal.ErrConflict):
 		return fmt.Errorf("%w: %w", ErrConflict, err)
+	case errors.Is(err, journal.ErrAlreadyContinued):
+		return fmt.Errorf("%w: %w", ErrConflict, err)
 	case errors.Is(err, journal.ErrNotFound):
 		return fmt.Errorf("%w: %w", ErrNotFound, err)
 	default:
@@ -120,15 +126,32 @@ func mapJournalError(err error) error {
 	}
 }
 
-// journalInputPayload is the fact-plane payload of input.accepted. It mirrors
-// the bounded metadata the legacy signal chain carried: a content kind and,
-// for body content, its byte length; the admitted text never enters the fact.
-func journalInputPayload(content sessioninput.Content) map[string]any {
+// journalInputPayload is the fact-plane payload of input.accepted. It carries
+// the bounded metadata the legacy signal chain projects (content kind and byte
+// length) plus the controlled fact-plane-only input text and model binding
+// snapshot that C4 recovery needs. AuditSpec.Keys of input.accepted selects
+// only the bounded metadata, so neither the text nor the binding reaches
+// signal_log, run_events or the client wire.
+func journalInputPayload(content sessioninput.Content, binding ModelBinding) map[string]any {
 	payload := map[string]any{"kind": "reference"}
 	if content.Kind == sessioninput.ContentKindBody {
 		payload["kind"] = "body"
 		payload["content_length"] = len(content.Text)
+		// Controlled input text (C4): fact-plane only, never audited.
+		payload["text"] = content.Text
 	}
+	// Controlled input binding (C4): the model, protocol, thinking mode/effort,
+	// tool-definition digest, prompt version and binding digest the run was
+	// opened under. These stay on the fact plane; AuditSpec.Keys of
+	// input.accepted is unchanged.
+	payload["history_schema"] = ModelHistorySchemaV1
+	payload["model"] = binding.RequestedModel
+	payload["protocol_version"] = binding.Protocol
+	payload["thinking_mode"] = string(binding.ThinkingMode)
+	payload["reasoning_effort"] = string(binding.ReasoningEffort)
+	payload["tool_defs_digest"] = binding.ToolDefinitionsDigest
+	payload["prompt_version"] = binding.PromptVersion
+	payload["binding_digest"] = binding.Digest()
 	return payload
 }
 
@@ -164,7 +187,7 @@ func (s *Service) launchJournalTurn(ctx context.Context, turn Turn, started Even
 		InputOperationID:   turn.InputOperationID,
 		Trace:              journal.TraceSpec{ID: s.cfg.TraceID},
 		First: []journal.FactDraft{
-			{Kind: journal.FactInputAccepted, At: turn.CreatedAt, Payload: journalInputPayload(input.Content)},
+			{Kind: journal.FactInputAccepted, At: turn.CreatedAt, Payload: journalInputPayload(input.Content, s.binding)},
 			{Kind: journal.FactRunStarted, At: turn.CreatedAt},
 		},
 	})
@@ -208,7 +231,7 @@ func (s *Service) launchJournalTurn(ctx context.Context, turn Turn, started Even
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.execute(turn, live, input, nil)
+		s.execute(turn, live, input, nil, nil)
 	}()
 	return StartResult{Turn: turn}, nil
 }
@@ -418,7 +441,9 @@ func (s *Service) recordDispatch(turn Turn, live *liveRun, chain *signalChain, a
 		return err
 	}
 	_, err = s.journal.Record(s.ctx, s.cfg.Fence, ref, "", journal.FactDraft{
-		Kind: journal.FactModelDispatched, At: s.now(), Payload: map[string]any{"attempt": attempt},
+		Kind: journal.FactModelDispatched, At: s.now(), Payload: map[string]any{
+			"attempt": attempt, "binding": s.binding,
+		},
 	})
 	return err
 }
@@ -426,7 +451,8 @@ func (s *Service) recordDispatch(turn Turn, live *liveRun, chain *signalChain, a
 // recordReply commits the provider-reply fact of one model round. It carries
 // the same bounded metadata the legacy provider_reply signal had; on the
 // journal path the fact and its outbox row are one transaction.
-func (s *Service) recordReply(turn Turn, live *liveRun, chain *signalChain, attempt int, took time.Duration, text string, genErr error) error {
+func (s *Service) recordReply(turn Turn, live *liveRun, chain *signalChain, attempt int, took time.Duration, result GenerateResult, genErr error) error {
+	text := result.Text
 	if !s.journalBacked() {
 		return chain.providerReply(s.ctx, s.now(), attempt, took, text, genErr)
 	}
@@ -447,6 +473,7 @@ func (s *Service) recordReply(turn Turn, live *liveRun, chain *signalChain, atte
 	if reason != "" {
 		meta["reason"] = reason
 	}
+	s.addControlledModelRound(meta, turn, attempt, result, genErr)
 	ref, err := s.streamRef(turn, live)
 	if err != nil {
 		return err

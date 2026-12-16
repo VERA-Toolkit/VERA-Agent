@@ -34,6 +34,34 @@ type Scenario struct {
 	// Deltas are the assistant text fragments sent between call.started and the
 	// terminal event.
 	Deltas []string
+	// ReasoningDeltas are the internal reasoning.delta fragments sent before
+	// the content deltas. They model the Router's separate reasoning channel.
+	ReasoningDeltas []string
+	// ReasoningContent overrides the final reasoning_content on call.completed.
+	// When nil and ReasoningDeltas is non-empty, the concatenation is sent
+	// unless OmitReasoningContent is set.
+	ReasoningContent *string
+	// OmitReasoningContent omits the final reasoning_content even when
+	// ReasoningDeltas were streamed (a malformed/legacy projection fixture).
+	OmitReasoningContent bool
+	// Transport metadata sent on call.completed when non-empty.
+	RequestedModel    string
+	ServedModel       string
+	SystemFingerprint string
+	// Usage overrides the default completed usage object. A non-nil map is
+	// marshaled verbatim, so explicit zero counts and details can be modeled.
+	Usage map[string]any
+	// Diagnostics are attached to a failed/interrupted terminal event.
+	Diagnostics []ScenarioDiagnostic
+	// ProjectionVersion selects the SSE envelope version; zero means 1. A
+	// scenario with version 2 models a v2-negotiating Router.
+	ProjectionVersion int
+	// InterruptedFacts models the provider-finish call.interrupted projection
+	// (aborted / insufficient_system_resource): the usage, non-settled local
+	// price estimate and requested/served model metadata already observed are
+	// carried on the interrupted terminal event. It is never set for
+	// stop_requested/canceled interruptions.
+	InterruptedFacts bool
 	// ToolCalls are projected tool-call fragments sent after the text deltas, in
 	// stream order. Index may interleave. Empty fields are omitted from the
 	// frame, mirroring the Router projection.
@@ -86,24 +114,32 @@ type ToolCallDelta struct {
 	Arguments  string
 }
 
+// ScenarioDiagnostic is one bounded unsupported-field diagnostic frame.
+type ScenarioDiagnostic struct {
+	Path   string `json:"path"`
+	Length int64  `json:"length"`
+	SHA256 string `json:"sha256"`
+}
+
 // Router is a running fake Router server. Configure Scenario (or a per-round
 // sequence) before making the first request; the scenario of a call is chosen
 // at admission and reused for that call's dispatch and stop.
 type Router struct {
 	*httptest.Server
 
-	mu       sync.Mutex
-	scenario Scenario
-	sequence []Scenario
-	byCall   map[string]Scenario
-	admits   int
-	admins   [][]byte
-	disps    [][]byte
-	stops    [][]byte
-	auths    []string
-	paths    []string
-	stopCh   chan struct{}
-	stopOnce sync.Once
+	mu               sync.Mutex
+	scenario         Scenario
+	sequence         []Scenario
+	byCall           map[string]Scenario
+	admits           int
+	admins           [][]byte
+	disps            [][]byte
+	stops            [][]byte
+	auths            []string
+	paths            []string
+	dispatchVersions []string
+	stopCh           chan struct{}
+	stopOnce         sync.Once
 
 	holdReached chan struct{}
 	holdRelease chan struct{}
@@ -185,6 +221,9 @@ func (r *Router) record(rq *http.Request, kind string, body []byte) {
 	defer r.mu.Unlock()
 	r.paths = append(r.paths, rq.URL.Path)
 	r.auths = append(r.auths, rq.Header.Get("Authorization"))
+	if rq.URL.Path == PathDispatch {
+		r.dispatchVersions = append(r.dispatchVersions, rq.Header.Get("X-VERA-Projection-Version"))
+	}
 	switch kind {
 	case "admit":
 		r.admins = append(r.admins, append([]byte(nil), body...))
@@ -193,6 +232,14 @@ func (r *Router) record(rq *http.Request, kind string, body []byte) {
 	case "stop":
 		r.stops = append(r.stops, append([]byte(nil), body...))
 	}
+}
+
+// DispatchProjectionVersions returns the X-VERA-Projection-Version header of
+// every dispatch request in arrival order.
+func (r *Router) DispatchProjectionVersions() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.dispatchVersions...)
 }
 
 // Counts reports how many admit/dispatch/stop operations were received.
@@ -297,7 +344,7 @@ func (r *Router) startDispatchStream(w http.ResponseWriter, rq *http.Request, ca
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	fl, _ := w.(http.Flusher)
-	writeSSEFrame(w, fl, "call.started", eventData(call, "call.started", knowledge("committed", "started", "open", "unknown"), nil))
+	writeSSEFrame(w, fl, "call.started", eventDataVersion(call, "call.started", knowledge("committed", "started", "open", "unknown"), nil, projectionVersion(sc)))
 	if sc.HoldStream {
 		return r.holdDispatch(rq)
 	}
@@ -324,8 +371,19 @@ func knowledge(p1, dispatch, content, cost string) map[string]string {
 }
 
 func eventData(call map[string]string, typ string, knowledge map[string]string, extra map[string]any) []byte {
+	return eventDataVersion(call, typ, knowledge, extra, 1)
+}
+
+func projectionVersion(sc Scenario) int {
+	if sc.ProjectionVersion == 0 {
+		return 1
+	}
+	return sc.ProjectionVersion
+}
+
+func eventDataVersion(call map[string]string, typ string, knowledge map[string]string, extra map[string]any, version int) []byte {
 	doc := map[string]any{
-		"version":   1,
+		"version":   version,
 		"type":      typ,
 		"call":      call,
 		"knowledge": knowledge,
@@ -415,12 +473,19 @@ func (r *Router) handleDispatch(w http.ResponseWriter, rq *http.Request) {
 		return
 	}
 	fl, _ := w.(http.Flusher)
+	version := projectionVersion(sc)
 
+	for _, delta := range sc.ReasoningDeltas {
+		if !r.waitDelta(rq, sc.DeltaDelay) {
+			return
+		}
+		writeSSEFrame(w, fl, "reasoning.delta", eventDataVersion(call, "reasoning.delta", knowledge("committed", "started", "open", "unknown"), map[string]any{"delta": delta}, version))
+	}
 	for _, delta := range sc.Deltas {
 		if !r.waitDelta(rq, sc.DeltaDelay) {
 			return
 		}
-		writeSSEFrame(w, fl, "content.delta", eventData(call, "content.delta", knowledge("committed", "started", "open", "unknown"), map[string]any{"delta": delta}))
+		writeSSEFrame(w, fl, "content.delta", eventDataVersion(call, "content.delta", knowledge("committed", "started", "open", "unknown"), map[string]any{"delta": delta}, version))
 	}
 	for _, toolCall := range sc.ToolCalls {
 		if !r.waitDelta(rq, sc.DeltaDelay) {
@@ -436,7 +501,7 @@ func (r *Router) handleDispatch(w http.ResponseWriter, rq *http.Request) {
 		if toolCall.Arguments != "" {
 			payload["arguments"] = toolCall.Arguments
 		}
-		writeSSEFrame(w, fl, "tool_call.delta", eventData(call, "tool_call.delta", knowledge("committed", "started", "open", "unknown"), map[string]any{"tool_call": payload}))
+		writeSSEFrame(w, fl, "tool_call.delta", eventDataVersion(call, "tool_call.delta", knowledge("committed", "started", "open", "unknown"), map[string]any{"tool_call": payload}, version))
 	}
 	if sc.DropAfterDeltas {
 		return
@@ -452,7 +517,29 @@ func (r *Router) handleDispatch(w http.ResponseWriter, rq *http.Request) {
 		}
 		completed := map[string]any{"finish_reason": finishReason}
 		if !sc.OmitUsage {
-			completed["usage"] = map[string]any{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+			if sc.Usage != nil {
+				completed["usage"] = sc.Usage
+			} else {
+				completed["usage"] = map[string]any{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+			}
+		}
+		if sc.RequestedModel != "" {
+			completed["requested_model"] = sc.RequestedModel
+		}
+		if sc.ServedModel != "" {
+			completed["served_model"] = sc.ServedModel
+		}
+		if sc.SystemFingerprint != "" {
+			completed["system_fingerprint"] = sc.SystemFingerprint
+		}
+		if sc.ReasoningContent != nil {
+			completed["reasoning_content"] = *sc.ReasoningContent
+		} else if len(sc.ReasoningDeltas) > 0 && !sc.OmitReasoningContent {
+			joined := ""
+			for _, delta := range sc.ReasoningDeltas {
+				joined += delta
+			}
+			completed["reasoning_content"] = joined
 		}
 		if !sc.OmitPriceEstimate {
 			completed["local_price_estimate"] = map[string]any{
@@ -461,23 +548,55 @@ func (r *Router) handleDispatch(w http.ResponseWriter, rq *http.Request) {
 				"basis": "fixed-local-price, not a provider bill", "settled": false,
 			}
 		}
-		writeSSEFrame(w, fl, "call.completed", eventData(call, "call.completed", knowledge("committed", "started", "ended", "unknown"), completed))
+		writeSSEFrame(w, fl, "call.completed", eventDataVersion(call, "call.completed", knowledge("committed", "started", "ended", "unknown"), completed, version))
 	case "failed":
 		code := sc.FailureCode
 		if code == "" {
 			code = "provider_error"
 		}
-		writeSSEFrame(w, fl, "call.failed", eventData(call, "call.failed", knowledge("committed", "started", "unknown", "unknown"), map[string]any{
-			"error": map[string]string{"code": code, "message": "fake provider failure detail"},
-		}))
+		failed := map[string]any{"error": map[string]string{"code": code, "message": "fake provider failure detail"}}
+		if len(sc.Diagnostics) > 0 {
+			failed["diagnostics"] = sc.Diagnostics
+		}
+		writeSSEFrame(w, fl, "call.failed", eventDataVersion(call, "call.failed", knowledge("committed", "started", "unknown", "unknown"), failed, version))
 	case "interrupted":
 		reason := sc.InterruptReason
 		if reason == "" {
 			reason = "stop_requested"
 		}
-		writeSSEFrame(w, fl, "call.interrupted", eventData(call, "call.interrupted", knowledge("committed", "started", "interrupted", "unknown"), map[string]any{
-			"reason": reason,
-		}))
+		interrupted := map[string]any{"reason": reason}
+		if sc.FinishReason != "" {
+			interrupted["finish_reason"] = sc.FinishReason
+		}
+		if len(sc.Diagnostics) > 0 {
+			interrupted["diagnostics"] = sc.Diagnostics
+		}
+		if sc.InterruptedFacts {
+			if !sc.OmitUsage {
+				if sc.Usage != nil {
+					interrupted["usage"] = sc.Usage
+				} else {
+					interrupted["usage"] = map[string]any{"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+				}
+			}
+			if sc.RequestedModel != "" {
+				interrupted["requested_model"] = sc.RequestedModel
+			}
+			if sc.ServedModel != "" {
+				interrupted["served_model"] = sc.ServedModel
+			}
+			if sc.SystemFingerprint != "" {
+				interrupted["system_fingerprint"] = sc.SystemFingerprint
+			}
+			if !sc.OmitPriceEstimate {
+				interrupted["local_price_estimate"] = map[string]any{
+					"currency": "USD", "unit": "micro-USD", "input_tokens": 3, "output_tokens": 5,
+					"input_micro_usd": 1, "output_micro_usd": 2, "total_micro_usd": 3,
+					"basis": "fixed-local-price, not a provider bill", "settled": false,
+				}
+			}
+		}
+		writeSSEFrame(w, fl, "call.interrupted", eventDataVersion(call, "call.interrupted", knowledge("committed", "started", "interrupted", "unknown"), interrupted, version))
 	}
 }
 

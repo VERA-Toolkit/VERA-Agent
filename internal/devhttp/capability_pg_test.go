@@ -316,6 +316,10 @@ func (m *capModelSwitch) Set(model runflow.Model) {
 	m.mu.Unlock()
 }
 
+func (m *capModelSwitch) ModelIdentity() runflow.ModelIdentity {
+	return runflow.ModelIdentity{RequestedModel: "capability-test-model", Protocol: runflow.ModelProtocolOpenAIChat}
+}
+
 func (m *capModelSwitch) Generate(ctx context.Context, req runflow.GenerateRequest, emit func(string) error) (runflow.GenerateResult, error) {
 	m.mu.Lock()
 	inner := m.inner
