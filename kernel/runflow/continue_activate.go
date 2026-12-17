@@ -168,6 +168,20 @@ func verifySuccessorLineage(resumed *runResumedPayload, segments []*lineageSegme
 	if resumed.BindingDigest != bindingDigest {
 		return continueError(ErrBindingMismatch, "successor run.resumed binding digest does not match the current binding")
 	}
+	tipReason, err := terminalResumeReason(tip)
+	if err != nil {
+		return err
+	}
+	reason := resumed.ResumeReason
+	if reason == "" {
+		reason = resumeReasonInterrupted
+	}
+	if reason != tipReason {
+		return continueError(ErrLineageMismatch, "successor run.resumed resume_reason does not match the predecessor terminal")
+	}
+	if resumed.LineageAttempt != 0 && resumed.LineageAttempt != len(segments)+1 {
+		return continueError(ErrLineageMismatch, "successor run.resumed lineage_attempt does not match the lineage position")
+	}
 	if resumed.CheckpointDigest != lineageCheckpointDigest(segments) {
 		return continueError(ErrLineageMismatch, "successor run.resumed checkpoint digest does not match the recomputed history")
 	}

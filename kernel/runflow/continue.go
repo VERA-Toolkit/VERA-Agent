@@ -66,6 +66,12 @@ func (s *Service) ContinueTurn(ctx context.Context, scope sessioninput.Scope, se
 	if err != nil {
 		return StartResult{}, err
 	}
+	// C12/MF-2: an existing chain at the depth bound must be refused BEFORE any
+	// successor fact is planned or written. A 15-stream chain may become the
+	// 16th; a 16-stream chain may never create a 17th.
+	if len(segments) >= maxLineageDepth {
+		return StartResult{}, continueError(ErrRecoveryBound, "run lineage is already at the depth bound")
+	}
 	content, err := sessioninput.BodyContent(text)
 	if err != nil {
 		return StartResult{}, continueError(ErrLineageMismatch, "persisted input text is not admissible: %v", err)
@@ -221,6 +227,7 @@ func (s *Service) validateLineage(segments []*lineageSegment) (string, int, []To
 	}
 	totalRounds := 0
 	var batches []ToolBatchSummary
+	seenBatchIDs := make(map[string]bool)
 	for i, segment := range segments {
 		if segment.text != root.text {
 			return "", 0, nil, 0, 0, continueError(ErrLineageMismatch, "admitted input text differs along the lineage")
@@ -228,35 +235,70 @@ func (s *Service) validateLineage(segments []*lineageSegment) (string, int, []To
 		if segment.binding != s.binding {
 			return "", 0, nil, 0, 0, continueError(ErrBindingMismatch, "persisted run binding does not match the current model binding")
 		}
-		if segment.view.OwnerEpoch >= s.cfg.Fence.Epoch {
+		failed := segment.view.State == journal.StateFailed
+		if failed {
+			// C7: a retryable failed segment of the current owner epoch may be
+			// explicitly continued (same-epoch chain); an older epoch is also
+			// legal. Only unknown(interrupted) segments must be strictly older.
+			if segment.view.OwnerEpoch > s.cfg.Fence.Epoch {
+				return "", 0, nil, 0, 0, continueError(ErrNotContinuable, "predecessor stream is not from a current or older owner epoch")
+			}
+		} else if segment.view.OwnerEpoch >= s.cfg.Fence.Epoch {
 			return "", 0, nil, 0, 0, continueError(ErrNotContinuable, "predecessor stream is not from an older owner epoch")
 		}
 		if err := validateLineageLink(segments, i, totalRounds, s.binding.Digest()); err != nil {
 			return "", 0, nil, 0, 0, err
 		}
-		if err := validateCleanCheckpoint(segment); err != nil {
+		accepted, segmentBatches, err := s.validateSegmentHistory(segment, failed, totalRounds)
+		if err != nil {
 			return "", 0, nil, 0, 0, err
 		}
-		if len(segment.history.Rounds) > 0 {
-			if err := segment.history.VerifyBinding(s.binding); err != nil {
-				if errors.Is(err, ErrModelHistoryUnavailable) {
-					return "", 0, nil, 0, 0, continueError(ErrLegacyHistoryUnavailable, "%v", err)
-				}
-				return "", 0, nil, 0, 0, continueError(ErrLineageMismatch, "controlled history is unusable: %v", err)
+		for _, batch := range segmentBatches {
+			if batch.BatchID == "" || seenBatchIDs[batch.BatchID] {
+				return "", 0, nil, 0, 0, continueError(ErrUncleanCheckpoint, "tool batch id is missing or repeats across the lineage")
 			}
-			segmentBatches, err := segment.history.ToolBatches()
-			if err != nil {
-				return "", 0, nil, 0, 0, continueError(ErrLegacyHistoryUnavailable, "predecessor tool history is unavailable: %v", err)
-			}
-			batches = append(batches, segmentBatches...)
+			seenBatchIDs[batch.BatchID] = true
 		}
-		totalRounds += len(segment.history.Rounds)
+		batches = append(batches, segmentBatches...)
+		totalRounds += accepted
 		if totalRounds > maxLineageRounds {
 			return "", 0, nil, 0, 0, continueError(ErrRecoveryBound, "run lineage exceeds the round bound")
 		}
 	}
 	executed, refused := lineageToolRoundCounts(batches)
 	return root.text, totalRounds, batches, executed, refused, nil
+}
+
+// validateSegmentHistory validates one lineage segment and returns its count
+// of accepted rounds and its complete settled tool batches. A failed segment
+// contributes only its accepted prefix; the failed attempt tail is diagnostic
+// and never enters the successor history.
+func (s *Service) validateSegmentHistory(segment *lineageSegment, failed bool, acceptedBase int) (int, []ToolBatchSummary, error) {
+	if failed {
+		acceptedRounds, batches, err := validateFailedCheckpoint(segment, acceptedBase, s.binding)
+		if err != nil {
+			return 0, nil, err
+		}
+		return len(acceptedRounds), batches, nil
+	}
+	if err := validateCleanCheckpoint(segment); err != nil {
+		return 0, nil, err
+	}
+	accepted := len(segment.history.Rounds)
+	if accepted == 0 {
+		return 0, nil, nil
+	}
+	if err := segment.history.VerifyBinding(s.binding); err != nil {
+		if errors.Is(err, ErrModelHistoryUnavailable) {
+			return 0, nil, continueError(ErrLegacyHistoryUnavailable, "%v", err)
+		}
+		return 0, nil, continueError(ErrLineageMismatch, "controlled history is unusable: %v", err)
+	}
+	segmentBatches, err := segment.history.ToolBatches()
+	if err != nil {
+		return 0, nil, continueError(ErrLegacyHistoryUnavailable, "predecessor tool history is unavailable: %v", err)
+	}
+	return accepted, segmentBatches, nil
 }
 
 // validateLineageLink checks one segment's run.resumed fact against the
@@ -284,8 +326,32 @@ func validateLineageLink(segments []*lineageSegment, index, roundsBefore int, bi
 	if resumed.BindingDigest != bindingDigest {
 		return continueError(ErrBindingMismatch, "run.resumed binding digest does not match the current binding")
 	}
+	if err := validateResumedLinkSemantics(resumed, previous, index); err != nil {
+		return err
+	}
 	if resumed.CheckpointDigest != lineageCheckpointDigest(segments[:index]) {
 		return continueError(ErrLineageMismatch, "run.resumed checkpoint digest does not match the recomputed predecessor prefix")
+	}
+	return nil
+}
+
+// validateResumedLinkSemantics checks the normalized resume_reason against the
+// predecessor terminal (legacy facts missing the key count as interrupted) and
+// the optional lineage_attempt against its 1-based position in the lineage.
+func validateResumedLinkSemantics(resumed *runResumedPayload, previous *lineageSegment, index int) error {
+	previousReason, err := terminalResumeReason(previous)
+	if err != nil {
+		return err
+	}
+	reason := resumed.ResumeReason
+	if reason == "" {
+		reason = resumeReasonInterrupted
+	}
+	if reason != previousReason {
+		return continueError(ErrLineageMismatch, "run.resumed resume_reason does not match the predecessor terminal")
+	}
+	if resumed.LineageAttempt != 0 && resumed.LineageAttempt != index+1 {
+		return continueError(ErrLineageMismatch, "run.resumed lineage_attempt does not match its lineage position")
 	}
 	return nil
 }
@@ -337,6 +403,20 @@ type checkpointScan struct {
 // batches. The caller validates the collected state against the reconstructed
 // controlled rounds.
 func scanCheckpointFacts(facts []journal.Fact) (*checkpointScan, error) {
+	return scanModelFacts(facts, true)
+}
+
+// scanAcceptedPrefixFacts scans only the facts before a failed attempt's last
+// dispatch. Unlike the unknown(interrupted) checkpoint scanner it accepts no
+// terminal fact at all, so a failed prefix can never hide an earlier terminal.
+func scanAcceptedPrefixFacts(facts []journal.Fact) (*checkpointScan, error) {
+	return scanModelFacts(facts, false)
+}
+
+// scanModelFacts walks one stream's model/tool facts and collects settlement
+// state. finalUnknown permits run.unknown only as the very last fact (the C4
+// interrupted checkpoint); a failed prefix passes false.
+func scanModelFacts(facts []journal.Fact, finalUnknown bool) (*checkpointScan, error) {
 	scan := &checkpointScan{
 		intents: make(map[string]int), settled: make(map[string]int),
 		batches: make(map[string]checkpointBatch),
@@ -385,8 +465,8 @@ func scanCheckpointFacts(facts []journal.Fact) (*checkpointScan, error) {
 		case journal.FactRunCompleted, journal.FactRunStopped, journal.FactRunFailed:
 			return nil, continueError(ErrUncleanCheckpoint, "stream carries a non-unknown terminal before the end")
 		case journal.FactRunUnknown:
-			if i != len(facts)-1 {
-				return nil, continueError(ErrUncleanCheckpoint, "terminal run.unknown is not the last fact")
+			if !finalUnknown || i != len(facts)-1 {
+				return nil, continueError(ErrUncleanCheckpoint, "terminal run.unknown is not allowed here")
 			}
 		}
 	}
@@ -491,6 +571,14 @@ func validateCleanRound(index int, round ModelRound, batches map[string]checkpoi
 // committed turn-started stream and can be replayed, orphan-reconciled or
 // activated later without any model call having been issued.
 func (s *Service) startSuccessor(ctx context.Context, plan successorPlan) (StartResult, error) {
+	if len(plan.segments) >= maxLineageDepth {
+		return StartResult{}, continueError(ErrRecoveryBound, "run lineage is already at the depth bound")
+	}
+	tip, root := plan.segments[len(plan.segments)-1], plan.segments[0]
+	tipReason, err := terminalResumeReason(tip)
+	if err != nil {
+		return StartResult{}, err
+	}
 	turnID, runID, messageID, err := newTurnIDs()
 	if err != nil {
 		return StartResult{}, err
@@ -501,12 +589,12 @@ func (s *Service) startSuccessor(ctx context.Context, plan successorPlan) (Start
 		InputOperationID: plan.inputOperationID, RequestOperationID: plan.requestOperationID,
 		State: StateTurnStarted, MessageID: messageID, CreatedAt: now, StartedAt: now,
 	}
-	tip, root := plan.segments[len(plan.segments)-1], plan.segments[0]
 	resumed := map[string]any{
 		"from_run_id": tip.view.RunID, "from_stream_id": tip.view.ID,
 		"from_terminal_seq": tip.view.TerminalSeq, "from_rounds": plan.totalRounds,
 		"checkpoint_digest": plan.checkpointDigest, "binding_digest": s.binding.Digest(),
-		"root_run_id": root.view.RunID,
+		"root_run_id":   root.view.RunID,
+		"resume_reason": tipReason, "lineage_attempt": len(plan.segments) + 1,
 	}
 	res, err := s.journal.Start(ctx, journal.StartSpec{
 		Fence: s.cfg.Fence, Scope: string(plan.scope), SessionID: string(plan.session),
