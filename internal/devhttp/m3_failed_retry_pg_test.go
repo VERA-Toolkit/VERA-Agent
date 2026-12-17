@@ -21,6 +21,7 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/journal"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
+	"github.com/VERA-Toolkit/VERA-Agent/runtime/controlledchange"
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
@@ -904,5 +905,120 @@ func TestJournalPGM3FailedContinueReauthorizesNewToolWithCurrentAuthority(t *tes
 	}
 	if after := recoveryRunFactsSnapshot(t, pg.raw, oldStreamID); after != oldFacts {
 		t.Fatal("successor authorization denied path modified old failed facts")
+	}
+}
+
+// TestJournalPGM3FailedContinueGateAdmission proves the HTTP gate admission at
+// the real PG handler for a failed predecessor:
+//   - a latest failed run whose task gate is still running is refused with
+//     409 run_in_progress (bounded, zero new run stream, zero model call, no
+//     implicit EndRun or automatic continuation);
+//   - after the gate is terminal run_unknown (not run_failed) the same request
+//     is refused 409 not_continuable with zero new run stream/model call;
+//   - the old failed run facts are unchanged and the task stays open.
+//
+// The running/run_unknown task gate states are arranged through the public
+// ControlledChange transitions after a later explicit turn moved LatestRunID
+// away, then BeginTurn/EndRun are applied to the failed run id to model the
+// watcher-pending and gate-mismatch states without racing the watcher.
+func TestJournalPGM3FailedContinueGateAdmission(t *testing.T) {
+	m3JournalPGSkip(t)
+	ctx := context.Background()
+	scope := sessioninput.Scope(fmt.Sprintf("sl2a-retry-gate-%d", time.Now().UnixNano()))
+	repo, baseline := m3TestRepo(t)
+	base := t.TempDir()
+	thinking := runflow.ThinkingSnapshot{Mode: runflow.ThinkingEnabled, Effort: runflow.ReasoningEffortHigh}
+	model := &recoveryStubModel{generate: func(call int, _ runflow.GenerateRequest, emit func(string) error) (runflow.GenerateResult, error) {
+		switch call {
+		case 0:
+			return retryToolRound("call-gate-old", "accepted gate text", "accepted gate reasoning"), nil
+		case 1:
+			return retryTransportFailure(emit, "gate-partial-secret")
+		default:
+			if err := emit("later turn final"); err != nil {
+				return runflow.GenerateResult{}, err
+			}
+			return retryFinalResult("later turn final", "later turn reasoning", 1), nil
+		}
+	}}
+	pg := newM3RecoveryPGEnv(t, model, scope, repo, baseline, base, thinking, nil, false)
+	taskID := fmt.Sprintf("retry-gate-%x", time.Now().UnixNano())
+	m3HostOpen(t, pg.env.handler, "", taskID, baseline, []string{"readme.txt"})
+	rootRunID := runIDOf(t, m3RunStart(t, pg.env.handler, taskID, "turn-op-1", "inspect the readme"))
+	if state := waitRecoveryRunTerminal(t, pg.raw, rootRunID); state != string(journal.StateFailed) {
+		t.Fatalf("root state = %s; want failed", state)
+	}
+	retryWaitFailedGate(t, pg, taskID)
+	rootStream, _, _ := retryStreamInfo(t, pg, rootRunID)
+	rootFacts := recoveryRunFactsSnapshot(t, pg.raw, rootStream)
+	// A later explicit turn is required so the failed run id is no longer
+	// LatestRunID; the ControlledChange state machine only accepts a running
+	// gate transition for a run id different from the current latest one.
+	laterRunID := runIDOf(t, m3RunStart(t, pg.env.handler, taskID, "turn-op-later", "later turn"))
+	if laterRunID == rootRunID {
+		t.Fatal("later turn reused the failed run id")
+	}
+	if state := waitRecoveryRunTerminal(t, pg.raw, laterRunID); state != string(journal.StateCompleted) {
+		t.Fatalf("later turn state = %s; want completed", state)
+	}
+	waitRecoveryGateSettled(t, pg.raw, string(scope), taskID)
+	// Arrange the watcher-pending shape: LatestRunID points at the failed run
+	// while its gate is running. BeginTurn persists the canonical running gate
+	// transition; no run stream is executed or created by this step.
+	if gate, err := pg.h.cc.BeginTurn(ctx, taskID, rootRunID, "simulate-watcher-pending"); err != nil {
+		t.Fatalf("arrange running gate for failed run: %v", err)
+	} else if gate.Status != controlledchange.GateRunning {
+		t.Fatalf("arranged gate = %q; want running", gate.Status)
+	}
+	liveTask, err := pg.h.cc.Get(ctx, taskID)
+	if err != nil {
+		t.Fatalf("read in-memory task before running-gate refuse: %v", err)
+	}
+	if liveTask.State != controlledchange.TaskStateOpen || liveTask.LatestRunID != rootRunID || liveTask.Gate.Status != controlledchange.GateRunning {
+		t.Fatalf("in-memory task before running-gate refuse = state=%s latest=%s gate=%s; want open/%s/running",
+			liveTask.State, liveTask.LatestRunID, liveTask.Gate.Status, rootRunID)
+	}
+	runsBefore := m3PGCount(t, pg.raw, `SELECT count(*) FROM agent.journal_streams WHERE kind='run' AND scope=$1`, string(scope))
+	callsBefore, _ := model.snapshot()
+	runningRefusal := do(t, pg.env.handler, http.MethodPost, "/m3/tasks/"+taskID+"/runs/"+rootRunID+"/continue", `{"operation_id":"continue-gate-running"}`)
+	assertStatus(t, runningRefusal, http.StatusConflict)
+	if refusal := object(t, decodeBody(t, runningRefusal), "refusal"); refusal["reason"] != "run_in_progress" {
+		t.Fatalf("running-gate refusal = %v; want run_in_progress", refusal)
+	}
+	if after := m3PGCount(t, pg.raw, `SELECT count(*) FROM agent.journal_streams WHERE kind='run' AND scope=$1`, string(scope)); after != runsBefore {
+		t.Fatalf("running-gate refusal created run streams: %d -> %d", runsBefore, after)
+	}
+	if callsAfter, _ := model.snapshot(); callsAfter != callsBefore {
+		t.Fatalf("running-gate refusal called model: %d -> %d", callsBefore, callsAfter)
+	}
+	if after := recoveryRunFactsSnapshot(t, pg.raw, rootStream); after != rootFacts {
+		t.Fatal("running-gate refusal modified the old failed run facts")
+	}
+	// Move the gate to a terminal non-run_failed state (run_unknown) for the
+	// same latest failed run; a fresh continue must be not_continuable.
+	if gate, err := pg.h.cc.EndRun(ctx, taskID, rootRunID, controlledchange.RunEnd{Kind: controlledchange.RunEndUnknown}); err != nil {
+		t.Fatalf("arrange run_unknown gate: %v", err)
+	} else if gate.Status != controlledchange.GateRunUnknown {
+		t.Fatalf("arranged terminal gate = %q; want run_unknown", gate.Status)
+	}
+	if state, latest, gate := retryTaskState(t, pg, taskID); state != "open" || latest != rootRunID || gate != "run_unknown" {
+		t.Fatalf("task before gate-mismatch refuse = %s/%s/%s; want open/%s/run_unknown", state, latest, gate, rootRunID)
+	}
+	mismatchRefusal := do(t, pg.env.handler, http.MethodPost, "/m3/tasks/"+taskID+"/runs/"+rootRunID+"/continue", `{"operation_id":"continue-gate-unknown"}`)
+	assertStatus(t, mismatchRefusal, http.StatusConflict)
+	if refusal := object(t, decodeBody(t, mismatchRefusal), "refusal"); refusal["reason"] != "not_continuable" {
+		t.Fatalf("run_unknown gate refusal = %v; want not_continuable", refusal)
+	}
+	if after := m3PGCount(t, pg.raw, `SELECT count(*) FROM agent.journal_streams WHERE kind='run' AND scope=$1`, string(scope)); after != runsBefore {
+		t.Fatalf("run_unknown gate refusal created run streams: %d -> %d", runsBefore, after)
+	}
+	if callsAfter, _ := model.snapshot(); callsAfter != callsBefore {
+		t.Fatalf("run_unknown gate refusal called model: %d -> %d", callsBefore, callsAfter)
+	}
+	if after := recoveryRunFactsSnapshot(t, pg.raw, rootStream); after != rootFacts {
+		t.Fatal("run_unknown gate refusal modified the old failed run facts")
+	}
+	if state, _, _ := retryTaskState(t, pg, taskID); state != "open" {
+		t.Fatalf("task state after gate refusals = %q; want open", state)
 	}
 }

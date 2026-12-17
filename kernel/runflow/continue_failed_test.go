@@ -337,6 +337,57 @@ func cfRemoveKind(drafts *[]cfDraft, kind journal.FactKind) {
 	*drafts = out
 }
 
+// cfKindIndex returns the index of the first or last draft of kind, or -1.
+func cfKindIndex(drafts []cfDraft, kind journal.FactKind, last bool) int {
+	if last {
+		for i := len(drafts) - 1; i >= 0; i-- {
+			if drafts[i].Kind == kind {
+				return i
+			}
+		}
+		return -1
+	}
+	for i := 0; i < len(drafts); i++ {
+		if drafts[i].Kind == kind {
+			return i
+		}
+	}
+	return -1
+}
+
+// cfInsertAt inserts one draft before index idx without aliasing the backing
+// array, so fixtures that keep the final run.failed fact as the last fact keep
+// all inserted malformed facts inside the intended prefix or tail.
+func cfInsertAt(d *[]cfDraft, idx int, draft cfDraft) {
+	old := *d
+	out := make([]cfDraft, 0, len(old)+1)
+	out = append(out, old[:idx]...)
+	out = append(out, draft)
+	out = append(out, old[idx:]...)
+	*d = out
+}
+
+// cfInsertBeforeTerminal inserts a draft immediately before the final terminal
+// fact (run.failed/run.unknown) so the fixture never mistakes an appended fact
+// for "terminal not last".
+func cfInsertBeforeTerminal(d *[]cfDraft, draft cfDraft) {
+	last := len(*d) - 1
+	if last < 0 || ((*d)[last].Kind != journal.FactRunFailed && (*d)[last].Kind != journal.FactRunUnknown) {
+		panic("cfInsertBeforeTerminal: fixture does not end in a terminal fact")
+	}
+	cfInsertAt(d, last, draft)
+}
+
+// cfInsertBeforeKind inserts a draft immediately before the first/last draft of
+// kind, failing loudly if the fixture lacks it.
+func cfInsertBeforeKind(d *[]cfDraft, kind journal.FactKind, last bool, draft cfDraft) {
+	idx := cfKindIndex(*d, kind, last)
+	if idx < 0 {
+		panic("cfInsertBeforeKind: fixture lacks " + string(kind))
+	}
+	cfInsertAt(d, idx, draft)
+}
+
 func cfErrorClass(t *testing.T, err error, want error) {
 	t.Helper()
 	if !errors.Is(err, ErrContinueRejected) {
@@ -490,7 +541,11 @@ func TestFailedContinueRejections(t *testing.T) {
 		{"zero accepted with tool intent", func(t *testing.T) (*cfChain, *lineageSegment) {
 			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
 				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
-					*d = append(*d, cfDraft{Kind: journal.FactToolCallIntent, Payload: map[string]any{"tool_call_id": "orphan"}})
+					// Inside the prefix, after the opening facts and before
+					// the failed dispatch D: the zero-accepted branch must
+					// reject the stray tool intent.
+					cfInsertBeforeKind(d, journal.FactModelDispatched, false,
+						cfDraft{Kind: journal.FactToolCallIntent, Payload: map[string]any{"tool_call_id": "orphan"}})
 				})
 			})
 		}, ErrUncleanCheckpoint, 2, false, false},
@@ -520,29 +575,54 @@ func TestFailedContinueRejections(t *testing.T) {
 		{"R08 stopping fact", func(t *testing.T) (*cfChain, *lineageSegment) {
 			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
 				return c.addFailed(2, 1, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
-					*d = append(*d, cfDraft{Kind: journal.FactRunStopping, Payload: map[string]any{}})
+					// Inside the failed tail (after the failed reply), never
+					// after the terminal run.failed fact.
+					cfInsertBeforeTerminal(d, cfDraft{Kind: journal.FactRunStopping, Payload: map[string]any{}})
 				})
 			})
 		}, ErrUncleanCheckpoint, 2, false, false},
 		{"R28 extra context fact in tail", func(t *testing.T) (*cfChain, *lineageSegment) {
 			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
 				return c.addFailed(2, 1, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
-					last := (*d)[len(*d)-1]
-					*d = append((*d)[:len(*d)-1], cfDraft{Kind: journal.FactContextCompacted, Payload: map[string]any{}}, last)
+					cfInsertBeforeTerminal(d, cfDraft{Kind: journal.FactContextCompacted, Payload: map[string]any{}})
 				})
 			})
 		}, ErrUncleanCheckpoint, 2, false, false},
 		{"R28 message.started inside tail", func(t *testing.T) (*cfChain, *lineageSegment) {
 			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
 				return c.addFailed(2, 1, retryableFailureProviderTransport, "", func(d *[]cfDraft, v *journal.StreamView) {
-					*d = append(*d, cfDraft{Kind: journal.FactMessageStarted, Payload: map[string]any{"message_id": v.MessageID}})
+					cfInsertBeforeTerminal(d, cfDraft{Kind: journal.FactMessageStarted, Payload: map[string]any{"message_id": v.MessageID}})
 				})
 			})
 		}, ErrUncleanCheckpoint, 2, false, false},
-		{"R28 extra dispatch in tail", func(t *testing.T) (*cfChain, *lineageSegment) {
+		{"R28 extra dispatch before failed reply", func(t *testing.T) (*cfChain, *lineageSegment) {
 			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
 				return c.addFailed(2, 1, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
-					*d = append(*d, cfDraft{Kind: journal.FactModelDispatched, Payload: map[string]any{"attempt": 2}})
+					// A second D immediately before the failed R makes the
+					// second D the tail start; the failed D of the real tail
+					// then remains in the prefix without a reply and the
+					// accepted-prefix dispatch count no longer matches.
+					cfInsertBeforeKind(d, journal.FactModelReplied, true,
+						cfDraft{Kind: journal.FactModelDispatched, Payload: map[string]any{"attempt": 2, "binding": c.binding}})
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"prefix extra dispatch before accepted reply", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 1, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					// Two consecutive D facts before the accepted reply make
+					// the accepted prefix scanner reject the unreplied first D.
+					cfInsertBeforeKind(d, journal.FactModelReplied, false,
+						cfDraft{Kind: journal.FactModelDispatched, Payload: map[string]any{"attempt": 1, "binding": c.binding}})
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R28 extra dispatch after failed reply", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 1, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					// A D after R becomes the last D; the resulting tail has
+					// no model.replied after it and must be refused.
+					cfInsertBeforeTerminal(d, cfDraft{Kind: journal.FactModelDispatched, Payload: map[string]any{"attempt": 2, "binding": c.binding}})
 				})
 			})
 		}, ErrUncleanCheckpoint, 2, false, false},
@@ -652,6 +732,162 @@ func TestFailedContinueRejections(t *testing.T) {
 			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
 				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
 					cfFindPayload(*d, journal.FactModelDispatched, true)["extra"] = "x"
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R28 message.delta after failed reply", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 1, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfInsertBeforeTerminal(d, cfDraft{Kind: journal.FactMessageDelta, Payload: map[string]any{"text": "after reply"}})
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R28 two message.completed after failed reply", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "partial-body", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfInsertBeforeTerminal(d, cfDraft{Kind: journal.FactMessageCompleted, Payload: map[string]any{
+						"message_id": "m", "digest": DigestText("partial-body"), "length": len("partial-body"), "text": "partial-body",
+					}})
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R28 message.completed before failed reply", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfInsertBeforeKind(d, journal.FactModelReplied, true,
+						cfDraft{Kind: journal.FactMessageCompleted, Payload: map[string]any{"message_id": "m", "digest": "d", "length": 0, "text": ""}})
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R28 tool intent in failed tail", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfInsertBeforeTerminal(d, cfDraft{Kind: journal.FactToolCallIntent, Payload: map[string]any{"tool_call_id": "tail-intent"}})
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R28 tool settled in failed tail", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfInsertBeforeTerminal(d, cfDraft{Kind: journal.FactToolCallSettled, Payload: map[string]any{
+						"tool_call_id": "tail-settled", "batch_id": "tail-batch",
+					}})
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R28 tool batch in failed tail", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfInsertBeforeTerminal(d, cfDraft{Kind: journal.FactToolBatchSettled, Payload: map[string]any{
+						"batch_id": "tail-batch", "round": 1, "calls": 1, "executed": 1,
+					}})
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 missing content", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					delete(cfFindPayload(*d, journal.FactModelReplied, true), "content")
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 missing duration_ms", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					delete(cfFindPayload(*d, journal.FactModelReplied, true), "duration_ms")
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 missing finish_reason", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					delete(cfFindPayload(*d, journal.FactModelReplied, true), "finish_reason")
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 missing reason", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					delete(cfFindPayload(*d, journal.FactModelReplied, true), "reason")
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 content_length missing for partial content", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "partial-content", func(d *[]cfDraft, _ *journal.StreamView) {
+					delete(cfFindPayload(*d, journal.FactModelReplied, true), "content_length")
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 content_length mismatch", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "partial-content", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfFindPayload(*d, journal.FactModelReplied, true)["content_length"] = 999
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 content_sha256 mismatch", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "partial-content", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfFindPayload(*d, journal.FactModelReplied, true)["content_sha256"] = "sha256:" + strings.Repeat("0", 64)
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 content metadata without content", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfFindPayload(*d, journal.FactModelReplied, true)["content_length"] = 5
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 attempt wrong type", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfFindPayload(*d, journal.FactModelReplied, true)["attempt"] = "one"
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 round wrong type", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfFindPayload(*d, journal.FactModelReplied, true)["round"] = "zero"
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 content_length wrong type", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "partial-content", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfFindPayload(*d, journal.FactModelReplied, true)["content_length"] = "partial-content"
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 tool_calls wrong type object", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfFindPayload(*d, journal.FactModelReplied, true)["tool_calls"] = map[string]any{"tool": "read_file"}
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 reported usage null object", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					p := cfFindPayload(*d, journal.FactModelReplied, true)
+					p["usage_status"] = string(UsageStatusReported)
+					p["usage"] = nil
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 D attempt wrong type", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfFindPayload(*d, journal.FactModelDispatched, true)["attempt"] = "one"
+				})
+			})
+		}, ErrUncleanCheckpoint, 2, false, false},
+		{"R29 D binding wrong type", func(t *testing.T) (*cfChain, *lineageSegment) {
+			return chainOn(t, func(c *cfChain) (*lineageSegment, error) {
+				return c.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+					cfFindPayload(*d, journal.FactModelDispatched, true)["binding"] = "oops"
 				})
 			})
 		}, ErrUncleanCheckpoint, 2, false, false},
@@ -779,6 +1015,76 @@ func TestFailedContinueRejections(t *testing.T) {
 			})
 		}, ErrNotContinuable, 2, false, false},
 	}
+	// Every arm pins the concrete error branch it is supposed to reach, so a
+	// future refactor cannot pass the table by rejecting earlier for an
+	// unrelated reason (for example "terminal not last").
+	wantTexts := map[string]string{
+		"R04 decode_error not retryable":                 "run.failed reason is not in the retryable allowlist",
+		"R04 provider_error not retryable":               "run.failed reason is not in the retryable allowlist",
+		"R04 deadline_exceeded not retryable":            "run.failed reason is not in the retryable allowlist",
+		"zero accepted with tool intent":                 "zero accepted rounds carry model or tool facts",
+		"R05 failed reply complete":                      "failed stream controlled history is malformed",
+		"R06 dispatch without reply":                     "failed tail has model.dispatched without model.replied",
+		"R07 failed reply with tool_calls":               "failed model.replied carries tool calls",
+		"R08 stopping fact":                              "predecessor recorded run.stopping",
+		"R28 extra context fact in tail":                 "failed tail carries forbidden fact kind context.compacted",
+		"R28 message.started inside tail":                "failed tail carries forbidden fact kind message.started",
+		"R28 extra dispatch before failed reply":         "accepted prefix dispatch/batch facts do not match its rounds",
+		"prefix extra dispatch before accepted reply":    "model dispatch has no committed reply",
+		"R28 extra dispatch after failed reply":          "failed tail has model.dispatched without model.replied",
+		"R28 run.failed not last":                        "predecessor does not end in its terminal run.failed fact",
+		"R29 missing history_schema legacy":              "legacy or unavailable model history",
+		"R29 missing history_status":                     "failed model.replied is missing history_status",
+		"R29 status received":                            "failed model.replied status is not failed",
+		"R29 reason mismatch with run.failed":            "failed model.replied reason does not match the retryable terminal reason",
+		"R29 unknown field":                              "failed stream controlled history is malformed",
+		"R29 wrong message_id":                           "failed stream controlled history is malformed",
+		"R29 finish_reason stop":                         "failed model.replied finish_reason is not empty",
+		"R29 tool_calls null wrong type":                 "failed model.replied tool_calls is not an array",
+		"R29 usage_status invalid":                       "failed stream controlled history is malformed",
+		"R29 unsettled usage inconsistent":               "failed stream controlled history is malformed",
+		"R29 reported without usage":                     "failed stream controlled history is malformed",
+		"R29 binding mismatch":                           "failed stream controlled history is malformed",
+		"R29 D missing binding":                          "model.dispatched has no explicit binding",
+		"R29 D unknown field":                            "failed stream controlled history is malformed",
+		"R28 message.delta after failed reply":           "failed tail carries message.delta after model.replied",
+		"R28 two message.completed after failed reply":   "failed tail carries an extra or misplaced message.completed",
+		"R28 message.completed before failed reply":      "failed tail carries an extra or misplaced message.completed",
+		"R28 tool intent in failed tail":                 "failed tail carries forbidden fact kind tool_call.intent",
+		"R28 tool settled in failed tail":                "failed stream controlled history is malformed",
+		"R28 tool batch in failed tail":                  "failed stream controlled history is malformed",
+		"R29 missing content":                            "failed model.replied is missing content",
+		"R29 missing duration_ms":                        "failed model.replied is missing duration_ms",
+		"R29 missing finish_reason":                      "failed model.replied is missing finish_reason",
+		"R29 missing reason":                             "failed model.replied is missing reason",
+		"R29 content_length missing for partial content": "failed model.replied content metadata is missing",
+		"R29 content_length mismatch":                    "failed model.replied content metadata does not match its content",
+		"R29 content_sha256 mismatch":                    "failed model.replied content metadata does not match its content",
+		"R29 content metadata without content":           "failed model.replied carries content metadata without content",
+		"R29 attempt wrong type":                         "failed stream controlled history is malformed",
+		"R29 round wrong type":                           "failed stream controlled history is malformed",
+		"R29 content_length wrong type":                  "failed stream controlled history is malformed",
+		"R29 tool_calls wrong type object":               "failed stream controlled history is malformed",
+		"R29 reported usage null object":                 "failed stream controlled history is malformed",
+		"R29 D attempt wrong type":                       "failed stream controlled history is malformed",
+		"R29 D binding wrong type":                       "failed stream controlled history is malformed",
+		"R30 accepted round stop final":                  "accepted prefix dispatch/batch facts do not match its rounds",
+		"R30 accepted round history_status incomplete":   "accepted round 0 is not a complete received reply",
+		"R30 accepted intent without settled":            "failed stream controlled history is malformed",
+		"R30 accepted missing batch settled":             "failed stream controlled history is malformed",
+		"R30 accepted attempt nonconsecutive":            "failed stream controlled history is malformed",
+		"R30 duplicate batch id across rounds":           "failed stream controlled history is malformed",
+		"R10 legacy input missing binding":               "input.accepted predates the controlled input binding",
+		"R13 wrong resume_reason on link":                "run.resumed resume_reason does not match the predecessor terminal",
+		"R13 wrong lineage_attempt on link":              "run.resumed lineage_attempt does not match its lineage position",
+		"R13 wrong checkpoint digest":                    "run.resumed checkpoint digest does not match the recomputed predecessor prefix",
+		"R13 wrong from_rounds":                          "run.resumed does not match the immediately preceding stream",
+		"P11 same-epoch unknown interrupted rejected":    "predecessor stream is not from an older owner epoch",
+		"R02 completed state rejected":                   "predecessor state is completed, not terminal unknown",
+	}
+	if len(wantTexts) != len(cases) {
+		t.Fatalf("wantTexts entries = %d; cases = %d (every arm must pin its target branch text)", len(wantTexts), len(cases))
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			chain, seg := tc.make(t)
@@ -788,6 +1094,13 @@ func TestFailedContinueRejections(t *testing.T) {
 				t.Fatalf("ContinueTurn accepted %s; want bounded rejection", tc.name)
 			}
 			cfErrorClass(t, err, tc.want)
+			wantText, ok := wantTexts[tc.name]
+			if !ok || wantText == "" {
+				t.Fatalf("arm %q has no pinned error-text assertion", tc.name)
+			}
+			if !strings.Contains(err.Error(), wantText) {
+				t.Fatalf("arm %q rejected with %q; want target branch text %q", tc.name, err.Error(), wantText)
+			}
 			if len(fake.startSpecs) != 0 {
 				t.Fatalf("rejected continue still called journal.Start (%d specs)", len(fake.startSpecs))
 			}
@@ -1010,17 +1323,30 @@ func TestFailedContinuePreservesReportedUsage(t *testing.T) {
 		t.Fatal("ContinueTurn changed the old reported usage facts")
 	}
 	var failedReply map[string]any
+	repliesSeen := 0
 	for _, fact := range seg.facts {
 		if fact.Kind == journal.FactModelReplied {
-			_ = json.Unmarshal(fact.Payload, &failedReply)
+			repliesSeen++
+			if err := json.Unmarshal(fact.Payload, &failedReply); err != nil {
+				t.Fatalf("decode failed reply: %v", err)
+			}
 		}
 	}
-	if failedReply["usage_status"] != string(UsageStatusReported) || failedReply["total_tokens"] != nil {
-		// usage is nested; verify it stayed nested and non-zero.
-		usage, _ := failedReply["usage"].(map[string]any)
-		if usage == nil || usage["total_tokens"] != float64(5) {
-			t.Fatalf("failed reply reported usage changed: %v", failedReply)
-		}
+	if repliesSeen != 1 {
+		t.Fatalf("failed stream model.replied facts = %d; want exactly 1", repliesSeen)
+	}
+	if failedReply["usage_status"] != string(UsageStatusReported) {
+		t.Fatalf("failed reply usage_status = %v; want reported", failedReply["usage_status"])
+	}
+	usage, ok := failedReply["usage"].(map[string]any)
+	if !ok || usage == nil {
+		t.Fatalf("failed reply has no usage object: %v", failedReply)
+	}
+	if usage["total_tokens"] != float64(5) {
+		t.Fatalf("failed reply usage.total_tokens = %v; want 5 (reported usage preserved, not zero-filled or merged)", usage["total_tokens"])
+	}
+	if _, hasPrompt := usage["prompt_tokens"]; hasPrompt {
+		t.Fatalf("failed reply usage gained unreported prompt_tokens: %v", usage)
 	}
 	raw, _ := json.Marshal(fake.startSpecs[0].First)
 	if strings.Contains(string(raw), "total_tokens") {
@@ -1131,4 +1457,141 @@ func TestFailedContinueLegacyResumedKeysCompatibility(t *testing.T) {
 			t.Fatalf("wrong lineage_attempt verification = %v; want ErrLineageMismatch", err)
 		}
 	})
+}
+
+// TestLocateFailedTailRejectsForbiddenKinds drives the failed-tail whitelist
+// directly so side facts that BuildModelHistory would otherwise reject earlier
+// still reach and pin the tail default branch with its exact bounded text.
+func TestLocateFailedTailRejectsForbiddenKinds(t *testing.T) {
+	d := func() cfDraft {
+		return cfDraft{Kind: journal.FactModelDispatched, Payload: map[string]any{"attempt": 1}}
+	}
+	r := func() cfDraft {
+		return cfDraft{Kind: journal.FactModelReplied, Payload: map[string]any{"status": "failed"}}
+	}
+	term := cfDraft{Kind: journal.FactRunFailed, Payload: map[string]any{"reason": retryableFailureProviderTransport}}
+	build := func(drafts ...cfDraft) []journal.Fact {
+		facts := make([]journal.Fact, 0, len(drafts))
+		for i, draft := range drafts {
+			raw, _ := json.Marshal(draft.Payload)
+			facts = append(facts, journal.Fact{Seq: int64(i + 1), Kind: draft.Kind, Payload: raw})
+		}
+		return facts
+	}
+	cases := []struct {
+		name  string
+		facts []journal.Fact
+		want  string
+	}{
+		{"tool_call.intent in failed tail", build(d(), r(), cfDraft{Kind: journal.FactToolCallIntent, Payload: map[string]any{}}, term),
+			"failed tail carries forbidden fact kind tool_call.intent"},
+		{"tool_call.settled in failed tail", build(d(), r(), cfDraft{Kind: journal.FactToolCallSettled, Payload: map[string]any{}}, term),
+			"failed tail carries forbidden fact kind tool_call.settled"},
+		{"tool_batch.settled in failed tail", build(d(), r(), cfDraft{Kind: journal.FactToolBatchSettled, Payload: map[string]any{}}, term),
+			"failed tail carries forbidden fact kind tool_batch.settled"},
+		{"context.compacted in failed tail", build(d(), r(), cfDraft{Kind: journal.FactContextCompacted, Payload: map[string]any{}}, term),
+			"failed tail carries forbidden fact kind context.compacted"},
+		{"message.started in failed tail", build(d(), r(), cfDraft{Kind: journal.FactMessageStarted, Payload: map[string]any{}}, term),
+			"failed tail carries forbidden fact kind message.started"},
+		{"message.delta after failed reply", build(d(), r(), cfDraft{Kind: journal.FactMessageDelta, Payload: map[string]any{"text": "late"}}, term),
+			"failed tail carries message.delta after model.replied"},
+		{"second message.completed after failed reply", build(d(), r(), cfDraft{Kind: journal.FactMessageCompleted, Payload: map[string]any{}}, cfDraft{Kind: journal.FactMessageCompleted, Payload: map[string]any{}}, term),
+			"failed tail carries an extra or misplaced message.completed"},
+		{"message.completed before failed reply", build(d(), cfDraft{Kind: journal.FactMessageCompleted, Payload: map[string]any{}}, r(), term),
+			"failed tail carries an extra or misplaced message.completed"},
+		{"extra dispatch after failed reply leaves no reply", build(d(), r(), d(), term),
+			"failed tail has model.dispatched without model.replied"},
+		{"dispatch without reply", build(d(), term),
+			"failed tail has model.dispatched without model.replied"},
+		{"extra failed reply", build(d(), r(), r(), term),
+			"failed tail carries an extra or misplaced model.replied"},
+		{"run.failed not last", build(d(), r(), term, cfDraft{Kind: journal.FactMessageDelta, Payload: map[string]any{}}),
+			"run.failed is not the last fact"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := locateFailedTail(tc.facts)
+			cfErrorClass(t, err, ErrUncleanCheckpoint)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("locateFailedTail(%s) = %q; want branch text %q", tc.name, err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+// TestFailedAcceptedPrefixZeroRejectsToolFacts drives validateFailedAcceptedPrefix
+// directly for a zero-accepted failed run: any model dispatch/reply or tool
+// intent/settled/batch fact inside the prefix must hit the zero-accepted
+// rejection branch (not be mistaken for a clean zero-round interrupted
+// checkpoint). Facts after R are kept out: the final failed tail itself is
+// validated by validateFailedCheckpoint.
+func TestFailedAcceptedPrefixZeroRejectsToolFacts(t *testing.T) {
+	binding := cfTestBinding()
+	segment := &lineageSegment{
+		view:    journal.StreamView{ID: "stream-z", Kind: journal.KindRun, Scope: "scope-cf", RunID: "run-z", MessageID: "msg-z", State: journal.StateFailed},
+		history: ModelHistory{Binding: binding, BindingPresent: true},
+		binding: binding,
+	}
+	cases := []struct {
+		name   string
+		prefix []journal.Fact
+		want   string
+	}{
+		{"tool_call.intent", withFacts(cpFact(0, journal.FactToolCallIntent, `{"tool_call_id":"c-zero"}`)), "zero accepted rounds carry model or tool facts"},
+		{"tool_call.settled", withFacts(cpFact(0, journal.FactToolCallSettled, `{"tool_call_id":"c-zero","batch_id":"b-zero"}`)), "zero accepted rounds carry model or tool facts"},
+		{"tool_batch.settled", withFacts(cpFact(0, journal.FactToolBatchSettled, `{"batch_id":"b-zero","round":1,"calls":1,"executed":1}`)), "zero accepted rounds carry model or tool facts"},
+		{"model.dispatched", withFacts(cpFact(0, journal.FactModelDispatched, `{"attempt":1,"binding":{}}`)), "zero accepted rounds carry model or tool facts"},
+		{"model.dispatched+replied", withFacts(cpFact(0, journal.FactModelDispatched, `{"attempt":1,"binding":{}}`), cpFact(0, journal.FactModelReplied, `{"status":"failed"}`)), "zero accepted rounds carry model or tool facts"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := validateFailedAcceptedPrefix(segment, tc.prefix, nil, 0, binding)
+			cfErrorClass(t, err, ErrUncleanCheckpoint)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("validateFailedAcceptedPrefix(%s) = %q; want zero-accepted branch %q", tc.name, err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+// TestValidateAcceptedPrefixRoundsTargetBranches drives the accepted-round
+// validator directly for branches that cannot be produced end-to-end because
+// BuildModelHistory/scan reject the same malformed fixture earlier: a stop
+// final round, a non-consecutive attempt/round, and a non-complete received
+// reply must all hit their specific clean-prefix refusal lines.
+func TestValidateAcceptedPrefixRoundsTargetBranches(t *testing.T) {
+	binding := cfTestBinding()
+	segment := &lineageSegment{
+		view:    journal.StreamView{ID: "stream-a", Kind: journal.KindRun, Scope: "scope-cf", RunID: "run-a", MessageID: "msg-a", State: journal.StateFailed},
+		history: ModelHistory{Binding: binding, BindingPresent: true},
+		binding: binding,
+	}
+	scan := &checkpointScan{}
+	cases := []struct {
+		name  string
+		round ModelRound
+		want  string
+	}{
+		{"stop final accepted round",
+			ModelRound{Attempt: 1, Round: 0, Status: SignalStatusReceived, HistoryStatus: HistoryStatusComplete, Reason: "", FinishReason: "stop"},
+			"accepted round 0 is not a tool-call continuation round"},
+		{"non-consecutive attempt/round",
+			ModelRound{Attempt: 3, Round: 2, Status: SignalStatusReceived, HistoryStatus: HistoryStatusComplete, Reason: "", FinishReason: "tool_calls"},
+			"accepted round 0 attempt/round is not consecutive"},
+		{"incomplete accepted round",
+			ModelRound{Attempt: 1, Round: 0, Status: SignalStatusReceived, HistoryStatus: HistoryStatusIncomplete, Reason: "", FinishReason: "tool_calls"},
+			"accepted round 0 is not a complete received reply"},
+		{"accepted round with non-empty reason",
+			ModelRound{Attempt: 1, Round: 0, Status: SignalStatusReceived, HistoryStatus: HistoryStatusComplete, Reason: "provider_error", FinishReason: "tool_calls"},
+			"accepted round 0 is not a complete received reply"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := validateAcceptedPrefixRounds(segment, nil, []ModelRound{tc.round}, scan, 0, binding)
+			cfErrorClass(t, err, ErrUncleanCheckpoint)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("validateAcceptedPrefixRounds(%s) = %q; want branch text %q", tc.name, err.Error(), tc.want)
+			}
+		})
+	}
 }
