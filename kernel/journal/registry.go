@@ -87,6 +87,11 @@ var factRegistry = map[FactKind]FactSpec{
 		FactKeys: []string{
 			"from_run_id", "from_stream_id", "from_terminal_seq", "from_rounds",
 			"checkpoint_digest", "binding_digest", "root_run_id",
+			// Optional lineage-edge classification (SL2-a explicit continue):
+			// the normalized predecessor terminal reason and the 1-based stream
+			// sequence in the logical run lineage. Legacy facts without either
+			// key remain valid and are interpreted as interrupted / by position.
+			"resume_reason", "lineage_attempt",
 		},
 		// Lineage is fact-plane only: no audit projection and no wire event.
 		Audit: nil,
@@ -601,8 +606,28 @@ func validateRunResumedSemantics(payload map[string]any) error {
 			return fmt.Errorf("%w: run.resumed requires a sha256 %s", ErrInvalid, key)
 		}
 	}
+	if rawReason, present := payload["resume_reason"]; present {
+		reason, _ := rawReason.(string)
+		switch reason {
+		case "interrupted", "provider_transport_error":
+		default:
+			return fmt.Errorf("%w: run.resumed resume_reason is not a closed retry/interrupt reason", ErrInvalid)
+		}
+	}
+	if rawAttempt, present := payload["lineage_attempt"]; present {
+		attempt, ok := nonNegativeInteger(rawAttempt)
+		if !ok || attempt < 1 || attempt > maxRunLineageAttempt {
+			return fmt.Errorf("%w: run.resumed lineage_attempt must be an integer in [1,%d]", ErrInvalid, maxRunLineageAttempt)
+		}
+	}
 	return nil
 }
+
+// maxRunLineageAttempt mirrors runflow's maxLineageDepth (C12): a logical run
+// lineage holds at most 16 streams, root=1. The journal rejects forged values
+// outside that bound before they are persisted; runflow additionally checks
+// the positional consistency of the written value against the loaded chain.
+const maxRunLineageAttempt = 16
 
 // isCanonicalUUIDText reports whether s has the canonical 8-4-4-4-12 lowercase
 // hex UUID spelling (the journal validates the same shape at the adapter).

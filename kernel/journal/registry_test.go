@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -387,5 +388,62 @@ func TestCanonicalDigestsAreStable(t *testing.T) {
 	}
 	if reflect.DeepEqual(DigestStop("a"), DigestStop("b")) {
 		t.Fatal("stop digest ignored operation id")
+	}
+}
+
+func runResumedBasePayload() map[string]any {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	return map[string]any{
+		"from_run_id":       "11111111-1111-4111-8111-111111111111",
+		"from_stream_id":    "22222222-2222-4222-8222-222222222222",
+		"from_terminal_seq": 4,
+		"from_rounds":       1,
+		"checkpoint_digest": digest,
+		"binding_digest":    digest,
+		"root_run_id":       "11111111-1111-4111-8111-111111111111",
+	}
+}
+
+// TestRunResumedLineageKeys pins the closed optional lineage keys: legacy
+// payloads without either key stay valid; resume_reason accepts only the
+// interrupt or transport-retry values; lineage_attempt is a bounded integer.
+func TestRunResumedLineageKeys(t *testing.T) {
+	legacy := runResumedBasePayload()
+	if err := ValidateStoredFact(FactRunResumed, testAt, legacy, nil); err != nil {
+		t.Fatalf("legacy run.resumed without optional keys: %v", err)
+	}
+	for _, reason := range []string{"interrupted", "provider_transport_error"} {
+		payload := runResumedBasePayload()
+		payload["resume_reason"] = reason
+		payload["lineage_attempt"] = 2
+		if err := ValidateStoredFact(FactRunResumed, testAt, payload, nil); err != nil {
+			t.Fatalf("run.resumed resume_reason=%q: %v", reason, err)
+		}
+	}
+	for _, bad := range []any{float64(1), json.Number("2"), "provider_error", "", nil} {
+		payload := runResumedBasePayload()
+		payload["resume_reason"] = bad
+		if err := ValidateStoredFact(FactRunResumed, testAt, payload, nil); err == nil {
+			t.Fatalf("run.resumed resume_reason=%#v accepted; want rejection", bad)
+		}
+	}
+	for _, bad := range []any{0, -1, 17, 1.5, "2", nil} {
+		payload := runResumedBasePayload()
+		payload["lineage_attempt"] = bad
+		if err := ValidateStoredFact(FactRunResumed, testAt, payload, nil); err == nil {
+			t.Fatalf("run.resumed lineage_attempt=%#v accepted; want rejection", bad)
+		}
+	}
+	payload := runResumedBasePayload()
+	payload["unknown_key"] = "x"
+	if err := ValidateStoredFact(FactRunResumed, testAt, payload, nil); err == nil {
+		t.Fatal("run.resumed unknown key accepted; want rejection")
+	}
+	spec, ok := Spec(FactRunResumed)
+	if !ok || !contains(spec.FactKeys, "resume_reason") || !contains(spec.FactKeys, "lineage_attempt") {
+		t.Fatalf("FactRunResumed.FactKeys missing new keys: %+v", spec.FactKeys)
+	}
+	if spec.Audit != nil {
+		t.Fatal("run.resumed must stay fact-plane only with no audit projection")
 	}
 }
