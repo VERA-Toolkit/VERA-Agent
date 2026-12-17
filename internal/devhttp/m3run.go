@@ -728,10 +728,12 @@ type m3ContinueRequest struct {
 }
 
 // m3ContinueTaskRun creates an explicit successor run of the task's latest
-// terminal unknown(interrupted) run at a clean checkpoint. The old stream is
-// never modified; the successor is a new run stream of the current epoch in the
-// same task session. No model is called and no tool runs here: the resumed
-// execution loop is the same runflow loop the regular turn path uses.
+// terminal unknown(interrupted) run or retryable failed run (closed transport
+// failure reason, clean checkpoint). The old stream is never modified; the
+// successor is a new run stream of the current epoch in the same task session.
+// No model is called and no tool runs here: the resumed execution loop is the
+// same runflow loop the regular turn path uses. Nothing in this handler (or the
+// recovery pass) continues a failed run automatically.
 func (h *handler) m3ContinueTaskRun(w http.ResponseWriter, r *http.Request) {
 	state, run, ok := h.m3TaskRunSeam(w, r)
 	if !ok {
@@ -806,8 +808,19 @@ func (h *handler) m3ResolveContinue(w http.ResponseWriter, r *http.Request, task
 		return runflow.StartResult{}, false, false
 	}
 	started := replayed
-	if !foundReplay && !m3ContinuePreconditions(w, task, runID, req.OperationID) {
-		return runflow.StartResult{}, false, false
+	if !foundReplay {
+		preView, verr := run.svc.GetRun(r.Context(), run.scope, runflow.RunID(runID))
+		if verr != nil {
+			if errors.Is(verr, runflow.ErrNotFound) {
+				writeRefused(w, http.StatusConflict, "conflict", "not_continuable")
+			} else {
+				h.writeM3ContinueError(w, verr)
+			}
+			return runflow.StartResult{}, false, false
+		}
+		if !m3ContinuePreconditions(w, task, runID, req.OperationID, preView.Turn.State) {
+			return runflow.StartResult{}, false, false
+		}
 	}
 	// A new successor or a committed-but-not-yet-activated successor must pass
 	// the full worktree validation again; a startup pass does not freeze HEAD,
@@ -832,10 +845,31 @@ func (h *handler) m3ResolveContinue(w http.ResponseWriter, r *http.Request, task
 
 // m3ContinuePreconditions checks the task-bound latest-run and gate checks that
 // must pass before a successor is committed. It writes the refusal itself.
-func m3ContinuePreconditions(w http.ResponseWriter, task controlledchange.Task, runID, operationID string) bool {
+// latest-only is an M3 devhttp admission invariant, not a kernel ContinueTurn
+// invariant: the kernel does not receive the task or its LatestRunID.
+//
+// For a terminal failed predecessor the task gate must be run_failed. While
+// the watcher has not yet recorded EndRun(failed) the gate is still running;
+// a fresh operation is refused with the bounded run_in_progress conflict and
+// is never continued or reconciled by writing facts here. Other gate states
+// (awaiting_review, run_unknown, run_stopped, ...) refuse not_continuable.
+// The existing unknown(interrupted) gate behaviour is unchanged.
+func m3ContinuePreconditions(w http.ResponseWriter, task controlledchange.Task, runID, operationID string, predecessorState runflow.State) bool {
 	if task.LatestRunID == "" || task.LatestRunID != runID {
 		writeRefused(w, http.StatusConflict, "conflict", "not_latest_run")
 		return false
+	}
+	if predecessorState == runflow.StateFailed {
+		switch task.Gate.Status {
+		case controlledchange.GateRunFailed:
+			return true
+		case controlledchange.GateRunning:
+			writeRefused(w, http.StatusConflict, "conflict", "run_in_progress")
+			return false
+		default:
+			writeRefused(w, http.StatusConflict, "conflict", "not_continuable")
+			return false
+		}
 	}
 	if task.Gate.Status == controlledchange.GateRunning && task.LatestOperationID != operationID {
 		writeRefused(w, http.StatusConflict, "conflict", "run_in_progress")

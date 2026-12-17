@@ -940,3 +940,195 @@ func TestFailedContinueRejectsInvalidIdentity(t *testing.T) {
 		t.Fatalf("invalid identity wrote Start (%d)", len(fake.startSpecs))
 	}
 }
+
+// TestRetryableFailureAllowlistClosed pins DR-01: the only retryable failed
+// reason is the exact structured provider_transport_error code. Every other
+// failure class (including provider_error, decode_error, deadline_exceeded,
+// stream_truncated, canceled, aborted, ...) is refused not_continuable with
+// zero Start writes.
+func TestRetryableFailureAllowlistClosed(t *testing.T) {
+	if len(retryableRunFailures) != 1 || !retryableRunFailures[retryableFailureProviderTransport] {
+		t.Fatalf("retryable allowlist = %v; want exactly {provider_transport_error}", retryableRunFailures)
+	}
+	nonRetryable := []string{
+		"provider_error", "decode_error", "unsupported_response_field", "internal_error",
+		"deadline_exceeded", "stream_truncated", "stream_incomplete", "canceled",
+		"request_canceled", "aborted", "insufficient_system_resource", "reasoning_history_unavailable",
+		"model_binding_mismatch", "protocol_error", "router_unavailable", "storage_error",
+		"stream_lost", "model_dispatch_unrecorded", "model_unknown", "tool_intent_unrecorded",
+		"policy_decision_unrecorded", "model_failure", "provider_transport_error_x",
+		"PROVIDER_TRANSPORT_ERROR", "provider_transport", "transport_error",
+	}
+	for _, reason := range nonRetryable {
+		chain := newCFChain(t)
+		seg, err := chain.addFailed(2, 0, reason, "", nil)
+		if err != nil {
+			t.Fatalf("fixture reason=%q build: %v", reason, err)
+		}
+		fake := &cfFakeJournal{chain: chain}
+		_, err = cfContinue(t, chain, fake, 2, seg.view.RunID, "op-"+reason)
+		cfErrorClass(t, err, ErrNotContinuable)
+		if len(fake.startSpecs) != 0 {
+			t.Fatalf("reason=%q produced a successor Start", reason)
+		}
+	}
+	chain := newCFChain(t)
+	seg, err := chain.addFailed(2, 0, "", "", nil)
+	if err != nil {
+		t.Fatalf("empty-reason fixture: %v", err)
+	}
+	fake := &cfFakeJournal{chain: chain}
+	_, err = cfContinue(t, chain, fake, 2, seg.view.RunID, "op-empty")
+	cfErrorClass(t, err, ErrUncleanCheckpoint)
+	if len(fake.startSpecs) != 0 {
+		t.Fatal("empty run.failed reason produced a successor Start")
+	}
+}
+
+// TestFailedContinuePreservesReportedUsage proves a failed attempt whose
+// provider already reported usage keeps that usage_status/usage untouched
+// while remaining explicitly continuable; nothing is zero-filled or merged.
+func TestFailedContinuePreservesReportedUsage(t *testing.T) {
+	chain := newCFChain(t)
+	seg, err := chain.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+		p := cfFindPayload(*d, journal.FactModelReplied, true)
+		p["usage_status"] = string(UsageStatusReported)
+		p["usage"] = map[string]any{"total_tokens": 5}
+	})
+	if err != nil {
+		t.Fatalf("reported-usage failed fixture: %v", err)
+	}
+	before := append([]journal.Fact(nil), seg.facts...)
+	fake := &cfFakeJournal{chain: chain}
+	if _, err := cfContinue(t, chain, fake, 2, seg.view.RunID, "op-reported-usage"); err != nil {
+		t.Fatalf("ContinueTurn(reported usage failed): %v", err)
+	}
+	if len(fake.startSpecs) != 1 {
+		t.Fatalf("Start calls = %d; want 1", len(fake.startSpecs))
+	}
+	if !reflect.DeepEqual(before, seg.facts) {
+		t.Fatal("ContinueTurn changed the old reported usage facts")
+	}
+	var failedReply map[string]any
+	for _, fact := range seg.facts {
+		if fact.Kind == journal.FactModelReplied {
+			_ = json.Unmarshal(fact.Payload, &failedReply)
+		}
+	}
+	if failedReply["usage_status"] != string(UsageStatusReported) || failedReply["total_tokens"] != nil {
+		// usage is nested; verify it stayed nested and non-zero.
+		usage, _ := failedReply["usage"].(map[string]any)
+		if usage == nil || usage["total_tokens"] != float64(5) {
+			t.Fatalf("failed reply reported usage changed: %v", failedReply)
+		}
+	}
+	raw, _ := json.Marshal(fake.startSpecs[0].First)
+	if strings.Contains(string(raw), "total_tokens") {
+		t.Fatalf("successor Start copied the failed attempt usage: %s", raw)
+	}
+}
+
+// TestFailedContinueRejectsRepeatedBatchAcrossSegments proves accepted batch
+// ids are unique across the whole lineage, not only within a stream: a second
+// segment reusing the first segment's batch id is refused with zero writes.
+func TestFailedContinueRejectsRepeatedBatchAcrossSegments(t *testing.T) {
+	chain := newCFChain(t)
+	if _, err := chain.addFailed(2, 1, retryableFailureProviderTransport, "", nil); err != nil {
+		t.Fatalf("root fixture: %v", err)
+	}
+	second, err := chain.addFailed(2, 1, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+		for _, draft := range *d {
+			switch draft.Kind {
+			case journal.FactToolCallSettled:
+				p := draft.Payload.(map[string]any)
+				if p["batch_id"] == "batch-2-2" {
+					p["batch_id"] = "batch-1-1"
+				}
+			case journal.FactToolBatchSettled:
+				p := draft.Payload.(map[string]any)
+				if p["batch_id"] == "batch-2-2" {
+					p["batch_id"] = "batch-1-1"
+				}
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("second segment fixture: %v", err)
+	}
+	fake := &cfFakeJournal{chain: chain}
+	_, err = cfContinue(t, chain, fake, 2, second.view.RunID, "op-dup-batch")
+	cfErrorClass(t, err, ErrUncleanCheckpoint)
+	if len(fake.startSpecs) != 0 {
+		t.Fatal("repeated batch id across segments produced a successor Start")
+	}
+}
+
+// TestFailedContinueLegacyResumedKeysCompatibility proves old run.resumed
+// facts missing resume_reason/lineage_attempt are interpreted as interrupted
+// and by position: an interrupted lineage with legacy-shaped links continues,
+// while the new successor always writes both keys; a failed predecessor with
+// a legacy missing-key link is refused history_corrupt.
+func TestFailedContinueLegacyResumedKeysCompatibility(t *testing.T) {
+	t.Run("legacy interrupted link accepted by position", func(t *testing.T) {
+		chain := newCFChain(t)
+		if _, err := chain.addInterrupted(1, 1, nil); err != nil {
+			t.Fatalf("root interrupted fixture: %v", err)
+		}
+		second, err := chain.addInterrupted(2, 1, func(d *[]cfDraft, _ *journal.StreamView) {
+			p := cfFindPayload(*d, journal.FactRunResumed, false)
+			delete(p, "resume_reason")
+			delete(p, "lineage_attempt")
+		})
+		if err != nil {
+			t.Fatalf("second legacy interrupted fixture: %v", err)
+		}
+		fake := &cfFakeJournal{chain: chain}
+		if _, err := cfContinue(t, chain, fake, 3, second.view.RunID, "op-legacy-interrupted"); err != nil {
+			t.Fatalf("ContinueTurn(legacy interrupted links): %v", err)
+		}
+		payload := fake.startSpecs[0].First[2].Payload.(map[string]any)
+		if payload["resume_reason"] != resumeReasonInterrupted || payload["lineage_attempt"] != 3 || payload["from_rounds"] != 2 {
+			t.Fatalf("new successor legacy-compat payload = %v; want interrupted/3/from_rounds 2", payload)
+		}
+	})
+	t.Run("legacy missing-key link to failed predecessor refused", func(t *testing.T) {
+		chain := newCFChain(t)
+		if _, err := chain.addFailed(2, 0, retryableFailureProviderTransport, "", nil); err != nil {
+			t.Fatalf("root failed fixture: %v", err)
+		}
+		second, err := chain.addFailed(2, 0, retryableFailureProviderTransport, "", func(d *[]cfDraft, _ *journal.StreamView) {
+			p := cfFindPayload(*d, journal.FactRunResumed, false)
+			delete(p, "resume_reason")
+			delete(p, "lineage_attempt")
+		})
+		if err != nil {
+			t.Fatalf("second legacy-shaped fixture: %v", err)
+		}
+		fake := &cfFakeJournal{chain: chain}
+		_, err = cfContinue(t, chain, fake, 2, second.view.RunID, "op-legacy-failed-link")
+		cfErrorClass(t, err, ErrLineageMismatch)
+		if len(fake.startSpecs) != 0 {
+			t.Fatal("legacy missing-key link to failed predecessor produced a Start")
+		}
+	})
+	t.Run("verifySuccessorLineage legacy missing keys by position", func(t *testing.T) {
+		chain := newCFChain(t)
+		root, err := chain.addInterrupted(1, 0, nil)
+		if err != nil {
+			t.Fatalf("root fixture: %v", err)
+		}
+		resumed := &runResumedPayload{
+			FromRunID: root.view.RunID, FromStreamID: root.view.ID,
+			FromTerminalSeq: root.view.TerminalSeq, FromRounds: 0,
+			CheckpointDigest: lineageCheckpointDigest(chain.segments),
+			BindingDigest:    chain.binding.Digest(), RootRunID: root.view.RunID,
+		}
+		if err := verifySuccessorLineage(resumed, chain.segments, "hello", "hello", 0, chain.binding.Digest()); err != nil {
+			t.Fatalf("legacy interrupted successor verification = %v; want nil", err)
+		}
+		resumed.LineageAttempt = 5
+		if err := verifySuccessorLineage(resumed, chain.segments, "hello", "hello", 0, chain.binding.Digest()); !errors.Is(err, ErrLineageMismatch) {
+			t.Fatalf("wrong lineage_attempt verification = %v; want ErrLineageMismatch", err)
+		}
+	})
+}

@@ -154,6 +154,9 @@ func (s *Service) resolveSuccessorActivation(ctx context.Context, scope sessioni
 // verifySuccessorLineage rechecks the successor Start against the recomputed
 // predecessor prefix before any execution is launched.
 func verifySuccessorLineage(resumed *runResumedPayload, segments []*lineageSegment, rootText, successorText string, totalRounds int, bindingDigest string) error {
+	if len(segments) >= maxLineageDepth {
+		return continueError(ErrRecoveryBound, "run lineage is already at the depth bound")
+	}
 	tip := segments[len(segments)-1]
 	if successorText != rootText {
 		return continueError(ErrLineageMismatch, "successor input text differs from the predecessor input")
