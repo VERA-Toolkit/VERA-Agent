@@ -180,7 +180,8 @@ func blockingAfterToolModel(block <-chan struct{}) *recoveryStubModel {
 // addition to the HTTP surface.
 type m3RecoveryHost struct {
 	*m3JournalPGContext
-	h *handler
+	h   *handler
+	cap *fixtureCapabilityAuthorizer
 }
 
 func newM3RecoveryPGEnv(t *testing.T, model runflow.Model, scope sessioninput.Scope,
@@ -252,12 +253,13 @@ func newM3RecoveryPGEnv(t *testing.T, model runflow.Model, scope sessioninput.Sc
 	} else {
 		toolCalls = &atomic.Int64{}
 	}
+	capability := &fixtureCapabilityAuthorizer{}
 	cfg.M3 = &M3HostConfig{
 		Host: host, TargetRepo: repo, Verifier: verifier,
 		VerifyManifest: m3verify.Manifest{Entries: []m3verify.Entry{m3HostHelperEntry(t)}},
 		Reviewer:       reviewer, RunModel: model, Thinking: thinking,
 		RunCounters:      runflow.Counters{ToolCalls: toolCalls},
-		Capability:       &fixtureCapabilityAuthorizer{},
+		Capability:       capability,
 		CapabilityCaller: testTrustedCaller(),
 		Journal: &M3JournalConfig{
 			Journal: runJournal, Store: changeStore, RunReader: reader, CaseStreams: js,
@@ -270,7 +272,7 @@ func newM3RecoveryPGEnv(t *testing.T, model runflow.Model, scope sessioninput.Sc
 		t.Fatalf("NewHandler(recovery host): %v", err)
 	}
 	env := &m3TestEnv{handler: httpHandler, repo: repo, baseline: baseline, base: base, verifier: verifier, reviewer: reviewer}
-	return &m3RecoveryHost{m3JournalPGContext: &m3JournalPGContext{
+	return &m3RecoveryHost{cap: capability, m3JournalPGContext: &m3JournalPGContext{
 		pool: pool, raw: raw, js: js, store: changeStore, reader: reader, project: projector,
 		scope: scope, fence: fence, hostFence: hostFence, env: env, cfg: cfg,
 	}, h: impl}

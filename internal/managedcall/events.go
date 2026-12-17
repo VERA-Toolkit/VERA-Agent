@@ -390,6 +390,11 @@ func terminalFailureReason(ev *dispatchEventJSON) string {
 		code = ev.Reason
 	}
 	switch code {
+	case "provider_transport_error":
+		// Only the structured Router transport classification may become the
+		// retryable failure reason. It is mapped by exact code, never by
+		// inspecting a provider message.
+		return "provider_transport_error"
 	case "provider_error", "stream_truncated", "stream_incomplete", "decode_error", "deadline_exceeded", "internal_error",
 		"aborted", "insufficient_system_resource", "unsupported_response_field":
 		return code

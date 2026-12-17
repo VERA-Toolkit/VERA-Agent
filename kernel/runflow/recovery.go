@@ -127,6 +127,16 @@ type runResumedPayload struct {
 	CheckpointDigest string `json:"checkpoint_digest"`
 	BindingDigest    string `json:"binding_digest"`
 	RootRunID        string `json:"root_run_id,omitempty"`
+	// ResumeReason classifies the predecessor terminal this edge continues:
+	// "interrupted" for the original C4 recovery and the closed retryable
+	// failure reason for an explicit failed continue. Legacy facts missing the
+	// key are interpreted as interrupted.
+	ResumeReason string `json:"resume_reason,omitempty"`
+	// LineageAttempt is the 1-based stream sequence within the logical run
+	// lineage (root=1, successor=prefix streams+1). It is deliberately NOT
+	// model.replied.attempt (the round index inside one stream). Legacy facts
+	// missing the key are interpreted by position.
+	LineageAttempt int `json:"lineage_attempt,omitempty"`
 }
 
 // lineageSegment is the pure-read projection of one predecessor run stream.
@@ -210,6 +220,12 @@ func parseRunResumed(facts []journal.Fact) (*runResumedPayload, error) {
 			payload.FromRounds < 0 || payload.CheckpointDigest == "" || payload.BindingDigest == "" {
 			return nil, continueError(ErrLineageMismatch, "run.resumed payload is incomplete")
 		}
+		if payload.ResumeReason != "" && payload.ResumeReason != resumeReasonInterrupted && !isRetryableRunFailure(payload.ResumeReason) {
+			return nil, continueError(ErrLineageMismatch, "run.resumed resume_reason is not a closed interrupt or retryable failure reason")
+		}
+		if payload.LineageAttempt < 0 || payload.LineageAttempt > maxLineageDepth {
+			return nil, continueError(ErrRecoveryBound, "run.resumed lineage_attempt is out of bounds")
+		}
 		return &payload, nil
 	}
 	return nil, nil
@@ -230,6 +246,12 @@ func buildLineageSegment(view journal.StreamView, facts []journal.Fact) (*lineag
 	history, err := BuildModelHistory(view, facts)
 	if err != nil {
 		if errors.Is(err, ErrModelHistoryUnavailable) || errors.Is(err, ErrInvalid) {
+			if view.State == journal.StateFailed {
+				// A failed stream's malformed controlled history is not a
+				// clean checkpoint (R05/R29/R30): refuse it with the closed
+				// unclean-checkpoint class before any retry eligibility runs.
+				return nil, continueError(ErrUncleanCheckpoint, "failed stream controlled history is malformed: %v", err)
+			}
 			return nil, continueError(ErrLineageMismatch, "model history is invalid: %v", err)
 		}
 		return nil, err

@@ -41,6 +41,55 @@ func TestReadDispatchStreamTerminalFailure(t *testing.T) {
 	}
 }
 
+func TestReadDispatchStreamProviderTransportErrorClassification(t *testing.T) {
+	call := testCall(testRunID)
+	stream := testStartedFrame(call) + testFailedFrame(call, "provider_transport_error")
+	_, err := readDispatchStream(strings.NewReader(stream), call, nil)
+	if !errors.Is(err, runflow.ErrModelFailure) {
+		t.Fatalf("provider_transport_error err = %v; want ErrModelFailure", err)
+	}
+	if got := runflow.ModelErrorReason(err); got != "provider_transport_error" {
+		t.Fatalf("reason = %q; want provider_transport_error", got)
+	}
+}
+
+// TestTerminalFailureReasonClosedTransportOnly pins the closed mapping: only
+// the exact transport code becomes provider_transport_error; HTTP status and
+// every other failure class keeps its previous bounded reason, and an unknown
+// legacy code still fails closed as provider_failure. The provider message is
+// never consulted.
+func TestTerminalFailureReasonClosedTransportOnly(t *testing.T) {
+	cases := map[string]string{
+		"provider_transport_error":     "provider_transport_error",
+		"provider_error":               "provider_error",
+		"stream_truncated":             "stream_truncated",
+		"stream_incomplete":            "stream_incomplete",
+		"decode_error":                 "decode_error",
+		"deadline_exceeded":            "deadline_exceeded",
+		"internal_error":               "internal_error",
+		"aborted":                      "aborted",
+		"insufficient_system_resource": "insufficient_system_resource",
+		"unsupported_response_field":   "unsupported_response_field",
+		"canceled":                     "canceled",
+		"request_canceled":             "canceled",
+		"provider_internal_detail":     "provider_failure",
+		"http_400_provider_error":      "provider_failure",
+		"":                             "provider_failure",
+	}
+	for code, want := range cases {
+		ev := &dispatchEventJSON{Error: &wireErrorJSON{Code: code, Message: "provider_transport_error must not be read from message"}}
+		if got := terminalFailureReason(ev); got != want {
+			t.Errorf("terminalFailureReason(code=%q) = %q; want %q", code, got, want)
+		}
+	}
+	// A message that looks like the transport code must not change a status
+	// failure code.
+	ev := &dispatchEventJSON{Error: &wireErrorJSON{Code: "provider_error", Message: "stream read failed: provider_transport_error 400"}}
+	if got := terminalFailureReason(ev); got != "provider_error" {
+		t.Fatalf("message text changed classification: got %q; want provider_error", got)
+	}
+}
+
 func TestReadDispatchStreamUnknownFailureCodeIsBounded(t *testing.T) {
 	call := testCall(testRunID)
 	stream := testStartedFrame(call) + testFailedFrame(call, "provider_internal_detail")
