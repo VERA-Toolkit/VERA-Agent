@@ -124,19 +124,80 @@ var ErrModelUnknown = errors.New("runflow: model outcome unknown")
 // payload. A model supplies a short class code, never free-form provider text.
 const maxModelReasonLen = 48
 
+// Bounds of the bounded response-field diagnostics attached to a classified
+// model failure. They mirror the managed-call projection contract: at most 16
+// entries, a non-empty path of at most 256 bytes and a 64-character lowercase
+// hex SHA-256 of the rejected value. The raw value is never part of a
+// diagnostic.
+const (
+	maxModelDiagnostics           = 16
+	maxModelDiagnosticPathBytes   = 256
+	modelDiagnosticSHA256HexBytes = 64
+)
+
+// ModelDiagnostic is the bounded metadata of one rejected Router response
+// field: its path, the byte length of the rejected value and the SHA-256 of
+// that value. The raw field value is never carried.
+type ModelDiagnostic struct {
+	Path   string `json:"path"`
+	Length int64  `json:"length"`
+	SHA256 string `json:"sha256"`
+}
+
+func validModelDiagnostic(diag ModelDiagnostic) bool {
+	if diag.Path == "" || len(diag.Path) > maxModelDiagnosticPathBytes || diag.Length < 0 {
+		return false
+	}
+	return isLowerHexModelSHA256(diag.SHA256)
+}
+
+func isLowerHexModelSHA256(value string) bool {
+	if len(value) != modelDiagnosticSHA256HexBytes {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func cloneModelDiagnostics(diagnostics []ModelDiagnostic) []ModelDiagnostic {
+	if len(diagnostics) == 0 {
+		return nil
+	}
+	return append([]ModelDiagnostic(nil), diagnostics...)
+}
+
 // ModelError is a classified model failure or unknown outcome. It carries a
 // bounded reason code that is safe for the client-facing event payload; the
-// underlying cause stays internal and is never forwarded.
+// underlying cause stays internal and is never forwarded. Optional bounded
+// diagnostics describe rejected response fields as metadata only.
 type ModelError struct {
-	reason  string
-	unknown bool
-	cause   error
+	reason      string
+	unknown     bool
+	cause       error
+	diagnostics []ModelDiagnostic
 }
 
 // NewModelFailure returns a classified failure. The reason is sanitized to a
 // short lowercase code; anything else becomes "model_failure".
 func NewModelFailure(reason string, cause error) error {
 	return &ModelError{reason: sanitizeModelReason(reason, "model_failure"), cause: cause}
+}
+
+// NewModelFailureWithDiagnostics returns a classified failure carrying the
+// already-validated bounded response-field diagnostics. The diagnostics are
+// metadata only: Error() and the client-facing reason never include them or
+// the cause.
+func NewModelFailureWithDiagnostics(reason string, cause error, diagnostics []ModelDiagnostic) error {
+	return &ModelError{
+		reason: sanitizeModelReason(reason, "model_failure"), cause: cause,
+		diagnostics: cloneModelDiagnostics(diagnostics),
+	}
 }
 
 // NewModelUnknown returns an unconfirmed model outcome. The reason is sanitized
@@ -162,6 +223,22 @@ func (e *ModelError) Is(target error) bool {
 
 // Reason returns the bounded reason code.
 func (e *ModelError) Reason() string { return e.reason }
+
+// Diagnostics returns a detached copy of the bounded response-field
+// diagnostics carried by this error. It is empty for ordinary failures.
+func (e *ModelError) Diagnostics() []ModelDiagnostic {
+	return cloneModelDiagnostics(e.diagnostics)
+}
+
+// ModelErrorDiagnostics returns the bounded response-field diagnostics carried
+// by err, or nil when err carries no ModelError or no diagnostics.
+func ModelErrorDiagnostics(err error) []ModelDiagnostic {
+	var me *ModelError
+	if errors.As(err, &me) {
+		return me.Diagnostics()
+	}
+	return nil
+}
 
 // ModelErrorReason returns the bounded reason code carried by err, or the
 // generic failure/unknown code when err carries no ModelError.
