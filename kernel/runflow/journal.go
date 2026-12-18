@@ -450,7 +450,9 @@ func (s *Service) recordDispatch(turn Turn, live *liveRun, chain *signalChain, a
 
 // recordReply commits the provider-reply fact of one model round. It carries
 // the same bounded metadata the legacy provider_reply signal had; on the
-// journal path the fact and its outbox row are one transaction.
+// journal path the fact and its outbox row are one transaction. Optional
+// bounded diagnostics of a classified model failure are attached on the
+// non-wire fact plane only (never to the audit projection or client wire).
 func (s *Service) recordReply(turn Turn, live *liveRun, chain *signalChain, attempt int, took time.Duration, result GenerateResult, genErr error) error {
 	text := result.Text
 	if !s.journalBacked() {

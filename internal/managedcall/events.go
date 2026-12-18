@@ -172,8 +172,9 @@ type dispatchEventJSON struct {
 }
 
 // projectionDiagnosticJSON is the bounded unsupported-field diagnostic the
-// Router may attach to a terminal failure. It carries metadata only and is
-// never written to a log, audit payload or persisted history.
+// Router may attach to a terminal failure. It carries metadata only (never the
+// raw field value) and is never written to a log or audit payload; the bounded
+// metadata may be persisted only on the non-wire model.replied fact plane.
 type projectionDiagnosticJSON struct {
 	Path   string `json:"path"`
 	Length int64  `json:"length"`
@@ -189,7 +190,8 @@ type ProjectionDiagnostic struct {
 
 // ProjectionDiagnosticError carries Router unsupported-field diagnostics as
 // the internal cause of a classified model failure. Error() never includes raw
-// field values.
+// field values, and the bounded metadata may be surfaced through the
+// non-wire model.replied fact-plane diagnostics.
 type ProjectionDiagnosticError struct {
 	Diagnostics []ProjectionDiagnostic
 }

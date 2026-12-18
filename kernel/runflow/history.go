@@ -89,6 +89,12 @@ func (s *Service) addControlledModelRound(meta map[string]any, turn Turn, attemp
 	if status == UsageStatusReported && result.Usage != nil {
 		meta["usage"] = cloneTokenUsage(result.Usage)
 	}
+	// A classified model failure may carry already-validated bounded
+	// response-field diagnostics. They stay on the non-wire fact plane:
+	// AuditSpec.Keys of model.replied does not select this key.
+	if diagnostics := ModelErrorDiagnostics(genErr); len(diagnostics) > 0 {
+		meta["diagnostics"] = diagnostics
+	}
 }
 
 // completeHistoryReply reports whether one model reply is a complete,
@@ -152,7 +158,10 @@ type ModelRound struct {
 	SystemFingerprint   string
 	Status              string
 	Reason              string
-	Legacy              bool
+	// Diagnostics is the optional bounded metadata of rejected Router response
+	// fields on a failed/interrupted round. Raw field values are never present.
+	Diagnostics []ModelDiagnostic
+	Legacy      bool
 }
 
 // ModelHistory is the pure-read reconstruction of one run's controlled model
@@ -233,6 +242,16 @@ type replyHistoryPayload struct {
 	Binding             *ModelBinding          `json:"binding"`
 	ServedModel         string                 `json:"served_model"`
 	SystemFingerprint   string                 `json:"system_fingerprint"`
+	// Diagnostics is the optional raw JSON of the bounded response-field
+	// diagnostics array. It is decoded and validated separately so an explicit
+	// null or a non-array is rejected while an absent key stays compatible.
+	Diagnostics json.RawMessage `json:"diagnostics"`
+}
+
+type replyDiagnosticPayload struct {
+	Path   *string `json:"path"`
+	Length *int64  `json:"length"`
+	SHA256 *string `json:"sha256"`
 }
 
 type toolCallSettledHistory struct {
@@ -411,6 +430,9 @@ func validateHistoryRound(history *ModelHistory, body *replyHistoryPayload) (Mod
 	if err := applyRoundUsage(&round, body); err != nil {
 		return ModelRound{}, err
 	}
+	if err := applyRoundDiagnostics(&round, body); err != nil {
+		return ModelRound{}, fmt.Errorf("%w: controlled model round diagnostics are invalid: %v", ErrInvalid, err)
+	}
 	calls, err := historyToolCallsFrom(body.ToolCalls)
 	if err != nil {
 		return ModelRound{}, err
@@ -512,6 +534,43 @@ func applyRoundUsage(round *ModelRound, body *replyHistoryPayload) error {
 		return fmt.Errorf("%w: unknown usage status %q", ErrInvalid, body.UsageStatus)
 	}
 	round.UsageStatus = body.UsageStatus
+	return nil
+}
+
+// applyRoundDiagnostics strictly decodes the optional bounded diagnostics of
+// one model.replied payload. An absent key is legal for old facts; when present
+// it must be an array of exact {path,length,sha256} objects within the adapter
+// bounds. Unknown nested fields, explicit null and malformed types fail closed.
+func applyRoundDiagnostics(round *ModelRound, body *replyHistoryPayload) error {
+	raw := bytes.TrimSpace(body.Diagnostics)
+	if len(raw) == 0 {
+		return nil
+	}
+	if raw[0] != '[' {
+		return fmt.Errorf("%w: diagnostics must be an array", ErrInvalid)
+	}
+	var payload []replyDiagnosticPayload
+	if err := decodeStrictHistory(raw, &payload); err != nil {
+		return fmt.Errorf("%w: diagnostics payload is malformed: %v", ErrInvalid, err)
+	}
+	if len(payload) == 0 {
+		return nil
+	}
+	if len(payload) > maxModelDiagnostics {
+		return fmt.Errorf("%w: diagnostics count %d exceeds the bound", ErrInvalid, len(payload))
+	}
+	diagnostics := make([]ModelDiagnostic, 0, len(payload))
+	for i, item := range payload {
+		if item.Path == nil || item.Length == nil || item.SHA256 == nil {
+			return fmt.Errorf("%w: diagnostics[%d] must carry path, length and sha256", ErrInvalid, i)
+		}
+		diag := ModelDiagnostic{Path: *item.Path, Length: *item.Length, SHA256: *item.SHA256}
+		if !validModelDiagnostic(diag) {
+			return fmt.Errorf("%w: diagnostics[%d] is out of bounds", ErrInvalid, i)
+		}
+		diagnostics = append(diagnostics, diag)
+	}
+	round.Diagnostics = diagnostics
 	return nil
 }
 

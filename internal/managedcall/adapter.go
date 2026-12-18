@@ -420,7 +420,24 @@ func isModelError(err error) bool {
 }
 
 func modelFailure(reason string, cause error) error {
+	var diagErr *ProjectionDiagnosticError
+	if errors.As(cause, &diagErr) && len(diagErr.Diagnostics) > 0 {
+		return runflow.NewModelFailureWithDiagnostics(reason, cause, managedDiagnostics(diagErr.Diagnostics))
+	}
 	return runflow.NewModelFailure(reason, cause)
+}
+
+// managedDiagnostics converts the adapter's already-validated bounded
+// diagnostics into the shareable runflow metadata. Only the bounded
+// path/length/sha256 fields are copied; no raw response value exists here.
+func managedDiagnostics(diagnostics []ProjectionDiagnostic) []runflow.ModelDiagnostic {
+	out := make([]runflow.ModelDiagnostic, 0, len(diagnostics))
+	for _, diag := range diagnostics {
+		out = append(out, runflow.ModelDiagnostic{
+			Path: diag.Path, Length: diag.Length, SHA256: diag.SHA256,
+		})
+	}
+	return out
 }
 
 func modelUnknown(reason string, cause error) error {

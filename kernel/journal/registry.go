@@ -152,6 +152,11 @@ var factRegistry = map[FactKind]FactSpec{
 			"history_status",
 			"tool_calls", "reasoning_content", "reasoning_state", "reasoning_provenance",
 			"usage_status", "usage", "binding", "served_model", "system_fingerprint",
+			// Optional bounded unknown-response-field diagnostics on a
+			// failed/interrupted round: metadata only (path/length/sha256).
+			// Fact-plane only: AuditSpec.Keys below is unchanged, so diagnostics
+			// never reach signal_log, run_events or Client payloads.
+			"diagnostics",
 		},
 		Audit: &AuditSpec{
 			Event: "provider_reply", Status: "", Topic: "model",
@@ -536,6 +541,8 @@ func validateFactSemantics(kind FactKind, payload map[string]any) error {
 	switch kind {
 	case FactRunResumed:
 		return validateRunResumedSemantics(payload)
+	case FactModelReplied:
+		return validateModelRepliedDiagnostics(payload)
 	case FactPolicyDecision:
 	default:
 		return nil
@@ -574,6 +581,73 @@ func validateFactSemantics(kind FactKind, payload map[string]any) error {
 		return fmt.Errorf("%w: policy.decision requires a non-empty decision", ErrInvalid)
 	}
 	return nil
+}
+
+const (
+	maxModelRepliedDiagnostics    = 16
+	maxModelRepliedDiagnosticPath = 256
+	modelRepliedDiagnosticSHA256  = 64
+)
+
+// validateModelRepliedDiagnostics enforces the optional bounded shape of the
+// response-field diagnostics carried by model.replied. The key is absent on
+// legacy facts and on every failure without validated diagnostics; when
+// present it must be an array of exactly {path,length,sha256} objects inside
+// the same bounds the adapter validates. Raw field values are never allowed.
+func validateModelRepliedDiagnostics(payload map[string]any) error {
+	raw, present := payload["diagnostics"]
+	if !present {
+		return nil
+	}
+	diagnostics, ok := raw.([]any)
+	if !ok {
+		return fmt.Errorf("%w: model.replied diagnostics must be an array", ErrInvalid)
+	}
+	if len(diagnostics) > maxModelRepliedDiagnostics {
+		return fmt.Errorf("%w: model.replied diagnostics count %d exceeds the bound", ErrInvalid, len(diagnostics))
+	}
+	for i, item := range diagnostics {
+		if err := validateModelRepliedDiagnostic(item); err != nil {
+			return fmt.Errorf("%w: model.replied diagnostics[%d] %v", ErrInvalid, i, err)
+		}
+	}
+	return nil
+}
+
+func validateModelRepliedDiagnostic(item any) error {
+	object, ok := item.(map[string]any)
+	if !ok {
+		return errors.New("must be an object")
+	}
+	if len(object) != 3 {
+		return errors.New("must carry exactly path, length and sha256")
+	}
+	path, ok := object["path"].(string)
+	if !ok || path == "" || len(path) > maxModelRepliedDiagnosticPath {
+		return errors.New("has an invalid path")
+	}
+	if _, ok := nonNegativeInteger(object["length"]); !ok {
+		return errors.New("has an invalid length")
+	}
+	sha, ok := object["sha256"].(string)
+	if !ok || !isLowerHexModelRepliedSHA256(sha) {
+		return errors.New("has an invalid sha256")
+	}
+	return nil
+}
+
+func isLowerHexModelRepliedSHA256(value string) bool {
+	if len(value) != modelRepliedDiagnosticSHA256 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // validateRunResumedSemantics checks the bounded shape of the run.resumed

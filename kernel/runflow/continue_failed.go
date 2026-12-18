@@ -161,6 +161,9 @@ func decodeStrictFailedReply(payload json.RawMessage, expectedAttempt int, termi
 	if err := applyRoundUsage(&round, &body); err != nil {
 		return ModelRound{}, continueError(ErrUncleanCheckpoint, "failed model.replied usage fields are invalid: %v", err)
 	}
+	if err := applyRoundDiagnostics(&round, &body); err != nil {
+		return ModelRound{}, continueError(ErrUncleanCheckpoint, "failed model.replied diagnostics are invalid: %v", err)
+	}
 	return round, nil
 }
 
