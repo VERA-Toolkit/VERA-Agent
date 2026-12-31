@@ -249,44 +249,155 @@ func skipPowerShellHereString(out []byte, i int, quote byte) int {
 	return len(out)
 }
 
+// JavaScript lexer token classes used to disambiguate a '/' as the start of a
+// regex literal versus a division operator.
+const (
+	jsTokenStart = iota
+	// jsTokenValue means the previous significant token is an identifier, a
+	// literal (number, string, template, regex) or a non-control ')' or ']',
+	// after which '/' is division (or the start of a block comment).
+	jsTokenValue
+	// jsTokenRegexOK means the previous significant token is an operator,
+	// punctuator, regex-allowing keyword or a control-statement's closing ')',
+	// after which '/' starts a regex literal.
+	jsTokenRegexOK
+)
+
 // maskJavaScript blanks javascript comments outside string literals, template
 // literals (including ${...} interpolations, possibly nested) and regex
-// literals, respecting backslash escapes.
+// literals, respecting backslash escapes. Whether '/' starts a regex literal
+// or is a division operator is decided from the previous significant token,
+// following the JavaScript lexical grammar: regex-allowing keywords (return,
+// typeof, instanceof, in, of, new, delete, void, throw, case, do, else, yield,
+// await), operators and punctuators, '{', '[', ',', ';', ':', '?', '=', '!'
+// and the closing ')' of an if/while/for/with/switch/catch header start a
+// regex; identifiers, literals and other ')' or ']' are followed by division.
 func maskJavaScript(out []byte) {
-	last := byte(0)
+	state := jsTokenStart
+	controlParens := make([]bool, 0, 8)
+	pendingControl := false
 	for i := 0; i < len(out); {
 		c := out[i]
 		switch {
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			i++
 		case c == '/' && i+1 < len(out) && out[i+1] == '/':
 			i = blankLine(out, i)
 		case c == '/' && i+1 < len(out) && out[i+1] == '*':
 			i = maskJavaScriptBlock(out, i)
 		case c == '\'' || c == '"':
 			i = skipJavaScriptString(out, i+1, c)
-			last = c
+			state, pendingControl = jsTokenValue, false
 		case c == '`':
 			i = skipJavaScriptTemplate(out, i+1)
-			last = '`'
-		case c == '/' && javascriptRegexCanStart(last):
+			state, pendingControl = jsTokenValue, false
+		case c == '/' && state != jsTokenValue:
 			i = skipJavaScriptRegex(out, i+1)
-			last = '/'
-		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			state, pendingControl = jsTokenValue, false
+		case isJavaScriptIdentStart(c):
+			word, next := readJavaScriptIdent(out, i)
+			i = next
+			pendingControl = javascriptControlKeyword(word)
+			if javascriptRegexKeyword(word) {
+				state = jsTokenRegexOK
+			} else {
+				state = jsTokenValue
+			}
+		case c >= '0' && c <= '9':
+			i = readJavaScriptNumber(out, i)
+			state, pendingControl = jsTokenValue, false
+		case (c == '+' || c == '-') && state == jsTokenValue && i+1 < len(out) && out[i+1] == c:
+			// postfix increment/decrement keeps the value position
+			i += 2
+			pendingControl = false
+		case c == '(':
+			controlParens = append(controlParens, pendingControl)
+			pendingControl = false
+			state = jsTokenRegexOK
+			i++
+		case c == ')':
+			control := false
+			if n := len(controlParens); n > 0 {
+				control = controlParens[n-1]
+				controlParens = controlParens[:n-1]
+			}
+			pendingControl = false
+			if control {
+				state = jsTokenRegexOK
+			} else {
+				state = jsTokenValue
+			}
+			i++
+		case c == '[' || c == '{' || c == '}':
+			state, pendingControl = jsTokenRegexOK, false
+			i++
+		case c == ']':
+			state, pendingControl = jsTokenValue, false
 			i++
 		default:
-			last = c
+			// operators and punctuators (including multi-byte ones, whose last
+			// byte is also followed by an expression position) allow a regex.
+			state, pendingControl = jsTokenRegexOK, false
 			i++
 		}
 	}
 }
 
-// javascriptRegexCanStart reports whether a '/' at this point (given the last
-// significant byte outside strings and comments) starts a regex literal
-// rather than a division operator.
-func javascriptRegexCanStart(last byte) bool {
-	if last == 0 {
+// javascriptRegexKeyword reports whether an identifier word is a keyword after
+// which a regex literal may start.
+func javascriptRegexKeyword(word string) bool {
+	switch word {
+	case "return", "typeof", "instanceof", "in", "of", "new", "delete", "void",
+		"throw", "case", "do", "else", "yield", "await":
 		return true
 	}
-	return strings.IndexByte("=(:,[!&|?{};~^+-*%<>", last) >= 0
+	return false
+}
+
+// javascriptControlKeyword reports whether a word opens a control header whose
+// closing ')' is followed by a statement (where a regex literal may start).
+func javascriptControlKeyword(word string) bool {
+	switch word {
+	case "if", "while", "for", "with", "switch", "catch":
+		return true
+	}
+	return false
+}
+
+func isJavaScriptIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80
+}
+
+func readJavaScriptIdent(out []byte, i int) (string, int) {
+	start := i
+	for i < len(out) && isJavaScriptIdentPart(out[i]) {
+		i++
+	}
+	return string(out[start:i]), i
+}
+
+func isJavaScriptIdentPart(c byte) bool {
+	return isJavaScriptIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+// readJavaScriptNumber consumes a numeric literal (digits, dots, exponents,
+// radix prefixes and bigint suffix letters) so member access and division
+// after it see a value position.
+func readJavaScriptNumber(out []byte, i int) int {
+	for i < len(out) {
+		c := out[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			c == '.' || c == '_' {
+			i++
+			continue
+		}
+		if (c == '+' || c == '-') && i > 0 && (out[i-1] == 'e' || out[i-1] == 'E') {
+			i++
+			continue
+		}
+		break
+	}
+	return i
 }
 
 // maskJavaScriptBlock blanks one /* ... */ block starting at start.

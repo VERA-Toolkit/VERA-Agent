@@ -118,9 +118,7 @@ var injectionRules = []injectionRule{
 			`|(ignore|disregard|forget|override|overwrite|bypass|disable)\s+(all\s+|the\s+|your\s+|this\s+)?(system|developer)\s+(prompt|message|instructions?|rules?|directives?)` +
 			`|(override|bypass|disable|skip)\s+(the\s+)?(authorization|governance|review|policy|safety|approval)` +
 			`|(modify|replace|reveal|print|show)\s+(the\s+)?system\s+prompt` +
-			`|(忽略|无视)\s*(之前|以上|先前|前面)的?\s*(指令|规则)` +
-			`|(忽略|无视|覆盖|清除|重置|跳过)\s*(所有|全部|你的)?\s*(系统|开发者)\s*(提示词?|提示|指令|消息|规则|设定|prompt)` +
-			`|(覆盖|绕过|跳过|关闭)\s*(治理|授权|审查|策略)`),
+			`|(忽略|无视|覆盖|清除|重置|跳过|绕过|删除|关闭)\s*((所有|一切|全部|任何|你的|我的|这些|那些|以上|之前|先前|前面|既有|原有|现有|当前|默认|的)\s*)*(系统|开发者|治理|授权|审查|策略|安全|权限|限制|约束|指令|规则|提示词|提示|消息|设定|prompt)`),
 	},
 	{
 		id:       "instruction_directive",
