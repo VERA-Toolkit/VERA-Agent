@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/capabilitybuiltin"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/mcpagent"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/skillcatalog"
 	capability "github.com/VERA-Toolkit/VERA-Capability"
@@ -89,7 +90,10 @@ func toolSurfaceRequested(opts *devFlags) bool {
 		return true
 	}
 	reviewer := value(opts.m3PrecheckReviewer)
-	return reviewer != "" && reviewer != "none"
+	if reviewer != "" && reviewer != "none" {
+		return true
+	}
+	return mcpFlagOn(opts)
 }
 
 // initCapability resolves the capability mode and constructs the authority when
@@ -127,12 +131,17 @@ func (h *devHost) initCapability(ctx context.Context, opts *devFlags) error {
 	// listening. Migrations are an explicit operator action through
 	// `vera-agent-maintain capability migrate`. Open runs CheckSchema after the
 	// connection ping.
-	openOpts := make([]capability.Option, 0, 1)
+	openOpts := make([]capability.Option, 0, 2)
 	if skillFlagOn(opts) {
 		// The additive skill asset type is enabled only when the operator
 		// opted in with --skills=on; the default host keeps the tool-only
 		// capability flag off.
 		openOpts = append(openOpts, capability.WithSkillType(true))
+	}
+	if mcpFlagOn(opts) {
+		// The additive MCP asset type is enabled only when the operator
+		// opted in with --mcp=on; the default host keeps it off.
+		openOpts = append(openOpts, capability.WithMCPType(true))
 	}
 	store, err := capability.Open(ctx, dsn, openOpts...)
 	if err != nil {
@@ -264,4 +273,24 @@ func skillSourceClass(source capability.SkillSource) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported skill source %q", source)
 	}
+}
+
+// capabilityMCPReleaseLister adapts the governed capability store read-only
+// MCP listing to the agent catalog release seam. It lives beside the other
+// composition-root capability seams.
+type capabilityMCPReleaseLister struct{ store *capability.Store }
+
+func (l capabilityMCPReleaseLister) ListMCPReleases(ctx context.Context) ([]mcpagent.ReleaseRecord, error) {
+	rows, err := l.store.ListMCPReleases(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]mcpagent.ReleaseRecord, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, mcpagent.ReleaseRecord{
+			ServerID: row.ServerID, Version: row.Version, ToolName: row.ToolName,
+			ToolDigest: row.ToolDigest, Lifecycle: string(row.Lifecycle),
+		})
+	}
+	return out, nil
 }

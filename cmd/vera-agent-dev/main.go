@@ -153,6 +153,8 @@ type devFlags struct {
 	skills              *string
 	skillAssetRoot      *string
 	skillApply          *skillApplyList
+	mcp                 *string
+	mcpConfig           *string
 	version             *bool
 }
 
@@ -208,6 +210,10 @@ func registerDevFlags(fs *flag.FlagSet) *devFlags {
 	f.skillApply = &skillApplyList{}
 	fs.Var(f.skillApply, "skill-apply",
 		"repeatable skill applied to every model round: <id>@<version>#sha256:<64 hex> (exact identity; requires --skills=on)")
+	f.mcp = fs.String("mcp", mcpModeOff,
+		"MCP subsystem: off|on (default off exposes no MCP tools and leaves tool/skill behavior unchanged)")
+	f.mcpConfig = fs.String("mcp-config", "",
+		"absolute path to the MCP server config JSON (required with --mcp=on)")
 	f.compactionThreshold = fs.Int64("compaction-threshold-bytes", 0,
 		"model-visible snapshot size in bytes above which automatic compaction triggers once per session; required when --compaction is not off")
 	f.version = fs.Bool("version", false,
@@ -285,6 +291,7 @@ type devHost struct {
 	groupLine      string
 	skills         *devSkillHost
 	skillsLine     string
+	mcp            *devMCPHost
 	groupWriteLine string
 	hostAllowlist  []string
 	listener       net.Listener
@@ -316,6 +323,10 @@ type devHost struct {
 // close releases the owned resources in the same LIFO order the original
 // per-resource defers used: run service, then title service, then backend.
 func (h *devHost) close() {
+	if h.mcp != nil && h.mcp.module != nil {
+		_ = h.mcp.module.Close()
+		h.mcp = nil
+	}
 	if h.runService != nil {
 		h.runService.Close()
 	}
@@ -383,6 +394,9 @@ func run(args []string) int {
 		return 1
 	}
 	if code := h.initRuntime(accessFile, opts); code != 0 {
+		return code
+	}
+	if code := h.initMCP(ctx, opts); code != 0 {
 		return code
 	}
 	if code := h.buildRunService(ctx, opts); code != 0 {
@@ -517,6 +531,9 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 		Thinking:         thinking,
 	}
 	if code := h.wireSkills(ctx, opts, &runConfig); code != 0 {
+		return code
+	}
+	if code := h.applyMCP(&runConfig); code != 0 {
 		return code
 	}
 	if err := h.applyRunBackend(&runConfig); err != nil {
@@ -874,6 +891,9 @@ func (h *devHost) logStartup() {
 	logGroupStartup(h.groupLine, h.groupWriteLine)
 	if h.skillsLine != "" {
 		log.Printf("%s", h.skillsLine)
+	}
+	if h.mcp != nil && h.mcp.line != "" {
+		log.Printf("%s", h.mcp.line)
 	}
 	log.Printf("listening on http://%s", h.listener.Addr().String())
 }
