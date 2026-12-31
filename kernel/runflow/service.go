@@ -582,8 +582,10 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 	}
 	// Restore the session's already-applied derived segments from durable
 	// events before the first model round. This is read-only: original inputs,
-	// tool batches and past events are never rewritten.
-	derivedSegments, err := s.restoreDerivedSegments(live.ctx, turn.Scope, turn.SessionID)
+	// tool batches and past events are never rewritten. It runs on the service
+	// context, not live.ctx: Stop cancels live.ctx to abort tool execution, and
+	// an accepted Stop must not turn this store read into a failed turn.
+	derivedSegments, err := s.restoreDerivedSegments(s.ctx, turn.Scope, turn.SessionID)
 	if err != nil {
 		log.Printf("runflow: cannot read the session derived context (class=storage)")
 		s.terminate(turn, live, chain, EventTurnFailed, StateFailed, OutcomeFailed, "context_history_unavailable", "")
