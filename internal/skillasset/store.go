@@ -18,6 +18,61 @@ const (
 	filesDirName     = "files"
 )
 
+// Frozen refusal reason codes recorded with Rejection.Reason. The set is
+// documented in the format freeze annex; adding or renaming a code is a format
+// change. Reasons always describe metadata only, never content.
+const (
+	ReasonDigestInvalid             = "digest_invalid"
+	ReasonStoreUnreachable          = "store_unreachable"
+	ReasonAssetNotFound             = "asset_not_found"
+	ReasonManifestMissing           = "manifest_missing"
+	ReasonManifestNotRegular        = "manifest_not_regular"
+	ReasonManifestTooLarge          = "manifest_too_large"
+	ReasonManifestUnreadable        = "manifest_unreadable"
+	ReasonManifestInvalid           = "manifest_invalid"
+	ReasonManifestDigestMismatch    = "manifest_digest_mismatch"
+	ReasonFilesDirectoryMissing     = "files_directory_missing"
+	ReasonFilesUnreadable           = "files_unreadable"
+	ReasonFileMissing               = "file_missing"
+	ReasonFileUnexpected            = "file_unexpected"
+	ReasonFileSymlink               = "file_symlink"
+	ReasonFileNotRegular            = "file_not_regular"
+	ReasonFileUnreadable            = "file_unreadable"
+	ReasonSizeMismatch              = "size_mismatch"
+	ReasonTextInvalid               = "text_invalid"
+	ReasonSHA256Mismatch            = "sha256_mismatch"
+	ReasonExistingAssetUnverifiable = "existing_asset_unverifiable"
+	ReasonVerificationFailed        = "verification_failed"
+)
+
+// ReasonCodes returns the frozen refusal reason code list. Tests pin this list
+// so a new code cannot be emitted without updating the frozen table.
+func ReasonCodes() []string {
+	return []string{
+		ReasonDigestInvalid,
+		ReasonStoreUnreachable,
+		ReasonAssetNotFound,
+		ReasonManifestMissing,
+		ReasonManifestNotRegular,
+		ReasonManifestTooLarge,
+		ReasonManifestUnreadable,
+		ReasonManifestInvalid,
+		ReasonManifestDigestMismatch,
+		ReasonFilesDirectoryMissing,
+		ReasonFilesUnreadable,
+		ReasonFileMissing,
+		ReasonFileUnexpected,
+		ReasonFileSymlink,
+		ReasonFileNotRegular,
+		ReasonFileUnreadable,
+		ReasonSizeMismatch,
+		ReasonTextInvalid,
+		ReasonSHA256Mismatch,
+		ReasonExistingAssetUnverifiable,
+		ReasonVerificationFailed,
+	}
+}
+
 // Rejection is one metadata-only refusal record. It never carries body text:
 // only the operation, the requested digest, the offending relative path (if
 // any), a stable reason code and the detection time.
@@ -92,7 +147,7 @@ func (s *Store) Put(bundle Bundle) (string, error) {
 	if _, statErr := os.Lstat(dir); statErr == nil {
 		if _, loadErr := s.load(verified.Digest); loadErr == nil {
 			return verified.Digest, nil
-		} else if recErr := s.record("put", verified.Digest, "", "existing_asset_unverifiable"); recErr != nil {
+		} else if recErr := s.record("put", verified.Digest, "", ReasonExistingAssetUnverifiable); recErr != nil {
 			return "", recErr
 		}
 		return "", fmt.Errorf("%w: store already holds content for %s that fails verification",
@@ -148,13 +203,13 @@ func classifyRefusal(err error) (path, reason string) {
 	}
 	switch {
 	case errors.Is(err, ErrDigestInvalid):
-		return "", "digest_invalid"
+		return "", ReasonDigestInvalid
 	case errors.Is(err, ErrStoreUnreachable):
-		return "", "store_unreachable"
+		return "", ReasonStoreUnreachable
 	case errors.Is(err, ErrAssetNotFound):
-		return "", "asset_not_found"
+		return "", ReasonAssetNotFound
 	default:
-		return "", "verification_failed"
+		return "", ReasonVerificationFailed
 	}
 }
 
@@ -219,10 +274,10 @@ func (s *Store) load(digest string) (Bundle, error) {
 	}
 	computed, err := manifest.Digest()
 	if err != nil {
-		return Bundle{}, refuse("", "manifest_invalid", fmt.Errorf("%w: %v", ErrDigestMismatch, err))
+		return Bundle{}, refuse("", ReasonManifestInvalid, fmt.Errorf("%w: %v", ErrDigestMismatch, err))
 	}
 	if computed != digest {
-		return Bundle{}, refuse("", "manifest_digest_mismatch", fmt.Errorf(
+		return Bundle{}, refuse("", ReasonManifestDigestMismatch, fmt.Errorf(
 			"%w: stored manifest hashes to %s, requested %s", ErrDigestMismatch, computed, digest))
 	}
 	files, err := readStoredFiles(filepath.Join(dir, filesDirName), manifest)
@@ -237,21 +292,21 @@ func (s *Store) load(digest string) (Bundle, error) {
 func readStoredManifest(path string) (Manifest, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
-		return Manifest{}, refuse("", "manifest_missing", fmt.Errorf("%w: read manifest: %v", ErrDigestMismatch, err))
+		return Manifest{}, refuse("", ReasonManifestMissing, fmt.Errorf("%w: read manifest: %v", ErrDigestMismatch, err))
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return Manifest{}, refuse("", "manifest_not_regular", fmt.Errorf("%w: manifest is not a regular file", ErrDigestMismatch))
+		return Manifest{}, refuse("", ReasonManifestNotRegular, fmt.Errorf("%w: manifest is not a regular file", ErrDigestMismatch))
 	}
 	if info.Size() > MaxManifestBytes {
-		return Manifest{}, refuse("", "manifest_too_large", fmt.Errorf("%w: manifest exceeds %d bytes", ErrDigestMismatch, MaxManifestBytes))
+		return Manifest{}, refuse("", ReasonManifestTooLarge, fmt.Errorf("%w: manifest exceeds %d bytes", ErrDigestMismatch, MaxManifestBytes))
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return Manifest{}, refuse("", "manifest_unreadable", fmt.Errorf("%w: read manifest: %v", ErrDigestMismatch, err))
+		return Manifest{}, refuse("", ReasonManifestUnreadable, fmt.Errorf("%w: read manifest: %v", ErrDigestMismatch, err))
 	}
 	manifest, err := DecodeManifest(data)
 	if err != nil {
-		return Manifest{}, refuse("", "manifest_invalid", fmt.Errorf("%w: %v", ErrDigestMismatch, err))
+		return Manifest{}, refuse("", ReasonManifestInvalid, fmt.Errorf("%w: %v", ErrDigestMismatch, err))
 	}
 	return manifest, nil
 }
@@ -261,7 +316,7 @@ func readStoredManifest(path string) (Manifest, error) {
 func readStoredFiles(filesRoot string, manifest Manifest) (map[string][]byte, error) {
 	info, err := os.Lstat(filesRoot)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return nil, refuse("", "files_directory_missing",
+		return nil, refuse("", ReasonFilesDirectoryMissing,
 			fmt.Errorf("%w: stored files directory is missing or not a directory", ErrDigestMismatch))
 	}
 	walked, err := collectStoredPaths(filesRoot)
@@ -272,13 +327,13 @@ func readStoredFiles(filesRoot string, manifest Manifest) (map[string][]byte, er
 	for _, file := range manifest.Files {
 		expected[file.Path] = struct{}{}
 		if _, ok := walked[file.Path]; !ok {
-			return nil, refuse(file.Path, "file_missing",
+			return nil, refuse(file.Path, ReasonFileMissing,
 				fmt.Errorf("%w: stored asset is missing %q", ErrDigestMismatch, file.Path))
 		}
 	}
 	for path := range walked {
 		if _, ok := expected[path]; !ok {
-			return nil, refuse(path, "file_unexpected",
+			return nil, refuse(path, ReasonFileUnexpected,
 				fmt.Errorf("%w: stored asset has unexpected file %q", ErrDigestMismatch, path))
 		}
 	}
@@ -299,24 +354,24 @@ func collectStoredPaths(filesRoot string) (map[string]struct{}, error) {
 	paths := make(map[string]struct{})
 	err := filepath.WalkDir(filesRoot, func(current string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return refuse("", "files_unreadable", fmt.Errorf("%w: walk stored files: %v", ErrDigestMismatch, walkErr))
+			return refuse("", ReasonFilesUnreadable, fmt.Errorf("%w: walk stored files: %v", ErrDigestMismatch, walkErr))
 		}
 		if current == filesRoot {
 			return nil
 		}
 		rel, err := filepath.Rel(filesRoot, current)
 		if err != nil {
-			return refuse("", "files_unreadable", fmt.Errorf("%w: relative path: %v", ErrDigestMismatch, err))
+			return refuse("", ReasonFilesUnreadable, fmt.Errorf("%w: relative path: %v", ErrDigestMismatch, err))
 		}
 		rel = filepath.ToSlash(rel)
 		if entry.Type()&os.ModeSymlink != 0 {
-			return refuse(rel, "file_symlink", fmt.Errorf("%w: stored entry %q is a symbolic link", ErrDigestMismatch, rel))
+			return refuse(rel, ReasonFileSymlink, fmt.Errorf("%w: stored entry %q is a symbolic link", ErrDigestMismatch, rel))
 		}
 		if entry.IsDir() {
 			return nil
 		}
 		if !entry.Type().IsRegular() {
-			return refuse(rel, "file_not_regular", fmt.Errorf("%w: stored entry %q is not a regular file", ErrDigestMismatch, rel))
+			return refuse(rel, ReasonFileNotRegular, fmt.Errorf("%w: stored entry %q is not a regular file", ErrDigestMismatch, rel))
 		}
 		paths[rel] = struct{}{}
 		return nil
@@ -333,22 +388,22 @@ func readStoredFile(filesRoot string, file File) ([]byte, error) {
 	full := filepath.Join(filesRoot, filepath.FromSlash(file.Path))
 	handle, err := os.Open(full)
 	if err != nil {
-		return nil, refuse(file.Path, "file_unreadable", fmt.Errorf("%w: open %q: %v", ErrDigestMismatch, file.Path, err))
+		return nil, refuse(file.Path, ReasonFileUnreadable, fmt.Errorf("%w: open %q: %v", ErrDigestMismatch, file.Path, err))
 	}
 	defer handle.Close()
 	content, err := io.ReadAll(io.LimitReader(handle, MaxFileBytes+1))
 	if err != nil {
-		return nil, refuse(file.Path, "file_unreadable", fmt.Errorf("%w: read %q: %v", ErrDigestMismatch, file.Path, err))
+		return nil, refuse(file.Path, ReasonFileUnreadable, fmt.Errorf("%w: read %q: %v", ErrDigestMismatch, file.Path, err))
 	}
 	if int64(len(content)) != file.Bytes {
-		return nil, refuse(file.Path, "size_mismatch", fmt.Errorf("%w: %q is %d bytes, manifest records %d",
+		return nil, refuse(file.Path, ReasonSizeMismatch, fmt.Errorf("%w: %q is %d bytes, manifest records %d",
 			ErrDigestMismatch, file.Path, len(content), file.Bytes))
 	}
 	if err := ValidateText(content); err != nil {
-		return nil, refuse(file.Path, "text_invalid", fmt.Errorf("%w: %q: %v", ErrDigestMismatch, file.Path, err))
+		return nil, refuse(file.Path, ReasonTextInvalid, fmt.Errorf("%w: %q: %v", ErrDigestMismatch, file.Path, err))
 	}
 	if DigestOf(content) != file.SHA256 {
-		return nil, refuse(file.Path, "sha256_mismatch", fmt.Errorf("%w: %q content digest differs from manifest", ErrDigestMismatch, file.Path))
+		return nil, refuse(file.Path, ReasonSHA256Mismatch, fmt.Errorf("%w: %q content digest differs from manifest", ErrDigestMismatch, file.Path))
 	}
 	return content, nil
 }
