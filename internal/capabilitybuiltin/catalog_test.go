@@ -26,13 +26,13 @@ var goldenManifests = map[string]struct {
 	releaseDigest string
 	alias         string
 }{
-	"create_file": {"sha256:33439ebbd9aaf9e850c6960952310c3d8c13a9458ac40b4d83f80d9c0755eb76", "sha256:30d64e8dd29f7a315fe048ace9c90c27c0d77c3784baffab92a5438fedcd08ff", "Create workspace file"},
-	"delete_file": {"sha256:e03f58c6303717526c363edb0c8d745c01ed26c1b7269c12c457d293cd4b30dd", "sha256:8476de7a0232ff2137408662a97600611a6053d6ed982f20b0b5c4bd9a8b5efd", "Delete workspace file"},
-	"list_files":  {"sha256:e5752d2d4c4774b53ac0803691d4680d695501d02d0b8f25381da29c753dc0f7", "sha256:2c2ff62cf20a69a73ced14f7b1bb66c947bc5a1d581199486192281ba41b5826", "List workspace files"},
-	"patch_file":  {"sha256:9d3725be0b93a3b45b0a3b7d45f2357f493054e3a45c31f8e222b52cbde3d3d8", "sha256:e2780b619803b5ecb052b3396bdd1baa855e1048a55347d2aea2a0e4d558ffe3", "Patch workspace file"},
-	"read_file":   {"sha256:8201689a4876a8c2f9dd637cb18618a2fe9595c93c66248154a3543adca1bee0", "sha256:b9e0bcc8a7949ceeabeaf31ad4004e8b1fe82572b599423ef3a43e7c197d039d", "Read workspace file"},
-	"search_text": {"sha256:9dcf18e40d043a7b390721df5e432fcdbb36b4e639893e0285c3ce3a52cf6db3", "sha256:3a4cda74d6e9bc283a0323b7b3e803cba70a30187084541f634a2c98b3acf151", "Search workspace text"},
-	"shell":       {"sha256:89205aca74724adc00ea3a665f0006864456f42f703c0df577101a54b1d67dde", "sha256:1a5b5db1fae14dc901f1f31a6b7089d4b5d03c774e0f53136b83c9d7bbd395c0", "Run bounded sandbox command"},
+	"create_file": {"sha256:3ab31b1aaeab80e8e74ac9b3c5467d774cd34c0fdb21a5eb8f100a960e0c0a51", "sha256:0aba4fe6d500463c8d83a16ac548368c05c13e0cf5f0bb60337dc4ad58962d02", "Create workspace file"},
+	"delete_file": {"sha256:f995a0721cd09d865ac9545a778b478ad173dbdba90d52b02a446f8e912d0e14", "sha256:d179290d3d84278bf8740bcc3259eb792e5a00a70d378dc71c3875a69e3081a3", "Delete workspace file"},
+	"list_files":  {"sha256:638c6e8d10f8a5a7d7d4d483b8420ce4f38821483f80c5d5a52da86a9491b73b", "sha256:0ed2c38b5992f9999f115dfb9d258c037fb9db1cc53cdfade79fe9bf83803df0", "List workspace files"},
+	"patch_file":  {"sha256:3241060666682bfdc75f739106d23e0a563f0cb4a0f1f477e72d7d36f8f50fb9", "sha256:bef3dfc40242d9b6a758695621980ad37e9ff324c6a6cb26c05ff8eb5aec6fe5", "Patch workspace file"},
+	"read_file":   {"sha256:521313666321167b81177c8f1f36bf0f37b0c09afb0f06c5e4845a5bbe9db0c0", "sha256:9cb837f7a32ebb9b41153e67e593cf17a447f4a64a6b703e0218f19fb31af424", "Read workspace file"},
+	"search_text": {"sha256:fac1cfb7cc30c9458eb611aae152fd87ce4bd49b6406bbdfe8e62515f6c08564", "sha256:a5c928e265427bec00f62a48702937474a7d08b46b048b5b77facc0f7b44beba", "Search workspace text"},
+	"shell":       {"sha256:95fef2866a3b0aa6cc12934d3d14a6c7581f7ec3a5657260d9b14632fd61e240", "sha256:156f95d87587d4666228c9c50dfdcb393c730b5d2a9b78172b86cb3c21cdea52", "Run bounded sandbox command"},
 }
 
 func TestBuiltinCatalogParityAndGolden(t *testing.T) {

@@ -29,6 +29,14 @@ const (
 	maxReadBytes     = 64 << 10
 	maxReadOffset    = 1 << 30
 
+	// maxVersionedFileBytes bounds the complete-file snapshot used to produce
+	// the read_file content version. A versioned call may read and hash up to
+	// this bound even when it returns a smaller chunk. This is a per-call byte
+	// bound, not a heap-use cap or a cross-call/concurrent quota. Files observed
+	// above it remain readable by offset through the legacy bounded-chunk path
+	// and return no version; that path never buffers or hashes the whole file.
+	maxVersionedFileBytes = 16 << 20
+
 	maxParamInt = 1 << 40
 )
 
