@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/skillcatalog"
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
@@ -101,3 +102,47 @@ func TestSkillsLineEmptyByDefault(t *testing.T) {
 }
 
 func strPtr(value string) *string { return &value }
+
+func TestSelectorsKnownChecksDigest(t *testing.T) {
+	release := skillcatalog.Release{
+		Ref: contracts.CapabilityAssetRef{
+			Type: contracts.CapabilityAssetTypeSkill, ID: "evidence-checklist", Version: "v1", Digest: testSkillDigest,
+		},
+		SourceClass: skillcatalog.SourceClassDepartment,
+	}
+	matching := contracts.SkillLoadRequest{Ref: release.Ref, SubKey: contracts.SkillSubKey(release.Ref.ID)}
+	if err := selectorsKnown([]contracts.SkillLoadRequest{matching}, []skillcatalog.Release{release}); err != nil {
+		t.Fatalf("selectorsKnown matching digest: %v", err)
+	}
+	stale := matching
+	stale.Ref.Digest = "sha256:" + strings.Repeat("b", 64)
+	if err := selectorsKnown([]contracts.SkillLoadRequest{stale}, []skillcatalog.Release{release}); err == nil {
+		t.Fatal("selectorsKnown accepted a selector whose digest differs from the configured release")
+	}
+	if err := selectorsKnown(nil, []skillcatalog.Release{release}); err != nil {
+		t.Fatalf("selectorsKnown empty requests: %v", err)
+	}
+}
+
+func TestSkillFlagHelpers(t *testing.T) {
+	if skillFlagOn(nil) || skillFlagOn(&devFlags{}) || skillFlagOn(skillFlagsForTest("off", "")) {
+		t.Fatal("skillFlagOn must be false by default")
+	}
+	if !skillFlagOn(skillFlagsForTest("on", t.TempDir())) {
+		t.Fatal("skillFlagOn must be true for --skills=on")
+	}
+	if warning := skillFlagsIgnoredWarning(skillFlagsForTest("off", "")); warning != "" {
+		t.Fatalf("unexpected warning with no skill flags: %q", warning)
+	}
+	warning := skillFlagsIgnoredWarning(skillFlagsForTest("off", "/abs/store", "evidence-checklist@v1#"+testSkillDigest))
+	if !strings.Contains(warning, "--skills=off") || !strings.Contains(warning, "ignores") {
+		t.Fatalf("warning = %q, want an explicit ignored notice", warning)
+	}
+	if warning := skillFlagsIgnoredWarning(&devFlags{skills: strPtr("off")}); warning != "" {
+		t.Fatalf("unexpected warning without skill flags: %q", warning)
+	}
+	rootOnly := &devFlags{skillAssetRoot: strPtr("/abs/store")}
+	if warning := skillFlagsIgnoredWarning(rootOnly); warning == "" {
+		t.Fatal("expected a warning when only --skill-asset-root is given with --skills=off")
+	}
+}

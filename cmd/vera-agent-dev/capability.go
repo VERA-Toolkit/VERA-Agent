@@ -127,7 +127,14 @@ func (h *devHost) initCapability(ctx context.Context, opts *devFlags) error {
 	// listening. Migrations are an explicit operator action through
 	// `vera-agent-maintain capability migrate`. Open runs CheckSchema after the
 	// connection ping.
-	store, err := capability.Open(ctx, dsn)
+	openOpts := make([]capability.Option, 0, 1)
+	if skillFlagOn(opts) {
+		// The additive skill asset type is enabled only when the operator
+		// opted in with --skills=on; the default host keeps the tool-only
+		// capability flag off.
+		openOpts = append(openOpts, capability.WithSkillType(true))
+	}
+	store, err := capability.Open(ctx, dsn, openOpts...)
 	if err != nil {
 		return fmt.Errorf("capability schema/authority: %w", err)
 	}

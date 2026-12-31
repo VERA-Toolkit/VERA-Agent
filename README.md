@@ -1180,10 +1180,40 @@ version identifiers and matching receipts.
   identity applied to every model round).
 - `--skills=on` requires the governed capability authority
   (`VERA_AGENT_CAPABILITY_MODE=required` with a PostgreSQL capability store) and
-  the signal_log audit seam; it fails startup otherwise. The applied selectors
-  must exist as skill releases in the authority.
+  the signal_log audit seam; it fails startup otherwise. With `--skills=on` the
+  dev host opens the capability authority with the additive skill asset type
+  enabled (`WithSkillType(true)`); with `--skills=off` (default) the authority
+  keeps the tool-only skill flag off.
+- The applied selectors must exist as skill releases in the authority **with a
+  matching digest**: a selector whose digest differs from the authority's
+  release digest is refused at startup (so a stale selector cannot bind another
+  asset). `--skills=off` with `--skill-asset-root`/`--skill-apply` given prints
+  an explicit ignored notice on stderr instead of silently producing skill-less
+  turns.
+- The configured release list is a startup snapshot of the authority's skill
+  releases: a release revoked after startup is still refused on every load by
+  the authority (`release_revoked`), and the catalog hides it from the next
+  start; a release registered after startup is not visible until the host
+  restarts.
+- Catalog short descriptions are bounded to 160 bytes including the trailing
+  ellipsis (`MaxShortDescriptionBytes`).
 - Read-only discovery routes: `GET /skills` (directory rows) and
   `GET /skills/{id}/{version}` (metadata detail); neither returns body text.
+- Skill governance maintenance commands (fixed governance actors, skill asset
+  type enabled only for these subcommands):
+  - `capability skill-put -store-root DIR -dir SKILLDIR -name ID -version V`
+    writes the asset directory into the content-addressed store and prints the
+    manifest digest;
+  - `capability skill-register -release-id ID -name ID -version V -digest D -owner OWNER [-release-digest RD]`
+    registers the skill release (identity and digest; no review/grant);
+  - `capability skill-review -release-id ID -review-id ID -digest D -release-digest RD -name ID -version V -store-root DIR`
+    runs the deterministic review receipt on the stored asset (light review +
+    static script rules) and binds the receipt's rule version and evidence
+    digest; a rejected asset is refused and no review is recorded;
+  - `capability skill-grant -grant-id ID -name ID -version V -digest D -scope SCOPE -subject-kind role|actor -subject SUBJECT`
+    grants the exact `skill:<id>` sub_key;
+  - `capability skill-revoke-release -revocation-id ID -release-id ID -reason TEXT`
+    appends the soft revocation.
 
 Not in this increment: real provider runs with a skill, the full rejection-arm
 matrix, real external skill installation, runtime hot upgrade/downgrade,
