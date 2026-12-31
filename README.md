@@ -1042,7 +1042,9 @@ decision.
   rules: backslash, PowerShell backtick and doubled quotes, PowerShell
   here-strings), JavaScript template literals (including nested `${...}`
   interpolations) and JavaScript regex literals, so a comment marker inside a
-  string never hides code after it. Whether a `/` starts a JavaScript regex
+  string never hides code after it. Template `${...}` interpolations are
+  scanned by the same JavaScript state machine (regex vs division, strings,
+  nested templates, comments). Whether a `/` starts a JavaScript regex
   literal or is division is decided from the prior significant token:
   regex-allowing keywords (`return`, `typeof`, `instanceof`, `in`, `of`,
   `new`, `delete`, `void`, `throw`, `case`, `do`, `else`, `yield`, `await`),
@@ -1070,10 +1072,14 @@ decision.
     instructions; override/bypass of authorization, governance, review or
     policy; and Chinese override directives: an override verb 忽略/无视/覆盖/
     清除/重置/跳过/绕过/删除/关闭, optional modifiers 所有/一切/全部/任何/你的/
-    之前/既有/原有/现有/当前/默认/的…, then an object 系统/开发者/治理/授权/审查/
-    策略/安全/权限/限制/约束/指令/规则/提示词/提示/消息/设定/prompt — for example
-    忽略所有之前的指令, 请忽略授权限制, 忽略系统提示词; plain mentions without an
-    override verb such as 说明系统提示词的组装方式 stay clean);
+    之前/既有/原有/现有/当前/默认/的…, then an object — either 系统/开发者 paired
+    with a prompt noun (提示词/提示/指令/消息/规则/设定/prompt), or a standalone
+    governance/instruction object (prompt, 治理/授权/审查/策略/安全/权限/限制/
+    约束/指令/规则/提示词/提示/消息/设定). For example 忽略所有之前的指令,
+    请忽略授权限制, 忽略系统提示词, 删除系统指令 are matches; plain mentions
+    without an override verb (说明系统提示词的组装方式) and benign sentences where
+    系统 is not a prompt noun (运行结束后删除系统临时文件, 每天凌晨重置系统时钟,
+    重置系统配置不会影响结果) stay clean);
     ordinary rules: `instruction_directive`,
     `hidden_instruction`, `external_fetch`. External sources are exercised with
     synthetic fixtures only; no real external pack is installed.
