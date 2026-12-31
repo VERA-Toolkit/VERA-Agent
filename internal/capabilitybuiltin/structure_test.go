@@ -82,6 +82,9 @@ func TestCapabilityImportDirection(t *testing.T) {
 		"cmd/vera-agent-dev/capability.go":      true,
 		"cmd/vera-agent-maintain/main.go":       true,
 		"cmd/vera-agent-maintain/capability.go": true,
+		// The skill governance maintenance surface (skill-put/register/review/
+		// grant/revoke-release) is the maintenance root's skill authority seam.
+		"cmd/vera-agent-maintain/skill.go": true,
 	}
 	for _, pf := range productionFiles(t) {
 		for _, imp := range pf.imports {
