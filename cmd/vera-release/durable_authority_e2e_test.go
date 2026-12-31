@@ -519,11 +519,15 @@ func durableSeedApproved(t *testing.T, env *durableEnv, cand durableCandidate) {
 	durableAccept(t, env, cand, "op-accept-"+cand.taskID)
 }
 
+// durableReleaseEnv builds the explicit local test-fixture opt-in and its
+// fixture sources. The opt-in is required; without it the CLI ignores every
+// fixture variable and keeps the default no-authority refusal.
 func durableReleaseEnv(dsn string, scope sessioninput.Scope, records ...string) map[string]string {
 	return map[string]string{
-		envTrustedScope: string(scope),
-		envPGDSN:        dsn,
-		envBuildRecords: strings.Join(records, string(os.PathListSeparator)),
+		envTestFixtureAuthority: "1",
+		envTestFixtureScope:     string(scope),
+		envTestFixturePGDSN:     dsn,
+		envTestFixtureRecords:   strings.Join(records, string(os.PathListSeparator)),
 	}
 }
 
@@ -853,7 +857,7 @@ func TestDurableAuthorityRedBaselineProbe(t *testing.T) {
 
 	vars := durableReleaseEnv(env.dsn, env.scope, cand.recordDir)
 	var envList []string
-	for _, key := range []string{envTrustedScope, envPGDSN, envBuildRecords} {
+	for _, key := range []string{envTestFixtureAuthority, envTestFixtureScope, envTestFixturePGDSN, envTestFixtureRecords} {
 		envList = append(envList, key+"="+vars[key])
 	}
 

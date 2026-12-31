@@ -16,11 +16,13 @@ import (
 	"github.com/VERA-Toolkit/VERA-Agent/runtime/controlledchange"
 )
 
-// ReviewBindingForDecision reads the same-commit ControlledChange review
-// binding projection for one already-persisted decision under the trusted
-// access scope. It is a read-only durable authority seam: it never writes,
-// repairs or widens any review or binding row. A missing row is found=false.
-func (s *Store) ReviewBindingForDecision(ctx context.Context, scope sessioninput.Scope, decisionID string) (controlledchange.ReviewBinding, bool, error) {
+// TestFixtureReviewBindingForDecision reads the same-commit ControlledChange
+// review binding projection for one already-persisted decision under a fixture
+// access scope. It exists only for local, non-authoritative release test
+// fixtures; it is not a production trusted-source entry. The read is read-only
+// against existing fixture tables: it never writes, repairs or widens any
+// review or binding row. A missing row is found=false.
+func (s *Store) TestFixtureReviewBindingForDecision(ctx context.Context, scope sessioninput.Scope, decisionID string) (controlledchange.ReviewBinding, bool, error) {
 	if s == nil || s.pool == nil || s.pool.pool == nil {
 		return controlledchange.ReviewBinding{}, false, ErrNotConnected
 	}
@@ -43,14 +45,16 @@ func (s *Store) ReviewBindingForDecision(ctx context.Context, scope sessioninput
 	return binding, true, nil
 }
 
-// LatestFixedVerification reads the newest persisted fixed-verification
-// evidence for a task's newest ControlledChange generation. The result is
-// decoded from the exact committed cc_evidence record; no in-memory cache,
-// caller boolean or older passing record is consulted. A task with no
-// generation, or a newest generation with no verification record, is
-// found=false. The caller re-applies the existing m3verify Passed and binding
-// checks; this method only establishes "the latest recorded verification".
-func (s *Store) LatestFixedVerification(ctx context.Context, scope sessioninput.Scope, taskID string) (m3verify.Result, bool, error) {
+// TestFixtureLatestFixedVerification reads the newest persisted
+// fixed-verification evidence for a task's newest ControlledChange generation.
+// It exists only for local, non-authoritative release test fixtures; it is not
+// a production trusted-source entry. The result is decoded from the exact
+// committed cc_evidence record; no in-memory cache, caller boolean or older
+// passing record is consulted. A task with no generation, or a newest
+// generation with no verification record, is found=false. The caller
+// re-applies the existing m3verify Passed and binding checks; this method only
+// establishes "the latest recorded verification".
+func (s *Store) TestFixtureLatestFixedVerification(ctx context.Context, scope sessioninput.Scope, taskID string) (m3verify.Result, bool, error) {
 	if s == nil || s.pool == nil || s.pool.pool == nil {
 		return m3verify.Result{}, false, ErrNotConnected
 	}

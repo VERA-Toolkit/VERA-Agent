@@ -7,6 +7,7 @@ import (
 	"context"
 	"debug/buildinfo"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -195,14 +196,22 @@ func runControlledBuild(ctx context.Context, cfg Config, sourceDir, artifactPath
 	cmd.Stdout = &output
 	cmd.Stderr = &output
 	if err := cmd.Run(); err != nil {
-		_ = os.Remove(artifactPath)
-		return fmt.Errorf("%w: %v: %s", ErrBuildFailed, err, boundedOutput(output.Bytes()))
+		return removeFailedArtifact(artifactPath, fmt.Errorf("%w: %v: %s", ErrBuildFailed, err, boundedOutput(output.Bytes())))
 	}
 	if err := verifyArtifactPaths(artifactPath, cfg, sourceDir); err != nil {
-		_ = os.Remove(artifactPath)
-		return err
+		return removeFailedArtifact(artifactPath, err)
 	}
 	return nil
+}
+
+// removeFailedArtifact removes an artifact produced by a failed build or
+// rejected by the artifact guard. A removal failure is surfaced instead of
+// being swallowed, so a caller can tell that the artifact was not removed.
+func removeFailedArtifact(artifactPath string, cause error) error {
+	if err := os.Remove(artifactPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w (artifact removal failed: %v)", cause, err)
+	}
+	return cause
 }
 
 func buildEnvironment(cfg Config) []string {

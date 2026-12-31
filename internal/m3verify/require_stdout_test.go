@@ -72,6 +72,7 @@ func TestRequireStdoutManifestValidation(t *testing.T) {
 	atBound := map[string][]string{
 		"one marker at 512 bytes":           {strings.Repeat("a", 512)},
 		"sixteen markers of 512 bytes each": atBound16,
+		"valid multibyte utf8 marker":       {"héllo ✓"},
 	}
 	for name, markers := range atBound {
 		t.Run("accepted/"+name, func(t *testing.T) {
@@ -83,10 +84,11 @@ func TestRequireStdoutManifestValidation(t *testing.T) {
 		})
 	}
 	cases := map[string][]string{
-		"empty marker":     {""},
-		"nul byte marker":  {"ok\x00not-a-valid-marker"},
-		"overlong marker":  {strings.Repeat("a", 513)},
-		"too many markers": {strings.Repeat("x", 1), strings.Repeat("x", 2), strings.Repeat("x", 3), strings.Repeat("x", 4), strings.Repeat("x", 5), strings.Repeat("x", 6), strings.Repeat("x", 7), strings.Repeat("x", 8), strings.Repeat("x", 9), strings.Repeat("x", 10), strings.Repeat("x", 11), strings.Repeat("x", 12), strings.Repeat("x", 13), strings.Repeat("x", 14), strings.Repeat("x", 15), strings.Repeat("x", 16), strings.Repeat("x", 17)},
+		"empty marker":        {""},
+		"nul byte marker":     {"ok\x00not-a-valid-marker"},
+		"invalid utf8 marker": {"ok \xff not valid utf8"},
+		"overlong marker":     {strings.Repeat("a", 513)},
+		"too many markers":    {strings.Repeat("x", 1), strings.Repeat("x", 2), strings.Repeat("x", 3), strings.Repeat("x", 4), strings.Repeat("x", 5), strings.Repeat("x", 6), strings.Repeat("x", 7), strings.Repeat("x", 8), strings.Repeat("x", 9), strings.Repeat("x", 10), strings.Repeat("x", 11), strings.Repeat("x", 12), strings.Repeat("x", 13), strings.Repeat("x", 14), strings.Repeat("x", 15), strings.Repeat("x", 16), strings.Repeat("x", 17)},
 	}
 	for name, markers := range cases {
 		t.Run(name, func(t *testing.T) {

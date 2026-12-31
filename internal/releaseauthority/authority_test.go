@@ -42,12 +42,12 @@ func (f *fakeBackend) LatestDecisionByCandidate(_ context.Context, scope session
 	return f.decision, f.decisionFound, f.decisionErr
 }
 
-func (f *fakeBackend) ReviewBindingForDecision(_ context.Context, scope sessioninput.Scope, decisionID string) (controlledchange.ReviewBinding, bool, error) {
+func (f *fakeBackend) TestFixtureReviewBindingForDecision(_ context.Context, scope sessioninput.Scope, decisionID string) (controlledchange.ReviewBinding, bool, error) {
 	f.gotScope, f.gotDecisionID = scope, decisionID
 	return f.binding, f.bindingFound, f.bindingErr
 }
 
-func (f *fakeBackend) LatestFixedVerification(_ context.Context, scope sessioninput.Scope, taskID string) (m3verify.Result, bool, error) {
+func (f *fakeBackend) TestFixtureLatestFixedVerification(_ context.Context, scope sessioninput.Scope, taskID string) (m3verify.Result, bool, error) {
 	f.gotScope, f.gotTaskID = scope, taskID
 	return f.result, f.resultFound, f.verificationErr
 }

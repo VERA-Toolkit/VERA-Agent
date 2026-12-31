@@ -4,6 +4,7 @@ package buildartifact
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,5 +43,27 @@ func TestVerifyArtifactPathsRejectsLocalPathLeaks(t *testing.T) {
 	unc := write("unc.exe", []byte("prefix\x00"+uncPath+"\x00suffix"))
 	if err := verifyArtifactPaths(unc, cfg, sourceDir); !errors.Is(err, ErrArtifactPathLeak) {
 		t.Fatalf("verifyArtifactPaths(UNC leak) = %v; want ErrArtifactPathLeak", err)
+	}
+}
+
+func TestRemoveFailedArtifactSurfacesRemovalFailure(t *testing.T) {
+	blocked := filepath.Join(t.TempDir(), "kept-dir")
+	if err := os.MkdirAll(filepath.Join(blocked, "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blocked, "child", "file.txt"), []byte("kept"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cause := fmt.Errorf("%w: synthetic path leak", ErrArtifactPathLeak)
+	err := removeFailedArtifact(blocked, cause)
+	if !errors.Is(err, ErrArtifactPathLeak) {
+		t.Fatalf("removeFailedArtifact error = %v; want wrapped cause", err)
+	}
+	if !strings.Contains(err.Error(), "artifact removal failed") {
+		t.Fatalf("removeFailedArtifact error = %v; want the removal failure to be visible", err)
+	}
+	absent := filepath.Join(t.TempDir(), "absent-artifact")
+	if got := removeFailedArtifact(absent, cause); got != cause {
+		t.Fatalf("removeFailedArtifact(absent) = %v; want the unchanged cause", got)
 	}
 }

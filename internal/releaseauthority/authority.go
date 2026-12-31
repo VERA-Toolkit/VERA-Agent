@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package releaseauthority is the concrete durable authority for the isolated
-// release slot state machine. It reads three existing host-owned durable
-// sources for one exact candidate and never accepts caller-authored review
-// records, booleans or scope claims:
+// Package releaseauthority is a local, non-authoritative test-fixture
+// authority for the isolated release slot state machine. It is not a
+// production trusted source and not a formal authorization entry: the product
+// CLI has no authority configured by default and only reaches this package
+// behind an explicit, default-off local test-fixture opt-in. It reads three
+// fixture-owned durable sources for one exact candidate and never accepts
+// caller-authored review records, booleans or scope claims:
 //
 //   - the newest durable review decision from the m3review store and its
 //     same-commit ControlledChange module binding from PostgreSQL;
@@ -16,8 +19,8 @@
 // accepted human review + module-bound evidence packet, independent build
 // record match, artifact digest/version probe, and m3verify Passed/Binds. This
 // package adds no signing, producer identity or approval of its own. Its trust
-// root is the host-provided database connection, trusted access scope and
-// build-record locations; missing or unreadable sources fail closed.
+// root is the fixture-provided database connection, fixture access scope and
+// fixture build-record locations; missing or unreadable sources fail closed.
 package releaseauthority
 
 import (
@@ -58,22 +61,24 @@ var (
 	ErrBuildRecordSource = errors.New("releaseauthority: configured build record source is unreadable or invalid")
 )
 
-// Config is the host-owned durable authority setup. Pool must already be
+// Config is the local test-fixture authority setup. Pool must already be
 // connected by the caller (whose lifecycle owns Close). Every build-record
 // entry is an absolute path to either a persisted build-record.json file or a
-// directory containing that fixed file name.
+// directory containing that fixed file name. It is a non-authoritative test
+// fixture configuration, not a production authorization entry.
 type Config struct {
 	Scope        sessioninput.Scope
 	Pool         *pgstore.Pool
 	BuildRecords []string
 }
 
-// backend is the narrow read surface the durable authority needs. The concrete
-// *pgstore.Store implements all three methods over existing committed tables.
+// backend is the narrow read surface the fixture authority needs. The
+// concrete *pgstore.Store implements all three methods over existing committed
+// fixture tables.
 type backend interface {
 	LatestDecisionByCandidate(ctx context.Context, scope sessioninput.Scope, taskID, manifestSHA256 string) (m3review.Record, bool, error)
-	ReviewBindingForDecision(ctx context.Context, scope sessioninput.Scope, decisionID string) (controlledchange.ReviewBinding, bool, error)
-	LatestFixedVerification(ctx context.Context, scope sessioninput.Scope, taskID string) (m3verify.Result, bool, error)
+	TestFixtureReviewBindingForDecision(ctx context.Context, scope sessioninput.Scope, decisionID string) (controlledchange.ReviewBinding, bool, error)
+	TestFixtureLatestFixedVerification(ctx context.Context, scope sessioninput.Scope, taskID string) (m3verify.Result, bool, error)
 }
 
 // Authority implements releaseartifact.TrustedAuthority over durable stores.
@@ -127,7 +132,7 @@ func (a *Authority) ReviewDecision(ctx context.Context, key m3workspace.Candidat
 	if !found {
 		return releaseartifact.ReviewSource{}, fmt.Errorf("%w: task=%s manifest_sha256=%s", ErrReviewMissing, key.TaskID, key.ManifestSHA256)
 	}
-	binding, found, err := a.backend.ReviewBindingForDecision(ctx, a.scope, record.DecisionID)
+	binding, found, err := a.backend.TestFixtureReviewBindingForDecision(ctx, a.scope, record.DecisionID)
 	if err != nil {
 		return releaseartifact.ReviewSource{}, fmt.Errorf("read durable review binding: %w", err)
 	}
@@ -179,7 +184,7 @@ func (a *Authority) FixedVerification(ctx context.Context, key m3workspace.Candi
 	if key.Zero() {
 		return m3verify.Result{}, nil
 	}
-	result, found, err := a.backend.LatestFixedVerification(ctx, a.scope, key.TaskID)
+	result, found, err := a.backend.TestFixtureLatestFixedVerification(ctx, a.scope, key.TaskID)
 	if err != nil {
 		return m3verify.Result{}, fmt.Errorf("read latest durable fixed verification: %w", err)
 	}
