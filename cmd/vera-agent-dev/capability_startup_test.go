@@ -236,7 +236,7 @@ func TestCapabilityModeStartupRealPGGoverned(t *testing.T) {
 	if h.capabilityRefusal != nil {
 		t.Fatalf("governed startup left a pending refusal: %v", h.capabilityRefusal)
 	}
-	wantLine := "capability: governed (mode=required, schema=2, releases=7)"
+	wantLine := "capability: governed (mode=required, schema=3, releases=7)"
 	if line := h.capabilityStatusLine(); line != wantLine {
 		t.Fatalf("governed startup line = %q; want %q", line, wantLine)
 	}

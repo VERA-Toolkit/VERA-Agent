@@ -51,7 +51,7 @@ func TestCapabilityStrictModeConsumers(t *testing.T) {
 	// 2) The README startup contract pins both governed and NOT GOVERNED lines
 	// and documents explicit migration/seeding/review/grant operations.
 	for _, want := range []string{
-		"capability: governed (mode=required, schema=2, releases=7)",
+		"capability: governed (mode=required, schema=3, releases=7)",
 		"capability: NOT GOVERNED (tool surfaces disabled; reason=...)",
 		"capability migrate",
 		"capability review",
