@@ -101,6 +101,10 @@ type Config struct {
 	// with Capability. Its Scope is filled by the runtime from the trusted turn
 	// scope and never from the model or a tool argument.
 	CapabilityCaller contracts.TrustedCaller
+	// MCPDenialAudit is an optional host hook invoked on well-formed MCP
+	// capability denials so the composition root can write the closed
+	// mcp_call_denied audit event. It is nil for legacy tool-only hosts.
+	MCPDenialAudit func(ctx context.Context, ref contracts.CapabilityToolRef, subKey string, reason contracts.AuthorizationReason)
 	// ToolDefinitions are the provider-ready declarations of the permit-covered
 	// tools, built once by the host from the compiled tool table. They are
 	// carried to every model round so a continuing adapter can replay the Chat
@@ -360,7 +364,7 @@ func (s *Service) capabilityGate() *CapabilityGate {
 	if s.cfg.Capability == nil {
 		return nil
 	}
-	return &CapabilityGate{Authorizer: s.cfg.Capability, Caller: s.cfg.CapabilityCaller}
+	return &CapabilityGate{Authorizer: s.cfg.Capability, Caller: s.cfg.CapabilityCaller, MCPDenied: s.cfg.MCPDenialAudit}
 }
 
 // Close stops in-flight runs and waits for their goroutines. A run that was

@@ -25,6 +25,10 @@ var ErrCapabilityRequired = errors.New("runflow: a tool executor requires a capa
 type CapabilityGate struct {
 	Authorizer contracts.CapabilityAuthorizer
 	Caller     contracts.TrustedCaller
+	// MCPDenied is an optional audit hook for well-formed MCP capability
+	// denials (sub_key mcp:<tool_name>). It receives the exact ref and closed
+	// authorization reason and never runs for legacy tools or skills.
+	MCPDenied func(ctx context.Context, ref contracts.CapabilityToolRef, subKey string, reason contracts.AuthorizationReason)
 }
 
 // ToolCapabilityResolver is the consumer-side optional interface an executor
@@ -166,6 +170,9 @@ func authorizeProposal(ctx context.Context, gate CapabilityGate, scope sessionin
 	// contradictory reason is malformed authority output: unavailable.
 	if !decision.Reason.Valid() || decision.Reason == contracts.AuthorizationReasonAllowed {
 		return unavailableOutcome(&CapabilityEvidence{Ref: ref, SubKey: subKey})
+	}
+	if gate.MCPDenied != nil && strings.HasPrefix(subKey, "mcp:") {
+		gate.MCPDenied(ctx, ref, subKey, decision.Reason)
 	}
 	return capabilityOutcome{
 		Allowed:     false,

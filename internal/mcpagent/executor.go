@@ -102,7 +102,8 @@ func (e *Executor) ExecuteContext(ctx context.Context, tool string, arguments js
 	}
 	target, ok := e.catalog.Tool(tool)
 	if !ok {
-		e.emit(ctx, mcpaudit.Event{Event: mcpaudit.EventCallDenied, Status: "refused", Decision: "denied", Reason: "unknown_tool"})
+		// An unknown MCP tool has no server identity to attach to an audit
+		// event; do not emit an invalid/dropped event.
 		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, ErrorCode: "unknown_tool"}
 	}
 	if !validArguments(arguments) {

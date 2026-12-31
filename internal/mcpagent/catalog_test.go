@@ -17,12 +17,14 @@ import (
 )
 
 type fakeGateway struct {
-	discover map[string]contracts.MCPDiscoveryResponse
-	calls    []contracts.MCPCallRequest
-	callFn   func(contracts.MCPCallRequest) (contracts.MCPCallResponse, error)
+	discover      map[string]contracts.MCPDiscoveryResponse
+	discoverCalls int
+	calls         []contracts.MCPCallRequest
+	callFn        func(contracts.MCPCallRequest) (contracts.MCPCallResponse, error)
 }
 
 func (g *fakeGateway) Discover(_ context.Context, req contracts.MCPDiscoveryRequest) (contracts.MCPDiscoveryResponse, error) {
+	g.discoverCalls++
 	resp, ok := g.discover[req.ServerID+"/"+req.Version]
 	if !ok {
 		return contracts.MCPDiscoveryResponse{ServerID: req.ServerID, Version: req.Version,
@@ -97,9 +99,9 @@ func TestCatalogRefreshIntersectsDiscoveredAndActiveReleases(t *testing.T) {
 			contracts.MCPToolDescriptor{Name: "revoked_tool"}),
 	}}
 	releases := &fakeReleases{records: []ReleaseRecord{
-		{ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: "sha256:tool-search-v1", Lifecycle: LifecycleActive},
+		{ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: "sha256:tool-search-v1", Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved},
 		{ServerID: "search", Version: "v1", ToolName: "revoked_tool", ToolDigest: "sha256:tool-revoked-v1", Lifecycle: "revoked"},
-		{ServerID: "search", Version: "v1", ToolName: "missing_from_discovery", ToolDigest: "sha256:tool-missing-v1", Lifecycle: LifecycleActive},
+		{ServerID: "search", Version: "v1", ToolName: "missing_from_discovery", ToolDigest: "sha256:tool-missing-v1", Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved},
 	}}
 	catalog := newTestCatalog(t, gateway, releases, []ServerSpec{{
 		ServerID: "search", Version: "v1", ApprovedOrigins: []string{testOrigin("https", "198.51.100.7:8443")},
@@ -130,21 +132,41 @@ func TestCatalogRefreshIntersectsDiscoveredAndActiveReleases(t *testing.T) {
 		t.Fatalf("discovery audit payload = %v", payload)
 	}
 
-	// Revocation removes the tool on the next refresh.
+	// Revocation removes the tool on the next refresh without another gateway
+	// discovery, returns a release_revoked refusal and emits mcp_revoke_effect.
 	releases.records = []ReleaseRecord{{
-		ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: "sha256:tool-search-v1", Lifecycle: "revoked",
+		ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: "sha256:tool-search-v1", Lifecycle: "revoked", ReviewState: ReviewStateApproved,
 	}}
-	if err := catalog.Refresh(context.Background()); err != nil {
-		t.Fatalf("refresh after revoke: %v", err)
+	if err := catalog.Refresh(context.Background()); err == nil || !strings.Contains(err.Error(), "release_revoked") {
+		t.Fatalf("refresh after revoke error = %v, want release_revoked", err)
 	}
 	if len(catalog.Names()) != 0 {
 		t.Fatalf("revoked tool still exposed: %v", catalog.Names())
+	}
+	if gateway.discoverCalls != 1 {
+		t.Fatalf("gateway discovery calls = %d, want 1 (no call for revoked-only server)", gateway.discoverCalls)
+	}
+	revokeSeen := false
+	for _, sig := range appender.signals {
+		var payload map[string]any
+		if err := json.Unmarshal(sig.Payload, &payload); err != nil {
+			t.Fatalf("audit payload: %v", err)
+		}
+		if payload["event"] == mcpaudit.EventRevokeEffect {
+			revokeSeen = true
+			if payload["reason"] != "release_revoked" || payload["server_id"] != "search" || payload["server_version"] != "v1" || payload["tool"] != "search" {
+				t.Fatalf("revoke_effect payload = %v", payload)
+			}
+		}
+	}
+	if !revokeSeen {
+		t.Fatalf("mcp_revoke_effect not emitted")
 	}
 }
 
 func TestCatalogRefreshRefusalsFailClosed(t *testing.T) {
 	releases := &fakeReleases{records: []ReleaseRecord{{
-		ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: "sha256:tool-search-v1", Lifecycle: LifecycleActive,
+		ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: "sha256:tool-search-v1", Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved,
 	}}}
 	refused := &fakeGateway{discover: map[string]contracts.MCPDiscoveryResponse{
 		"search/v1": {ServerID: "search", Version: "v1", Status: contracts.MCPStatusRefused, ErrorCode: contracts.MCPErrorEndpointNotApproved},
@@ -158,16 +180,30 @@ func TestCatalogRefreshRefusalsFailClosed(t *testing.T) {
 	}
 
 	badDescriptor := &fakeGateway{discover: map[string]contracts.MCPDiscoveryResponse{
-		"search/v1": discoveryOK("search", "v1", contracts.MCPToolDescriptor{Name: "bad name"}),
+		"search/v1": discoveryOK("search", "v1", contracts.MCPToolDescriptor{Name: "search", Description: strings.Repeat("x", contracts.MCPMaxToolDescriptionBytes+1)}),
 	}}
 	catalogBad := newTestCatalog(t, badDescriptor, releases, []ServerSpec{{ServerID: "search", Version: "v1"}}, nil)
 	if err := catalogBad.Refresh(context.Background()); err == nil {
-		t.Fatalf("invalid descriptor accepted")
+		t.Fatalf("invalid active-tool descriptor accepted")
+	}
+
+	// Extra discovered tools that are not active/approved are skipped before
+	// descriptor validation and never fail the whole refresh.
+	extra := &fakeGateway{discover: map[string]contracts.MCPDiscoveryResponse{
+		"search/v1": discoveryOK("search", "v1",
+			contracts.MCPToolDescriptor{Name: "search"}, contracts.MCPToolDescriptor{Name: "bad name"}),
+	}}
+	catalogExtra := newTestCatalog(t, extra, releases, []ServerSpec{{ServerID: "search", Version: "v1"}}, nil)
+	if err := catalogExtra.Refresh(context.Background()); err != nil {
+		t.Fatalf("extra non-eligible discovered tool failed refresh: %v", err)
+	}
+	if names := catalogExtra.Names(); len(names) != 1 || names[0] != "mcp:search:search" {
+		t.Fatalf("extra non-eligible tools exposed: %v", names)
 	}
 
 	longServer := strings.Repeat("a", 40)
 	longReleases := &fakeReleases{records: []ReleaseRecord{{
-		ServerID: longServer, Version: "v1", ToolName: strings.Repeat("b", 30), ToolDigest: "sha256:t", Lifecycle: LifecycleActive,
+		ServerID: longServer, Version: "v1", ToolName: strings.Repeat("b", 30), ToolDigest: "sha256:t", Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved,
 	}}}
 	longGateway := &fakeGateway{discover: map[string]contracts.MCPDiscoveryResponse{
 		longServer + "/v1": discoveryOK(longServer, "v1", contracts.MCPToolDescriptor{Name: strings.Repeat("b", 30)}),
@@ -190,7 +226,7 @@ func TestExecutorMapsOutcomesResolvesCapabilityAndAudits(t *testing.T) {
 		"search/v1": discoveryOK("search", "v1", contracts.MCPToolDescriptor{Name: "search"}),
 	}}
 	releases := &fakeReleases{records: []ReleaseRecord{{
-		ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: "sha256:tool-search-v1", Lifecycle: LifecycleActive,
+		ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: "sha256:tool-search-v1", Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved,
 	}}}
 	catalog := newTestCatalog(t, gateway, releases, []ServerSpec{{
 		ServerID: "search", Version: "v1", ApprovedOrigins: []string{testOrigin("https", "198.51.100.7:8443")},
@@ -265,8 +301,12 @@ func TestExecutorMapsOutcomesResolvesCapabilityAndAudits(t *testing.T) {
 	}
 
 	gateway.callFn = nil
+	signalsBeforeUnknown := len(appender.signals)
 	if execution = executor.ExecuteContext(context.Background(), "mcp:missing:tool", nil); execution.ErrorCode == "" || execution.OK {
 		t.Fatalf("unknown mcp tool execution = %+v", execution)
+	}
+	if len(appender.signals) != signalsBeforeUnknown {
+		t.Fatalf("unknown mcp tool emitted an audit event without server identity")
 	}
 	if execution = executor.ExecuteContext(context.Background(), "read_file", nil); !execution.OK {
 		t.Fatalf("base execute delegation = %+v", execution)
@@ -306,4 +346,74 @@ func (f *fakeBaseExecutor) ResolveCapability(tool string) (contracts.CapabilityT
 		return contracts.CapabilityToolRef{}, "", false
 	}
 	return contracts.CapabilityToolRef{ServerID: "builtin", Version: "builtin.v1", ToolName: "read_file", Digest: "sha256:tool-read-v1"}, "tool:read_file", true
+}
+
+func TestCatalogRefreshExposurePrecheckRules(t *testing.T) {
+	ctx := context.Background()
+	assertAuditReason := func(t *testing.T, appender *captureAudit, reason string) {
+		t.Helper()
+		for _, sig := range appender.signals {
+			var payload map[string]any
+			if err := json.Unmarshal(sig.Payload, &payload); err != nil {
+				t.Fatalf("audit payload: %v", err)
+			}
+			if payload["event"] == mcpaudit.EventDiscoveryCompleted && payload["reason"] == reason && payload["status"] == "refused" {
+				return
+			}
+		}
+		t.Fatalf("missing refused discovery audit with reason %q", reason)
+	}
+
+	cases := []struct {
+		name    string
+		records []ReleaseRecord
+		reason  string
+	}{
+		{"unregistered", nil, "release_unknown"},
+		{"unreviewed", []ReleaseRecord{{ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: "d", Lifecycle: LifecycleActive}}, "review_missing"},
+		{"rejected", []ReleaseRecord{{ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: "d", Lifecycle: LifecycleActive, ReviewState: ReviewStateRejected}}, "review_rejected"},
+		{"mismatched", []ReleaseRecord{{ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: "d", Lifecycle: LifecycleActive, ReviewState: "mismatched"}}, "review_missing"},
+		{"revoked only", []ReleaseRecord{{ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: "d", Lifecycle: "revoked", ReviewState: ReviewStateApproved}}, "release_revoked"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			appender := &captureAudit{}
+			gateway := &fakeGateway{discover: map[string]contracts.MCPDiscoveryResponse{
+				"search/v1": discoveryOK("search", "v1", contracts.MCPToolDescriptor{Name: "search"}),
+			}}
+			catalog := newTestCatalog(t, gateway, &fakeReleases{records: tc.records}, []ServerSpec{{ServerID: "search", Version: "v1"}}, appender)
+			err := catalog.Refresh(ctx)
+			if err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("refresh error = %v, want %s", err, tc.reason)
+			}
+			if gateway.discoverCalls != 0 {
+				t.Fatalf("gateway discovery calls = %d, want zero", gateway.discoverCalls)
+			}
+			if len(catalog.Names()) != 0 {
+				t.Fatalf("refused server exposed tools: %v", catalog.Names())
+			}
+			assertAuditReason(t, appender, tc.reason)
+		})
+	}
+
+	t.Run("mixed exposure filters unapproved tools", func(t *testing.T) {
+		appender := &captureAudit{}
+		gateway := &fakeGateway{discover: map[string]contracts.MCPDiscoveryResponse{
+			"search/v1": discoveryOK("search", "v1",
+				contracts.MCPToolDescriptor{Name: "search"},
+				contracts.MCPToolDescriptor{Name: "hidden"},
+				contracts.MCPToolDescriptor{Name: "bad name"}),
+		}}
+		releases := &fakeReleases{records: []ReleaseRecord{
+			{ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: "sha256:approved", Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved},
+			{ServerID: "search", Version: "v1", ToolName: "hidden", ToolDigest: "sha256:hidden", Lifecycle: LifecycleActive, ReviewState: "missing"},
+		}}
+		catalog := newTestCatalog(t, gateway, releases, []ServerSpec{{ServerID: "search", Version: "v1"}}, appender)
+		if err := catalog.Refresh(ctx); err != nil {
+			t.Fatalf("mixed refresh: %v", err)
+		}
+		if names := catalog.Names(); len(names) != 1 || names[0] != "mcp:search:search" {
+			t.Fatalf("mixed names = %v, want only the approved tool", names)
+		}
+	})
 }
