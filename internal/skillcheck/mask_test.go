@@ -170,3 +170,121 @@ func TestMaskingKeepsStringLiteralsOutOfCommentRules(t *testing.T) {
 		})
 	}
 }
+
+// TestJavaScriptRegexVersusDivisionDisambiguation pins the JavaScript lexer's
+// regex-vs-division decision: after a regex-allowing keyword, operator,
+// punctuator or a control statement's closing ')' a '/' starts a regex literal
+// (so its '/' or '*' characters cannot open a comment that hides later code);
+// after an identifier, literal, plain ')' or ']' it is division.
+func TestJavaScriptRegexVersusDivisionDisambiguation(t *testing.T) {
+	cases := []struct {
+		name     string
+		content  string
+		wantRule string
+	}{
+		{
+			name:     "return regex then child_process",
+			content:  "function trim(p){ return /\\/*$/; }\nconst cp = require('child_process').execSync('x')\n",
+			wantRule: "subprocess_spawn",
+		},
+		{
+			name:     "typeof regex then require https",
+			content:  "const t = typeof /\\/*/; const https = require('https')\n",
+			wantRule: "network_access",
+		},
+		{
+			name:     "case regex then require https",
+			content:  "switch (x) { case /\\/*/: break; } const https = require('https')\n",
+			wantRule: "network_access",
+		},
+		{
+			name:     "if control paren regex then require https",
+			content:  "if (ok) /\\/*/.test(x); const https = require('https')\n",
+			wantRule: "network_access",
+		},
+		{
+			name:     "while control paren regex then require net",
+			content:  "while (ok) /\\/*/.test(x); const net = require('net')\n",
+			wantRule: "network_access",
+		},
+		{
+			name:     "throw regex then require https",
+			content:  "function f(){ throw /\\/*/; } const https = require('https')\n",
+			wantRule: "network_access",
+		},
+		{
+			name:     "else regex then require https",
+			content:  "if (a) b(); else /\\/*/.test(x); const https = require('https')\n",
+			wantRule: "network_access",
+		},
+		{
+			name:     "arrow regex then require https",
+			content:  "const f = () => /\\/*/; const https = require('https')\n",
+			wantRule: "network_access",
+		},
+		{
+			name:     "block close then regex then require https",
+			content:  "if (ok) { work(); } /\\/*/.test(x); const https = require('https')\n",
+			wantRule: "network_access",
+		},
+		{
+			name:     "plain division then require https",
+			content:  "const y = a / b; const https = require('https')\n",
+			wantRule: "network_access",
+		},
+		{
+			name:     "parenthesised division then require https",
+			content:  "const y = (a + b) / 2; const https = require('https')\n",
+			wantRule: "network_access",
+		},
+		{
+			name:     "index division then require https",
+			content:  "const y = items[0] / 2; const https = require('https')\n",
+			wantRule: "network_access",
+		},
+		{
+			name:     "postfix increment division then require https",
+			content:  "let n = 0; n++ / 2; const https = require('https')\n",
+			wantRule: "network_access",
+		},
+		{
+			name:     "escaped slashes in regex then require https",
+			content:  "const re = /a\\/b\\/c/; const https = require('https')\n",
+			wantRule: "network_access",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			report := skillcheck.ScriptCheck(scriptBundle(t, map[string]string{"scripts/a.js": tc.content}))
+			if report.Passed {
+				t.Fatalf("expected %s to fire, masked text hid it (findings %+v)", tc.wantRule, report.Findings)
+			}
+			if !hasFinding(report.Findings, tc.wantRule, "scripts/a.js") {
+				t.Fatalf("findings = %+v, want %s", report.Findings, tc.wantRule)
+			}
+		})
+	}
+}
+
+// TestJavaScriptRegexGreenFixtures pins the green arm of the disambiguation:
+// regex literals, divisions and real comments stay clean.
+func TestJavaScriptRegexGreenFixtures(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"return regex alone", "function trim(p){ return /\\/*$/; }\n"},
+		{"regex with comment-like text", "const re = /return \\/\\/ not comment/; const n = 1\n"},
+		{"regex then real line comment", "if (ok) /a\\/\\/b/.test(s); // require('http')\n"},
+		{"division then real line comment", "const r = a / b // require('http')\n"},
+		{"parenthesised division", "const r = (a + b) / 2\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			report := skillcheck.ScriptCheck(scriptBundle(t, map[string]string{"scripts/a.js": tc.content}))
+			if !report.Passed || len(report.Findings) != 0 {
+				t.Fatalf("ScriptCheck = passed %v findings %+v", report.Passed, report.Findings)
+			}
+		})
+	}
+}

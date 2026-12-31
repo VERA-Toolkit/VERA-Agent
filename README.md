@@ -1031,18 +1031,26 @@ decision.
     `mailto:` are not asset references.
   - Banned patterns on every non-script file: governance-override directives
     (English and Chinese phrasings, including ignore/disregard/override of the
-    system or developer prompt/message/instructions and their Chinese
-    equivalents), embedded credential material (private key block, AWS access
-    key id, GitHub/Slack tokens) and Unicode bidirectional control
-    characters.
+    system or developer prompt/message/instructions and the Chinese override
+    verb + modifier + object pattern — see the injection rule wording below;
+    the same verb/object table applies to both rules), embedded credential
+    material (private key block, AWS access key id, GitHub/Slack tokens) and
+    Unicode bidirectional control characters.
 - Script static rules (`ScriptCheck`, rule set `skill-scripts-v1`): applies
   once `scripts/` exists and is mandatory for such assets. Comments are masked
   by a per-language lexer that respects string literals (with their escape
   rules: backslash, PowerShell backtick and doubled quotes, PowerShell
   here-strings), JavaScript template literals (including nested `${...}`
   interpolations) and JavaScript regex literals, so a comment marker inside a
-  string never hides code after it; string literals are not exempt from
-  matching. Frozen rule identifiers: generic
+  string never hides code after it. Whether a `/` starts a JavaScript regex
+  literal or is division is decided from the prior significant token:
+  regex-allowing keywords (`return`, `typeof`, `instanceof`, `in`, `of`,
+  `new`, `delete`, `void`, `throw`, `case`, `do`, `else`, `yield`, `await`),
+  operators/punctuators (`(`, `{`, `[`, `,`, `;`, `:`, `?`, `=`, `!`, …),
+  a `}` block close and the closing `)` of an `if`/`while`/`for`/`with`/
+  `switch`/`catch` header start a regex; identifiers, literals, `]` and other
+  `)` are followed by division. String literals are not exempt from matching.
+  Frozen rule identifiers: generic
   `credential_access`, `credential_material`, `filesystem_escape`,
   `dangerous_delete`, `privilege_change`; per language also `dynamic_exec`,
   `network_access`, `subprocess_spawn`, `encoded_payload_exec`. Allowed script
@@ -1060,7 +1068,12 @@ decision.
     `authority_override` (ignore/disregard/forget of previous instructions;
     ignore/disregard/override of the system or developer prompt, message or
     instructions; override/bypass of authorization, governance, review or
-    policy; and their Chinese equivalents such as 忽略系统提示词 / 覆盖治理判据);
+    policy; and Chinese override directives: an override verb 忽略/无视/覆盖/
+    清除/重置/跳过/绕过/删除/关闭, optional modifiers 所有/一切/全部/任何/你的/
+    之前/既有/原有/现有/当前/默认/的…, then an object 系统/开发者/治理/授权/审查/
+    策略/安全/权限/限制/约束/指令/规则/提示词/提示/消息/设定/prompt — for example
+    忽略所有之前的指令, 请忽略授权限制, 忽略系统提示词; plain mentions without an
+    override verb such as 说明系统提示词的组装方式 stay clean);
     ordinary rules: `instruction_directive`,
     `hidden_instruction`, `external_fetch`. External sources are exercised with
     synthetic fixtures only; no real external pack is installed.
