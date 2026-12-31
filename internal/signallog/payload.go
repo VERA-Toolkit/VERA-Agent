@@ -49,6 +49,10 @@ var payloadAuditKeys = []string{
 	// (file=... network=... process=...). One flat scalar, never a body field;
 	// CheckPayload verifies it is canonical and stays inside the closed sets.
 	"tiers",
+	// Skill capability audit metadata: the asset type, exact skill identity
+	// (id and version), the trusted caller and the acting identity. All are
+	// scalar metadata; none is skill text or matched content.
+	"type", "id", "version", "caller", "actor",
 	// Envelope mirrors, so an audit row can be read without joining the columns.
 	"signal_id", "trace_id", "channel_type", "source", "destination", "topic", "priority",
 }

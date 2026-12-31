@@ -154,6 +154,10 @@ func TestDecodeManifestStrict(t *testing.T) {
 	if _, err := skillasset.DecodeManifest([]byte("not json")); !errors.Is(err, skillasset.ErrManifestInvalid) {
 		t.Fatalf("garbage error = %v", err)
 	}
+	duplicate := []byte(`{"name":"evidence-checklist","version":"v1","name":"other","files":[{"path":"SKILL.md","sha256":"` + strings.Repeat("a", 64) + `","bytes":1}]}`)
+	if _, err := skillasset.DecodeManifest(duplicate); !errors.Is(err, skillasset.ErrManifestInvalid) {
+		t.Fatalf("duplicate key error = %v, want ErrManifestInvalid", err)
+	}
 }
 
 func TestNewBundleChecksContentAgainstManifest(t *testing.T) {

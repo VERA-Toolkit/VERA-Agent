@@ -3,6 +3,8 @@
 package skillcheck
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"sort"
 	"strings"
 	"testing"
@@ -125,5 +127,53 @@ func TestScriptExtensionsArePinned(t *testing.T) {
 		if scriptExtensions[ext] != lang {
 			t.Fatalf("extension %q maps to %q, want %q", ext, scriptExtensions[ext], lang)
 		}
+	}
+}
+
+// rulePatternSnapshot returns a digest over every frozen regex source in the
+// rule tables (script rules, injection rules and light banned rules). A change
+// to any pattern changes this digest.
+func rulePatternSnapshot() string {
+	var b strings.Builder
+	for _, rule := range scriptRuleTable {
+		b.WriteString("script|")
+		b.WriteString(rule.id)
+		b.WriteString("|")
+		b.WriteString(strings.Join(rule.langs, ","))
+		for _, pattern := range rule.patterns {
+			b.WriteString("|")
+			b.WriteString(pattern.String())
+		}
+		b.WriteString("\n")
+	}
+	for _, rule := range injectionRules {
+		b.WriteString("inject|")
+		b.WriteString(rule.id)
+		b.WriteString("|")
+		b.WriteString(rule.severity)
+		b.WriteString("|")
+		b.WriteString(rule.pattern.String())
+		b.WriteString("\n")
+	}
+	for _, rule := range lightBannedRules {
+		b.WriteString("light|")
+		b.WriteString(rule.id)
+		b.WriteString("|")
+		b.WriteString(rule.pattern.String())
+		b.WriteString("\n")
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+// TestRulePatternSnapshot pins the digest of every frozen rule pattern. This
+// is the rule-set change gate: any edit to a regex must be reflected here and
+// reviewed as a rule-set change (with the rule version note: v1 includes the
+// amendments through the third review round; a change after review records are
+// bound in the authority requires v2 and matching receipts).
+func TestRulePatternSnapshot(t *testing.T) {
+	const want = "3c4396b64cf65cf76136252254b90fb74887b537fdb94a6f35ea2af28bcc9ab1"
+	if got := rulePatternSnapshot(); got != want {
+		t.Fatalf("rule pattern snapshot = %s, want %s", got, want)
 	}
 }

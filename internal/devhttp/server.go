@@ -104,6 +104,10 @@ type Config struct {
 	// no model call is made. It is wired only from the host's explicit
 	// --title-llm opt-in and never blocks acceptance or the response.
 	Titles TitleScheduler
+	// Skills is the optional skill discovery surface (catalog and description
+	// routes only). nil (the default) registers no skill routes: the host
+	// behaves exactly as before.
+	Skills *SkillHostConfig
 	// Runs is the optional M1 turn/run seam. When nil the turn/run routes answer
 	// with a storage unknown instead of pretending to run. The development
 	// command always injects it; session-input-only tests leave it nil.
@@ -189,6 +193,9 @@ func (c Config) Validate() error {
 	if err := c.Group.validate(); err != nil {
 		return err
 	}
+	if err := c.Skills.validate(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -232,6 +239,8 @@ func newHandlerRuntime(c Config) (*handler, http.Handler, error) {
 	mux.HandleFunc("POST /sessions/{id}/inputs", h.admitInput)
 	mux.HandleFunc("POST /sessions/inputs", h.admitFirstInput)
 	mux.HandleFunc("GET /lookup", h.lookup)
+	h.registerSkillRoutes(mux, "")
+	h.registerSkillRoutes(mux, "/api")
 	h.registerRunFlowRoutes(mux, "")
 	h.registerRunFlowRoutes(mux, "/api")
 	h.registerReviewRoutes(mux, "")

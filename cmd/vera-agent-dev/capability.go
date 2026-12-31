@@ -22,6 +22,7 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/capabilitybuiltin"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/pgstore"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/skillcatalog"
 	capability "github.com/VERA-Toolkit/VERA-Capability"
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
@@ -182,4 +183,78 @@ func (h *devHost) capabilityStatusLine() string {
 // startup (a real authority, not the construction placeholder).
 func (h *devHost) capabilityGoverned() bool {
 	return h.capabilityStore != nil
+}
+
+// capabilityAssetAuthorizer adapts the authority's skill asset read port
+// (AuthorizeCapability over capability.CapabilityRef) to the neutral
+// contracts.CapabilityAssetAuthorizer the runtime consumes. Every call reads
+// the authority's current committed facts; nothing is cached here.
+type capabilityAssetAuthorizer struct{ store *capability.Store }
+
+// AuthorizeCapability implements contracts.CapabilityAssetAuthorizer.
+func (a capabilityAssetAuthorizer) AuthorizeCapability(ctx context.Context, caller contracts.TrustedCaller, ref contracts.CapabilityAssetRef, subKey string) (contracts.AssetAuthorizationDecision, error) {
+	decision, err := a.store.AuthorizeCapability(ctx, caller, capability.CapabilityRef{
+		Type:    ref.Type,
+		ID:      ref.ID,
+		Version: ref.Version,
+		Digest:  ref.Digest,
+	}, subKey)
+	if err != nil {
+		return contracts.AssetAuthorizationDecision{}, err
+	}
+	return contracts.AssetAuthorizationDecision{
+		Allowed:    decision.Allowed,
+		Reason:     decision.Reason,
+		GrantID:    decision.GrantID,
+		ReleaseID:  decision.ReleaseID,
+		ReviewID:   decision.ReviewID,
+		ObservedAt: decision.ObservedAt,
+		Ref: contracts.CapabilityAssetRef{
+			Type:    decision.Ref.Type,
+			ID:      decision.Ref.ID,
+			Version: decision.Ref.Version,
+			Digest:  decision.Ref.Digest,
+		},
+		SubKey: decision.SubKey,
+	}, nil
+}
+
+// listConfiguredSkillReleases reads the authority's skill releases (active and
+// revoked) and maps them to the runtime catalog release list. Revoked rows are
+// kept so the loader reaches the authority's own refusal; the catalog hides
+// them.
+func listConfiguredSkillReleases(ctx context.Context, store *capability.Store) ([]skillcatalog.Release, error) {
+	assets, err := store.ListSkillReleases(ctx)
+	if err != nil {
+		return nil, err
+	}
+	releases := make([]skillcatalog.Release, 0, len(assets))
+	for _, asset := range assets {
+		sourceClass, err := skillSourceClass(asset.Source)
+		if err != nil {
+			return nil, fmt.Errorf("skill %s@%s: %w", asset.Name, asset.Version, err)
+		}
+		releases = append(releases, skillcatalog.Release{
+			Ref: contracts.CapabilityAssetRef{
+				Type:    contracts.CapabilityAssetTypeSkill,
+				ID:      asset.Name,
+				Version: asset.Version,
+				Digest:  asset.BodyDigest,
+			},
+			SourceClass: sourceClass,
+			Revoked:     asset.Lifecycle == capability.LifecycleRevoked,
+		})
+	}
+	return releases, nil
+}
+
+// skillSourceClass maps the authority's closed skill source vocabulary to the
+// runtime injection source class.
+func skillSourceClass(source capability.SkillSource) (string, error) {
+	switch source {
+	case capability.SourceKindDepartment:
+		return skillcatalog.SourceClassDepartment, nil
+	default:
+		return "", fmt.Errorf("unsupported skill source %q", source)
+	}
 }

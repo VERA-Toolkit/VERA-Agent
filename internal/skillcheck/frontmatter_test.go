@@ -106,6 +106,8 @@ func TestParseFrontmatterRejectsOutsideFrozenSubset(t *testing.T) {
 		{"unterminated quote", header("name: evidence-checklist", "description: \"unterminated")},
 		{"comment line", header("name: evidence-checklist", "# comment", "description: y")},
 		{"no colon", header("name: evidence-checklist", "description y")},
+		{"inner double quote", header("name: evidence-checklist", "description: \"a \"b\" c\"")},
+		{"inner single quote", header("name: evidence-checklist", "description: 'it's'")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -320,6 +320,9 @@ func (m Manifest) Digest() (string, error) {
 // DecodeManifest parses one strict manifest document (unknown fields and
 // trailing data are rejected) and validates it.
 func DecodeManifest(data []byte) (Manifest, error) {
+	if err := checkDuplicateJSONKeys(data); err != nil {
+		return Manifest{}, fmt.Errorf("%w: %v", ErrManifestInvalid, err)
+	}
 	var m Manifest
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
@@ -415,4 +418,60 @@ func SortFiles(files []File) []File {
 	sorted := append([]File(nil), files...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
 	return sorted
+}
+
+// checkDuplicateJSONKeys walks the JSON token stream and rejects any object
+// that repeats a key at the same nesting level. encoding/json silently keeps
+// the last duplicate, which would let a manifest carry two different values
+// for one field depending on the reader.
+func checkDuplicateJSONKeys(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := walkJSONValue(decoder); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return fmt.Errorf("trailing data after manifest")
+	}
+	return nil
+}
+
+func walkJSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			key, _ := keyToken.(string)
+			if _, duplicate := seen[key]; duplicate {
+				return fmt.Errorf("duplicate JSON key %q", key)
+			}
+			seen[key] = struct{}{}
+			if err := walkJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token()
+		return err
+	case '[':
+		for decoder.More() {
+			if err := walkJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err := decoder.Token()
+		return err
+	}
+	return nil
 }

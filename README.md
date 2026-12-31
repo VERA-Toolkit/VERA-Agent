@@ -849,7 +849,7 @@ PostgreSQL fails startup before the listener opens. The SQLite bootstrap path
 never attaches the authority: a text-only host without tool surfaces may start
 and logs `capability: NOT GOVERNED (tool surfaces disabled; reason=...)`; a
 tool-flag host on SQLite fails startup. A governed host logs
-`capability: governed (mode=required, schema=2, releases=7)`.
+`capability: governed (mode=required, schema=3, releases=7)`.
 
 Schema migration and operator seeding (explicit, never automatic review or
 grant):
@@ -963,12 +963,18 @@ facts in the legacy test path remain process-local (durable EJ facts are
 unchanged); the compiled manifest digest is not binary attestation; `shell`
 requires both its host grant/tier/policy and a capability grant.
 
-## Skill asset format, content rules and verified storage (internal/skillasset + internal/skillcheck, not wired into the runtime)
+## Skill assets: format, rules, store, catalog/loader, assembly and audit (default off)
 
-This repository carries the pure building blocks for reviewed skill assets.
-They are additive packages with no call site yet: no runtime path, tool surface,
-prompt assembly or startup switch reads them, so behavior with existing
-configurations is unchanged.
+This section describes the skill subsystem. It is default off: with the
+development host started without `--skills=on` (the default `off`) there is no
+skill route, no skill loader and no skill block in any request, so every
+existing behavior and request byte is unchanged. When enabled the subsystem
+spans `internal/skillasset` (format, manifest, content-addressed store),
+`internal/skillcheck` (deterministic content rules), `internal/skillcatalog`
+(catalog, description and the controlled loader), `internal/skillassembly`
+(bounded block content and text), `internal/skillaudit` (signal_log audit sink)
+and the assembly-layer seams in `kernel/runflow`, `internal/managedcall` and
+`internal/devhttp`.
 
 ### Asset format and manifest (internal/skillasset)
 
@@ -1093,10 +1099,96 @@ allowlist is frozen and pinned by tests (`rules_internal_test.go`,
 `validate_test.go`); changing any of them is a rule-set change that requires
 independent review and explicit approval before it ships.
 
-Not in this increment: loader/catalog/progressive disclosure, context block
-assembly and annotation, review/authorization/revocation/audit wiring
-(`signal_log`), runtime feature switch, real provider runs and real external
-sources.
+Findings policy: any light-review or script-rule finding rejects the asset
+(`rules_rejected`); v1 has no accept-with-reasons path. Rule version note: the
+`-v1` rule sets include the corrections of the review rounds; a further rule
+change after review records are bound in the authority requires new rule
+version identifiers and matching receipts.
+
+### Discovery, description and controlled loading (internal/skillcatalog)
+
+- Three disclosure levels, kept separate: `ListSkills` returns directory rows
+  only (exact ref, name, short description cut to 160 bytes, source level);
+  `DescribeSkill` returns frontmatter metadata, manifest file paths and
+  `has_scripts` on demand; `LoadSkill` is the only path that returns skill text
+  and it always goes through the authority. Being listed is not being loadable.
+- `Loader.LoadSkill` pipeline (every step fail-closed, every outcome audited):
+  1. validate the exact request (asset ref; `sub_key == skill:<id>`);
+  2. the release must be configured with a known source class and freshness;
+  3. `AuthorizeCapability` reads the authority's current committed facts for
+     the host-trusted caller (subject, roles and the trusted turn scope filled
+     by the runtime) — no cached decision: a revoked release, missing review or
+     missing grant is refused at the next load with the authority's reason
+     (`review_missing`, `review_rejected`, `release_revoked`, `grant_missing`,
+     ...); an authority error or a malformed allow is
+     `authorization_unavailable`;
+  4. retrieve the asset by digest from the verified store (any mismatch or
+     unreachable store is `asset_unavailable`; the store records the refusal);
+  5. the verified manifest identity must equal the requested id/version
+     (`identity_mismatch`);
+  6. the deterministic rules run again on the retrieved bundle
+     (`rules_rejected`, with the finding rule identifiers as metadata);
+  7. the injection gate runs (`injection_quarantine` for a high finding on an
+     external source; department sources are annotated only);
+  8. `BuildContent` bounds the content (`asset_too_large_for_context` when
+     SKILL.md exceeds 12 KiB);
+  9. the admitted load is returned only after its audit record is written
+     (`audit_unavailable` otherwise).
+- Loading grants no tool or script permission: the loader authorizes only the
+  exact `skill:<id>` sub_key, scripts are listed by path only and never inlined
+  or executed; the static rule layer is not a sandbox.
+- Catalog hides revoked releases; the loader keeps them configured so the
+  authority decides the refusal with `release_revoked`.
+
+### Context block assembly (internal/skillassembly + kernel/runflow + internal/managedcall)
+
+- Limits: `MaxEntryBytes` 12 KiB for SKILL.md (larger entries are refused, not
+  truncated mid-document); `MaxBlockBytes` 16 KiB for the rendered body
+  (SKILL.md plus `references/**` in manifest order while they fit, then an
+  explicit `[references omitted: skill block size limit reached]` marker).
+- `kernel/runflow` loads each host-configured skill (`Config.SkillLoader`,
+  `Config.SkillCaller`, `Config.SkillRequests`) at every model round with the
+  trusted caller and the trusted turn scope; a refused or failed load adds no
+  block. Blocks already assembled into earlier rounds are never rewritten or
+  withdrawn (revocation takes effect at the next load).
+- `GenerateRequest.SkillBlocks` is empty by default and then the request bytes
+  are identical to before. Each block is rendered by `managedcall` as one
+  assistant-role content block appended after the user message and compaction
+  notes (never system), labelled with `skill_id`, `version`, `digest`,
+  `source_level`, `freshness`, `low_trust`, the script paths (paths only) and
+  closed by `[/skill block]`. `systemPromptV1` bytes are pinned by a test hash
+  and remain the only system message even when skill text contains override
+  instructions.
+
+### Audit wiring (internal/skillaudit + internal/signallog)
+
+- `skillaudit.Sink` implements `contracts.AuditSink` and
+  `skillasset.RejectionRecorder`: every load decision and every asset refusal is
+  written to the existing append-only `signal_log` through the closed payload
+  writer. Payload metadata: event, outcome, decision, kind/type, id, version,
+  digest, caller, actor, reason, scope, target, status (operation) and content
+  length; never skill text or matched content. The signal_log whitelist gained
+  exactly the five skill metadata keys `type`, `id`, `version`, `caller`,
+  `actor` (guard change, pinned by tests); no new table or schema.
+- A refused load is still returned when its audit write fails (the error is
+  joined); an admitted load without its audit row is not returned.
+
+### Development host surface (`--skills`)
+
+- `--skills=off|on` (default `off`), `--skill-asset-root` (absolute asset store
+  root), repeatable `--skill-apply=<id>@<version>#sha256:<64 hex>` (exact
+  identity applied to every model round).
+- `--skills=on` requires the governed capability authority
+  (`VERA_AGENT_CAPABILITY_MODE=required` with a PostgreSQL capability store) and
+  the signal_log audit seam; it fails startup otherwise. The applied selectors
+  must exist as skill releases in the authority.
+- Read-only discovery routes: `GET /skills` (directory rows) and
+  `GET /skills/{id}/{version}` (metadata detail); neither returns body text.
+
+Not in this increment: real provider runs with a skill, the full rejection-arm
+matrix, real external skill installation, runtime hot upgrade/downgrade,
+automatic withdrawal of already-injected content, and HTTP surface
+authentication beyond the development access file.
 
 ## Limits and non-goals
 
@@ -1131,8 +1223,11 @@ internal/
   shelltool/           # SL1-b 有界 shell 工具：argv 结构判定、写域 cwd、sandbox spec 装配
   sandbox/             # SL1-b 沙箱 seam：一次性 podman 容器、输出上限、kill/清理/sweep、失败分类
   execpolicy/          # SL1-b 执行权限档位：三轴闭集、单一判定函数、8 类拒因、审计事件、保障声明
-  skillasset/          # 技能资产格式：清单、规范化 digest、内容寻址验证存储、隔离记录（纯逻辑，未接运行时）
-  skillcheck/          # 技能内容规则：轻检、脚本静态规则集、注入规则、评审回执（纯函数）
+  skillasset/          # skill asset format: manifest, canonical digest, verified content-addressed store, quarantine records
+  skillcheck/          # skill content rules: light review, script rule set, injection rules, review receipt (pure functions)
+  skillcatalog/        # skill discovery (catalog/description) and the controlled loader (authorize, verify, rules, audit)
+  skillassembly/       # bounded skill content and rendered block text (frozen limits, truncation marker)
+  skillaudit/          # signal_log audit sink: skill load decisions and asset refusal records (metadata only)
   tools/               # 只读工具
 group/                 # 阶段 3 组运行时：GroupComm、确定性主管、runflow worker（顶层公开包）
 components/

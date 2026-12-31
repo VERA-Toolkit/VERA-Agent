@@ -210,6 +210,7 @@ func TestPayloadRulesAreFixed(t *testing.T) {
 		"session_id", "turn_id",
 		"code", "axis", "target", "scope", "decision", "audit_event_id", "escalation", "enforcement",
 		"tiers",
+		"type", "id", "version", "caller", "actor",
 		"signal_id", "trace_id", "channel_type", "source", "destination", "topic", "priority",
 	}
 	if len(payloadAuditKeys) != len(wantKeys) {

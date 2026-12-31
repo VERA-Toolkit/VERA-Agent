@@ -150,6 +150,11 @@ func Inspect(bundle skillasset.Bundle, source Source) (InjectionDecision, error)
 	if err := validateSource(source); err != nil {
 		return InjectionDecision{}, err
 	}
+	verified, err := revalidateBundle(bundle)
+	if err != nil {
+		return InjectionDecision{}, err
+	}
+	bundle = verified
 	freshness := source.Freshness
 	if freshness == "" {
 		freshness = FreshnessCurrent

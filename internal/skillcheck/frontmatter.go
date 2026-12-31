@@ -135,6 +135,11 @@ func parseFrontmatterScalar(raw string) (string, error) {
 			return "", fmt.Errorf("unterminated quoted value")
 		}
 		value = value[1 : len(value)-1]
+		// The frozen subset has no escape sequences: an inner quote character
+		// would be read differently by a full YAML parser, so it is refused.
+		if strings.ContainsRune(value, rune(quote)) {
+			return "", fmt.Errorf("quoted value contains the quote character (no escapes in the frozen subset)")
+		}
 	} else if strings.ContainsAny(value[:1], "[{|>&*!%@`]") {
 		return "", fmt.Errorf("value uses a YAML construct outside the frozen scalar subset")
 	}
