@@ -57,6 +57,16 @@ func runCapability(args []string) int {
 		return runCapabilityRevokeGrant(args[1:])
 	case "revoke-release":
 		return runCapabilityRevokeRelease(args[1:])
+	case "skill-put":
+		return runCapabilitySkillPut(args[1:])
+	case "skill-register":
+		return runCapabilitySkillRegister(args[1:])
+	case "skill-review":
+		return runCapabilitySkillReview(args[1:])
+	case "skill-grant":
+		return runCapabilitySkillGrant(args[1:])
+	case "skill-revoke-release":
+		return runCapabilitySkillRevokeRelease(args[1:])
 	case "-h", "--help", "help":
 		capabilityUsage()
 		return 0
@@ -68,7 +78,7 @@ func runCapability(args []string) int {
 }
 
 func capabilityUsage() {
-	fmt.Fprintln(os.Stderr, "usage: vera-agent-maintain capability <migrate|seed|review|grant|revoke-grant|revoke-release> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: vera-agent-maintain capability <migrate|seed|review|grant|revoke-grant|revoke-release|skill-put|skill-register|skill-review|skill-grant|skill-revoke-release> [flags]")
 	fmt.Fprintf(os.Stderr, "the PostgreSQL DSN is read from %s\n", dsnEnv)
 }
 

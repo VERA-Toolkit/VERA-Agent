@@ -345,3 +345,44 @@ func remove(t *testing.T, path string) {
 		t.Fatalf("remove %s: %v", path, err)
 	}
 }
+
+// TestStorePersistsAcrossStoreRestart proves the content-addressed store is
+// durable on disk: a fresh Store on the same root (a process restart) returns
+// the same verified bundle, and tampering after the restart is still refused.
+func TestStorePersistsAcrossStoreRestart(t *testing.T) {
+	recorderA := &fakeRecorder{}
+	storeA, root := newTestStore(t, recorderA)
+	bundle := loadValid(t)
+	digest, err := storeA.Put(bundle)
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	// A new Store instance on the same root models a process restart: no
+	// in-memory state carries over.
+	recorderB := &fakeRecorder{}
+	storeB, err := skillasset.NewStore(root, skillasset.WithRejectionRecorder(recorderB), skillasset.WithClock(fixedClock))
+	if err != nil {
+		t.Fatalf("NewStore after restart: %v", err)
+	}
+	got, err := storeB.Get(digest)
+	if err != nil {
+		t.Fatalf("Get after restart: %v", err)
+	}
+	if got.Digest != bundle.Digest || got.Manifest.Name != testName {
+		t.Fatalf("Get after restart returned %+v", got.Manifest)
+	}
+	for path, want := range bundle.Files {
+		if string(got.Files[path]) != string(want) {
+			t.Fatalf("content differs after restart for %s", path)
+		}
+	}
+	// Tampering after the restart is still refused and recorded.
+	writeFile(t, filepath.Join(storedDir(root, digest), "files", "references", "checklist.md"),
+		"# Checklist\n\nTampered after restart.\n")
+	if _, err := storeB.Get(digest); !errors.Is(err, skillasset.ErrDigestMismatch) {
+		t.Fatalf("Get after restart + tamper error = %v, want %v", err, skillasset.ErrDigestMismatch)
+	}
+	if len(recorderB.records) != 1 || recorderB.records[0].Reason != "size_mismatch" {
+		t.Fatalf("rejection records after restart = %+v", recorderB.records)
+	}
+}

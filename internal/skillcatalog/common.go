@@ -135,7 +135,9 @@ func ShortenDescription(description string) string {
 	if len(compact) <= MaxShortDescriptionBytes {
 		return compact
 	}
-	cut := MaxShortDescriptionBytes
+	// The ellipsis counts toward the byte bound: the returned description is
+	// never longer than MaxShortDescriptionBytes.
+	cut := MaxShortDescriptionBytes - len("…")
 	for cut > 0 && !utf8.RuneStart(compact[cut]) {
 		cut--
 	}

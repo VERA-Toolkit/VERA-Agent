@@ -34,6 +34,36 @@ func (l *skillApplyList) Set(value string) error {
 	return nil
 }
 
+// skillFlagOn reports whether the operator opted in to the skill subsystem
+// with --skills=on (the default is off).
+func skillFlagOn(opts *devFlags) bool {
+	if opts == nil || opts.skills == nil {
+		return false
+	}
+	return strings.TrimSpace(*opts.skills) == skillsModeOn
+}
+
+// skillFlagsIgnoredWarning returns the startup warning shown when skill-only
+// flags were given while the subsystem stays off, so a forgotten --skills=on
+// is visible instead of silently yielding skill-less turns.
+func skillFlagsIgnoredWarning(opts *devFlags) string {
+	if opts == nil {
+		return ""
+	}
+	root := ""
+	if opts.skillAssetRoot != nil {
+		root = strings.TrimSpace(*opts.skillAssetRoot)
+	}
+	applied := 0
+	if opts.skillApply != nil {
+		applied = len(*opts.skillApply)
+	}
+	if root == "" && applied == 0 {
+		return ""
+	}
+	return "skills: --skills=off ignores --skill-asset-root/--skill-apply (skill subsystem disabled; pass --skills=on to enable)"
+}
+
 // devSkillHost is the optional skill subsystem of the development host:
 // content-addressed asset store, discovery catalog, controlled loader and the
 // signal_log audit sink. It is off by default: with --skills=off there is no
@@ -109,6 +139,9 @@ func (h *devHost) initSkills(ctx context.Context, opts *devFlags) int {
 	mode := strings.TrimSpace(*opts.skills)
 	switch mode {
 	case "", skillsModeOff:
+		if warning := skillFlagsIgnoredWarning(opts); warning != "" {
+			fmt.Fprintln(os.Stderr, warning)
+		}
 		return 0
 	case skillsModeOn:
 	default:
@@ -192,16 +225,22 @@ func (h *devHost) buildSkillHost(ctx context.Context, root string, audit *skilla
 }
 
 // selectorsKnown refuses a startup selector that is not a skill release known
-// to the authority, so a typo cannot silently yield skill-less turns.
+// to the authority or whose digest differs from the authority's release
+// digest, so a typo or a stale selector cannot silently yield skill-less turns
+// (or bind a different asset than the reviewed release).
 func selectorsKnown(requests []contracts.SkillLoadRequest, releases []skillcatalog.Release) error {
-	known := make(map[string]struct{}, len(releases))
+	known := make(map[string]string, len(releases))
 	for _, release := range releases {
-		known[release.Ref.ID+"@"+release.Ref.Version] = struct{}{}
+		known[release.Ref.ID+"@"+release.Ref.Version] = release.Ref.Digest
 	}
 	for _, request := range requests {
 		key := request.Ref.ID + "@" + request.Ref.Version
-		if _, ok := known[key]; !ok {
+		digest, ok := known[key]
+		if !ok {
 			return fmt.Errorf("selector %s is not a configured skill release in the authority", key)
+		}
+		if digest != request.Ref.Digest {
+			return fmt.Errorf("selector %s digest %s does not match the configured release digest %s", key, request.Ref.Digest, digest)
 		}
 	}
 	return nil
