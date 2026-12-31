@@ -494,7 +494,7 @@ func TestProjectionUnknownSemanticsFailExplicitly(t *testing.T) {
 	}{
 		{"unknown-completed-field", started + testFrame("call.completed", testEventData(call, "call.completed", map[string]any{"finish_reason": "stop", "future_field": true})), false, "protocol_error"},
 		{"unknown-event-type", started + testFrame("reasoning.summary", testEventData(call, "reasoning.summary", map[string]any{"delta": "x"})) + testCompletedFrame(call), true, "protocol_error"},
-		{"unknown-usage-detail", started + testFrame("call.completed", testEventData(call, "call.completed", map[string]any{"finish_reason": "stop", "usage": map[string]any{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2, "completion_tokens_details": map[string]any{"reasoning_tokens": 1, "future": 2}}})), true, "protocol_error"},
+		{"unknown-usage-field", started + testFrame("call.completed", testEventData(call, "call.completed", map[string]any{"finish_reason": "stop", "usage": map[string]any{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2, "future": 2}})), true, "protocol_error"},
 		{"reasoning-content-on-failed", started + testFrame("call.failed", testEventData(call, "call.failed", map[string]any{"error": map[string]string{"code": "provider_error", "message": "x"}, "reasoning_content": "x"})), true, "protocol_error"},
 		{"server-tool-field-on-completed", started + testFrame("call.completed", testEventData(call, "call.completed", map[string]any{"finish_reason": "stop", "server_tool_calls": []any{}})), true, "protocol_error"},
 		{"diagnostics-on-completed", started + testFrame("call.completed", testEventData(call, "call.completed", map[string]any{"finish_reason": "stop", "diagnostics": []any{map[string]any{"path": "$.x", "length": 1, "sha256": strings.Repeat("a", 64)}}})), true, "protocol_error"},
@@ -640,6 +640,130 @@ func TestInterruptedCarriesReportedUsageAndModelFacts(t *testing.T) {
 	if err == nil || runflow.ModelErrorReason(err) != "aborted" || result.Usage != nil ||
 		result.UsageStatus != runflow.UsageStatusUnsettled {
 		t.Fatalf("interrupted without facts = %+v, %v; want unsettled/no usage with aborted reason", result, err)
+	}
+}
+
+func TestUsageVendorBreakdownDecodeTolerated(t *testing.T) {
+	call := testCall(testRunID)
+	started := testStartedFrame(call)
+	completedWithUsage := func(usage map[string]any) string {
+		return started + testFrame("call.completed", testEventData(call, "call.completed", map[string]any{"finish_reason": "stop", "usage": usage}))
+	}
+	baseUsage := func(details map[string]any) map[string]any {
+		return map[string]any{
+			"prompt_tokens": 10, "completion_tokens": 7, "total_tokens": 17,
+			"completion_tokens_details": details,
+		}
+	}
+
+	t.Run("safety-zero-preserved", func(t *testing.T) {
+		projection, err := readDispatchStreamWithReasoning(strings.NewReader(completedWithUsage(baseUsage(map[string]any{"reasoning_tokens": 0, "safety_tokens": 0}))), call, true, nil)
+		if err != nil {
+			t.Fatalf("readDispatchStreamWithReasoning: %v", err)
+		}
+		if !projection.UsageReported || projection.Usage.CompletionTokensDetails == nil {
+			t.Fatalf("usage details missing: %+v", projection.Usage)
+		}
+		details := projection.Usage.CompletionTokensDetails
+		if details.SafetyTokens == nil || *details.SafetyTokens != 0 {
+			t.Fatalf("safety_tokens = %v; want explicit zero preserved", details.SafetyTokens)
+		}
+		if details.ReasoningTokens == nil || *details.ReasoningTokens != 0 {
+			t.Fatalf("reasoning_tokens = %v; want explicit zero preserved", details.ReasoningTokens)
+		}
+	})
+
+	t.Run("safety-positive-not-added-to-totals", func(t *testing.T) {
+		projection, err := readDispatchStreamWithReasoning(strings.NewReader(completedWithUsage(baseUsage(map[string]any{"reasoning_tokens": 4, "safety_tokens": 7}))), call, true, nil)
+		if err != nil {
+			t.Fatalf("readDispatchStreamWithReasoning: %v", err)
+		}
+		details := projection.Usage.CompletionTokensDetails
+		if details == nil || details.SafetyTokens == nil || *details.SafetyTokens != 7 {
+			t.Fatalf("safety_tokens = %+v; want 7", details)
+		}
+		if *projection.Usage.CompletionTokens != 7 || *projection.Usage.TotalTokens != 17 {
+			t.Fatalf("usage totals = %+v; breakdown must not be added", projection.Usage)
+		}
+	})
+
+	t.Run("unknown-vendor-detail-keys-tolerated", func(t *testing.T) {
+		usage := baseUsage(map[string]any{"reasoning_tokens": 2, "audio_tokens": 3, "future_completion_breakdown": 9})
+		usage["prompt_tokens_details"] = map[string]any{"cached_tokens": 1, "audio_tokens": 4, "future_prompt_breakdown": 8}
+		projection, err := readDispatchStreamWithReasoning(strings.NewReader(completedWithUsage(usage)), call, true, nil)
+		if err != nil {
+			t.Fatalf("unknown vendor breakdown rejected: %v", err)
+		}
+		details := projection.Usage.CompletionTokensDetails
+		if details == nil || details.ReasoningTokens == nil || *details.ReasoningTokens != 2 || details.SafetyTokens != nil {
+			t.Fatalf("completion details = %+v; want reasoning=2 and absent safety", details)
+		}
+		prompt := projection.Usage.PromptTokensDetails
+		if prompt == nil || prompt.CachedTokens == nil || *prompt.CachedTokens != 1 {
+			t.Fatalf("prompt details = %+v; want cached=1", prompt)
+		}
+	})
+
+	t.Run("absent-safety-key-is-nil", func(t *testing.T) {
+		projection, err := readDispatchStreamWithReasoning(strings.NewReader(completedWithUsage(baseUsage(map[string]any{"reasoning_tokens": 2}))), call, true, nil)
+		if err != nil {
+			t.Fatalf("readDispatchStreamWithReasoning: %v", err)
+		}
+		details := projection.Usage.CompletionTokensDetails
+		if details == nil || details.SafetyTokens != nil {
+			t.Fatalf("safety_tokens = %+v; want nil when absent", details)
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		usage map[string]any
+	}{
+		{"unknown-top-level-usage-key-fails", map[string]any{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2, "future": 2}},
+		{"wrong-typed-known-detail-key-fails", baseUsage(map[string]any{"safety_tokens": "many"})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := readDispatchStreamWithReasoning(strings.NewReader(completedWithUsage(tc.usage)), call, true, nil)
+			if err == nil || !errors.Is(err, errProtocol) {
+				t.Fatalf("err = %v; want protocol error", err)
+			}
+		})
+	}
+}
+
+func TestUsageVendorBreakdownAdapterProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		details map[string]any
+	}{
+		{"safety-zero", map[string]any{"reasoning_tokens": 2, "safety_tokens": 0}},
+		{"safety-positive", map[string]any{"reasoning_tokens": 2, "safety_tokens": 7}},
+		{"unknown-vendor-keys", map[string]any{"reasoning_tokens": 2, "audio_tokens": 3, "future_breakdown": 9}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := managedtest.New()
+			defer router.Close()
+			router.Configure(managedtest.Scenario{Usage: map[string]any{
+				"prompt_tokens": 10, "completion_tokens": 7, "total_tokens": 17,
+				"prompt_tokens_details":     map[string]any{"cached_tokens": 4, "future_prompt_breakdown": 8},
+				"completion_tokens_details": tc.details,
+				"prompt_cache_hit_tokens":   4, "prompt_cache_miss_tokens": 6,
+			}})
+			result, err, _ := runAdapter(t, router, thinkingRequest(testRunID, enabledSnapshot(runflow.ReasoningEffortLow)))
+			if err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			if result.UsageStatus != runflow.UsageStatusReported || result.Usage == nil {
+				t.Fatalf("usage status = %q / %+v; want reported", result.UsageStatus, result.Usage)
+			}
+			u := result.Usage
+			if u.PromptTokens == nil || *u.PromptTokens != 10 || u.CompletionTokens == nil || *u.CompletionTokens != 7 ||
+				u.TotalTokens == nil || *u.TotalTokens != 17 || u.ReasoningTokens == nil || *u.ReasoningTokens != 2 ||
+				u.CachedTokens == nil || *u.CachedTokens != 4 || u.PromptCacheHitTokens == nil || *u.PromptCacheHitTokens != 4 ||
+				u.PromptCacheMissTokens == nil || *u.PromptCacheMissTokens != 6 {
+				t.Fatalf("usage = %+v; counts must match reported projection", u)
+			}
+		})
 	}
 }
 

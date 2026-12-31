@@ -213,25 +213,57 @@ type toolCallJSON struct {
 // eventUsageJSON mirrors the provider usage the Router may report. Pointer
 // fields keep "not reported" distinct from a reported zero: a missing token
 // count is unknown and is never silently turned into 0. CachedTokens is itself
-// optional because prompt_tokens_details is optional in the projection.
+// optional because prompt_tokens_details is optional in the projection. The
+// top-level usage object stays strict: an unknown usage key is a protocol
+// error rather than a silently ignored field.
 type eventUsageJSON struct {
 	PromptTokens        *int64                   `json:"prompt_tokens"`
 	CompletionTokens    *int64                   `json:"completion_tokens"`
 	TotalTokens         *int64                   `json:"total_tokens"`
 	PromptTokensDetails *promptTokensDetailsJSON `json:"prompt_tokens_details,omitempty"`
-	// CompletionTokensDetails carries reasoning_tokens, a breakdown of
-	// completion_tokens (never added to completion or total again).
+	// CompletionTokensDetails carries reasoning_tokens and vendor breakdowns
+	// such as safety_tokens. Every breakdown is already included in the
+	// reported completion/total counts and is never added again.
 	CompletionTokensDetails *completionTokensDetailsJSON `json:"completion_tokens_details,omitempty"`
 	PromptCacheHitTokens    *int64                       `json:"prompt_cache_hit_tokens,omitempty"`
 	PromptCacheMissTokens   *int64                       `json:"prompt_cache_miss_tokens,omitempty"`
 }
 
+// promptTokensDetailsJSON and completionTokensDetailsJSON are open objects:
+// providers add vendor breakdown keys inside them that are already included in
+// the reported counts. Known keys keep pointer presence; unknown keys are
+// tolerated without being folded into any total.
 type promptTokensDetailsJSON struct {
 	CachedTokens *int64 `json:"cached_tokens"`
 }
 
+func (d *promptTokensDetailsJSON) UnmarshalJSON(data []byte) error {
+	var known struct {
+		CachedTokens *int64 `json:"cached_tokens"`
+	}
+	if err := json.Unmarshal(data, &known); err != nil {
+		return err
+	}
+	d.CachedTokens = known.CachedTokens
+	return nil
+}
+
 type completionTokensDetailsJSON struct {
 	ReasoningTokens *int64 `json:"reasoning_tokens"`
+	SafetyTokens    *int64 `json:"safety_tokens,omitempty"`
+}
+
+func (d *completionTokensDetailsJSON) UnmarshalJSON(data []byte) error {
+	var known struct {
+		ReasoningTokens *int64 `json:"reasoning_tokens"`
+		SafetyTokens    *int64 `json:"safety_tokens"`
+	}
+	if err := json.Unmarshal(data, &known); err != nil {
+		return err
+	}
+	d.ReasoningTokens = known.ReasoningTokens
+	d.SafetyTokens = known.SafetyTokens
+	return nil
 }
 
 // projectedUsageValue reads one optional projected token count. A missing
