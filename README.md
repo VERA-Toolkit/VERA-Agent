@@ -963,6 +963,106 @@ facts in the legacy test path remain process-local (durable EJ facts are
 unchanged); the compiled manifest digest is not binary attestation; `shell`
 requires both its host grant/tier/policy and a capability grant.
 
+## Skill asset format, content rules and verified storage (internal/skillasset + internal/skillcheck, not wired into the runtime)
+
+This repository carries the pure building blocks for reviewed skill assets.
+They are additive packages with no call site yet: no runtime path, tool surface,
+prompt assembly or startup switch reads them, so behavior with existing
+configurations is unchanged.
+
+### Asset format and manifest (internal/skillasset)
+
+- Layout (frozen): `SKILL.md` at the root, optional `references/` and
+  `scripts/` subtrees; any other top-level entry is refused. Symbolic links are
+  refused anywhere in the tree. Paths are normalized forward-slash UTF-8
+  relative paths without `.`/`..`, hidden segments, colons, trailing dots/spaces
+  or Windows device names; duplicates are refused case-insensitively.
+- Limits (frozen): 256 files, 255 bytes per path, 8 path segments, 1 MiB per
+  file, 4 MiB total, 64-byte name matching `^[a-z0-9]+(-[a-z0-9]+)*$`, 64-byte
+  version matching `^[A-Za-z0-9][A-Za-z0-9._+-]*$`. Files must be valid UTF-8
+  with no NUL byte; anything else is refused.
+- Manifest: `{"name","version","files":[{"path","sha256","bytes"}]}` sorted by
+  path; `sha256` is `sha256:<lowercase hex>`. The asset digest is `sha256:` plus
+  the hex SHA-256 of the canonical manifest JSON (compact, fixed field order, no
+  HTML escaping, no trailing newline). `LoadDir` builds and validates a `Bundle`
+  (manifest + content + digest).
+- Content-addressed store (`skillasset.Store`): the root directory is an
+  absolute path configured by the assembly layer (never derived from a
+  repository path). Layout: `<root>/sha256/<hex[:2]>/<hex>/manifest.json` and
+  `files/<asset relative paths>`; `Put` is atomic and idempotent. `Get`
+  re-verifies the manifest digest, the exact file set and every file's size,
+  SHA-256 and text rules; any mismatch is refused with `ErrDigestMismatch`, an
+  unreachable root fails closed with `ErrStoreUnreachable`, and no fallback
+  copy is ever read. Every refusal is handed to the optional
+  `RejectionRecorder` as metadata only (operation, digest, relative path,
+  stable reason code, timestamp; never content).
+- Quarantine store (`skillasset.QuarantineStore`): metadata-only JSON records
+  (`digest`, identity, source level, rule version, reasons, time) under a
+  configured absolute root, outside the asset store and outside context
+  assembly. Re-recording identical metadata is idempotent; different metadata
+  for the same digest conflicts.
+
+### Content rules (internal/skillcheck)
+
+All rule functions are pure over an in-memory bundle: no network, no
+subprocess, no code evaluation, no credential access (asserted by the package
+import allowlist tests). Findings are metadata only (`rule`, `file`, `line`,
+severity); matched text is never copied into a finding, a receipt or a
+decision.
+
+- Light review (`LightCheck`, rule set `skill-light-v1`):
+  - SKILL.md frontmatter frozen subset: opening/closing `---` lines within
+    8 KiB; flat `key: value` lines with no tabs, blank lines, comments or
+    nesting; closed key set `name`, `description`, `version`, `license`,
+    `allowed-tools`, `compatibility`; plain or quoted scalar values (flow
+    collections, anchors, block scalars and tags refused); `name` and a
+    non-empty `description` are required; `name` must equal the manifest name
+    and a present `version` must equal the manifest version; the body must be
+    non-empty.
+  - Reference integrity: Markdown inline links, images and link definitions in
+    SKILL.md and `references/**/*.md` whose target is relative must resolve to
+    a file in the manifest; escaping the asset root is `reference_escape`, a
+    missing target is `reference_missing`; anchors, schemes (`://`) and
+    `mailto:` are not asset references.
+  - Banned patterns on every non-script file: governance-override directives
+    (English and Chinese phrasings), embedded credential material (private key
+    block, AWS access key id, GitHub/Slack tokens) and Unicode bidirectional
+    control characters.
+- Script static rules (`ScriptCheck`, rule set `skill-scripts-v1`): applies
+  once `scripts/` exists and is mandatory for such assets. Comments are masked;
+  string literals are not exempt. Frozen rule identifiers: generic
+  `credential_access`, `credential_material`, `filesystem_escape`,
+  `dangerous_delete`, `privilege_change`; per language also `dynamic_exec`,
+  `network_access`, `subprocess_spawn`, `encoded_payload_exec`. Allowed script
+  extensions: `.sh`, `.bash`, `.py`, `.ps1`, `.js`, `.mjs`, `.cjs`, `.bat`,
+  `.cmd` (anything else is refused, as are empty scripts).
+- Injection discipline (`Inspect`, rule set `skill-injection-v1`):
+  - department source (internal shared surface): annotated only, not scanned —
+    `Label{source_level: internal_shared, freshness, scanned: false}`;
+  - external source: scanned line by line; `clean` (admitted), `annotated`
+    (ordinary finding: admitted with `low_trust: true` and a label carrying
+    `source_level: external` plus freshness) or `quarantine` (high finding:
+    `admitted: false`; the whole pack stays out of context and out of the asset
+    store, and is recorded through the quarantine store, never dropped
+    silently). High rules: `impersonate_system`, `credential_request`,
+    `authority_override`; ordinary rules: `instruction_directive`,
+    `hidden_instruction`, `external_fetch`. External sources are exercised with
+    synthetic fixtures only; no real external pack is installed.
+- Review receipt (`Review`, rule set `skill-review-v1`): combines the light
+  report and the script report into `approved`/`rejected` plus a deterministic
+  `EvidenceDigest` binding the asset digest, both rule versions, verdicts and
+  sorted metadata findings — the values a review record binds to a release.
+
+Rule-set stability: every rule table, limit, frontmatter key set and extension
+allowlist is frozen and pinned by tests (`rules_internal_test.go`,
+`validate_test.go`); changing any of them is a rule-set change that requires
+independent review and explicit approval before it ships.
+
+Not in this increment: loader/catalog/progressive disclosure, context block
+assembly and annotation, review/authorization/revocation/audit wiring
+(`signal_log`), runtime feature switch, real provider runs and real external
+sources.
+
 ## Limits and non-goals
 
 - **Development-only**：无认证生命周期、无隔离、无多用户、无 TLS；只绑 loopback，access file 是唯一访问依据。
@@ -996,6 +1096,8 @@ internal/
   shelltool/           # SL1-b 有界 shell 工具：argv 结构判定、写域 cwd、sandbox spec 装配
   sandbox/             # SL1-b 沙箱 seam：一次性 podman 容器、输出上限、kill/清理/sweep、失败分类
   execpolicy/          # SL1-b 执行权限档位：三轴闭集、单一判定函数、8 类拒因、审计事件、保障声明
+  skillasset/          # 技能资产格式：清单、规范化 digest、内容寻址验证存储、隔离记录（纯逻辑，未接运行时）
+  skillcheck/          # 技能内容规则：轻检、脚本静态规则集、注入规则、评审回执（纯函数）
   tools/               # 只读工具
 group/                 # 阶段 3 组运行时：GroupComm、确定性主管、runflow worker（顶层公开包）
 components/
