@@ -53,6 +53,9 @@ var payloadAuditKeys = []string{
 	// (id and version), the trusted caller and the acting identity. All are
 	// scalar metadata; none is skill text or matched content.
 	"type", "id", "version", "caller", "actor",
+	// MCP capability audit metadata: the pinned server release identity. Only
+	// scalar metadata; never arguments, results, instructions, tokens or secrets.
+	"server_id", "server_version",
 	// Envelope mirrors, so an audit row can be read without joining the columns.
 	"signal_id", "trace_id", "channel_type", "source", "destination", "topic", "priority",
 }

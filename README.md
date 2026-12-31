@@ -849,7 +849,7 @@ PostgreSQL fails startup before the listener opens. The SQLite bootstrap path
 never attaches the authority: a text-only host without tool surfaces may start
 and logs `capability: NOT GOVERNED (tool surfaces disabled; reason=...)`; a
 tool-flag host on SQLite fails startup. A governed host logs
-`capability: governed (mode=required, schema=3, releases=7)`.
+`capability: governed (mode=required, schema=4, releases=7)`.
 
 Schema migration and operator seeding (explicit, never automatic review or
 grant):

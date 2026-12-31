@@ -91,6 +91,22 @@ func validTrustedCaller(caller contracts.TrustedCaller, scope sessioninput.Scope
 // Authorize call site of precheck. A malformed resolver result or an authority
 // error/malformed decision is always unavailable (fail closed); a well-formed
 // deny is a capability denial.
+// resolverIdentityMatches binds the resolved capability identity to the model
+// tool name. The legacy form requires ref.ToolName to equal the tool name
+// exactly (builtin tools and skills). MCP tools keep the bare tool_name in the
+// capability ref and expose the qualified name mcp:<server_id>:<tool_name> to
+// the model; that qualified form is accepted only with the exact matching MCP
+// sub_key mcp:<tool_name>.
+func resolverIdentityMatches(ref contracts.CapabilityToolRef, subKey, tool string) bool {
+	if strings.HasPrefix(subKey, "mcp:") {
+		if subKey != "mcp:"+ref.ToolName || ref.ServerID == "" || len(tool) > 64 {
+			return false
+		}
+		return tool == "mcp:"+ref.ServerID+":"+ref.ToolName
+	}
+	return ref.ToolName == tool
+}
+
 func resolveAndAuthorize(ctx context.Context, gate CapabilityGate, executor ToolExecutor, scope sessioninput.Scope, proposal *ToolProposal) capabilityOutcome {
 	if gate.Authorizer == nil || !validTrustedCaller(gate.Caller, scope) {
 		return unavailableOutcome(nil)
@@ -100,7 +116,7 @@ func resolveAndAuthorize(ctx context.Context, gate CapabilityGate, executor Tool
 		return unavailableOutcome(nil)
 	}
 	ref, subKey, ok := resolver.ResolveCapability(proposal.Tool)
-	if !ok || ref.Validate() != nil || ref.ToolName != proposal.Tool || strings.TrimSpace(subKey) == "" {
+	if !ok || ref.Validate() != nil || !resolverIdentityMatches(ref, subKey, proposal.Tool) || strings.TrimSpace(subKey) == "" {
 		return unavailableOutcome(nil)
 	}
 	// Bind the resolved identity to the proposal before authorizing so every

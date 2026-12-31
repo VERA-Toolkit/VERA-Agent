@@ -1,11 +1,9 @@
-github.com/VERA-Toolkit/VERA-Capability v0.0.0-20261216074506-d1bcab78c6f4 h1:cru9PoUgo6+Mi958O+3HNxEMlbhl+QbDOY/CXJ0Cza4=
-github.com/VERA-Toolkit/VERA-Capability v0.0.0-20261216074506-d1bcab78c6f4/go.mod h1:ydS3dgZSC1oP9H2m0HO7hkk2po4bXwFFxDlyxtJOUdI=
-github.com/VERA-Toolkit/VERA-Capability v0.0.0-20261231143444-84a8b40e1095 h1:fFRz9xc/lFBmZ16s8hTf5YW7Jo5BJLQXYuMI+puTuXU=
-github.com/VERA-Toolkit/VERA-Capability v0.0.0-20261231143444-84a8b40e1095/go.mod h1:ydS3dgZSC1oP9H2m0HO7hkk2po4bXwFFxDlyxtJOUdI=
-github.com/VERA-Toolkit/VERA-Core v0.0.0-20261216071849-6a0e52c57f11 h1:vSke/6dkVrg9Sv7DVjuhQat06kv0gVg6rR7MKcc/BvE=
-github.com/VERA-Toolkit/VERA-Core v0.0.0-20261216071849-6a0e52c57f11/go.mod h1:okRHOoscikFOTXAbgahpQOSnxHJAYkiET8EFkCbDmi0=
-github.com/VERA-Toolkit/VERA-Core v0.0.0-20261231143440-9f73c7c43b0c h1:9Zu2mlTaYhOrfsvYMxoT2HOcLpkFstgnttF0z0PWkEc=
-github.com/VERA-Toolkit/VERA-Core v0.0.0-20261231143440-9f73c7c43b0c/go.mod h1:okRHOoscikFOTXAbgahpQOSnxHJAYkiET8EFkCbDmi0=
+github.com/VERA-Toolkit/VERA-Capability v0.0.0-20261231222622-0f057b9f020d h1:jWlboZUO5ZDJFOHx8BKnyOZs3BMN1sfG4UK5wFwG7fc=
+github.com/VERA-Toolkit/VERA-Capability v0.0.0-20261231222622-0f057b9f020d/go.mod h1:ydS3dgZSC1oP9H2m0HO7hkk2po4bXwFFxDlyxtJOUdI=
+github.com/VERA-Toolkit/VERA-Core v0.0.0-20261231225341-7d1bf8cd5be1 h1:IwxXVRMuAGrtgQUA09Dh2HBmRuhJN5LS6X6WqZ+lOV8=
+github.com/VERA-Toolkit/VERA-Core v0.0.0-20261231225341-7d1bf8cd5be1/go.mod h1:okRHOoscikFOTXAbgahpQOSnxHJAYkiET8EFkCbDmi0=
+github.com/VERA-Toolkit/VERA-Router v0.0.0-20261231230400-adcf296ec6cb h1:Y64RYQxEGDMx7GmoELlxqk9HnUpN2UnvvIOMY2JiQmU=
+github.com/VERA-Toolkit/VERA-Router v0.0.0-20261231230400-adcf296ec6cb/go.mod h1:ejCYkN5ofQS91wPtAky2gPPT7bQ9pL/yTelBPqVReBU=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=

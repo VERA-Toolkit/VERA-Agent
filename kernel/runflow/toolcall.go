@@ -832,6 +832,14 @@ func classifyToolFailure(code string) (ToolDisposition, string) {
 		return ToolUnavailable, ToolReasonTargetUnavailable
 	case "unknown_tool", "output_not_canonical":
 		return ToolUnavailable, ToolReasonToolUnregistered
+	case "invalid_request", "endpoint_not_approved":
+		return ToolDenied, code
+	case "cancelled":
+		return ToolCancelled, "cancelled"
+	case "credential_missing", "tls_invalid", "auth_failed", "server_unknown", "server_unavailable",
+		"unsupported_protocol_version", "unsupported_capability", "protocol_error",
+		"response_too_large", "too_many_pages", "too_many_tools", "disconnected", "module_disabled":
+		return ToolUnavailable, code
 	default:
 		return ToolUnavailable, ToolReasonTargetUnavailable
 	}
