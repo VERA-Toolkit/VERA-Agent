@@ -535,7 +535,13 @@ func (s *Service) Verify(ctx context.Context, taskID, attemptID, owner string) (
 		}
 		return nil, err
 	}
-	stored, err := s.recordAutoVerification(ctx, task, result)
+	// A cancelled verify request still produces a real cancelled/timed-out
+	// result that must be recorded. Detach only the bounded evidence write from
+	// the already-cancelled request context so durable evidence reconciliation
+	// and append are not aborted by that cancellation.
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), evidenceWriteTimeout)
+	defer cancel()
+	stored, err := s.recordAutoVerification(recordCtx, task, result)
 	if err != nil {
 		return nil, err
 	}
@@ -552,7 +558,9 @@ func (s *Service) recordCancelledVerify(ctx context.Context, task Task, attemptI
 	if err != nil {
 		return nil, fmt.Errorf("controlledchange: encode cancelled verification: %w", err)
 	}
-	if _, err := s.recordEvidence(ctx, task.TaskID, task.Generation, EvidenceVerification, notRun.Candidate, notRun.ResultSHA256, document, observedAt); err != nil {
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), evidenceWriteTimeout)
+	defer cancel()
+	if _, err := s.recordEvidence(recordCtx, task.TaskID, task.Generation, EvidenceVerification, notRun.Candidate, notRun.ResultSHA256, document, observedAt); err != nil {
 		return nil, err
 	}
 	return notRun, ErrRequestCancelled
