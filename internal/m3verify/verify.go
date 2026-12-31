@@ -332,30 +332,9 @@ func (v *Verifier) Verify(ctx context.Context, req Request) (*Result, error) {
 // runEntry runs one manifest entry with one owned process tree.
 func (v *Verifier) runEntry(ctx context.Context, req Request, deadline time.Duration, entry Entry, parent *Result) EntryResult {
 	result := EntryResult{Name: entry.Name, Kind: entry.Kind}
-	worktree := req.Task.Worktree()
-	directory, err := resolveInsideWorktree(worktree, entry.Cwd)
-	if err != nil {
-		result.Status, result.Reason = EntryNotRun, "cwd_invalid"
-		return result
-	}
-	info, err := os.Stat(directory)
-	if err != nil || !info.IsDir() {
-		result.Status, result.Reason = EntryNotRun, "cwd_missing"
-		return result
-	}
-	if entry.RequireFile != "" {
-		required, requireErr := resolveInsideWorktree(worktree, entry.RequireFile)
-		if requireErr != nil {
-			result.Status, result.Reason = EntryNotRun, "entry_missing"
-			return result
-		}
-		if info, statErr := os.Stat(required); statErr != nil || !info.Mode().IsRegular() {
-			result.Status, result.Reason = EntryNotRun, "entry_missing"
-			return result
-		}
-	}
-	if info, statErr := os.Stat(entry.Program); statErr != nil || info.IsDir() {
-		result.Status, result.Reason = EntryNotRun, "program_missing"
+	directory, notRunReason := resolveEntryDirectory(req.Task.Worktree(), entry)
+	if notRunReason != "" {
+		result.Status, result.Reason = EntryNotRun, notRunReason
 		return result
 	}
 	env, envKeys, envDigest := pinnedEnvironment(entry.Env)
@@ -371,55 +350,109 @@ func (v *Verifier) runEntry(ctx context.Context, req Request, deadline time.Dura
 		result.FinishedAt = v.now().UTC().Format(time.RFC3339Nano)
 		return result
 	}
+	outcome := v.awaitEntryProcess(ctx, process, entry.Timeout)
+	finished := v.now()
+	result.StartedAt = started.UTC().Format(time.RFC3339Nano)
+	result.FinishedAt = finished.UTC().Format(time.RFC3339Nano)
+	result.DurationMillis = finished.Sub(started).Milliseconds()
+	stdoutText := captureEntryOutput(&result, process)
+	evidence, unknownReason := v.settleProcess(process, outcome.reason, outcome.reason == "exited" && outcome.waitErr == nil, outcome.observedBefore, outcome.observedMeasured)
+	result.Termination = &evidence
+	result.Status, result.Reason = classifyEntryOutcome(outcome, unknownReason, stdoutText, entry.RequireStdout)
+	if outcome.exitCode != nil && outcome.reason == "exited" && outcome.waitErr == nil {
+		result.ExitCode = outcome.exitCode
+	}
+	if result.Status == EntryUnknown {
+		result.ExitCode = nil
+		v.registerUnresolved(parent, req, deadline, entry.Name, result.Reason, terminationNotes(evidence))
+	}
+	return result
+}
+
+// resolveEntryDirectory checks that the entry's working directory, optional
+// required file and program are available before any process is started.
+func resolveEntryDirectory(worktree string, entry Entry) (string, string) {
+	directory, err := resolveInsideWorktree(worktree, entry.Cwd)
+	if err != nil {
+		return "", "cwd_invalid"
+	}
+	info, err := os.Stat(directory)
+	if err != nil || !info.IsDir() {
+		return "", "cwd_missing"
+	}
+	if entry.RequireFile != "" {
+		required, requireErr := resolveInsideWorktree(worktree, entry.RequireFile)
+		if requireErr != nil {
+			return "", "entry_missing"
+		}
+		if info, statErr := os.Stat(required); statErr != nil || !info.Mode().IsRegular() {
+			return "", "entry_missing"
+		}
+	}
+	if info, statErr := os.Stat(entry.Program); statErr != nil || info.IsDir() {
+		return "", "program_missing"
+	}
+	return directory, ""
+}
+
+// entryProcessOutcome is the observed exit/timeout/cancellation of one entry
+// process together with the ownership samples taken before forced termination.
+type entryProcessOutcome struct {
+	reason           string
+	exitCode         *int
+	waitErr          error
+	waited           bool
+	observedBefore   int
+	observedMeasured bool
+}
+
+// awaitEntryProcess waits for the entry to exit, time out or be cancelled. A
+// timeout or cancellation terminates the owned process tree and then waits a
+// bounded cleanup interval for the exit to be confirmed.
+func (v *Verifier) awaitEntryProcess(ctx context.Context, process ownedProcess, timeout time.Duration) entryProcessOutcome {
 	waitCh := make(chan waitResult, 1)
 	go func() {
 		exitCode, waitErr := process.wait()
 		waitCh <- waitResult{exitCode: exitCode, err: waitErr}
 	}()
-
-	timer := time.NewTimer(entry.Timeout)
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	reason := "exited"
-	var exitCode *int
-	waited := false
-	var waitErr error
-	// observedBefore is sampled before a timeout/cancel terminates the tree, so
-	// the termination evidence can prove the job still owned the processes.
-	observedBefore := -1
-	observedMeasured := false
+	outcome := entryProcessOutcome{reason: "exited", observedBefore: -1}
 	select {
 	case completed := <-waitCh:
-		waited = true
-		waitErr = completed.err
+		outcome.waited = true
+		outcome.waitErr = completed.err
 		if completed.err == nil {
 			code := completed.exitCode
-			exitCode = &code
+			outcome.exitCode = &code
 		}
 	case <-timer.C:
-		reason = "timeout"
+		outcome.reason = "timeout"
 		if active, ok := observeActive(process); ok {
-			observedBefore, observedMeasured = active, true
+			outcome.observedBefore, outcome.observedMeasured = active, true
 		}
 		_ = process.terminate()
 		if completed, ok := awaitWait(waitCh, v.cleanupWait); ok {
-			waited = true
-			waitErr = completed.err
+			outcome.waited = true
+			outcome.waitErr = completed.err
 		}
 	case <-ctx.Done():
-		reason = "cancel"
+		outcome.reason = "cancel"
 		if active, ok := observeActive(process); ok {
-			observedBefore, observedMeasured = active, true
+			outcome.observedBefore, outcome.observedMeasured = active, true
 		}
 		_ = process.terminate()
 		if completed, ok := awaitWait(waitCh, v.cleanupWait); ok {
-			waited = true
-			waitErr = completed.err
+			outcome.waited = true
+			outcome.waitErr = completed.err
 		}
 	}
-	finished := v.now()
-	result.StartedAt = started.UTC().Format(time.RFC3339Nano)
-	result.FinishedAt = finished.UTC().Format(time.RFC3339Nano)
-	result.DurationMillis = finished.Sub(started).Milliseconds()
+	return outcome
+}
+
+// captureEntryOutput copies the bounded process output into the entry result
+// and returns the stdout text used for the required-stdout check.
+func captureEntryOutput(result *EntryResult, process ownedProcess) string {
 	stdout := process.stdout()
 	stderr := process.stderr()
 	result.Stdout = stdout.Text
@@ -429,33 +462,31 @@ func (v *Verifier) runEntry(ctx context.Context, req Request, deadline time.Dura
 	result.StdoutSHA256 = stdout.SHA256
 	result.StderrSHA256 = stderr.SHA256
 	result.OutputTruncated = stdout.Truncated || stderr.Truncated
+	return stdout.Text
+}
 
-	evidence, unknownReason := v.settleProcess(process, reason, reason == "exited" && waitErr == nil, observedBefore, observedMeasured)
-	result.Termination = &evidence
+// classifyEntryOutcome maps one finished process outcome onto the entry status
+// vocabulary. Ownership/cleanup uncertainty takes precedence over the exit code.
+func classifyEntryOutcome(outcome entryProcessOutcome, unknownReason, stdoutText string, requireStdout []string) (EntryStatus, string) {
 	switch {
-	case !waited:
-		result.Status, result.Reason = EntryUnknown, "process_wait_unconfirmed"
+	case !outcome.waited:
+		return EntryUnknown, "process_wait_unconfirmed"
 	case unknownReason != "":
-		result.Status, result.Reason = EntryUnknown, unknownReason
-	case waitErr != nil:
-		result.Status, result.Reason = EntryUnknown, "process_wait_failed"
-	case reason == "timeout":
-		result.Status, result.Reason = EntryTimedOut, "entry_timeout"
-	case reason == "cancel":
-		result.Status, result.Reason = EntryCancelled, "host_cancelled"
-	case exitCode != nil && *exitCode == 0:
-		result.Status = EntryPassed
+		return EntryUnknown, unknownReason
+	case outcome.waitErr != nil:
+		return EntryUnknown, "process_wait_failed"
+	case outcome.reason == "timeout":
+		return EntryTimedOut, "entry_timeout"
+	case outcome.reason == "cancel":
+		return EntryCancelled, "host_cancelled"
+	case outcome.exitCode != nil && *outcome.exitCode == 0:
+		if !stdoutSatisfies(stdoutText, requireStdout) {
+			return EntryFailed, "required_stdout_missing"
+		}
+		return EntryPassed, ""
 	default:
-		result.Status, result.Reason = EntryFailed, "exit_nonzero"
+		return EntryFailed, "exit_nonzero"
 	}
-	if exitCode != nil && reason == "exited" && waitErr == nil {
-		result.ExitCode = exitCode
-	}
-	if result.Status == EntryUnknown {
-		result.ExitCode = nil
-		v.registerUnresolved(parent, req, deadline, entry.Name, result.Reason, terminationNotes(evidence))
-	}
-	return result
 }
 
 // waitResult is one completed wait of the root process.
@@ -588,6 +619,18 @@ func aggregateOutcome(entries []EntryResult) Outcome {
 		}
 	}
 	return outcome[worst]
+}
+
+// stdoutSatisfies reports whether every host-pinned literal marker occurs in the
+// captured stdout prefix. A missing marker (including one beyond a truncated
+// prefix) fails closed; no language or test-framework output syntax is assumed.
+func stdoutSatisfies(stdout string, required []string) bool {
+	for _, marker := range required {
+		if !strings.Contains(stdout, marker) {
+			return false
+		}
+	}
+	return true
 }
 
 // terminationNotes renders the complete bounded termination evidence carried by

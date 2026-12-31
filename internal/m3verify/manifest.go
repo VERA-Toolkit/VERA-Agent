@@ -44,6 +44,10 @@ const (
 	maxEntryTimeout = 10 * time.Minute
 	// maxRequireFileBytes bounds the entry guard path.
 	maxRequireFileBytes = 4096
+	// maxRequireStdoutMarkers and maxRequireStdoutMarkerBytes bound the
+	// optional host-pinned stdout postconditions.
+	maxRequireStdoutMarkers     = 16
+	maxRequireStdoutMarkerBytes = 512
 )
 
 // Entry is one host-pinned verification command. Every field is host
@@ -69,6 +73,11 @@ type Entry struct {
 	// the program starts. A missing entry is recorded as not_run and nothing is
 	// started (D5: 缺入口或保护不启动).
 	RequireFile string `json:"require_file,omitempty"`
+	// RequireStdout lists literal markers that must each occur in the captured
+	// stdout for a zero exit to pass. It is host configuration only; empty keeps
+	// the existing exit-code-only contract. This is a generic output
+	// postcondition, not an interpreter-specific rule.
+	RequireStdout []string `json:"require_stdout,omitempty"`
 }
 
 // Manifest is the task-level fixed verification configuration.
@@ -173,6 +182,14 @@ func (e Entry) validate() error {
 	}
 	if len(e.RequireFile) > maxRequireFileBytes {
 		return fmt.Errorf("%w: entry %q require_file is too long", ErrManifestInvalid, e.Name)
+	}
+	if len(e.RequireStdout) > maxRequireStdoutMarkers {
+		return fmt.Errorf("%w: entry %q has too many require_stdout markers", ErrManifestInvalid, e.Name)
+	}
+	for _, marker := range e.RequireStdout {
+		if marker == "" || len(marker) > maxRequireStdoutMarkerBytes || strings.ContainsRune(marker, 0) {
+			return fmt.Errorf("%w: entry %q has a malformed require_stdout marker", ErrManifestInvalid, e.Name)
+		}
 	}
 	if e.RequireFile != "" {
 		if cleaned, err := cleanRelativePath(e.RequireFile); err != nil || cleaned != e.RequireFile {

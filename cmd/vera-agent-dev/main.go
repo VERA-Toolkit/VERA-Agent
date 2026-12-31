@@ -150,6 +150,7 @@ type devFlags struct {
 	titleLLM            *bool
 	compaction          *string
 	compactionThreshold *int64
+	version             *bool
 }
 
 // registerDevFlags registers every flag of the development host on fs. The
@@ -199,6 +200,8 @@ func registerDevFlags(fs *flag.FlagSet) *devFlags {
 		"automatic context compaction after an over-threshold turn: off|llm-summary-v0|noop (uses the configured Router for llm-summary-v0; default off adds no model calls)")
 	f.compactionThreshold = fs.Int64("compaction-threshold-bytes", 0,
 		"model-visible snapshot size in bytes above which automatic compaction triggers once per session; required when --compaction is not off")
+	f.version = fs.Bool("version", false,
+		"print build identity and exit without starting the host")
 	return f
 }
 
@@ -341,6 +344,13 @@ func run(args []string) int {
 	opts, code := parseDevFlags(args)
 	if code != 0 {
 		return code
+	}
+	if *opts.version {
+		if err := writeVersion(os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "version: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 	accessFile, code := validateDevFlags(opts)
 	if code != 0 {

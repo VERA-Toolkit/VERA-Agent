@@ -64,6 +64,8 @@ func pinnedDevFlagSurface() map[string]pinnedFlag {
 			"opaque, non-secret root reference for the tool permit; empty means dev-workspace"},
 		"workspace-root": {"",
 			"absolute workspace directory for the M2 read-only tool seam; empty disables the tool seam"},
+		"version": {"false",
+			"print build identity and exit without starting the host"},
 	}
 }
 
