@@ -41,6 +41,11 @@ type GenerateRequest struct {
 	// model may watch it to cancel an in-flight request; the run still decides
 	// the terminal event and never claims the provider stopped.
 	Stop <-chan struct{}
+	// SkillBlocks are the admitted skill content blocks of this round. They are
+	// assembled as controlled non-system content (never into the system
+	// prompt) and the slice is empty by default, which keeps the existing
+	// request bytes unchanged.
+	SkillBlocks []SkillBlock
 	// Round is the zero-based model round of the turn: 0 is the first model
 	// call and every executed tool round increments it. A model adapter that
 	// makes one managed call per round uses it to derive a per-round managed

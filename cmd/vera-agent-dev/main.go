@@ -150,6 +150,9 @@ type devFlags struct {
 	titleLLM            *bool
 	compaction          *string
 	compactionThreshold *int64
+	skills              *string
+	skillAssetRoot      *string
+	skillApply          *skillApplyList
 	version             *bool
 }
 
@@ -198,6 +201,13 @@ func registerDevFlags(fs *flag.FlagSet) *devFlags {
 		"generate an LLM session title after the first input (uses the configured Router; default off keeps model_calls at 0)")
 	f.compaction = fs.String("compaction", "off",
 		"automatic context compaction after an over-threshold turn: off|llm-summary-v0|noop (uses the configured Router for llm-summary-v0; default off adds no model calls)")
+	f.skills = fs.String("skills", skillsModeOff,
+		"skill subsystem: off|on (default off registers no skill route, no loader and no skill block)")
+	f.skillAssetRoot = fs.String("skill-asset-root", "",
+		"absolute root directory of the content-addressed skill asset store (required with --skills=on)")
+	f.skillApply = &skillApplyList{}
+	fs.Var(f.skillApply, "skill-apply",
+		"repeatable skill applied to every model round: <id>@<version>#sha256:<64 hex> (exact identity; requires --skills=on)")
 	f.compactionThreshold = fs.Int64("compaction-threshold-bytes", 0,
 		"model-visible snapshot size in bytes above which automatic compaction triggers once per session; required when --compaction is not off")
 	f.version = fs.Bool("version", false,
@@ -273,6 +283,8 @@ type devHost struct {
 	m3Line         string
 	groupConfig    *devhttp.GroupHostConfig
 	groupLine      string
+	skills         *devSkillHost
+	skillsLine     string
 	groupWriteLine string
 	hostAllowlist  []string
 	listener       net.Listener
@@ -462,7 +474,6 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 	// authority whenever that backend is the selected one; on the SQLite
 	// bootstrap path they are process-local.
 	h.model, h.modelLine = selectModel()
-	runStore := h.backend
 	// The turn signal trace is an optional audit seam. It is enabled only on
 	// the PostgreSQL path: the SQLite bootstrap store has no signal schema and
 	// startup never migrates or creates partitions, so the bootstrap path emits
@@ -505,17 +516,12 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 		Compaction:       compactionConfig,
 		Thinking:         thinking,
 	}
-	if pool, ok := h.signalDB.(*pgstore.Pool); ok && pool != nil {
-		// M2/M1 PostgreSQL path: ExecutionJournal owns the run facts and the
-		// audit outbox; the same transaction mirrors the legacy read model.
-		// The legacy synchronous SignalSink is not injected (one trace writer).
-		if err := h.buildJournalRunConfig(pool, &runConfig); err != nil {
-			fmt.Fprintf(os.Stderr, "build turn/run service: %v\n", err)
-			return 1
-		}
-	} else {
-		runConfig.Store = runStore
-		runConfig.Signals = h.signalSink
+	if code := h.wireSkills(ctx, opts, &runConfig); code != 0 {
+		return code
+	}
+	if err := h.applyRunBackend(&runConfig); err != nil {
+		fmt.Fprintf(os.Stderr, "build turn/run service: %v\n", err)
+		return 1
 	}
 	runService, err := runflow.NewService(runConfig)
 	if err != nil {
@@ -533,6 +539,18 @@ func (h *devHost) buildRunService(ctx context.Context, opts *devFlags) int {
 		h.startJournalDispatcher()
 	}
 	return 0
+}
+
+// applyRunBackend selects the durable journal run backend on the PostgreSQL
+// path (ExecutionJournal owns run facts and the audit outbox; the legacy
+// synchronous SignalSink is not injected) or the legacy store path otherwise.
+func (h *devHost) applyRunBackend(cfg *runflow.Config) error {
+	if pool, ok := h.signalDB.(*pgstore.Pool); ok && pool != nil {
+		return h.buildJournalRunConfig(pool, cfg)
+	}
+	cfg.Store = h.backend
+	cfg.Signals = h.signalSink
+	return nil
 }
 
 // assembleTitleService builds the optional automatic-title service. The close
@@ -779,6 +797,7 @@ func (h *devHost) buildHandler(accessFile *devhttp.AccessFile) int {
 		Enabled:       true,
 		Gate:          h.gate,
 		Titles:        h.titleScheduler,
+		Skills:        h.skillHostConfig(),
 		Runs:          h.runService,
 		Reviews:       h.backend,
 		M3:            h.m3Config,
@@ -853,6 +872,9 @@ func (h *devHost) logStartup() {
 	log.Printf("%s", h.capabilityStatusLine())
 	log.Printf("%s", h.m3Line)
 	logGroupStartup(h.groupLine, h.groupWriteLine)
+	if h.skillsLine != "" {
+		log.Printf("%s", h.skillsLine)
+	}
 	log.Printf("listening on http://%s", h.listener.Addr().String())
 }
 

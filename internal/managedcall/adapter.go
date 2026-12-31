@@ -218,7 +218,7 @@ func (a *Adapter) prepare(req runflow.GenerateRequest) (preparedTurn, error) {
 	// continued round replays the earlier assistant tool_calls and their paired
 	// results (plus reasoning under enabled thinking) so the provider receives
 	// a valid Chat history rather than the admitted text alone.
-	chatRequest, err := buildChatRequestWithThinking(a.cfg.Model, input.Content.Text, req.ToolBatches, req.ToolDefinitions, req.DerivedSegments, thinking)
+	chatRequest, err := buildChatRequestWithThinkingBlocks(a.cfg.Model, input.Content.Text, req.ToolBatches, req.ToolDefinitions, req.DerivedSegments, thinking, req.SkillBlocks)
 	if err != nil {
 		if errors.Is(err, errInvalidThinking) {
 			return preparedTurn{}, modelFailure(reasonThinkingInvalid, err)

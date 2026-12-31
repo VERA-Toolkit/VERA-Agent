@@ -126,6 +126,16 @@ type Config struct {
 	// explicitly with a Compactor, a positive byte threshold and a governance
 	// version.
 	Compaction *CompactionConfig
+	// SkillLoader, SkillCaller and SkillRequests are the optional skill seam.
+	// All three empty (the default) keeps skill content off: no skill block is
+	// loaded or assembled into any request. When SkillLoader is set, every
+	// model round loads each configured skill for SkillCaller (the host-trusted
+	// identity) through the loader, which authorizes against current authority
+	// facts, verifies the asset digest and audits the outcome. The runtime fills
+	// each request's Scope from the trusted turn scope.
+	SkillLoader   contracts.SkillLoader
+	SkillCaller   contracts.TrustedCaller
+	SkillRequests []contracts.SkillLoadRequest
 	// Thinking is the trusted host's immutable thinking policy for every run
 	// of this service. The zero value is the contract default disabled:
 	// enabled requires one of low/high/max and the journal-backed controlled
@@ -238,6 +248,9 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 	}
 	thinking, err := cfg.Thinking.Normalized()
 	if err != nil {
+		return nil, err
+	}
+	if err := prepareSkillSeam(&cfg); err != nil {
 		return nil, err
 	}
 	if thinking.Enabled() && cfg.Journal == nil {
@@ -636,6 +649,7 @@ func (s *Service) execute(turn Turn, live *liveRun, input AdmittedInput, chain *
 			ToolBatches:      toolBatches,
 			ToolDefinitions:  s.cfg.ToolDefinitions,
 			DerivedSegments:  derivedSegments,
+			SkillBlocks:      s.skillBlocksForRound(s.ctx, turn),
 			Thinking:         s.thinking,
 		}, func(delta string) error {
 			if s.stopRequested(turn.RunID) {

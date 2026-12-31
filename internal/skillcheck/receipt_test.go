@@ -3,6 +3,7 @@
 package skillcheck_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/skillasset"
@@ -116,5 +117,48 @@ func TestReviewRejectsFailingLightCheck(t *testing.T) {
 func TestReviewRejectsInvalidManifest(t *testing.T) {
 	if _, err := skillcheck.Review(skillasset.Bundle{}); err == nil {
 		t.Fatalf("Review of an empty bundle must fail")
+	}
+}
+
+func tamperedDigestBundle(t *testing.T) skillasset.Bundle {
+	t.Helper()
+	bundle := makeBundle(t, map[string]string{
+		"SKILL.md":                skillDoc("Read [the checklist](references/checklist.md).\n"),
+		"references/checklist.md": "# Checklist\n\nCheck the facts.\n",
+	})
+	bundle.Digest = "sha256:" + strings.Repeat("0", 64)
+	return bundle
+}
+
+func tamperedFilesBundle(t *testing.T) skillasset.Bundle {
+	t.Helper()
+	bundle := makeBundle(t, map[string]string{
+		"SKILL.md":                skillDoc("Read [the checklist](references/checklist.md).\n"),
+		"references/checklist.md": "# Checklist\n\nCheck the facts.\n",
+	})
+	files := make(map[string][]byte, len(bundle.Files))
+	for path, content := range bundle.Files {
+		files[path] = content
+	}
+	files["references/checklist.md"] = []byte("# Checklist\n\nTampered.\n")
+	bundle.Files = files
+	return bundle
+}
+
+// TestReviewRevalidatesBundle pins the entry guard: a hand-built bundle whose
+// digest or files do not match the manifest is an error, never an approved
+// receipt.
+func TestReviewRevalidatesBundle(t *testing.T) {
+	if _, err := skillcheck.Review(tamperedDigestBundle(t)); err == nil {
+		t.Fatal("Review accepted a bundle whose digest differs from the manifest")
+	}
+	if _, err := skillcheck.Review(tamperedFilesBundle(t)); err == nil {
+		t.Fatal("Review accepted a bundle whose files differ from the manifest")
+	}
+	if _, err := skillcheck.Inspect(tamperedDigestBundle(t), skillcheck.Source{Class: skillcheck.SourceClassExternal}); err == nil {
+		t.Fatal("Inspect accepted a bundle whose digest differs from the manifest")
+	}
+	if _, err := skillcheck.Inspect(tamperedFilesBundle(t), skillcheck.Source{Class: skillcheck.SourceClassExternal}); err == nil {
+		t.Fatal("Inspect accepted a bundle whose files differ from the manifest")
 	}
 }

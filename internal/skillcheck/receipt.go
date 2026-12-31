@@ -3,6 +3,8 @@
 package skillcheck
 
 import (
+	"fmt"
+
 	"github.com/VERA-Toolkit/VERA-Agent/internal/skillasset"
 )
 
@@ -31,8 +33,19 @@ type Receipt struct {
 func (r Receipt) Approved() bool { return r.Verdict == ReceiptVerdictApproved }
 
 // Review runs the light review and the script rule set on a bundle and
-// returns the deterministic receipt. The bundle manifest must be valid.
+// returns the deterministic receipt.
+//
+// The bundle is revalidated before any rule runs: the manifest must be valid
+// and the carried files must match it exactly (size, SHA-256 and text rules),
+// and a non-empty bundle.Digest must equal the recomputed manifest digest. A
+// hand-built bundle with inconsistent files or a foreign digest is an error,
+// never an approved receipt.
 func Review(bundle skillasset.Bundle) (Receipt, error) {
+	verified, err := revalidateBundle(bundle)
+	if err != nil {
+		return Receipt{}, err
+	}
+	bundle = verified
 	digest, err := bundle.Manifest.Digest()
 	if err != nil {
 		return Receipt{}, err
@@ -92,4 +105,18 @@ func receiptEvidenceDigest(receipt Receipt) string {
 		},
 	}
 	return evidenceDigest(payload)
+}
+
+// revalidateBundle rebuilds a bundle from its manifest and files, so a
+// hand-constructed Bundle whose files or digest do not match the manifest can
+// never reach a rule check or an approved receipt.
+func revalidateBundle(bundle skillasset.Bundle) (skillasset.Bundle, error) {
+	verified, err := skillasset.NewBundle(bundle.Manifest, bundle.Files)
+	if err != nil {
+		return skillasset.Bundle{}, err
+	}
+	if bundle.Digest != "" && bundle.Digest != verified.Digest {
+		return skillasset.Bundle{}, fmt.Errorf("%w: bundle digest differs from the manifest digest", skillasset.ErrDigestMismatch)
+	}
+	return verified, nil
 }
