@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ErrManifestInvalid reports a malformed host verification manifest.
@@ -187,7 +188,7 @@ func (e Entry) validate() error {
 		return fmt.Errorf("%w: entry %q has too many require_stdout markers", ErrManifestInvalid, e.Name)
 	}
 	for _, marker := range e.RequireStdout {
-		if marker == "" || len(marker) > maxRequireStdoutMarkerBytes || strings.ContainsRune(marker, 0) {
+		if marker == "" || len(marker) > maxRequireStdoutMarkerBytes || strings.ContainsRune(marker, 0) || !utf8.ValidString(marker) {
 			return fmt.Errorf("%w: entry %q has a malformed require_stdout marker", ErrManifestInvalid, e.Name)
 		}
 	}

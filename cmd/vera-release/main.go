@@ -5,18 +5,23 @@
 // and independently injected trusted access scope for every operation.
 //
 // By default neither is configured and every command refuses before touching a
-// root or executing an artifact. A host may explicitly configure the durable
-// authority with the three environment variables below; the authority then
-// reads the existing PostgreSQL review/evidence stores and configured build
-// records. There is deliberately no flag that accepts a caller-authored review
-// record, caller boolean, candidate evidence or scope claim:
+// root or executing an artifact. This command has no production authorization
+// entry: it never reads host configuration for a trusted release source.
 //
-//	VERA_RELEASE_TRUSTED_SCOPE   trusted access scope used for durable reads
-//	VERA_AGENT_PG_DSN            host PostgreSQL connection (never printed)
-//	VERA_RELEASE_BUILD_RECORDS   os.PathListSeparator list of build record files/dirs
+// For local, non-authoritative test fixtures only, tests may opt in explicitly
+// to a fixture authority backed by local fixture records. The opt-in is off by
+// default; unless the first variable below is exactly "1", the three source
+// variables are ignored and the default refusal path is used:
 //
-// A partially configured durable authority refuses; it never falls back to an
-// unauthenticated or in-memory authority.
+//	VERA_RELEASE_TEST_FIXTURE_DURABLE_AUTHORITY   "1" enables the local test-fixture authority
+//	VERA_RELEASE_TEST_FIXTURE_SCOPE               fixture access scope used for fixture reads
+//	VERA_RELEASE_TEST_FIXTURE_PG_DSN              fixture PostgreSQL connection (never printed)
+//	VERA_RELEASE_TEST_FIXTURE_BUILD_RECORDS       os.PathListSeparator list of fixture build record files/dirs
+//
+// This is a local non-authoritative test fixture; it is not a formal
+// authorization entry and must not be used as one. A partially configured
+// fixture opt-in refuses; it never falls back to an unauthenticated or
+// in-memory authority.
 package main
 
 import (
@@ -40,32 +45,36 @@ func main() {
 }
 
 const (
-	envTrustedScope = "VERA_RELEASE_TRUSTED_SCOPE"
-	envPGDSN        = "VERA_AGENT_PG_DSN"
-	envBuildRecords = "VERA_RELEASE_BUILD_RECORDS"
+	envTestFixtureAuthority = "VERA_RELEASE_TEST_FIXTURE_DURABLE_AUTHORITY"
+	envTestFixtureScope     = "VERA_RELEASE_TEST_FIXTURE_SCOPE"
+	envTestFixturePGDSN     = "VERA_RELEASE_TEST_FIXTURE_PG_DSN"
+	envTestFixtureRecords   = "VERA_RELEASE_TEST_FIXTURE_BUILD_RECORDS"
 )
 
-// durableConfig is the host-provided durable-authority configuration read from
-// the process environment. It never carries a review decision, evidence packet
-// or accept boolean.
-type durableConfig struct {
+// fixtureAuthorityConfig is the local, non-authoritative test-fixture
+// configuration read from the process environment. It never carries a review
+// decision, evidence packet or accept boolean and is never a production
+// authorization entry.
+type fixtureAuthorityConfig struct {
 	scope        sessioninput.Scope
 	dsn          string
 	buildRecords []string
 }
 
-// durableConfigFromEnv resolves the complete durable configuration or reports
-// configured=false when none of its variables is set (preserving the default
-// always-refuse entry). A partial or malformed configuration is an error.
-func durableConfigFromEnv(getenv func(string) string) (durableConfig, bool, error) {
-	scope := strings.TrimSpace(getenv(envTrustedScope))
-	dsn := strings.TrimSpace(getenv(envPGDSN))
-	rawRecords := strings.TrimSpace(getenv(envBuildRecords))
-	if scope == "" && dsn == "" && rawRecords == "" {
-		return durableConfig{}, false, nil
+// fixtureAuthorityConfigFromEnv resolves the local test-fixture configuration.
+// It reports configured=false unless the explicit fixture opt-in is exactly
+// "1"; without the opt-in the fixture source variables are ignored and the
+// default always-refuse entry is preserved. With the opt-in enabled, a partial
+// or malformed configuration is an error.
+func fixtureAuthorityConfigFromEnv(getenv func(string) string) (fixtureAuthorityConfig, bool, error) {
+	if strings.TrimSpace(getenv(envTestFixtureAuthority)) != "1" {
+		return fixtureAuthorityConfig{}, false, nil
 	}
+	scope := strings.TrimSpace(getenv(envTestFixtureScope))
+	dsn := strings.TrimSpace(getenv(envTestFixturePGDSN))
+	rawRecords := strings.TrimSpace(getenv(envTestFixtureRecords))
 	if scope == "" || dsn == "" || rawRecords == "" {
-		return durableConfig{}, false, fmt.Errorf("incomplete durable authority configuration: %s, %s and %s are all required", envTrustedScope, envPGDSN, envBuildRecords)
+		return fixtureAuthorityConfig{}, false, fmt.Errorf("incomplete test-fixture durable authority configuration: %s, %s and %s are all required when %s=1 (local non-authoritative test fixture only)", envTestFixtureScope, envTestFixturePGDSN, envTestFixtureRecords, envTestFixtureAuthority)
 	}
 	records := make([]string, 0, 4)
 	for _, part := range strings.Split(rawRecords, string(os.PathListSeparator)) {
@@ -74,28 +83,29 @@ func durableConfigFromEnv(getenv func(string) string) (durableConfig, bool, erro
 		}
 	}
 	if len(records) == 0 {
-		return durableConfig{}, false, fmt.Errorf("durable authority configuration requires at least one build record location")
+		return fixtureAuthorityConfig{}, false, fmt.Errorf("test-fixture durable authority configuration requires at least one build record location")
 	}
-	return durableConfig{scope: sessioninput.Scope(scope), dsn: dsn, buildRecords: records}, true, nil
+	return fixtureAuthorityConfig{scope: sessioninput.Scope(scope), dsn: dsn, buildRecords: records}, true, nil
 }
 
-// runMain is the production dispatch. With no durable configuration it keeps
-// the original no-authority refusal; with a complete configuration it opens
-// the durable authority, validates the store schema and runs the same CLI.
+// runMain is the production dispatch. With no explicit local test-fixture
+// opt-in it keeps the original no-authority refusal; only when the test-fixture
+// opt-in is enabled does it open the non-authoritative fixture authority for
+// local tests, validate the fixture store schema and run the same CLI.
 func runMain(ctx context.Context, args []string, getenv func(string) string) int {
-	cfg, configured, err := durableConfigFromEnv(getenv)
+	cfg, fixture, err := fixtureAuthorityConfigFromEnv(getenv)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "vera-release: %v\n", err)
 		return 1
 	}
-	if !configured {
+	if !fixture {
 		return run(ctx, args, nil, "")
 	}
 	command, opts, ok := parseReleaseArguments(args)
 	if !ok {
 		return 2
 	}
-	return runDurable(ctx, command, opts, cfg)
+	return runFixtureDurableAuthority(ctx, command, opts, cfg)
 }
 
 func usage(w io.Writer) {
@@ -236,32 +246,34 @@ func executeRelease(ctx context.Context, command releaseCommand, opts releaseOpt
 	return 0
 }
 
-// runDurable opens the host-configured durable authority for one validated
-// command. It connects PostgreSQL, requires the existing schema readiness check
-// and only then enters the release state machine. Connection failures print a
-// bounded failure class, never the configured DSN.
-func runDurable(parent context.Context, command releaseCommand, opts releaseOptions, cfg durableConfig) int {
+// runFixtureDurableAuthority opens the explicitly opted-in local test-fixture
+// authority for one validated command. It exists only for local,
+// non-authoritative test fixtures and is never a production authorization
+// entry. It connects the fixture PostgreSQL store, requires the existing schema
+// readiness check and only then enters the release state machine. Connection
+// failures print a bounded failure class, never the configured DSN.
+func runFixtureDurableAuthority(parent context.Context, command releaseCommand, opts releaseOptions, cfg fixtureAuthorityConfig) int {
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	pool, err := pgstore.NewPool(cfg.dsn)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "vera-release: durable authority connection configuration is invalid")
+		fmt.Fprintln(os.Stderr, "vera-release: test-fixture durable authority connection configuration is invalid")
 		return 1
 	}
 	if err := pool.Connect(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "vera-release: durable authority store unavailable (%s)\n", pgstore.FailureClass(err))
+		fmt.Fprintf(os.Stderr, "vera-release: test-fixture durable authority store unavailable (%s)\n", pgstore.FailureClass(err))
 		return 1
 	}
 	defer pool.Close()
 	if err := pool.Check(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "vera-release: durable authority store is not ready (%s)\n", pgstore.FailureClass(err))
+		fmt.Fprintf(os.Stderr, "vera-release: test-fixture durable authority store is not ready (%s)\n", pgstore.FailureClass(err))
 		return 1
 	}
 	authority, err := releaseauthority.New(releaseauthority.Config{
 		Scope: cfg.scope, Pool: pool, BuildRecords: cfg.buildRecords,
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "vera-release: durable authority is not configured correctly: %v\n", err)
+		fmt.Fprintf(os.Stderr, "vera-release: test-fixture durable authority is not configured correctly: %v\n", err)
 		return 1
 	}
 	return executeRelease(parent, command, opts, authority, cfg.scope)
