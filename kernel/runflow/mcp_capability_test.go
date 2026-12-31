@@ -86,6 +86,37 @@ func TestMCPCapabilityPrecheckUsesExactRefAndSubKey(t *testing.T) {
 	if badPre.Admitted {
 		t.Fatalf("mismatched sub_key admitted: %+v", badPre)
 	}
+
+	// Well-formed MCP capability denials invoke the optional host audit hook with
+	// the exact ref, sub_key and closed reason; legacy tool denials do not.
+	denyAuth := &fakeCapAuth{responses: []capAuthResponse{{decision: capDenyDecision(ref, "mcp:search", contracts.AuthorizationReasonGrantMissing)}}}
+	var deniedRef contracts.CapabilityToolRef
+	var deniedSub string
+	var deniedReason contracts.AuthorizationReason
+	deniedCalls := 0
+	denyGate := CapabilityGate{
+		Authorizer: denyAuth, Caller: capTestCaller(),
+		MCPDenied: func(_ context.Context, gotRef contracts.CapabilityToolRef, gotSub string, reason contracts.AuthorizationReason) {
+			deniedCalls++
+			deniedRef = gotRef
+			deniedSub = gotSub
+			deniedReason = reason
+		},
+	}
+	_, denyPre := PrecheckToolCall(context.Background(), call, executor, permit, scope, 0, 1, nil, denyGate)
+	if denyPre.Admitted || deniedCalls != 1 || deniedRef != ref || deniedSub != "mcp:search" || deniedReason != contracts.AuthorizationReasonGrantMissing {
+		t.Fatalf("MCP denial hook = calls %d ref %+v sub %q reason %q pre=%+v", deniedCalls, deniedRef, deniedSub, deniedReason, denyPre)
+	}
+
+	legacyRef := contracts.CapabilityToolRef{ServerID: "builtin", Version: "v1", ToolName: "read_file", Digest: "d"}
+	legacyExecutor := &mcpTestExecutor{tool: "read_file", ref: legacyRef, subKey: "tool:read_file"}
+	legacyPermit := &ToolPermit{Scope: scope, Version: 1, RootRef: "workspace-1", Tools: []string{"read_file"}}
+	legacyAuth := &fakeCapAuth{responses: []capAuthResponse{{decision: capDenyDecision(legacyRef, "tool:read_file", contracts.AuthorizationReasonGrantMissing)}}}
+	_, legacyPre := PrecheckToolCall(context.Background(), ToolCall{ToolCallID: "call-legacy", Tool: "read_file", Arguments: json.RawMessage(`{}`)}, legacyExecutor, legacyPermit, scope, 0, 1, nil,
+		CapabilityGate{Authorizer: legacyAuth, Caller: capTestCaller(), MCPDenied: denyGate.MCPDenied})
+	if legacyPre.Admitted || deniedCalls != 1 {
+		t.Fatalf("legacy denial invoked MCP hook: pre=%+v calls=%d", legacyPre, deniedCalls)
+	}
 }
 
 func TestMCPFailureClassification(t *testing.T) {

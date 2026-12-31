@@ -20,14 +20,21 @@ import (
 // LifecycleActive is the only release lifecycle whose tools may be exposed.
 const LifecycleActive = "active"
 
+// ReviewStateApproved is the latest-review state required for exposure.
+const ReviewStateApproved = "approved"
+
+// ReviewStateRejected is the latest-review state of a rejected review.
+const ReviewStateRejected = "rejected"
+
 // ReleaseRecord is one reviewed MCP per-tool release fact read from the
 // capability authority (read-only projection).
 type ReleaseRecord struct {
-	ServerID   string
-	Version    string
-	ToolName   string
-	ToolDigest string
-	Lifecycle  string
+	ServerID    string
+	Version     string
+	ToolName    string
+	ToolDigest  string
+	Lifecycle   string
+	ReviewState string
 }
 
 // ReleaseLister reads the current MCP release facts. Implementations are
@@ -160,27 +167,77 @@ func (c *Catalog) emit(ctx context.Context, event mcpaudit.Event) {
 	_ = c.audit.Emit(ctx, event)
 }
 
-// Refresh discovers every configured server through the gateways and rebuilds
-// the catalog from the intersection of active reviewed release rows and
-// discovered tools. A discovery refusal fails the refresh closed.
+// Refresh discovers every configured server through the gateway and rebuilds
+// the catalog from the intersection of active, latest-review-approved release
+// rows and discovered tools. A server with no release rows, only revoked rows,
+// or no approved latest review is refused before any gateway discovery (zero
+// network/child-process calls) and audited. Previously exposed tools that are
+// no longer active are removed and audited with mcp_revoke_effect.
 func (c *Catalog) Refresh(ctx context.Context) error {
 	records, err := c.releases.ListMCPReleases(ctx)
 	if err != nil {
 		return fmt.Errorf("mcpagent: list releases: %w", err)
 	}
-	active := make(map[string]string, len(records))
+	type serverVersion struct{ serverID, version string }
+	rowsByServer := make(map[serverVersion][]ReleaseRecord, len(c.servers))
 	for _, rec := range records {
-		if rec.Lifecycle != LifecycleActive {
-			continue
+		key := serverVersion{rec.ServerID, rec.Version}
+		rowsByServer[key] = append(rowsByServer[key], rec)
+	}
+	eligible := make(map[serverVersion]map[string]string)
+	for key, rows := range rowsByServer {
+		active := make(map[string]string)
+		for _, rec := range rows {
+			if rec.Lifecycle == LifecycleActive && rec.ReviewState == ReviewStateApproved && strings.TrimSpace(rec.ToolDigest) != "" {
+				active[rec.ToolName] = rec.ToolDigest
+			}
 		}
-		if strings.TrimSpace(rec.ToolDigest) == "" {
-			continue
+		if len(active) > 0 {
+			eligible[key] = active
 		}
-		active[rec.ServerID+"\x00"+rec.Version+"\x00"+rec.ToolName] = rec.ToolDigest
 	}
 
 	tools := make(map[string]Tool)
+	refusalReasons := make(map[serverVersion]string)
+	refusals := make([]error, 0)
 	for _, spec := range c.servers {
+		key := serverVersion{spec.ServerID, spec.Version}
+		rows := rowsByServer[key]
+		if len(rows) == 0 {
+			refusalReasons[key] = "release_unknown"
+			c.emit(ctx, mcpaudit.Event{
+				Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: "release_unknown",
+				ServerID: spec.ServerID, ServerVersion: spec.Version,
+			})
+			refusals = append(refusals, fmt.Errorf("mcpagent: discovery %q/%q refused: release_unknown", spec.ServerID, spec.Version))
+			continue
+		}
+		serverEligible := eligible[key]
+		if len(serverEligible) == 0 {
+			reason := "review_missing"
+			allRevoked := true
+			anyRejected := false
+			for _, rec := range rows {
+				if rec.Lifecycle == LifecycleActive {
+					allRevoked = false
+					if rec.ReviewState == ReviewStateRejected {
+						anyRejected = true
+					}
+				}
+			}
+			if allRevoked {
+				reason = "release_revoked"
+			} else if anyRejected {
+				reason = "review_rejected"
+			}
+			refusalReasons[key] = reason
+			c.emit(ctx, mcpaudit.Event{
+				Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: reason,
+				ServerID: spec.ServerID, ServerVersion: spec.Version,
+			})
+			refusals = append(refusals, fmt.Errorf("mcpagent: discovery %q/%q refused: %s", spec.ServerID, spec.Version, reason))
+			continue
+		}
 		c.emit(ctx, mcpaudit.Event{
 			Event: mcpaudit.EventDiscoveryStarted, Status: "started",
 			ServerID: spec.ServerID, ServerVersion: spec.Version,
@@ -190,35 +247,45 @@ func (c *Catalog) Refresh(ctx context.Context) error {
 			Constraints: contracts.MCPRoutingConstraints{ApprovedOrigins: append([]string(nil), spec.ApprovedOrigins...)},
 		})
 		if err != nil {
+			refusalReasons[key] = "gateway_error"
 			c.emit(ctx, mcpaudit.Event{
 				Event: mcpaudit.EventDiscoveryCompleted, Status: "error", Reason: "gateway_error",
 				ServerID: spec.ServerID, ServerVersion: spec.Version,
 			})
-			return fmt.Errorf("mcpagent: discovery %q/%q: %w", spec.ServerID, spec.Version, err)
+			refusals = append(refusals, fmt.Errorf("mcpagent: discovery %q/%q: %w", spec.ServerID, spec.Version, err))
+			continue
 		}
 		if resp.Status != contracts.MCPStatusOK {
+			reason := string(resp.ErrorCode)
+			refusalReasons[key] = reason
 			c.emit(ctx, mcpaudit.Event{
-				Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: string(resp.ErrorCode),
+				Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: reason,
 				ServerID: spec.ServerID, ServerVersion: spec.Version,
 			})
-			return fmt.Errorf("mcpagent: discovery %q/%q refused: %s", spec.ServerID, spec.Version, resp.ErrorCode)
+			refusals = append(refusals, fmt.Errorf("mcpagent: discovery %q/%q refused: %s", spec.ServerID, spec.Version, reason))
+			continue
 		}
-		if err := resp.Validate(); err != nil {
-			return fmt.Errorf("mcpagent: discovery %q/%q response invalid: %w", spec.ServerID, spec.Version, err)
+		if resp.ProtocolVersion != contracts.MCPProtocolVersion || len(resp.Tools) > contracts.MCPMaxTools {
+			c.emit(ctx, mcpaudit.Event{
+				Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: "protocol_error",
+				ServerID: spec.ServerID, ServerVersion: spec.Version,
+			})
+			refusals = append(refusals, fmt.Errorf("mcpagent: discovery %q/%q response invalid: protocol_error", spec.ServerID, spec.Version))
+			continue
 		}
 		for _, desc := range resp.Tools {
+			digest, ok := serverEligible[desc.Name]
+			if !ok {
+				// Discovered but not present in an active, approved reviewed
+				// release: not loadable, skipped before descriptor validation.
+				continue
+			}
 			if err := validateDescriptor(desc); err != nil {
 				return fmt.Errorf("mcpagent: discovery %q/%q tool descriptor: %w", spec.ServerID, spec.Version, err)
 			}
 			qualified, err := validateIdentity(spec.ServerID, desc.Name)
 			if err != nil {
 				return fmt.Errorf("mcpagent: discovery %q/%q: %w", spec.ServerID, spec.Version, err)
-			}
-			digest, ok := active[spec.ServerID+"\x00"+spec.Version+"\x00"+desc.Name]
-			if !ok {
-				// Discovered but not present in an active reviewed release:
-				// not loadable, never exposed.
-				continue
 			}
 			if _, dup := tools[qualified]; dup {
 				return fmt.Errorf("mcpagent: duplicate discovered tool %q", qualified)
@@ -236,6 +303,43 @@ func (c *Catalog) Refresh(ctx context.Context) error {
 		})
 	}
 
+	c.mu.RLock()
+	oldTools := make(map[string]Tool, len(c.tools))
+	for name, tool := range c.tools {
+		oldTools[name] = tool
+	}
+	c.mu.RUnlock()
+	for oldName, oldTool := range oldTools {
+		if _, stillExposed := tools[oldName]; stillExposed {
+			continue
+		}
+		key := serverVersion{oldTool.ServerID, oldTool.Version}
+		reason := refusalReasons[key]
+		if reason == "" {
+			for _, rec := range rowsByServer[key] {
+				if rec.ToolName != oldTool.ToolName {
+					continue
+				}
+				switch {
+				case rec.Lifecycle != LifecycleActive:
+					reason = "release_revoked"
+				case rec.ReviewState == ReviewStateRejected:
+					reason = "review_rejected"
+				default:
+					reason = "review_missing"
+				}
+				break
+			}
+			if reason == "" {
+				reason = "release_unknown"
+			}
+		}
+		c.emit(ctx, mcpaudit.Event{
+			Event: mcpaudit.EventRevokeEffect, Status: "revoked", Reason: reason,
+			ServerID: oldTool.ServerID, ServerVersion: oldTool.Version, Tool: oldTool.ToolName,
+		})
+	}
+
 	names := make([]string, 0, len(tools))
 	for name := range tools {
 		names = append(names, name)
@@ -245,6 +349,9 @@ func (c *Catalog) Refresh(ctx context.Context) error {
 	c.tools = tools
 	c.names = names
 	c.mu.Unlock()
+	if len(refusals) > 0 {
+		return errors.Join(refusals...)
+	}
 	return nil
 }
 

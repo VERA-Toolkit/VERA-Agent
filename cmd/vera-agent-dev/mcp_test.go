@@ -11,7 +11,9 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/devhttp"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/mcpagent"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/mcpaudit"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/signallog"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
@@ -90,12 +92,15 @@ func TestApplyMCPInjectsDefinitionsPermitAndExecutor(t *testing.T) {
 		t.Fatalf("applyMCP off code = %d", code)
 	}
 
+	capture := &mcpAuditCapture{}
 	h.mcp = &devMCPHost{
 		specs: []runflow.ToolSpec{{
 			Name: "mcp:search:search", Description: "d",
 			Parameters: json.RawMessage(`{"type":"object"}`),
 		}},
 		names:    []string{"mcp:search:search"},
+		audit:    mcpaudit.NewSinkWithAppender(capture),
+		caller:   "service:vera-agent",
 		executor: mcpagent.NewExecutor(nil, nil, nil, "service:vera-agent"),
 	}
 	basePermit := runflow.ToolPermit{Scope: "scope-alpha", Version: 2, RootRef: "workspace-1", Tools: []string{"read_file"}}
@@ -119,4 +124,30 @@ func TestApplyMCPInjectsDefinitionsPermitAndExecutor(t *testing.T) {
 	if runConfig.ToolExecutor == nil || runConfig.ToolExecutor != h.mcp.executor {
 		t.Fatalf("executor not injected")
 	}
+	if runConfig.MCPDenialAudit == nil {
+		t.Fatalf("MCP denial audit hook not injected")
+	}
+	ref := contracts.CapabilityToolRef{ServerID: "search", Version: "v1", ToolName: "search", Digest: "d"}
+	runConfig.MCPDenialAudit(context.Background(), ref, "mcp:search", contracts.AuthorizationReasonGrantMissing)
+	if len(capture.payloads) != 1 {
+		t.Fatalf("denial audit payloads = %d, want 1", len(capture.payloads))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(capture.payloads[0], &payload); err != nil {
+		t.Fatalf("denial audit payload: %v", err)
+	}
+	if payload["event"] != mcpaudit.EventCallDenied || payload["status"] != "denied" || payload["reason"] != string(contracts.AuthorizationReasonGrantMissing) || payload["server_id"] != "search" || payload["server_version"] != "v1" || payload["tool"] != "search" {
+		t.Fatalf("denial audit payload = %v", payload)
+	}
+	runConfig.MCPDenialAudit(context.Background(), ref, "tool:search", contracts.AuthorizationReasonGrantMissing)
+	if len(capture.payloads) != 1 {
+		t.Fatalf("non-mcp denial emitted MCP audit")
+	}
+}
+
+type mcpAuditCapture struct{ payloads [][]byte }
+
+func (c *mcpAuditCapture) Append(_ context.Context, sig signallog.Signal) (signallog.Stored, error) {
+	c.payloads = append(c.payloads, append([]byte(nil), sig.Payload...))
+	return signallog.Stored{SignalID: sig.SignalID, TraceID: sig.TraceID}, nil
 }

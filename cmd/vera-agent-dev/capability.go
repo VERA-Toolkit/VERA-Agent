@@ -281,7 +281,7 @@ func skillSourceClass(source capability.SkillSource) (string, error) {
 type capabilityMCPReleaseLister struct{ store *capability.Store }
 
 func (l capabilityMCPReleaseLister) ListMCPReleases(ctx context.Context) ([]mcpagent.ReleaseRecord, error) {
-	rows, err := l.store.ListMCPReleases(ctx)
+	rows, err := l.store.ListMCPReleaseReviewStates(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -290,6 +290,7 @@ func (l capabilityMCPReleaseLister) ListMCPReleases(ctx context.Context) ([]mcpa
 		out = append(out, mcpagent.ReleaseRecord{
 			ServerID: row.ServerID, Version: row.Version, ToolName: row.ToolName,
 			ToolDigest: row.ToolDigest, Lifecycle: string(row.Lifecycle),
+			ReviewState: string(row.ReviewState),
 		})
 	}
 	return out, nil

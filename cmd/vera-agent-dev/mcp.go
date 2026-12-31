@@ -154,6 +154,8 @@ type devMCPHost struct {
 	module   *routerMCP.Module
 	catalog  *mcpagent.Catalog
 	executor *mcpagent.Executor
+	audit    *mcpaudit.Sink
+	caller   string
 	specs    []runflow.ToolSpec
 	names    []string
 	line     string
@@ -235,7 +237,7 @@ func (h *devHost) initMCP(ctx context.Context, opts *devFlags) int {
 	}
 	executor := mcpagent.NewExecutor(catalog, h.toolSeam.Executor, audit, capabilityCallerSubject)
 	h.mcp = &devMCPHost{
-		module: module, catalog: catalog, executor: executor,
+		module: module, catalog: catalog, executor: executor, audit: audit, caller: capabilityCallerSubject,
 		specs: catalog.ToolSpecs(), names: catalog.Names(),
 		line: fmt.Sprintf("mcp: enabled (servers=%d, tools=%d)", len(specs), len(catalog.Names())),
 	}
@@ -285,6 +287,19 @@ func (h *devHost) applyMCP(runConfig *runflow.Config) int {
 	if runConfig.Capability == nil {
 		runConfig.Capability = h.capabilityAuthorizer
 		runConfig.CapabilityCaller = h.capabilityCaller
+	}
+	if h.mcp.audit != nil {
+		audit := h.mcp.audit
+		caller := h.mcp.caller
+		runConfig.MCPDenialAudit = func(ctx context.Context, ref contracts.CapabilityToolRef, subKey string, reason contracts.AuthorizationReason) {
+			if !strings.HasPrefix(subKey, "mcp:") {
+				return
+			}
+			_ = audit.Emit(ctx, mcpaudit.Event{
+				Event: mcpaudit.EventCallDenied, Status: "denied", Decision: "denied", Reason: string(reason),
+				ServerID: ref.ServerID, ServerVersion: ref.Version, Tool: ref.ToolName, Caller: caller,
+			})
+		}
 	}
 	return 0
 }
