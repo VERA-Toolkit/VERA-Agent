@@ -126,6 +126,28 @@ func waitRunflowState(t *testing.T, svc *runflow.Service, scope sessioninput.Sco
 	return runflow.TurnView{}
 }
 
+// waitRunflowDelta waits until the run has persisted its first streamed
+// assistant delta. StateStreaming is entered by message.started, before the
+// derived-context restore and the first model call, so a Stop issued on that
+// state alone can legitimately land before any partial text exists.
+func waitRunflowDelta(t *testing.T, store runflow.Store, scope sessioninput.Scope, runID runflow.RunID) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		events, err := store.Events(context.Background(), scope, runID, 0)
+		if err != nil {
+			t.Fatalf("Events: %v", err)
+		}
+		for _, ev := range events {
+			if ev.Type == runflow.EventMessageDelta {
+				return
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatal("run did not persist a message delta in time")
+}
+
 func newRunflowService(t *testing.T, store runflow.Store, model runflow.Model) *runflow.Service {
 	t.Helper()
 	svc, err := runflow.NewService(runflow.Config{Store: store, Model: model})
@@ -242,6 +264,7 @@ func TestRunFlowPostgresStopAndRecovery(t *testing.T) {
 		t.Fatalf("StartTurn: %v", err)
 	}
 	waitRunflowState(t, svc, scope, started.Turn.RunID, runflow.StateStreaming)
+	waitRunflowDelta(t, store, scope, started.Turn.RunID)
 	receipt, err := svc.Stop(ctx, scope, started.Turn.RunID, "stop-1")
 	if err != nil {
 		t.Fatalf("Stop: %v", err)
