@@ -288,3 +288,70 @@ func TestJavaScriptRegexGreenFixtures(t *testing.T) {
 		})
 	}
 }
+
+// TestJavaScriptTemplateInterpolationUsesLexerStateMachine pins that ${...}
+// interpolations run through the same regex-vs-division state machine as
+// top-level code: a regex literal inside an interpolation cannot open a
+// phantom block comment that hides following code.
+func TestJavaScriptTemplateInterpolationUsesLexerStateMachine(t *testing.T) {
+	cases := []struct {
+		name     string
+		content  string
+		wantRule string
+	}{
+		{
+			name:     "replace regex in interpolation then child_process",
+			content:  "const ok = `${ s.replace(/\\/*$/, '') }`;\nconst cp = require('child_process')\n",
+			wantRule: "subprocess_spawn",
+		},
+		{
+			name:     "regex test in interpolation then child_process",
+			content:  "const ok = `${/\\/*/.test(s)}`;\nconst cp = require('child_process')\n",
+			wantRule: "subprocess_spawn",
+		},
+		{
+			name:     "nested template interpolation with regex then child_process",
+			content:  "const ok = `${`${s.replace(/\\/*$/, '')}`}`;\nconst cp = require('child_process')\n",
+			wantRule: "subprocess_spawn",
+		},
+		{
+			name:     "conditional regex in interpolation then require https",
+			content:  "const ok = `${ok ? /\\/*/.test(s) : 1}`;\nconst https = require('https')\n",
+			wantRule: "network_access",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			report := skillcheck.ScriptCheck(scriptBundle(t, map[string]string{"scripts/a.js": tc.content}))
+			if report.Passed {
+				t.Fatalf("expected %s to fire, masked text hid it (findings %+v)", tc.wantRule, report.Findings)
+			}
+			if !hasFinding(report.Findings, tc.wantRule, "scripts/a.js") {
+				t.Fatalf("findings = %+v, want %s", report.Findings, tc.wantRule)
+			}
+		})
+	}
+}
+
+// TestJavaScriptTemplateInterpolationGreenFixtures pins the green arm:
+// division inside an interpolation, comment-like text inside strings and
+// real comments after a template stay clean.
+func TestJavaScriptTemplateInterpolationGreenFixtures(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"division in interpolation", "const t = `${a / b}`; const n = 1\n"},
+		{"string with block comment marker in interpolation", "const t = `${ \"/* not comment\" }`; const n = 1\n"},
+		{"regex replace in interpolation alone", "const t = `${s.replace(/\\/*$/, '')}`; const n = 1\n"},
+		{"real line comment after template", "const t = `${a / b}`; // require('http')\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			report := skillcheck.ScriptCheck(scriptBundle(t, map[string]string{"scripts/a.js": tc.content}))
+			if !report.Passed || len(report.Findings) != 0 {
+				t.Fatalf("ScriptCheck = passed %v findings %+v", report.Passed, report.Findings)
+			}
+		})
+	}
+}

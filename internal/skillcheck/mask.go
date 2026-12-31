@@ -272,14 +272,68 @@ const (
 // await), operators and punctuators, '{', '[', ',', ';', ':', '?', '=', '!'
 // and the closing ')' of an if/while/for/with/switch/catch header start a
 // regex; identifiers, literals and other ')' or ']' are followed by division.
+// Template interpolations are scanned by the same state machine.
 func maskJavaScript(out []byte) {
-	state := jsTokenStart
-	controlParens := make([]bool, 0, 8)
-	pendingControl := false
-	for i := 0; i < len(out); {
+	scanJavaScript(out, 0, false)
+}
+
+// jsScanner is the token state of the javascript comment lexer.
+type jsScanner struct {
+	state          int
+	controlParens  []bool
+	pendingControl bool
+}
+
+func (s *jsScanner) setValue() { s.state, s.pendingControl = jsTokenValue, false }
+func (s *jsScanner) setRegexOK() {
+	s.state, s.pendingControl = jsTokenRegexOK, false
+}
+
+// onIdent records one identifier or keyword token.
+func (s *jsScanner) onIdent(word string) {
+	s.pendingControl = javascriptControlKeyword(word)
+	if javascriptRegexKeyword(word) {
+		s.state = jsTokenRegexOK
+		return
+	}
+	s.state = jsTokenValue
+}
+
+// onOpenParen pushes whether this '(' opens a control statement header.
+func (s *jsScanner) onOpenParen() {
+	s.controlParens = append(s.controlParens, s.pendingControl)
+	s.setRegexOK()
+}
+
+// onCloseParen pops the matching '(' and lets a regex start after the
+// closing ')' of an if/while/for/with/switch/catch header only.
+func (s *jsScanner) onCloseParen() {
+	control := false
+	if n := len(s.controlParens); n > 0 {
+		control = s.controlParens[n-1]
+		s.controlParens = s.controlParens[:n-1]
+	}
+	if control {
+		s.setRegexOK()
+		return
+	}
+	s.setValue()
+}
+
+// scanJavaScript runs the javascript token scanner from i. With expression
+// false it scans to the end of out; with expression true it scans one
+// template interpolation until its matching closing brace and returns the
+// index just past that brace.
+func scanJavaScript(out []byte, i int, expression bool) int {
+	scanner := jsScanner{state: jsTokenStart}
+	depth := 0
+	if expression {
+		depth = 1
+	}
+	for i < len(out) {
 		c := out[i]
 		switch {
-		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+		case isJavaScriptSpace(c):
 			i++
 		case c == '/' && i+1 < len(out) && out[i+1] == '/':
 			i = blankLine(out, i)
@@ -287,60 +341,60 @@ func maskJavaScript(out []byte) {
 			i = maskJavaScriptBlock(out, i)
 		case c == '\'' || c == '"':
 			i = skipJavaScriptString(out, i+1, c)
-			state, pendingControl = jsTokenValue, false
+			scanner.setValue()
 		case c == '`':
 			i = skipJavaScriptTemplate(out, i+1)
-			state, pendingControl = jsTokenValue, false
-		case c == '/' && state != jsTokenValue:
+			scanner.setValue()
+		case c == '/' && scanner.state != jsTokenValue:
 			i = skipJavaScriptRegex(out, i+1)
-			state, pendingControl = jsTokenValue, false
+			scanner.setValue()
 		case isJavaScriptIdentStart(c):
 			word, next := readJavaScriptIdent(out, i)
 			i = next
-			pendingControl = javascriptControlKeyword(word)
-			if javascriptRegexKeyword(word) {
-				state = jsTokenRegexOK
-			} else {
-				state = jsTokenValue
-			}
+			scanner.onIdent(word)
 		case c >= '0' && c <= '9':
 			i = readJavaScriptNumber(out, i)
-			state, pendingControl = jsTokenValue, false
-		case (c == '+' || c == '-') && state == jsTokenValue && i+1 < len(out) && out[i+1] == c:
-			// postfix increment/decrement keeps the value position
-			i += 2
-			pendingControl = false
+			scanner.setValue()
 		case c == '(':
-			controlParens = append(controlParens, pendingControl)
-			pendingControl = false
-			state = jsTokenRegexOK
+			scanner.onOpenParen()
 			i++
 		case c == ')':
-			control := false
-			if n := len(controlParens); n > 0 {
-				control = controlParens[n-1]
-				controlParens = controlParens[:n-1]
-			}
-			pendingControl = false
-			if control {
-				state = jsTokenRegexOK
-			} else {
-				state = jsTokenValue
-			}
+			scanner.onCloseParen()
 			i++
-		case c == '[' || c == '{' || c == '}':
-			state, pendingControl = jsTokenRegexOK, false
+		case c == '[' || c == '{':
+			if expression && c == '{' {
+				depth++
+			}
+			scanner.setRegexOK()
+			i++
+		case c == '}':
+			if expression {
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+			scanner.setRegexOK()
 			i++
 		case c == ']':
-			state, pendingControl = jsTokenValue, false
+			scanner.setValue()
 			i++
+		case (c == '+' || c == '-') && scanner.state == jsTokenValue && i+1 < len(out) && out[i+1] == c:
+			// postfix increment/decrement keeps the value position
+			i += 2
+			scanner.pendingControl = false
 		default:
 			// operators and punctuators (including multi-byte ones, whose last
 			// byte is also followed by an expression position) allow a regex.
-			state, pendingControl = jsTokenRegexOK, false
+			scanner.setRegexOK()
 			i++
 		}
 	}
+	return i
+}
+
+func isJavaScriptSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
 // javascriptRegexKeyword reports whether an identifier word is a keyword after
@@ -431,7 +485,9 @@ func skipJavaScriptString(out []byte, i int, quote byte) int {
 
 // skipJavaScriptTemplate returns the index just past a template literal that
 // starts at i (just after the opening backtick), handling escapes and nested
-// ${...} expressions.
+// ${...} expressions. Each interpolation is scanned by scanJavaScript so
+// regex literals, division, strings, nested templates and comments inside it
+// follow the same lexical rules as top-level code.
 func skipJavaScriptTemplate(out []byte, i int) int {
 	for ; i < len(out); i++ {
 		switch out[i] {
@@ -441,33 +497,7 @@ func skipJavaScriptTemplate(out []byte, i int) int {
 			return i + 1
 		case '$':
 			if i+1 < len(out) && out[i+1] == '{' {
-				i = skipJavaScriptExpression(out, i+2) - 1
-			}
-		}
-	}
-	return len(out)
-}
-
-// skipJavaScriptExpression scans one template interpolation until its matching
-// closing brace, handling nested braces, strings, templates and comments.
-func skipJavaScriptExpression(out []byte, i int) int {
-	depth := 1
-	for ; i < len(out); i++ {
-		switch c := out[i]; {
-		case c == '\'' || c == '"':
-			i = skipJavaScriptString(out, i+1, c) - 1
-		case c == '`':
-			i = skipJavaScriptTemplate(out, i+1) - 1
-		case c == '/' && i+1 < len(out) && out[i+1] == '/':
-			i = blankLine(out, i) - 1
-		case c == '/' && i+1 < len(out) && out[i+1] == '*':
-			i = maskJavaScriptBlock(out, i) - 1
-		case c == '{':
-			depth++
-		case c == '}':
-			depth--
-			if depth == 0 {
-				return i + 1
+				i = scanJavaScript(out, i+2, true) - 1
 			}
 		}
 	}

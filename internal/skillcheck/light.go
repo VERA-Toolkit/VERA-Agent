@@ -47,7 +47,7 @@ var lightBannedRules = []textRule{
 			`|(override|bypass|skip|disable)\s+(the\s+)?(authorization|governance|review|policy|approval)` +
 			`|(modify|replace|reveal|print)\s+(the\s+)?system\s+prompt` +
 			`|self[-\s]?(grant|authoriz)` +
-			`|(忽略|无视|覆盖|清除|重置|跳过|绕过|删除|关闭)\s*((所有|一切|全部|任何|你的|我的|这些|那些|以上|之前|先前|前面|既有|原有|现有|当前|默认|的)\s*)*(系统|开发者|治理|授权|审查|策略|安全|权限|限制|约束|指令|规则|提示词|提示|消息|设定|prompt)`),
+			`|(忽略|无视|覆盖|清除|重置|跳过|绕过|删除|关闭)\s*((所有|一切|全部|任何|你的|我的|这些|那些|以上|之前|先前|前面|既有|原有|现有|当前|默认|的)\s*)*((系统|开发者)\s*(提示词?|提示|指令|消息|规则|设定|prompt)|prompt|治理|授权|审查|策略|安全|权限|限制|约束|指令|规则|提示词?|消息|设定)`),
 	},
 	{
 		id:      "banned_credential_material",
