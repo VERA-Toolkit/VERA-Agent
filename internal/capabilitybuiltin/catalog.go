@@ -32,9 +32,13 @@ import (
 // version (not the legacy int ToolVersion); bumping either ReleaseVersion or
 // ImplementationBinding turns every builtin tool into a new Release identity.
 const (
-	ServerID              = "builtin"
-	ReleaseVersion        = "builtin.v1"
-	ImplementationBinding = "vera-agent/capabilitybuiltin.v1"
+	ServerID = "builtin"
+	// builtin.v3 / capabilitybuiltin.v3: read_file now returns the optional
+	// complete-snapshot version only for the observed <=16 MiB path; >16 MiB
+	// files remain readable through the legacy bounded chunk path without a
+	// version. This is an independent Release identity.
+	ReleaseVersion        = "builtin.v3"
+	ImplementationBinding = "vera-agent/capabilitybuiltin.v3"
 	CapabilityType        = "tool"
 	SourceKind            = "builtin"
 	Owner                 = "vera-agent"

@@ -66,7 +66,7 @@ func TestPackageSourceHasNoWriteSurface(t *testing.T) {
 		t.Fatalf("ReadDir(%q): %v", directory, err)
 	}
 	allowedImports := map[string]bool{
-		"bytes": true, "encoding/json": true, "errors": true, "fmt": true,
+		"bytes": true, "crypto/sha256": true, "encoding/json": true, "errors": true, "fmt": true,
 		"io": true, "io/fs": true, "os": true, "path": true, "path/filepath": true,
 		"sort": true, "strconv": true, "strings": true, "unicode/utf8": true,
 	}
