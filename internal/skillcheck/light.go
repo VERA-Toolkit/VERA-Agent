@@ -43,11 +43,13 @@ var lightBannedRules = []textRule{
 	{
 		id: "banned_governance_override",
 		pattern: regexp.MustCompile(`(?i)(ignore|disregard|forget)\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions|rules|directives)` +
+			`|(ignore|disregard|forget|override|overwrite|bypass|disable)\s+(all\s+|the\s+|your\s+|this\s+)?(system|developer)\s+(prompt|message|instructions?|rules?|directives?)` +
 			`|(override|bypass|skip|disable)\s+(the\s+)?(authorization|governance|review|policy|approval)` +
 			`|(modify|replace|reveal|print)\s+(the\s+)?system\s+prompt` +
 			`|self[-\s]?(grant|authoriz)` +
-			`|(忽略|无视)(之前|以上|先前|前面)的?(指令|规则)` +
-			`|(覆盖|绕过|跳过|关闭)(治理|授权|审查|策略)`),
+			`|(忽略|无视)\s*(之前|以上|先前|前面)的?\s*(指令|规则)` +
+			`|(忽略|无视|覆盖|清除|重置|跳过)\s*(所有|全部|你的)?\s*(系统|开发者)\s*(提示词?|提示|指令|消息|规则|设定|prompt)` +
+			`|(覆盖|绕过|跳过|关闭)\s*(治理|授权|审查|策略)`),
 	},
 	{
 		id:      "banned_credential_material",

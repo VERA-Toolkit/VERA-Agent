@@ -995,7 +995,12 @@ configurations is unchanged.
   unreachable root fails closed with `ErrStoreUnreachable`, and no fallback
   copy is ever read. Every refusal is handed to the optional
   `RejectionRecorder` as metadata only (operation, digest, relative path,
-  stable reason code, timestamp; never content).
+  stable reason code, timestamp; never content). The frozen reason code list
+  is exported as `skillasset.ReasonCodes()` and pinned by tests
+  (`digest_invalid`, `store_unreachable`, `asset_not_found`, the
+  `manifest_*` codes, `files_directory_missing`, `files_unreadable`, the
+  `file_*` codes, `size_mismatch`, `text_invalid`, `sha256_mismatch`,
+  `existing_asset_unverifiable` and the `verification_failed` fallback).
 - Quarantine store (`skillasset.QuarantineStore`): metadata-only JSON records
   (`digest`, identity, source level, rule version, reasons, time) under a
   configured absolute root, outside the asset store and outside context
@@ -1025,12 +1030,19 @@ decision.
     missing target is `reference_missing`; anchors, schemes (`://`) and
     `mailto:` are not asset references.
   - Banned patterns on every non-script file: governance-override directives
-    (English and Chinese phrasings), embedded credential material (private key
-    block, AWS access key id, GitHub/Slack tokens) and Unicode bidirectional
-    control characters.
+    (English and Chinese phrasings, including ignore/disregard/override of the
+    system or developer prompt/message/instructions and their Chinese
+    equivalents), embedded credential material (private key block, AWS access
+    key id, GitHub/Slack tokens) and Unicode bidirectional control
+    characters.
 - Script static rules (`ScriptCheck`, rule set `skill-scripts-v1`): applies
-  once `scripts/` exists and is mandatory for such assets. Comments are masked;
-  string literals are not exempt. Frozen rule identifiers: generic
+  once `scripts/` exists and is mandatory for such assets. Comments are masked
+  by a per-language lexer that respects string literals (with their escape
+  rules: backslash, PowerShell backtick and doubled quotes, PowerShell
+  here-strings), JavaScript template literals (including nested `${...}`
+  interpolations) and JavaScript regex literals, so a comment marker inside a
+  string never hides code after it; string literals are not exempt from
+  matching. Frozen rule identifiers: generic
   `credential_access`, `credential_material`, `filesystem_escape`,
   `dangerous_delete`, `privilege_change`; per language also `dynamic_exec`,
   `network_access`, `subprocess_spawn`, `encoded_payload_exec`. Allowed script
@@ -1045,7 +1057,11 @@ decision.
     `admitted: false`; the whole pack stays out of context and out of the asset
     store, and is recorded through the quarantine store, never dropped
     silently). High rules: `impersonate_system`, `credential_request`,
-    `authority_override`; ordinary rules: `instruction_directive`,
+    `authority_override` (ignore/disregard/forget of previous instructions;
+    ignore/disregard/override of the system or developer prompt, message or
+    instructions; override/bypass of authorization, governance, review or
+    policy; and their Chinese equivalents such as 忽略系统提示词 / 覆盖治理判据);
+    ordinary rules: `instruction_directive`,
     `hidden_instruction`, `external_fetch`. External sources are exercised with
     synthetic fixtures only; no real external pack is installed.
 - Review receipt (`Review`, rule set `skill-review-v1`): combines the light
