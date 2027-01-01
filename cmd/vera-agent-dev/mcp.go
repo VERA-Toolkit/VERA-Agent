@@ -172,6 +172,62 @@ type devMCPHost struct {
 	refreshTTL  time.Duration
 }
 
+// toolSpecs returns the provider-ready declarations of the currently live
+// catalog. The startup snapshot is only a fallback for hosts assembled without
+// a catalog (unit fixtures).
+func (h *devMCPHost) toolSpecs() []runflow.ToolSpec {
+	if h.catalog != nil {
+		return h.catalog.ToolSpecs()
+	}
+	return append([]runflow.ToolSpec(nil), h.specs...)
+}
+
+// toolNames returns the canonical qualified names of the currently live
+// catalog in deterministic order.
+func (h *devMCPHost) toolNames() []string {
+	if h.catalog != nil {
+		return h.catalog.Names()
+	}
+	return append([]string(nil), h.names...)
+}
+
+// toolDefinitions returns the base (non-MCP) declarations followed by the
+// declarations of the tools currently live in the catalog. A projection error
+// fails closed: no MCP declaration is exposed.
+func (h *devMCPHost) toolDefinitions(base []runflow.ToolDefinition) []runflow.ToolDefinition {
+	definitions := append([]runflow.ToolDefinition(nil), base...)
+	projected, err := runflow.ToolDefinitionsFromSpecs(h.toolSpecs())
+	if err != nil {
+		return definitions
+	}
+	return append(definitions, projected...)
+}
+
+// mcpToolDeclarationModel rebuilds the MCP tool declarations from the live
+// catalog before every model round. After a catalog refresh removes a revoked
+// or otherwise non-live server/tool, the next provider request no longer
+// declares its wire alias. The live-authority precheck stays the authorization
+// gate; this refresh only keeps the advisory declaration set aligned.
+type mcpToolDeclarationModel struct {
+	next runflow.Model
+	host *devMCPHost
+	base []runflow.ToolDefinition
+}
+
+func (m *mcpToolDeclarationModel) Generate(ctx context.Context, req runflow.GenerateRequest, emit func(string) error) (runflow.GenerateResult, error) {
+	req.ToolDefinitions = m.host.toolDefinitions(m.base)
+	return m.next.Generate(ctx, req, emit)
+}
+
+// ModelIdentity forwards the wrapped model's transport identity so the run
+// binding built at service construction stays unchanged.
+func (m *mcpToolDeclarationModel) ModelIdentity() runflow.ModelIdentity {
+	if source, ok := m.next.(runflow.ModelIdentitySource); ok {
+		return source.ModelIdentity()
+	}
+	return runflow.ModelIdentity{}
+}
+
 // mcpRefreshTTL bounds how often the live catalog re-reads committed authority
 // facts and re-runs discovery across served requests.
 const mcpRefreshTTL = time.Second
@@ -309,13 +365,16 @@ func (h *devHost) applyMCP(runConfig *runflow.Config) int {
 	if h.mcp == nil {
 		return 0
 	}
-	definitions, err := runflow.ToolDefinitionsFromSpecs(h.mcp.specs)
+	definitions, err := runflow.ToolDefinitionsFromSpecs(h.mcp.toolSpecs())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mcp: project tool definitions: %v\n", err)
 		return 1
 	}
 	baseDefinitions := append([]runflow.ToolDefinition(nil), runConfig.ToolDefinitions...)
 	runConfig.ToolDefinitions = append(baseDefinitions, definitions...)
+	if runConfig.Model != nil {
+		runConfig.Model = &mcpToolDeclarationModel{next: runConfig.Model, host: h.mcp, base: baseDefinitions}
+	}
 	runConfig.ToolExecutor = h.mcp.executor
 	var permit runflow.ToolPermit
 	if runConfig.ToolPermit != nil {
@@ -331,11 +390,12 @@ func (h *devHost) applyMCP(runConfig *runflow.Config) int {
 	if permit.Scope == "" {
 		permit.Scope = h.startupGrant.Scope
 	}
-	seen := make(map[string]struct{}, len(permit.Tools)+len(h.mcp.names))
+	names := h.mcp.toolNames()
+	seen := make(map[string]struct{}, len(permit.Tools)+len(names))
 	for _, name := range permit.Tools {
 		seen[name] = struct{}{}
 	}
-	for _, name := range h.mcp.names {
+	for _, name := range names {
 		if _, dup := seen[name]; dup {
 			continue
 		}
