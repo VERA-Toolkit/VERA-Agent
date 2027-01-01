@@ -7,12 +7,15 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/mcpagent"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/mcpaudit"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/skillasset"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
 	routerMCP "github.com/VERA-Toolkit/VERA-Router/mcp"
@@ -221,9 +224,24 @@ func (h *devHost) initMCP(ctx context.Context, opts *devFlags) int {
 		fmt.Fprintf(os.Stderr, "mcp: gateway config: %v\n", err)
 		return 2
 	}
+	quarantineRoot := ""
+	if opts.mcpQuarantineRoot != nil {
+		quarantineRoot = strings.TrimSpace(*opts.mcpQuarantineRoot)
+	}
+	if quarantineRoot == "" || !filepath.IsAbs(quarantineRoot) {
+		_ = module.Close()
+		fmt.Fprintln(os.Stderr, "mcp: --mcp=on requires --mcp-quarantine-root with an absolute path")
+		return 2
+	}
+	quarantine, err := skillasset.NewQuarantineStore(quarantineRoot)
+	if err != nil {
+		_ = module.Close()
+		fmt.Fprintf(os.Stderr, "mcp: quarantine root: %v\n", err)
+		return 2
+	}
 	catalog, err := mcpagent.NewCatalog(mcpagent.CatalogConfig{
 		Gateway: module, Releases: capabilityMCPReleaseLister{store: h.capabilityStore},
-		Servers: specs, Audit: audit, Caller: capabilityCallerSubject,
+		Servers: specs, Audit: audit, Caller: capabilityCallerSubject, Quarantine: quarantine,
 	})
 	if err != nil {
 		_ = module.Close()
@@ -291,7 +309,11 @@ func (h *devHost) applyMCP(runConfig *runflow.Config) int {
 	if h.mcp.audit != nil {
 		audit := h.mcp.audit
 		caller := h.mcp.caller
+		previous := runConfig.MCPDenialAudit
 		runConfig.MCPDenialAudit = func(ctx context.Context, ref contracts.CapabilityToolRef, subKey string, reason contracts.AuthorizationReason) {
+			if previous != nil {
+				previous(ctx, ref, subKey, reason)
+			}
 			if !strings.HasPrefix(subKey, "mcp:") {
 				return
 			}
@@ -302,4 +324,17 @@ func (h *devHost) applyMCP(runConfig *runflow.Config) int {
 		}
 	}
 	return 0
+}
+
+// refreshBeforeHandler re-reads committed capability state before serving each
+// request so a runtime revocation deterministically exits the catalog and
+// emits mcp_revoke_effect on the next interaction. Other available servers
+// stay exposed; a refused server never reaches gateway discovery.
+func (h *devMCPHost) refreshBeforeHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		_ = h.catalog.Refresh(ctx)
+		cancel()
+		next.ServeHTTP(w, r)
+	})
 }

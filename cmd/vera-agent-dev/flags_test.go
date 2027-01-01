@@ -72,6 +72,8 @@ func pinnedDevFlagSurface() map[string]pinnedFlag {
 			"MCP subsystem: off|on (default off exposes no MCP tools and leaves tool/skill behavior unchanged)"},
 		"mcp-config": {"",
 			"absolute path to the MCP server config JSON (required with --mcp=on)"},
+		"mcp-quarantine-root": {"",
+			"absolute quarantine staging directory for high-risk MCP metadata/results (required with --mcp=on)"},
 		"workspace-root": {"",
 			"absolute workspace directory for the M2 read-only tool seam; empty disables the tool seam"},
 		"version": {"false",

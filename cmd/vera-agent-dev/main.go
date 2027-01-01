@@ -155,6 +155,7 @@ type devFlags struct {
 	skillApply          *skillApplyList
 	mcp                 *string
 	mcpConfig           *string
+	mcpQuarantineRoot   *string
 	version             *bool
 }
 
@@ -214,6 +215,8 @@ func registerDevFlags(fs *flag.FlagSet) *devFlags {
 		"MCP subsystem: off|on (default off exposes no MCP tools and leaves tool/skill behavior unchanged)")
 	f.mcpConfig = fs.String("mcp-config", "",
 		"absolute path to the MCP server config JSON (required with --mcp=on)")
+	f.mcpQuarantineRoot = fs.String("mcp-quarantine-root", "",
+		"absolute quarantine staging directory for high-risk MCP metadata/results (required with --mcp=on)")
 	f.compactionThreshold = fs.Int64("compaction-threshold-bytes", 0,
 		"model-visible snapshot size in bytes above which automatic compaction triggers once per session; required when --compaction is not off")
 	f.version = fs.Bool("version", false,
@@ -830,6 +833,9 @@ func (h *devHost) buildHandler(accessFile *devhttp.AccessFile) int {
 		_ = h.listener.Close()
 		fmt.Fprintf(os.Stderr, "build handler: %v\n", err)
 		return 1
+	}
+	if h.mcp != nil {
+		handler = h.mcp.refreshBeforeHandler(handler)
 	}
 	h.server = newDevHTTPServer(handler)
 	return 0
