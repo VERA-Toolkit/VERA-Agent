@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/mcpaudit"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
@@ -233,5 +234,10 @@ func (e *Executor) emit(ctx context.Context, event mcpaudit.Event) {
 	if event.Caller == "" {
 		event.Caller = e.caller
 	}
-	_ = e.audit.Emit(ctx, event)
+	// Timeout/cancellation outcomes must still be audited after the call
+	// context is cancelled: persist with a bounded context detached from
+	// cancellation while preserving context values.
+	emitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = e.audit.Emit(emitCtx, event)
 }
