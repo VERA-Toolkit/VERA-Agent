@@ -177,7 +177,14 @@ func (s *Sink) Emit(ctx context.Context, event Event) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.appender.Append(ctx, signallog.Signal{
+	// Audit metadata must survive timeout/cancellation of the triggering call:
+	// detach from context cancellation while preserving context values and
+	// bounding the append with a short timeout. Callers treat audit writes as
+	// best-effort; a failed append is returned to the caller (never widened into
+	// a data path) so a failure metric can observe it without adding payload keys.
+	emitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, err = s.appender.Append(emitCtx, signallog.Signal{
 		SignalID:    signalID,
 		TraceID:     traceID,
 		ChannelType: "agent",
