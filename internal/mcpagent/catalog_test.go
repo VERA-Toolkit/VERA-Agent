@@ -140,8 +140,18 @@ func TestCatalogRefreshIntersectsDiscoveredAndActiveReleases(t *testing.T) {
 	if !ok || tool.ToolDigest != wantDigest || tool.ToolName != "search" || tool.Version != "v1" {
 		t.Fatalf("tool = %+v ok=%v", tool, ok)
 	}
+	if tool.WireName != "mcp__search__search" {
+		t.Fatalf("wire name = %q, want mcp__search__search", tool.WireName)
+	}
+	byWire, ok := catalog.ToolByWire("mcp__search__search")
+	if !ok || byWire.QualifiedName != "mcp:search:search" || byWire.ToolName != "search" {
+		t.Fatalf("tool by wire alias = %+v ok=%v", byWire, ok)
+	}
+	if _, ok := catalog.ToolByWire("mcp:search:search"); ok {
+		t.Fatalf("canonical qualified name must not be a wire alias lookup key")
+	}
 	specs := catalog.ToolSpecs()
-	if len(specs) != 1 || specs[0].Name != "mcp:search:search" || string(specs[0].Parameters) != `{"type":"object"}` || specs[0].SourceTrust != "" {
+	if len(specs) != 1 || specs[0].Name != "mcp__search__search" || string(specs[0].Parameters) != `{"type":"object"}` || specs[0].SourceTrust != "" {
 		t.Fatalf("specs = %+v", specs)
 	}
 	if len(appender.signals) != 2 {

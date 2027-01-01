@@ -32,8 +32,9 @@ func (e *mcpTestExecutor) ResolveCapability(tool string) (contracts.CapabilityTo
 
 func TestMCPResolverIdentityBinding(t *testing.T) {
 	ref := contracts.CapabilityToolRef{ServerID: "searchsvc", Version: "v1", ToolName: "search", Digest: "sha256:tool-search-v1"}
-	if !resolverIdentityMatches(ref, "mcp:search", "mcp:searchsvc:search") {
-		t.Fatalf("qualified MCP identity should match")
+	// The model-visible MCP tool name is the canonical identity's wire alias.
+	if !resolverIdentityMatches(ref, "mcp:search", "mcp__searchsvc__search") {
+		t.Fatalf("wire alias MCP identity should match")
 	}
 	if !resolverIdentityMatches(contracts.CapabilityToolRef{ServerID: "builtin", Version: "v1", ToolName: "read_file", Digest: "d"}, "tool:read_file", "read_file") {
 		t.Fatalf("legacy exact identity should match")
@@ -43,11 +44,13 @@ func TestMCPResolverIdentityBinding(t *testing.T) {
 		subKey string
 		tool   string
 	}{
-		{ref, "mcp:search", "mcp:othersvc:search"},
-		{ref, "mcp:search", "mcp:searchsvc:other"},
-		{ref, "tool:search", "mcp:searchsvc:search"},
+		{ref, "mcp:search", "mcp__othersvc__search"},
+		{ref, "mcp:search", "mcp__searchsvc__other"},
+		{ref, "mcp:search", "mcp:searchsvc:search"},
 		{ref, "mcp:search", "search"},
-		{contracts.CapabilityToolRef{ServerID: strings.Repeat("a", 60), Version: "v1", ToolName: "search", Digest: "d"}, "mcp:search", "mcp:" + strings.Repeat("a", 60) + ":search"},
+		{ref, "mcp:search", "mcp__searchsvc__search__extra"},
+		{ref, "tool:search", "mcp__searchsvc__search"},
+		{contracts.CapabilityToolRef{ServerID: strings.Repeat("a", 60), Version: "v1", ToolName: "search", Digest: "d"}, "mcp:search", "mcp__" + strings.Repeat("a", 60) + "__search"},
 	}
 	for i, tc := range bad {
 		if resolverIdentityMatches(tc.ref, tc.subKey, tc.tool) {
@@ -59,10 +62,14 @@ func TestMCPResolverIdentityBinding(t *testing.T) {
 func TestMCPCapabilityPrecheckUsesExactRefAndSubKey(t *testing.T) {
 	scope := sessioninput.Scope("scope-alpha")
 	qualified := "mcp:searchsvc:search"
+	alias := "mcp__searchsvc__search"
 	ref := contracts.CapabilityToolRef{ServerID: "searchsvc", Version: "v1", ToolName: "search", Digest: "sha256:tool-search-v1"}
-	call := ToolCall{ToolCallID: "call-mcp-1", Tool: qualified, Arguments: json.RawMessage(`{"q":"x"}`)}
-	permit := &ToolPermit{Scope: scope, Version: 1, RootRef: "workspace-1", Tools: []string{qualified}}
-	executor := &mcpTestExecutor{tool: qualified, ref: ref, subKey: "mcp:search"}
+	call := ToolCall{ToolCallID: "call-mcp-1", Tool: alias, Arguments: json.RawMessage(`{"q":"x"}`)}
+	// Without a ModelToolResolver the model tool name reaches the resolver
+	// unchanged, so the permit lists the model-visible wire alias; the gate
+	// still binds it as the canonical's wire alias.
+	permit := &ToolPermit{Scope: scope, Version: 1, RootRef: "workspace-1", Tools: []string{alias}}
+	executor := &mcpTestExecutor{tool: alias, ref: ref, subKey: "mcp:search"}
 	auth := &fakeCapAuth{responses: []capAuthResponse{{decision: capAllowDecision(ref, "mcp:search", "grant-mcp-1")}}}
 	gate := CapabilityGate{Authorizer: auth, Caller: capTestCaller()}
 
@@ -70,8 +77,24 @@ func TestMCPCapabilityPrecheckUsesExactRefAndSubKey(t *testing.T) {
 	if !precheck.Admitted {
 		t.Fatalf("MCP precheck not admitted: %+v", precheck)
 	}
+	if proposal.Tool != alias || proposal.ModelTool != alias {
+		t.Fatalf("proposal tool = %q model = %q, want alias %q", proposal.Tool, proposal.ModelTool, alias)
+	}
 	if proposal.Capability != ref || proposal.CapabilitySubKey != "mcp:search" {
 		t.Fatalf("proposal capability = %+v %q", proposal.Capability, proposal.CapabilitySubKey)
+	}
+	// The canonical colon name, bare name and an arbitrary alias are refused by
+	// the gate binding even when the executor resolves them.
+	for _, badTool := range []string{qualified, "search", "mcp__searchsvc__other"} {
+		badCall := ToolCall{ToolCallID: "call-bad", Tool: badTool, Arguments: json.RawMessage(`{"q":"x"}`)}
+		badPermit := &ToolPermit{Scope: scope, Version: 1, RootRef: "workspace-1", Tools: []string{badTool}}
+		badExecutor := &mcpTestExecutor{tool: badTool, ref: ref, subKey: "mcp:search"}
+		badAuth := &fakeCapAuth{responses: []capAuthResponse{{decision: capAllowDecision(ref, "mcp:search", "g")}}}
+		_, badPrecheck := PrecheckToolCall(context.Background(), badCall, badExecutor, badPermit, scope, 0, 1, nil,
+			CapabilityGate{Authorizer: badAuth, Caller: capTestCaller()})
+		if badPrecheck.Admitted {
+			t.Fatalf("non-alias model tool name %q admitted: %+v", badTool, badPrecheck)
+		}
 	}
 	if len(auth.calls) != 1 || auth.calls[0].ref != ref || auth.calls[0].subKey != "mcp:search" {
 		t.Fatalf("authority calls = %+v", auth.calls)
@@ -79,7 +102,7 @@ func TestMCPCapabilityPrecheckUsesExactRefAndSubKey(t *testing.T) {
 
 	// A resolver that returns a MCP sub_key with a non-qualified tool name or
 	// the wrong qualified name fails closed as unavailable.
-	badExecutor := &mcpTestExecutor{tool: qualified, ref: ref, subKey: "mcp:other"}
+	badExecutor := &mcpTestExecutor{tool: alias, ref: ref, subKey: "mcp:other"}
 	badAuth := &fakeCapAuth{responses: []capAuthResponse{{decision: capAllowDecision(ref, "mcp:other", "g")}}}
 	_, badPre := PrecheckToolCall(context.Background(), call, badExecutor, permit, scope, 0, 1, nil,
 		CapabilityGate{Authorizer: badAuth, Caller: capTestCaller()})

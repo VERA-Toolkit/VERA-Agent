@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/VERA-Toolkit/VERA-Agent/internal/mcpwire"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/sessioninput"
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
@@ -38,6 +39,19 @@ type CapabilityGate struct {
 // closed. The method shape intentionally matches the static builtin catalog.
 type ToolCapabilityResolver interface {
 	ResolveCapability(tool string) (contracts.CapabilityToolRef, string, bool)
+}
+
+// ModelToolResolver is the consumer-side optional interface an executor
+// implements when the model-visible tool names differ from the canonical
+// compiled tool names (MCP provider-safe wire aliases). CanonicalToolName maps
+// an exact model-supplied name back to the canonical compiled tool name
+// through a deterministic explicit lookup (never by guessing or splitting the
+// name); any unknown name returns ok=false. Precheck, authorization, execution
+// and durable records carry the canonical name; the raw model name is kept
+// only for the capability gate identity binding. An executor without this
+// interface keeps its model-visible names identical to canonical names.
+type ModelToolResolver interface {
+	CanonicalToolName(modelTool string) (string, bool)
 }
 
 // CapabilityEvidence is the optional per-call capability evidence carried on a
@@ -95,20 +109,24 @@ func validTrustedCaller(caller contracts.TrustedCaller, scope sessioninput.Scope
 // Authorize call site of precheck. A malformed resolver result or an authority
 // error/malformed decision is always unavailable (fail closed); a well-formed
 // deny is a capability denial.
-// resolverIdentityMatches binds the resolved capability identity to the model
-// tool name. The legacy form requires ref.ToolName to equal the tool name
-// exactly (builtin tools and skills). MCP tools keep the bare tool_name in the
-// capability ref and expose the qualified name mcp:<server_id>:<tool_name> to
-// the model; that qualified form is accepted only with the exact matching MCP
-// sub_key mcp:<tool_name>.
-func resolverIdentityMatches(ref contracts.CapabilityToolRef, subKey, tool string) bool {
+// resolverIdentityMatches binds the resolved capability identity to the exact
+// model-visible tool name. The legacy form requires ref.ToolName to equal the
+// model tool name exactly (builtin tools and skills). MCP tools keep the bare
+// tool_name in the capability ref and the canonical qualified identity
+// mcp:<server_id>:<tool_name> as the authorization/audit identity; the model
+// calls the provider-safe wire alias mcp__<server_id>__<tool_name>, so the
+// model tool name MUST equal that canonical identity's wire alias exactly
+// (never the bare name, the canonical colon name or any other alias) and the
+// sub_key MUST be the exact matching mcp:<tool_name>.
+func resolverIdentityMatches(ref contracts.CapabilityToolRef, subKey, modelTool string) bool {
 	if strings.HasPrefix(subKey, "mcp:") {
-		if subKey != "mcp:"+ref.ToolName || ref.ServerID == "" || len(tool) > 64 {
+		if subKey != "mcp:"+ref.ToolName || ref.ServerID == "" {
 			return false
 		}
-		return tool == "mcp:"+ref.ServerID+":"+ref.ToolName
+		alias, ok := mcpwire.Alias(ref.ServerID, ref.ToolName)
+		return ok && modelTool == alias
 	}
-	return ref.ToolName == tool
+	return ref.ToolName == modelTool
 }
 
 func resolveAndAuthorize(ctx context.Context, gate CapabilityGate, executor ToolExecutor, scope sessioninput.Scope, proposal *ToolProposal) capabilityOutcome {
@@ -120,7 +138,7 @@ func resolveAndAuthorize(ctx context.Context, gate CapabilityGate, executor Tool
 		return unavailableOutcome(nil)
 	}
 	ref, subKey, ok := resolver.ResolveCapability(proposal.Tool)
-	if !ok || ref.Validate() != nil || !resolverIdentityMatches(ref, subKey, proposal.Tool) || strings.TrimSpace(subKey) == "" {
+	if !ok || ref.Validate() != nil || !resolverIdentityMatches(ref, subKey, proposal.ModelTool) || strings.TrimSpace(subKey) == "" {
 		return unavailableOutcome(nil)
 	}
 	// Bind the resolved identity to the proposal before authorizing so every

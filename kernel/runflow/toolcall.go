@@ -191,8 +191,17 @@ func (p *ToolPermit) clone() *ToolPermit {
 // arguments, the permit version, the input epoch and the run-assigned proposal
 // version. Fingerprint covers the content; Version covers the occurrence.
 type ToolProposal struct {
-	ToolCallID    string
-	Tool          string
+	ToolCallID string
+	// Tool is the canonical compiled tool name: precheck, authorization,
+	// execution and durable records carry it. For an executor whose
+	// model-visible names are wire aliases (ModelToolResolver) it is the
+	// canonical name the alias maps to; otherwise it equals ModelTool.
+	Tool string
+	// ModelTool is the exact model-supplied tool name (the provider wire
+	// name). The capability gate binds the canonical identity to this name
+	// (for MCP: it must equal the canonical's wire alias). It is never part
+	// of the durable tool identity or fingerprint.
+	ModelTool     string
 	ToolVersion   int
 	Arguments     json.RawMessage
 	Fingerprint   string
@@ -514,9 +523,11 @@ func PrecheckToolCall(ctx context.Context, call ToolCall, executor ToolExecutor,
 // every production Service always pass a gate, and a zero gate fails closed as
 // capability_unavailable rather than skipping authorization.
 func precheckToolCall(ctx context.Context, call ToolCall, executor ToolExecutor, permit *ToolPermit, scope sessioninput.Scope, inputEpoch int64, proposalVersion int, policy ToolPolicy, gate *CapabilityGate) (ToolProposal, ToolPrecheck) {
+	modelTool := boundField(call.Tool, maxToolToolNameBytes)
 	proposal := ToolProposal{
 		ToolCallID: boundField(call.ToolCallID, maxToolCallIDBytes),
-		Tool:       boundField(call.Tool, maxToolToolNameBytes),
+		Tool:       modelTool,
+		ModelTool:  modelTool,
 		Version:    proposalVersion,
 		InputEpoch: inputEpoch,
 	}
@@ -572,6 +583,16 @@ func validateAndAuthorizePrecheck(ctx context.Context, call ToolCall, executor T
 	proposal.PermitVersion = permit.Version
 	if permit.Scope != scope {
 		return precheckGateResult{disposition: ToolDenied, reason: ToolReasonPermitScope}
+	}
+	// Map the model-supplied wire name onto the canonical compiled tool name
+	// before precheck, authorization and execution, so every downstream
+	// identity stays canonical. An executor that does not expose wire names
+	// keeps the model name as the canonical name. An unresolved wire name
+	// keeps the raw model name so Lookup fails closed as unregistered.
+	if resolver, ok := executor.(ModelToolResolver); ok && resolver != nil {
+		if canonical, ok := resolver.CanonicalToolName(proposal.ModelTool); ok {
+			proposal.Tool = canonical
+		}
 	}
 	version, registered := executor.Lookup(proposal.Tool)
 	if !registered {
