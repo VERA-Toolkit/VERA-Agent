@@ -23,6 +23,10 @@ type ToolDefinition struct {
 	Description string
 	// Parameters is the JSON Schema of the tool's narrow parameter object.
 	Parameters json.RawMessage
+	// SourceTrust and ScanReason carry the session-level provenance annotation
+	// from runtime scanning into provider-ready declarations.
+	SourceTrust string
+	ScanReason  string
 }
 
 // ToolDefinitions projects compiled tool descriptions into provider-ready
@@ -49,12 +53,23 @@ func ToolDefinitions(infos []tools.ToolInfo) ([]ToolDefinition, error) {
 // tool's Chat name, its description and the raw JSON Schema document of its
 // closed parameter object. It carries no executor: a spec only declares a tool,
 // it never validates or runs a call.
+// Tool source trust labels carried from runtime scanning to model-visible
+// tool declarations and tool results. Empty means unannotated.
+const (
+	ToolSourceTrustTrusted = "trusted"
+	ToolSourceTrustLow     = "low"
+)
+
 type ToolSpec struct {
 	Name        string
 	Description string
 	// Parameters is the JSON Schema document of the tool's parameter object, as
 	// produced by the compiled table that owns the tool.
 	Parameters json.RawMessage
+	// SourceTrust and ScanReason carry the session-level provenance annotation
+	// from runtime scanning; empty for tools that were not scanned or clean.
+	SourceTrust string
+	ScanReason  string
 }
 
 // ToolDefinitionsFromSpecs projects already-compiled tool specs into
@@ -81,6 +96,8 @@ func ToolDefinitionsFromSpecs(specs []ToolSpec) ([]ToolDefinition, error) {
 			Name:        spec.Name,
 			Description: spec.Description,
 			Parameters:  parameters,
+			SourceTrust: spec.SourceTrust,
+			ScanReason:  spec.ScanReason,
 		})
 	}
 	return definitions, nil

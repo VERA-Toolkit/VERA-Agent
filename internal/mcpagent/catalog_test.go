@@ -67,6 +67,15 @@ func testDigest(t *testing.T, desc contracts.MCPToolDescriptor) string {
 	return digest
 }
 
+func testSnapshot(t *testing.T, instructions string, descs ...contracts.MCPToolDescriptor) string {
+	t.Helper()
+	digest, err := ComputeServerSnapshotDigest(instructions, descs)
+	if err != nil {
+		t.Fatalf("ComputeServerSnapshotDigest: %v", err)
+	}
+	return digest
+}
+
 func (a *captureAudit) Append(_ context.Context, sig signallog.Signal) (signallog.Stored, error) {
 	a.signals = append(a.signals, sig)
 	return signallog.Stored{SignalID: sig.SignalID, TraceID: sig.TraceID}, nil
@@ -107,10 +116,14 @@ func TestCatalogRefreshIntersectsDiscoveredAndActiveReleases(t *testing.T) {
 			contracts.MCPToolDescriptor{Name: "ghost"},
 			contracts.MCPToolDescriptor{Name: "revoked_tool"}),
 	}}
+	searchDesc := contracts.MCPToolDescriptor{Name: "search", Description: "read search", InputSchema: json.RawMessage(`{"type":"object"}`)}
+	ghostDesc := contracts.MCPToolDescriptor{Name: "ghost"}
+	revokedDesc := contracts.MCPToolDescriptor{Name: "revoked_tool"}
+	snapshot := testSnapshot(t, "", searchDesc, ghostDesc, revokedDesc)
 	releases := &fakeReleases{records: []ReleaseRecord{
-		{ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: testDigest(t, contracts.MCPToolDescriptor{Name: "search", Description: "read search", InputSchema: json.RawMessage(`{"type":"object"}`)}), Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved},
-		{ServerID: "search", Version: "v1", ToolName: "revoked_tool", ToolDigest: "sha256:tool-revoked-v1", Lifecycle: "revoked"},
-		{ServerID: "search", Version: "v1", ToolName: "missing_from_discovery", ToolDigest: "sha256:tool-missing-v1", Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved},
+		{ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: testDigest(t, searchDesc), ReleaseDigest: snapshot, Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved},
+		{ServerID: "search", Version: "v1", ToolName: "revoked_tool", ToolDigest: testDigest(t, revokedDesc), ReleaseDigest: snapshot, Lifecycle: "revoked"},
+		{ServerID: "search", Version: "v1", ToolName: "missing_from_discovery", ToolDigest: "sha256:tool-missing-v1", ReleaseDigest: snapshot, Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved},
 	}}
 	catalog := newTestCatalog(t, gateway, releases, []ServerSpec{{
 		ServerID: "search", Version: "v1", ApprovedOrigins: []string{testOrigin("https", "198.51.100.7:8443")},
@@ -128,7 +141,7 @@ func TestCatalogRefreshIntersectsDiscoveredAndActiveReleases(t *testing.T) {
 		t.Fatalf("tool = %+v ok=%v", tool, ok)
 	}
 	specs := catalog.ToolSpecs()
-	if len(specs) != 1 || specs[0].Name != "mcp:search:search" || string(specs[0].Parameters) != `{"type":"object"}` {
+	if len(specs) != 1 || specs[0].Name != "mcp:search:search" || string(specs[0].Parameters) != `{"type":"object"}` || specs[0].SourceTrust != "" {
 		t.Fatalf("specs = %+v", specs)
 	}
 	if len(appender.signals) != 2 {
@@ -176,7 +189,8 @@ func TestCatalogRefreshIntersectsDiscoveredAndActiveReleases(t *testing.T) {
 
 func TestCatalogRefreshRefusalsFailClosed(t *testing.T) {
 	releases := &fakeReleases{records: []ReleaseRecord{{
-		ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: testDigest(t, contracts.MCPToolDescriptor{Name: "search"}), Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved,
+		ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: testDigest(t, contracts.MCPToolDescriptor{Name: "search"}),
+		ReleaseDigest: testSnapshot(t, "", contracts.MCPToolDescriptor{Name: "search"}), Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved,
 	}}}
 	refused := &fakeGateway{discover: map[string]contracts.MCPDiscoveryResponse{
 		"search/v1": {ServerID: "search", Version: "v1", Status: contracts.MCPStatusRefused, ErrorCode: contracts.MCPErrorEndpointNotApproved},
@@ -189,21 +203,31 @@ func TestCatalogRefreshRefusalsFailClosed(t *testing.T) {
 		t.Fatalf("refused discovery exposed tools")
 	}
 
+	badDesc := contracts.MCPToolDescriptor{Name: "search", Description: strings.Repeat("x", contracts.MCPMaxToolDescriptionBytes+1)}
+	badReleases := &fakeReleases{records: []ReleaseRecord{{
+		ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: testDigest(t, badDesc),
+		ReleaseDigest: testSnapshot(t, "", badDesc), Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved,
+	}}}
 	badDescriptor := &fakeGateway{discover: map[string]contracts.MCPDiscoveryResponse{
-		"search/v1": discoveryOK("search", "v1", contracts.MCPToolDescriptor{Name: "search", Description: strings.Repeat("x", contracts.MCPMaxToolDescriptionBytes+1)}),
+		"search/v1": discoveryOK("search", "v1", badDesc),
 	}}
-	catalogBad := newTestCatalog(t, badDescriptor, releases, []ServerSpec{{ServerID: "search", Version: "v1"}}, nil)
-	if err := catalogBad.Refresh(context.Background()); err == nil {
-		t.Fatalf("invalid active-tool descriptor accepted")
+	catalogBad := newTestCatalog(t, badDescriptor, badReleases, []ServerSpec{{ServerID: "search", Version: "v1"}}, nil)
+	if err := catalogBad.Refresh(context.Background()); err == nil || !strings.Contains(err.Error(), ReasonDescriptorInvalid) {
+		t.Fatalf("invalid active-tool descriptor error = %v, want descriptor_invalid", err)
 	}
 
 	// Extra discovered tools that are not active/approved are skipped before
 	// descriptor validation and never fail the whole refresh.
+	extraDesc := contracts.MCPToolDescriptor{Name: "search"}
+	badNameDesc := contracts.MCPToolDescriptor{Name: "bad name"}
+	extraReleases := &fakeReleases{records: []ReleaseRecord{{
+		ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: testDigest(t, extraDesc),
+		ReleaseDigest: testSnapshot(t, "", extraDesc, badNameDesc), Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved,
+	}}}
 	extra := &fakeGateway{discover: map[string]contracts.MCPDiscoveryResponse{
-		"search/v1": discoveryOK("search", "v1",
-			contracts.MCPToolDescriptor{Name: "search"}, contracts.MCPToolDescriptor{Name: "bad name"}),
+		"search/v1": discoveryOK("search", "v1", extraDesc, badNameDesc),
 	}}
-	catalogExtra := newTestCatalog(t, extra, releases, []ServerSpec{{ServerID: "search", Version: "v1"}}, nil)
+	catalogExtra := newTestCatalog(t, extra, extraReleases, []ServerSpec{{ServerID: "search", Version: "v1"}}, nil)
 	if err := catalogExtra.Refresh(context.Background()); err != nil {
 		t.Fatalf("extra non-eligible discovered tool failed refresh: %v", err)
 	}
@@ -212,15 +236,17 @@ func TestCatalogRefreshRefusalsFailClosed(t *testing.T) {
 	}
 
 	longServer := strings.Repeat("a", 40)
+	longDesc := contracts.MCPToolDescriptor{Name: strings.Repeat("b", 30)}
 	longReleases := &fakeReleases{records: []ReleaseRecord{{
-		ServerID: longServer, Version: "v1", ToolName: strings.Repeat("b", 30), ToolDigest: testDigest(t, contracts.MCPToolDescriptor{Name: strings.Repeat("b", 30)}), Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved,
+		ServerID: longServer, Version: "v1", ToolName: longDesc.Name, ToolDigest: testDigest(t, longDesc),
+		ReleaseDigest: testSnapshot(t, "", longDesc), Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved,
 	}}}
 	longGateway := &fakeGateway{discover: map[string]contracts.MCPDiscoveryResponse{
-		longServer + "/v1": discoveryOK(longServer, "v1", contracts.MCPToolDescriptor{Name: strings.Repeat("b", 30)}),
+		longServer + "/v1": discoveryOK(longServer, "v1", longDesc),
 	}}
 	longCatalog := newTestCatalog(t, longGateway, longReleases, []ServerSpec{{ServerID: longServer, Version: "v1"}}, nil)
-	if err := longCatalog.Refresh(context.Background()); err == nil {
-		t.Fatalf("over-long qualified name accepted")
+	if err := longCatalog.Refresh(context.Background()); err == nil || !strings.Contains(err.Error(), ReasonIdentityInvalid) {
+		t.Fatalf("over-long qualified name error = %v, want identity_invalid", err)
 	}
 
 	failingReleases := &fakeReleases{err: errors.New("authority unavailable")}
@@ -235,8 +261,10 @@ func TestExecutorMapsOutcomesResolvesCapabilityAndAudits(t *testing.T) {
 	gateway := &fakeGateway{discover: map[string]contracts.MCPDiscoveryResponse{
 		"search/v1": discoveryOK("search", "v1", contracts.MCPToolDescriptor{Name: "search"}),
 	}}
+	execDesc := contracts.MCPToolDescriptor{Name: "search"}
 	releases := &fakeReleases{records: []ReleaseRecord{{
-		ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: testDigest(t, contracts.MCPToolDescriptor{Name: "search"}), Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved,
+		ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: testDigest(t, execDesc),
+		ReleaseDigest: testSnapshot(t, "", execDesc), Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved,
 	}}}
 	catalog := newTestCatalog(t, gateway, releases, []ServerSpec{{
 		ServerID: "search", Version: "v1", ApprovedOrigins: []string{testOrigin("https", "198.51.100.7:8443")},
@@ -416,9 +444,13 @@ func TestCatalogRefreshExposurePrecheckRules(t *testing.T) {
 				contracts.MCPToolDescriptor{Name: "hidden"},
 				contracts.MCPToolDescriptor{Name: "bad name"}),
 		}}
+		searchDesc := contracts.MCPToolDescriptor{Name: "search"}
+		hiddenDesc := contracts.MCPToolDescriptor{Name: "hidden"}
+		badNameDesc := contracts.MCPToolDescriptor{Name: "bad name"}
+		snapshot := testSnapshot(t, "", searchDesc, hiddenDesc, badNameDesc)
 		releases := &fakeReleases{records: []ReleaseRecord{
-			{ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: testDigest(t, contracts.MCPToolDescriptor{Name: "search"}), Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved},
-			{ServerID: "search", Version: "v1", ToolName: "hidden", ToolDigest: "sha256:hidden", Lifecycle: LifecycleActive, ReviewState: "missing"},
+			{ServerID: "search", Version: "v1", ToolName: "search", ToolDigest: testDigest(t, searchDesc), ReleaseDigest: snapshot, Lifecycle: LifecycleActive, ReviewState: ReviewStateApproved},
+			{ServerID: "search", Version: "v1", ToolName: "hidden", ToolDigest: "sha256:hidden", ReleaseDigest: snapshot, Lifecycle: LifecycleActive, ReviewState: "missing"},
 		}}
 		catalog := newTestCatalog(t, gateway, releases, []ServerSpec{{ServerID: "search", Version: "v1"}}, appender)
 		if err := catalog.Refresh(ctx); err != nil {

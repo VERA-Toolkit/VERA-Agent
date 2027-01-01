@@ -6,11 +6,14 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/mcpagent"
@@ -162,7 +165,16 @@ type devMCPHost struct {
 	specs    []runflow.ToolSpec
 	names    []string
 	line     string
+
+	refreshMu   sync.Mutex
+	lastRefresh time.Time
+	now         func() time.Time
+	refreshTTL  time.Duration
 }
+
+// mcpRefreshTTL bounds how often the live catalog re-reads committed authority
+// facts and re-runs discovery across served requests.
+const mcpRefreshTTL = time.Second
 
 // initMCP assembles the optional MCP subsystem from the flags, the governed
 // capability authority, the signal_log audit sink and the router MCP gateway.
@@ -256,7 +268,7 @@ func (h *devHost) initMCP(ctx context.Context, opts *devFlags) int {
 	executor := mcpagent.NewExecutor(catalog, h.toolSeam.Executor, audit, capabilityCallerSubject)
 	h.mcp = &devMCPHost{
 		module: module, catalog: catalog, executor: executor, audit: audit, caller: capabilityCallerSubject,
-		specs: catalog.ToolSpecs(), names: catalog.Names(),
+		specs: catalog.ToolSpecs(), names: catalog.Names(), lastRefresh: time.Now(),
 		line: fmt.Sprintf("mcp: enabled (servers=%d, tools=%d)", len(specs), len(catalog.Names())),
 	}
 	return 0
@@ -333,8 +345,35 @@ func (h *devHost) applyMCP(runConfig *runflow.Config) int {
 func (h *devMCPHost) refreshBeforeHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		_ = h.catalog.Refresh(ctx)
+		err := h.refreshCatalog(ctx)
 		cancel()
+		if err != nil {
+			log.Printf("mcp: catalog refresh: %v", err)
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// refreshCatalog serializes refreshes and skips discovery within the short TTL,
+// so concurrent or rapid requests merge into at most one refresh. Authority
+// read failures clear the catalog fail-closed and are retried after the TTL.
+func (h *devMCPHost) refreshCatalog(ctx context.Context) error {
+	h.refreshMu.Lock()
+	defer h.refreshMu.Unlock()
+	now := time.Now
+	if h.now != nil {
+		now = h.now
+	}
+	ttl := h.refreshTTL
+	if ttl <= 0 {
+		ttl = mcpRefreshTTL
+	}
+	if !h.lastRefresh.IsZero() && now().Sub(h.lastRefresh) < ttl {
+		return nil
+	}
+	err := h.catalog.Refresh(ctx)
+	if !errors.Is(err, mcpagent.ErrAuthorityUnavailable) {
+		h.lastRefresh = now()
+	}
+	return err
 }
