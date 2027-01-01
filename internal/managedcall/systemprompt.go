@@ -68,7 +68,7 @@ func systemMessage(definitions []runflow.ToolDefinition) string {
 	for _, definition := range definitions {
 		builder.WriteString("\n- ")
 		builder.WriteString(definition.Name)
-		if description := oneLineText(definition.Description); description != "" {
+		if description := oneLineText(annotatedToolDescription(definition)); description != "" {
 			builder.WriteString(": ")
 			builder.WriteString(description)
 		}

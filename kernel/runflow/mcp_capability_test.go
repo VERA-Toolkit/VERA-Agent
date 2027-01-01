@@ -152,4 +152,11 @@ func TestMCPFailureClassification(t *testing.T) {
 	if disposition != ToolCancelled {
 		t.Fatalf("cancelled execution disposition = %q", disposition)
 	}
+	disposition, _, result = SettleExecution(proposal, ToolExecution{
+		Tool: proposal.Tool, ToolVersion: 1, OK: true, Output: json.RawMessage(`{"content":[]}`),
+		SourceTrust: ToolSourceTrustLow, ScanReason: "injection_ordinary:instruction_directive",
+	})
+	if disposition != ToolExecuted || result.SourceTrust != ToolSourceTrustLow || result.ScanReason != "injection_ordinary:instruction_directive" {
+		t.Fatalf("annotated execution settled as %q %+v", disposition, result)
+	}
 }

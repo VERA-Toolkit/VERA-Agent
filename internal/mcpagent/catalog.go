@@ -18,6 +18,10 @@ import (
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
+// ErrAuthorityUnavailable reports that committed capability facts could not be
+// read; the catalog has been cleared fail-closed.
+var ErrAuthorityUnavailable = errors.New("mcpagent: authority unavailable")
+
 // Release lifecycle and latest-review states mirror the capability authority's
 // closed vocabulary. The agent deliberately does not import the authority
 // implementation; a parity test pins these values to the capability constants.
@@ -47,6 +51,7 @@ const (
 	ReasonInjectionQuarantine = "injection_quarantine"
 	ReasonGatewayError        = "gateway_error"
 	ReasonProtocolError       = "protocol_error"
+	ReasonAuthorityError      = "authority_error"
 	ReasonDescriptorInvalid   = "descriptor_invalid"
 	ReasonIdentityInvalid     = "identity_invalid"
 	ReasonDuplicateTool       = "duplicate_tool"
@@ -55,12 +60,13 @@ const (
 // ReleaseRecord is one reviewed MCP per-tool release fact read from the
 // capability authority (read-only projection).
 type ReleaseRecord struct {
-	ServerID    string
-	Version     string
-	ToolName    string
-	ToolDigest  string
-	Lifecycle   string
-	ReviewState string
+	ServerID      string
+	Version       string
+	ToolName      string
+	ToolDigest    string
+	ReleaseDigest string
+	Lifecycle     string
+	ReviewState   string
 }
 
 // ReleaseLister reads the current MCP release facts. Implementations are
@@ -113,9 +119,10 @@ type Catalog struct {
 	caller     string
 	quarantine *skillasset.QuarantineStore
 
-	mu    sync.RWMutex
-	tools map[string]Tool
-	names []string
+	refreshMu sync.Mutex
+	mu        sync.RWMutex
+	tools     map[string]Tool
+	names     []string
 }
 
 // NewCatalog validates the server specs and builds an empty catalog.
@@ -256,9 +263,12 @@ func serverRefusalReason(rows []ReleaseRecord) string {
 // removed from the rebuilt catalog, its previously exposed tools emit
 // mcp_revoke_effect, and other servers stay available.
 func (c *Catalog) Refresh(ctx context.Context) error {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
 	records, err := c.releases.ListMCPReleases(ctx)
 	if err != nil {
-		return fmt.Errorf("mcpagent: list releases: %w", err)
+		c.clearOnAuthorityError(ctx)
+		return fmt.Errorf("%w: list releases: %v", ErrAuthorityUnavailable, err)
 	}
 	rowsByServer, eligible := groupReleaseRows(records)
 	tools := make(map[string]Tool)
@@ -279,7 +289,13 @@ func (c *Catalog) Refresh(ctx context.Context) error {
 			refusals = append(refusals, c.refuseServer(ctx, spec, reason))
 			continue
 		}
-		discovered, removals, errs, refused := c.discoverServer(ctx, spec, eligible[key])
+		snapshotDigest, ok := serverSnapshotDigest(rows)
+		if !ok {
+			serverRefusals[key] = ReasonDigestMismatch
+			refusals = append(refusals, c.refuseServer(ctx, spec, ReasonDigestMismatch))
+			continue
+		}
+		discovered, removals, errs, refused := c.discoverServer(ctx, spec, eligible[key], snapshotDigest)
 		refusals = append(refusals, errs...)
 		if refused != "" {
 			serverRefusals[key] = refused
@@ -298,6 +314,44 @@ func (c *Catalog) Refresh(ctx context.Context) error {
 		return errors.Join(refusals...)
 	}
 	return nil
+}
+
+func serverSnapshotDigest(rows []ReleaseRecord) (string, bool) {
+	digest := ""
+	for _, rec := range rows {
+		value := strings.TrimSpace(rec.ReleaseDigest)
+		if value == "" {
+			return "", false
+		}
+		if digest == "" {
+			digest = value
+			continue
+		}
+		if value != digest {
+			return "", false
+		}
+	}
+	return digest, digest != ""
+}
+
+// clearOnAuthorityError fails closed when committed authority facts cannot be
+// read: every exposed tool is removed and audited once as a revoke transition.
+func (c *Catalog) clearOnAuthorityError(ctx context.Context) {
+	c.mu.RLock()
+	oldTools := make(map[string]Tool, len(c.tools))
+	for name, tool := range c.tools {
+		oldTools[name] = tool
+	}
+	c.mu.RUnlock()
+	for _, oldTool := range oldTools {
+		c.emit(ctx, mcpaudit.Event{
+			Event: mcpaudit.EventRevokeEffect, Status: "revoked", Reason: ReasonAuthorityError,
+			ServerID: oldTool.ServerID, ServerVersion: oldTool.Version, Tool: oldTool.ToolName,
+		})
+	}
+	if len(oldTools) > 0 {
+		c.replaceTools(map[string]Tool{})
+	}
 }
 
 func (c *Catalog) refuseServer(ctx context.Context, spec ServerSpec, reason string) error {
@@ -320,7 +374,7 @@ func (c *Catalog) replaceTools(tools map[string]Tool) {
 	c.mu.Unlock()
 }
 
-func (c *Catalog) discoverServer(ctx context.Context, spec ServerSpec, serverEligible map[string]string) (map[string]Tool, map[string]string, []error, string) {
+func (c *Catalog) discoverServer(ctx context.Context, spec ServerSpec, serverEligible map[string]string, expectedSnapshot string) (map[string]Tool, map[string]string, []error, string) {
 	c.emit(ctx, mcpaudit.Event{
 		Event: mcpaudit.EventDiscoveryStarted, Status: "started",
 		ServerID: spec.ServerID, ServerVersion: spec.Version,
@@ -343,6 +397,24 @@ func (c *Catalog) discoverServer(ctx context.Context, spec ServerSpec, serverEli
 	if resp.ProtocolVersion != contracts.MCPProtocolVersion || len(resp.Tools) > contracts.MCPMaxTools {
 		reason := ReasonProtocolError
 		return nil, nil, []error{c.refuseServer(ctx, spec, reason)}, reason
+	}
+	seenTools := make(map[string]bool, len(resp.Tools))
+	for _, desc := range resp.Tools {
+		if seenTools[desc.Name] {
+			c.emit(ctx, mcpaudit.Event{
+				Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonDuplicateTool,
+				ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
+			})
+			return nil, nil, []error{serverRefuseErr(spec, ReasonDuplicateTool)}, ReasonDuplicateTool
+		}
+		seenTools[desc.Name] = true
+	}
+	actualSnapshot, err := ComputeServerSnapshotDigest(resp.Instructions, resp.Tools)
+	if err != nil {
+		return nil, nil, []error{c.refuseServer(ctx, spec, ReasonDescriptorInvalid)}, ReasonDescriptorInvalid
+	}
+	if expectedSnapshot == "" || actualSnapshot != expectedSnapshot {
+		return nil, nil, []error{c.refuseServer(ctx, spec, ReasonDigestMismatch)}, ReasonDigestMismatch
 	}
 	serverLowTrust, serverScanReason, err := c.scanServerInstructions(ctx, spec, resp.Instructions)
 	if err != nil {
@@ -432,7 +504,7 @@ func (c *Catalog) discoverOneTool(ctx context.Context, spec ServerSpec, desc con
 			Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonDigestMismatch,
 			ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
 		})
-		return Tool{QualifiedName: qualified}, ReasonDigestMismatch, "", []error{fmt.Errorf("mcpagent: discovery %q/%q tool %q refused: %s", spec.ServerID, spec.Version, desc.Name, ReasonDigestMismatch)}
+		return Tool{QualifiedName: qualified}, "", ReasonDigestMismatch, []error{serverRefuseErr(spec, ReasonDigestMismatch)}
 	}
 	outcome := scanToolMetadata(desc)
 	if outcome.quarantined() {
@@ -595,9 +667,14 @@ func (c *Catalog) ToolSpecs() []runflow.ToolSpec {
 		if len(schema) == 0 {
 			schema = json.RawMessage(`{"type":"object"}`)
 		}
-		specs = append(specs, runflow.ToolSpec{
+		spec := runflow.ToolSpec{
 			Name: tool.QualifiedName, Description: tool.Description, Parameters: schema,
-		})
+		}
+		if tool.LowTrust {
+			spec.SourceTrust = runflow.ToolSourceTrustLow
+			spec.ScanReason = tool.ScanReason
+		}
+		specs = append(specs, spec)
 	}
 	return specs
 }

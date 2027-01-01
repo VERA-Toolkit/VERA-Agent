@@ -182,6 +182,8 @@ func appendJSONStrings(builder *strings.Builder, value any) {
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
+			builder.WriteString(key)
+			builder.WriteByte('\n')
 			appendJSONStrings(builder, typed[key])
 		}
 	}

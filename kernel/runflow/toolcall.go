@@ -410,6 +410,11 @@ type ToolCallResult struct {
 	Reason          string          `json:"reason,omitempty"`
 	Output          json.RawMessage `json:"output,omitempty"`
 	Error           *ToolCallError  `json:"error,omitempty"`
+	// SourceTrust and ScanReason make the runtime scan annotation visible in
+	// the model-facing tool result; omitted when empty so existing bytes stay
+	// unchanged for unscanned tools.
+	SourceTrust string `json:"source_trust,omitempty"`
+	ScanReason  string `json:"scan_reason,omitempty"`
 }
 
 // ToolCallError is the structured, bounded error half of a synthetic tool
@@ -773,7 +778,10 @@ func SettleExecution(proposal ToolProposal, execution ToolExecution) (ToolDispos
 		return ToolUnknown, ToolReasonResultUnknown, result
 	}
 	if execution.OK {
-		return ToolExecuted, "", SettleExecuted(proposal, execution.Output)
+		result := SettleExecuted(proposal, execution.Output)
+		result.SourceTrust = execution.SourceTrust
+		result.ScanReason = execution.ScanReason
+		return ToolExecuted, "", result
 	}
 	disposition, reason := classifyToolFailure(execution.ErrorCode)
 	result := refusedExecutionResult(proposal, disposition, reason, execution.ErrorCode, execution.ErrorMessage)

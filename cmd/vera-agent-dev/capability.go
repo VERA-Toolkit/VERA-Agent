@@ -289,8 +289,8 @@ func (l capabilityMCPReleaseLister) ListMCPReleases(ctx context.Context) ([]mcpa
 	for _, row := range rows {
 		out = append(out, mcpagent.ReleaseRecord{
 			ServerID: row.ServerID, Version: row.Version, ToolName: row.ToolName,
-			ToolDigest: row.ToolDigest, Lifecycle: string(row.Lifecycle),
-			ReviewState: string(row.ReviewState),
+			ToolDigest: row.ToolDigest, ReleaseDigest: row.ReleaseDigest,
+			Lifecycle: string(row.Lifecycle), ReviewState: string(row.ReviewState),
 		})
 	}
 	return out, nil

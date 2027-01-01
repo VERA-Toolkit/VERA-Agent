@@ -303,12 +303,26 @@ func chatTools(definitions []runflow.ToolDefinition) ([]chatToolJSON, error) {
 			Type: toolTypeFunction,
 			Function: chatFunctionDefJSON{
 				Name:        definition.Name,
-				Description: definition.Description,
+				Description: annotatedToolDescription(definition),
 				Parameters:  parameters,
 			},
 		})
 	}
 	return tools, nil
+}
+
+// annotatedToolDescription makes the runtime scan provenance visible in the
+// model-facing tool declaration. Clean/trusted declarations keep their
+// description bytes unchanged.
+func annotatedToolDescription(definition runflow.ToolDefinition) string {
+	if definition.SourceTrust != runflow.ToolSourceTrustLow {
+		return definition.Description
+	}
+	reason := definition.ScanReason
+	if reason == "" {
+		reason = "injection_ordinary"
+	}
+	return "[low-trust external source; source_trust=low; scan_reason=" + reason + "]\n" + definition.Description
 }
 
 // chatMessages builds the Chat history of one model round: the one fixed
