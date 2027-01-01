@@ -12,7 +12,6 @@ import (
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/mcpaudit"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/skillasset"
-	capability "github.com/VERA-Toolkit/VERA-Capability"
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
@@ -481,20 +480,20 @@ func TestCatalogMissingToolRefusesServerAndRevokes(t *testing.T) {
 	}
 }
 
-func TestReasonVocabularyMatchesCapabilityClosedSet(t *testing.T) {
+func TestReasonVocabularyMatchesContractsClosedSet(t *testing.T) {
 	checks := map[string]string{
-		LifecycleActive:       string(capability.LifecycleActive),
-		LifecycleRevoked:      string(capability.LifecycleRevoked),
-		ReviewStateMissing:    string(capability.MCPReviewStateMissing),
-		ReviewStateRejected:   string(capability.MCPReviewStateRejected),
-		ReviewStateMismatched: string(capability.MCPReviewStateMismatched),
-		ReviewStateExpired:    string(capability.MCPReviewStateExpired),
-		ReviewStateMalformed:  string(capability.MCPReviewStateMalformed),
-		ReviewStateApproved:   string(capability.MCPReviewStateApproved),
+		LifecycleActive:       string(contracts.LifecycleActive),
+		LifecycleRevoked:      string(contracts.LifecycleRevoked),
+		ReviewStateMissing:    string(contracts.MCPReviewStateMissing),
+		ReviewStateRejected:   string(contracts.MCPReviewStateRejected),
+		ReviewStateMismatched: string(contracts.MCPReviewStateMismatched),
+		ReviewStateExpired:    string(contracts.MCPReviewStateExpired),
+		ReviewStateMalformed:  string(contracts.MCPReviewStateMalformed),
+		ReviewStateApproved:   string(contracts.MCPReviewStateApproved),
 	}
 	for got, want := range checks {
 		if got != want {
-			t.Errorf("agent closed value %q != capability constant %q", got, want)
+			t.Errorf("agent closed value %q != contracts constant %q", got, want)
 		}
 	}
 	rows := []struct {

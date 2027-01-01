@@ -3,8 +3,8 @@ module github.com/VERA-Toolkit/VERA-Agent
 go 1.27.4
 
 require (
-	github.com/VERA-Toolkit/VERA-Capability v0.0.0-20261231234007-6561649a53ba
-	github.com/VERA-Toolkit/VERA-Core v0.0.0-20261231225341-7d1bf8cd5be1
+	github.com/VERA-Toolkit/VERA-Capability v0.0.0-20270101234124-eb78e1460aef
+	github.com/VERA-Toolkit/VERA-Core v0.0.0-20270101233747-43fdba0e795b
 	github.com/VERA-Toolkit/VERA-Router v0.0.0-20261231230400-adcf296ec6cb
 	github.com/jackc/pgx/v5 v5.13.0
 	golang.org/x/sys v0.49.0

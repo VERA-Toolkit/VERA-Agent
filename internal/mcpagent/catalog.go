@@ -23,19 +23,18 @@ import (
 // read; the catalog has been cleared fail-closed.
 var ErrAuthorityUnavailable = errors.New("mcpagent: authority unavailable")
 
-// Release lifecycle and latest-review states mirror the capability authority's
-// closed vocabulary. The agent deliberately does not import the authority
-// implementation; a parity test pins these values to the capability constants.
+// Release lifecycle and latest-review states derive from the closed vocabulary
+// owned by contracts; the capability authority remains the only fact writer.
 const (
-	LifecycleActive  = "active"
-	LifecycleRevoked = "revoked"
+	LifecycleActive  = string(contracts.LifecycleActive)
+	LifecycleRevoked = string(contracts.LifecycleRevoked)
 
-	ReviewStateMissing    = "missing"
-	ReviewStateRejected   = "rejected"
-	ReviewStateMismatched = "mismatched"
-	ReviewStateExpired    = "expired"
-	ReviewStateMalformed  = "malformed"
-	ReviewStateApproved   = "approved"
+	ReviewStateMissing    = string(contracts.MCPReviewStateMissing)
+	ReviewStateRejected   = string(contracts.MCPReviewStateRejected)
+	ReviewStateMismatched = string(contracts.MCPReviewStateMismatched)
+	ReviewStateExpired    = string(contracts.MCPReviewStateExpired)
+	ReviewStateMalformed  = string(contracts.MCPReviewStateMalformed)
+	ReviewStateApproved   = string(contracts.MCPReviewStateApproved)
 )
 
 // Closed discovery/revoke reason vocabulary emitted by the catalog.
@@ -167,43 +166,23 @@ func NewCatalog(cfg CatalogConfig) (*Catalog, error) {
 	}, nil
 }
 
-func validMCPNamePart(value string) bool {
-	if value == "" {
-		return false
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 {
-			if !isLetter && !isDigit {
-				return false
-			}
-			continue
-		}
-		if !isLetter && !isDigit && c != '_' && c != '-' && c != '.' {
-			return false
-		}
-	}
-	return true
-}
-
-func qualifiedToolName(serverID, toolName string) string {
-	return mcpwire.Canonical(serverID, toolName)
-}
-
 func validateIdentity(serverID, toolName string) (string, error) {
-	if !validMCPNamePart(serverID) {
-		return "", errors.New("mcpagent: invalid server_id")
+	err := contracts.ValidateMCPToolIdentity(serverID, toolName)
+	if err == nil {
+		return contracts.MCPQualifiedToolName(serverID, toolName), nil
 	}
-	if !validMCPNamePart(toolName) {
-		return "", errors.New("mcpagent: invalid tool_name")
+	var verr *contracts.ValidationError
+	if errors.As(err, &verr) {
+		switch verr.Field {
+		case "server_id":
+			return "", errors.New("mcpagent: invalid server_id")
+		case "tool_name":
+			return "", errors.New("mcpagent: invalid tool_name")
+		case "qualified_tool_name":
+			return "", errors.New("mcpagent: qualified tool name exceeds bound")
+		}
 	}
-	qualified := qualifiedToolName(serverID, toolName)
-	if len(qualified) > contracts.MCPMaxToolNameBytes {
-		return "", errors.New("mcpagent: qualified tool name exceeds bound")
-	}
-	return qualified, nil
+	return "", err
 }
 
 func (c *Catalog) emit(ctx context.Context, event mcpaudit.Event) {
@@ -591,9 +570,9 @@ func serverRefuseErr(spec ServerSpec, reason string) error {
 }
 
 func (c *Catalog) recordQuarantine(serverID, toolName, version string, outcome scanOutcome) error {
-	name := "mcp:" + serverID
+	name := contracts.MCPSubKeyPrefix + serverID
 	if toolName != "" {
-		name += ":" + toolName
+		name = contracts.MCPQualifiedToolName(serverID, toolName)
 	}
 	return c.recordQuarantineNamed(name, version, outcome)
 }
