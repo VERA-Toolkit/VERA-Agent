@@ -282,6 +282,10 @@ type ToolExecution struct {
 	ErrorCode    string
 	ErrorMessage string
 	Unknown      bool
+	// SourceTrust and ScanReason carry the session-level provenance
+	// annotation from runtime injection scanning (never persisted).
+	SourceTrust string
+	ScanReason  string
 }
 
 // ToolExecutor is the execution seam a host injects into a run. The M2 seam

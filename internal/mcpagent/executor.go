@@ -138,15 +138,40 @@ func (e *Executor) ExecuteContext(ctx context.Context, tool string, arguments js
 	}
 	switch resp.Status {
 	case contracts.MCPStatusOK:
+		outcome := scanResult(resp.Result)
+		if outcome.quarantined() {
+			_ = e.catalog.recordQuarantineNamed("mcp-result:"+target.ServerID+":"+target.ToolName, target.Version, outcome)
+			e.emit(ctx, mcpaudit.Event{
+				Event: mcpaudit.EventCallResult, Status: "quarantined", Reason: ReasonInjectionQuarantine,
+				ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
+			})
+			return runflow.ToolExecution{Tool: tool, ToolVersion: 1, ErrorCode: ReasonInjectionQuarantine, ErrorMessage: "mcp result quarantined"}
+		}
 		reason := ""
 		if resp.IsError {
 			reason = "is_error"
+		}
+		if reason == "" && outcome.Verdict == scanVerdictAnnotated {
+			reason = "injection_ordinary"
 		}
 		e.emit(ctx, mcpaudit.Event{
 			Event: mcpaudit.EventCallResult, Status: "ok", Reason: reason,
 			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 		})
-		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, OK: true, Output: resp.Result}
+		trust, scanReason := scanSourceTrustTrusted, ""
+		if target.LowTrust {
+			trust, scanReason = scanSourceTrustLow, target.ScanReason
+		}
+		if outcome.Verdict == scanVerdictAnnotated {
+			trust = scanSourceTrustLow
+			if scanReason == "" {
+				scanReason = outcome.Reason
+			}
+		}
+		return runflow.ToolExecution{
+			Tool: tool, ToolVersion: 1, OK: true, Output: resp.Result,
+			SourceTrust: trust, ScanReason: scanReason,
+		}
 	case contracts.MCPStatusRefused:
 		e.emit(ctx, mcpaudit.Event{
 			Event: mcpaudit.EventCallDenied, Status: "refused", Decision: "denied", Reason: string(resp.ErrorCode),

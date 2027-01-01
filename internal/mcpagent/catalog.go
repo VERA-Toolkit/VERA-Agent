@@ -13,18 +13,44 @@ import (
 	"unicode/utf8"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/mcpaudit"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/skillasset"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
-// LifecycleActive is the only release lifecycle whose tools may be exposed.
-const LifecycleActive = "active"
+// Release lifecycle and latest-review states mirror the capability authority's
+// closed vocabulary. The agent deliberately does not import the authority
+// implementation; a parity test pins these values to the capability constants.
+const (
+	LifecycleActive  = "active"
+	LifecycleRevoked = "revoked"
 
-// ReviewStateApproved is the latest-review state required for exposure.
-const ReviewStateApproved = "approved"
+	ReviewStateMissing    = "missing"
+	ReviewStateRejected   = "rejected"
+	ReviewStateMismatched = "mismatched"
+	ReviewStateExpired    = "expired"
+	ReviewStateMalformed  = "malformed"
+	ReviewStateApproved   = "approved"
+)
 
-// ReviewStateRejected is the latest-review state of a rejected review.
-const ReviewStateRejected = "rejected"
+// Closed discovery/revoke reason vocabulary emitted by the catalog.
+const (
+	ReasonReleaseUnknown      = "release_unknown"
+	ReasonReleaseRevoked      = "release_revoked"
+	ReasonReviewMissing       = "review_missing"
+	ReasonReviewRejected      = "review_rejected"
+	ReasonReviewExpired       = "review_expired"
+	ReasonReviewMismatched    = "review_mismatched"
+	ReasonReviewMalformed     = "review_malformed"
+	ReasonDigestMismatch      = "digest_mismatch"
+	ReasonNotDiscovered       = "not_discovered"
+	ReasonInjectionQuarantine = "injection_quarantine"
+	ReasonGatewayError        = "gateway_error"
+	ReasonProtocolError       = "protocol_error"
+	ReasonDescriptorInvalid   = "descriptor_invalid"
+	ReasonIdentityInvalid     = "identity_invalid"
+	ReasonDuplicateTool       = "duplicate_tool"
+)
 
 // ReleaseRecord is one reviewed MCP per-tool release fact read from the
 // capability authority (read-only projection).
@@ -61,25 +87,31 @@ type Tool struct {
 	Description     string
 	InputSchema     json.RawMessage
 	ApprovedOrigins []string
+	// LowTrust marks metadata that hit an ordinary injection rule; the tool is
+	// still exposed with a session-level low-trust annotation (not persisted).
+	LowTrust   bool
+	ScanReason string
 }
 
 // CatalogConfig configures a Catalog.
 type CatalogConfig struct {
-	Gateway  contracts.MCPGateway
-	Releases ReleaseLister
-	Servers  []ServerSpec
-	Audit    *mcpaudit.Sink
-	Caller   string
+	Gateway    contracts.MCPGateway
+	Releases   ReleaseLister
+	Servers    []ServerSpec
+	Audit      *mcpaudit.Sink
+	Caller     string
+	Quarantine *skillasset.QuarantineStore
 }
 
 // Catalog holds the discovered tool metadata. Refresh replaces the catalog
 // atomically after all configured servers discover successfully.
 type Catalog struct {
-	gateway  contracts.MCPGateway
-	releases ReleaseLister
-	servers  []ServerSpec
-	audit    *mcpaudit.Sink
-	caller   string
+	gateway    contracts.MCPGateway
+	releases   ReleaseLister
+	servers    []ServerSpec
+	audit      *mcpaudit.Sink
+	caller     string
+	quarantine *skillasset.QuarantineStore
 
 	mu    sync.RWMutex
 	tools map[string]Tool
@@ -114,7 +146,8 @@ func NewCatalog(cfg CatalogConfig) (*Catalog, error) {
 	}
 	return &Catalog{
 		gateway: cfg.Gateway, releases: cfg.Releases, servers: servers,
-		audit: cfg.Audit, caller: cfg.Caller, tools: map[string]Tool{},
+		audit: cfg.Audit, caller: cfg.Caller, quarantine: cfg.Quarantine,
+		tools: map[string]Tool{},
 	}, nil
 }
 
@@ -167,19 +200,10 @@ func (c *Catalog) emit(ctx context.Context, event mcpaudit.Event) {
 	_ = c.audit.Emit(ctx, event)
 }
 
-// Refresh discovers every configured server through the gateway and rebuilds
-// the catalog from the intersection of active, latest-review-approved release
-// rows and discovered tools. A server with no release rows, only revoked rows,
-// or no approved latest review is refused before any gateway discovery (zero
-// network/child-process calls) and audited. Previously exposed tools that are
-// no longer active are removed and audited with mcp_revoke_effect.
-func (c *Catalog) Refresh(ctx context.Context) error {
-	records, err := c.releases.ListMCPReleases(ctx)
-	if err != nil {
-		return fmt.Errorf("mcpagent: list releases: %w", err)
-	}
-	type serverVersion struct{ serverID, version string }
-	rowsByServer := make(map[serverVersion][]ReleaseRecord, len(c.servers))
+type serverVersion struct{ serverID, version string }
+
+func groupReleaseRows(records []ReleaseRecord) (map[serverVersion][]ReleaseRecord, map[serverVersion]map[string]string) {
+	rowsByServer := make(map[serverVersion][]ReleaseRecord, len(records))
 	for _, rec := range records {
 		key := serverVersion{rec.ServerID, rec.Version}
 		rowsByServer[key] = append(rowsByServer[key], rec)
@@ -196,113 +220,281 @@ func (c *Catalog) Refresh(ctx context.Context) error {
 			eligible[key] = active
 		}
 	}
+	return rowsByServer, eligible
+}
 
+func serverRefusalReason(rows []ReleaseRecord) string {
+	allRevoked := true
+	states := make(map[string]bool, len(rows))
+	for _, rec := range rows {
+		if rec.Lifecycle != LifecycleActive {
+			continue
+		}
+		allRevoked = false
+		states[rec.ReviewState] = true
+	}
+	if allRevoked {
+		return ReasonReleaseRevoked
+	}
+	switch {
+	case states[ReviewStateRejected]:
+		return ReasonReviewRejected
+	case states[ReviewStateExpired]:
+		return ReasonReviewExpired
+	case states[ReviewStateMismatched]:
+		return ReasonReviewMismatched
+	case states[ReviewStateMalformed]:
+		return ReasonReviewMalformed
+	default:
+		return ReasonReviewMissing
+	}
+}
+
+// Refresh discovers every configured server through the gateway and rebuilds
+// the catalog from the intersection of active, latest-review-approved release
+// rows and discovered tools. Refusals are per-server: a refused server is
+// removed from the rebuilt catalog, its previously exposed tools emit
+// mcp_revoke_effect, and other servers stay available.
+func (c *Catalog) Refresh(ctx context.Context) error {
+	records, err := c.releases.ListMCPReleases(ctx)
+	if err != nil {
+		return fmt.Errorf("mcpagent: list releases: %w", err)
+	}
+	rowsByServer, eligible := groupReleaseRows(records)
 	tools := make(map[string]Tool)
-	refusalReasons := make(map[serverVersion]string)
+	serverRefusals := make(map[serverVersion]string)
+	toolRemovals := make(map[string]string)
 	refusals := make([]error, 0)
 	for _, spec := range c.servers {
 		key := serverVersion{spec.ServerID, spec.Version}
 		rows := rowsByServer[key]
 		if len(rows) == 0 {
-			refusalReasons[key] = "release_unknown"
-			c.emit(ctx, mcpaudit.Event{
-				Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: "release_unknown",
-				ServerID: spec.ServerID, ServerVersion: spec.Version,
-			})
-			refusals = append(refusals, fmt.Errorf("mcpagent: discovery %q/%q refused: release_unknown", spec.ServerID, spec.Version))
+			serverRefusals[key] = ReasonReleaseUnknown
+			refusals = append(refusals, c.refuseServer(ctx, spec, ReasonReleaseUnknown))
 			continue
 		}
-		serverEligible := eligible[key]
-		if len(serverEligible) == 0 {
-			reason := "review_missing"
-			allRevoked := true
-			anyRejected := false
-			for _, rec := range rows {
-				if rec.Lifecycle == LifecycleActive {
-					allRevoked = false
-					if rec.ReviewState == ReviewStateRejected {
-						anyRejected = true
-					}
-				}
-			}
-			if allRevoked {
-				reason = "release_revoked"
-			} else if anyRejected {
-				reason = "review_rejected"
-			}
-			refusalReasons[key] = reason
-			c.emit(ctx, mcpaudit.Event{
-				Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: reason,
-				ServerID: spec.ServerID, ServerVersion: spec.Version,
-			})
-			refusals = append(refusals, fmt.Errorf("mcpagent: discovery %q/%q refused: %s", spec.ServerID, spec.Version, reason))
+		if len(eligible[key]) == 0 {
+			reason := serverRefusalReason(rows)
+			serverRefusals[key] = reason
+			refusals = append(refusals, c.refuseServer(ctx, spec, reason))
 			continue
 		}
-		c.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventDiscoveryStarted, Status: "started",
-			ServerID: spec.ServerID, ServerVersion: spec.Version,
-		})
-		resp, err := c.gateway.Discover(ctx, contracts.MCPDiscoveryRequest{
-			ServerID: spec.ServerID, Version: spec.Version,
-			Constraints: contracts.MCPRoutingConstraints{ApprovedOrigins: append([]string(nil), spec.ApprovedOrigins...)},
-		})
-		if err != nil {
-			refusalReasons[key] = "gateway_error"
-			c.emit(ctx, mcpaudit.Event{
-				Event: mcpaudit.EventDiscoveryCompleted, Status: "error", Reason: "gateway_error",
-				ServerID: spec.ServerID, ServerVersion: spec.Version,
-			})
-			refusals = append(refusals, fmt.Errorf("mcpagent: discovery %q/%q: %w", spec.ServerID, spec.Version, err))
+		discovered, removals, errs, refused := c.discoverServer(ctx, spec, eligible[key])
+		refusals = append(refusals, errs...)
+		if refused != "" {
+			serverRefusals[key] = refused
 			continue
 		}
-		if resp.Status != contracts.MCPStatusOK {
-			reason := string(resp.ErrorCode)
-			refusalReasons[key] = reason
-			c.emit(ctx, mcpaudit.Event{
-				Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: reason,
-				ServerID: spec.ServerID, ServerVersion: spec.Version,
-			})
-			refusals = append(refusals, fmt.Errorf("mcpagent: discovery %q/%q refused: %s", spec.ServerID, spec.Version, reason))
-			continue
+		for name, reason := range removals {
+			toolRemovals[name] = reason
 		}
-		if resp.ProtocolVersion != contracts.MCPProtocolVersion || len(resp.Tools) > contracts.MCPMaxTools {
-			c.emit(ctx, mcpaudit.Event{
-				Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: "protocol_error",
-				ServerID: spec.ServerID, ServerVersion: spec.Version,
-			})
-			refusals = append(refusals, fmt.Errorf("mcpagent: discovery %q/%q response invalid: protocol_error", spec.ServerID, spec.Version))
-			continue
+		for name, tool := range discovered {
+			tools[name] = tool
 		}
-		for _, desc := range resp.Tools {
-			digest, ok := serverEligible[desc.Name]
-			if !ok {
-				// Discovered but not present in an active, approved reviewed
-				// release: not loadable, skipped before descriptor validation.
-				continue
-			}
-			if err := validateDescriptor(desc); err != nil {
-				return fmt.Errorf("mcpagent: discovery %q/%q tool descriptor: %w", spec.ServerID, spec.Version, err)
-			}
-			qualified, err := validateIdentity(spec.ServerID, desc.Name)
-			if err != nil {
-				return fmt.Errorf("mcpagent: discovery %q/%q: %w", spec.ServerID, spec.Version, err)
-			}
-			if _, dup := tools[qualified]; dup {
-				return fmt.Errorf("mcpagent: duplicate discovered tool %q", qualified)
-			}
-			tools[qualified] = Tool{
-				QualifiedName: qualified, ServerID: spec.ServerID, Version: spec.Version,
-				ToolName: desc.Name, ToolDigest: digest, Description: desc.Description,
-				InputSchema:     append(json.RawMessage(nil), desc.InputSchema...),
-				ApprovedOrigins: append([]string(nil), spec.ApprovedOrigins...),
-			}
-		}
-		c.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventDiscoveryCompleted, Status: "ok",
-			ServerID: spec.ServerID, ServerVersion: spec.Version,
-		})
 	}
+	c.removeStaleTools(ctx, tools, rowsByServer, serverRefusals, toolRemovals)
+	c.replaceTools(tools)
+	if len(refusals) > 0 {
+		return errors.Join(refusals...)
+	}
+	return nil
+}
 
+func (c *Catalog) refuseServer(ctx context.Context, spec ServerSpec, reason string) error {
+	c.emit(ctx, mcpaudit.Event{
+		Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: reason,
+		ServerID: spec.ServerID, ServerVersion: spec.Version,
+	})
+	return fmt.Errorf("mcpagent: discovery %q/%q refused: %s", spec.ServerID, spec.Version, reason)
+}
+
+func (c *Catalog) replaceTools(tools map[string]Tool) {
+	names := make([]string, 0, len(tools))
+	for name := range tools {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	c.mu.Lock()
+	c.tools = tools
+	c.names = names
+	c.mu.Unlock()
+}
+
+func (c *Catalog) discoverServer(ctx context.Context, spec ServerSpec, serverEligible map[string]string) (map[string]Tool, map[string]string, []error, string) {
+	c.emit(ctx, mcpaudit.Event{
+		Event: mcpaudit.EventDiscoveryStarted, Status: "started",
+		ServerID: spec.ServerID, ServerVersion: spec.Version,
+	})
+	resp, err := c.gateway.Discover(ctx, contracts.MCPDiscoveryRequest{
+		ServerID: spec.ServerID, Version: spec.Version,
+		Constraints: contracts.MCPRoutingConstraints{ApprovedOrigins: append([]string(nil), spec.ApprovedOrigins...)},
+	})
+	if err != nil {
+		c.emit(ctx, mcpaudit.Event{
+			Event: mcpaudit.EventDiscoveryCompleted, Status: "error", Reason: ReasonGatewayError,
+			ServerID: spec.ServerID, ServerVersion: spec.Version,
+		})
+		return nil, nil, []error{fmt.Errorf("mcpagent: discovery %q/%q: %w", spec.ServerID, spec.Version, err)}, ReasonGatewayError
+	}
+	if resp.Status != contracts.MCPStatusOK {
+		reason := string(resp.ErrorCode)
+		return nil, nil, []error{c.refuseServer(ctx, spec, reason)}, reason
+	}
+	if resp.ProtocolVersion != contracts.MCPProtocolVersion || len(resp.Tools) > contracts.MCPMaxTools {
+		reason := ReasonProtocolError
+		return nil, nil, []error{c.refuseServer(ctx, spec, reason)}, reason
+	}
+	serverLowTrust, serverScanReason, err := c.scanServerInstructions(ctx, spec, resp.Instructions)
+	if err != nil {
+		return nil, nil, []error{err}, ReasonInjectionQuarantine
+	}
+	tools, removals, errs, refused := c.discoverTools(ctx, spec, resp.Tools, serverEligible, serverLowTrust, serverScanReason)
+	if refused != "" {
+		return nil, nil, errs, refused
+	}
+	c.emit(ctx, mcpaudit.Event{
+		Event: mcpaudit.EventDiscoveryCompleted, Status: "ok",
+		ServerID: spec.ServerID, ServerVersion: spec.Version,
+	})
+	return tools, removals, errs, ""
+}
+
+func (c *Catalog) scanServerInstructions(ctx context.Context, spec ServerSpec, instructions string) (bool, string, error) {
+	outcome := scanInstructions(instructions)
+	if !outcome.quarantined() {
+		if outcome.Verdict == scanVerdictAnnotated {
+			return true, outcome.Reason, nil
+		}
+		return false, "", nil
+	}
+	c.emit(ctx, mcpaudit.Event{
+		Event: mcpaudit.EventDiscoveryCompleted, Status: "quarantined", Reason: ReasonInjectionQuarantine,
+		ServerID: spec.ServerID, ServerVersion: spec.Version,
+	})
+	recordErr := c.recordQuarantine(spec.ServerID, "", spec.Version, outcome)
+	err := fmt.Errorf("mcpagent: discovery %q/%q refused: %s", spec.ServerID, spec.Version, ReasonInjectionQuarantine)
+	if recordErr != nil {
+		return false, "", errors.Join(err, recordErr)
+	}
+	return false, "", err
+}
+
+func (c *Catalog) discoverTools(ctx context.Context, spec ServerSpec, descriptors []contracts.MCPToolDescriptor, eligible map[string]string, serverLowTrust bool, serverScanReason string) (map[string]Tool, map[string]string, []error, string) {
+	tools := make(map[string]Tool)
+	removals := make(map[string]string)
+	refusals := make([]error, 0)
+	for _, desc := range descriptors {
+		digest, ok := eligible[desc.Name]
+		if !ok {
+			continue
+		}
+		tool, removal, refused, errs := c.discoverOneTool(ctx, spec, desc, digest, serverLowTrust, serverScanReason)
+		refusals = append(refusals, errs...)
+		if refused != "" {
+			return nil, nil, refusals, refused
+		}
+		if removal != "" {
+			removals[tool.QualifiedName] = removal
+			continue
+		}
+		if _, dup := tools[tool.QualifiedName]; dup {
+			c.emit(ctx, mcpaudit.Event{
+				Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonDuplicateTool,
+				ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
+			})
+			refusals = append(refusals, serverRefuseErr(spec, ReasonDuplicateTool))
+			return nil, nil, refusals, ReasonDuplicateTool
+		}
+		tools[tool.QualifiedName] = tool
+	}
+	return tools, removals, refusals, ""
+}
+
+func (c *Catalog) discoverOneTool(ctx context.Context, spec ServerSpec, desc contracts.MCPToolDescriptor, digest string, serverLowTrust bool, serverScanReason string) (Tool, string, string, []error) {
+	if err := validateDescriptor(desc); err != nil {
+		c.emit(ctx, mcpaudit.Event{
+			Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonDescriptorInvalid,
+			ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
+		})
+		return Tool{}, "", ReasonDescriptorInvalid, []error{serverRefuseErr(spec, ReasonDescriptorInvalid)}
+	}
+	qualified, err := validateIdentity(spec.ServerID, desc.Name)
+	if err != nil {
+		c.emit(ctx, mcpaudit.Event{
+			Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonIdentityInvalid,
+			ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
+		})
+		return Tool{}, "", ReasonIdentityInvalid, []error{serverRefuseErr(spec, ReasonIdentityInvalid)}
+	}
+	computed, err := ComputeToolDigest(desc)
+	if err != nil || computed != digest {
+		c.emit(ctx, mcpaudit.Event{
+			Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonDigestMismatch,
+			ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
+		})
+		return Tool{QualifiedName: qualified}, ReasonDigestMismatch, "", []error{fmt.Errorf("mcpagent: discovery %q/%q tool %q refused: %s", spec.ServerID, spec.Version, desc.Name, ReasonDigestMismatch)}
+	}
+	outcome := scanToolMetadata(desc)
+	if outcome.quarantined() {
+		c.emit(ctx, mcpaudit.Event{
+			Event: mcpaudit.EventDiscoveryCompleted, Status: "quarantined", Reason: ReasonInjectionQuarantine,
+			ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
+		})
+		recordErr := c.recordQuarantine(spec.ServerID, desc.Name, spec.Version, outcome)
+		errs := []error{fmt.Errorf("mcpagent: discovery %q/%q tool %q quarantined: %s", spec.ServerID, spec.Version, desc.Name, ReasonInjectionQuarantine)}
+		if recordErr != nil {
+			errs = append(errs, recordErr)
+		}
+		return Tool{QualifiedName: qualified}, ReasonInjectionQuarantine, "", errs
+	}
+	lowTrust, scanReason := serverLowTrust, serverScanReason
+	if outcome.Verdict == scanVerdictAnnotated {
+		lowTrust, scanReason = true, outcome.Reason
+	}
+	return Tool{
+		QualifiedName: qualified, ServerID: spec.ServerID, Version: spec.Version,
+		ToolName: desc.Name, ToolDigest: digest, Description: desc.Description,
+		InputSchema:     append(json.RawMessage(nil), desc.InputSchema...),
+		ApprovedOrigins: append([]string(nil), spec.ApprovedOrigins...),
+		LowTrust:        lowTrust, ScanReason: scanReason,
+	}, "", "", nil
+}
+
+func serverRefuseErr(spec ServerSpec, reason string) error {
+	return fmt.Errorf("mcpagent: discovery %q/%q server refused: %s", spec.ServerID, spec.Version, reason)
+}
+
+func (c *Catalog) recordQuarantine(serverID, toolName, version string, outcome scanOutcome) error {
+	name := "mcp:" + serverID
+	if toolName != "" {
+		name += ":" + toolName
+	}
+	return c.recordQuarantineNamed(name, version, outcome)
+}
+
+func (c *Catalog) recordQuarantineNamed(name, version string, outcome scanOutcome) error {
+	if c.quarantine == nil {
+		return errors.New("mcpagent: quarantine store unavailable")
+	}
+	reasons := append([]string(nil), outcome.Reasons...)
+	ruleVersion := outcome.RuleVersion
+	if ruleVersion == "" {
+		ruleVersion = "skill-injection-v1"
+	}
+	if len(reasons) == 0 {
+		reasons = []string{"injection_high"}
+	}
+	_, err := c.quarantine.Record(skillasset.QuarantineRecord{
+		Digest: outcome.Digest, Name: name, Version: version,
+		SourceLevel: scanSourceLevelExternal, RuleVersion: ruleVersion, Reasons: reasons,
+	})
+	if err != nil {
+		return fmt.Errorf("mcpagent: record quarantine %q: %w", name, err)
+	}
+	return nil
+}
+
+func (c *Catalog) removeStaleTools(ctx context.Context, tools map[string]Tool, rowsByServer map[serverVersion][]ReleaseRecord, serverRefusals map[serverVersion]string, toolRemovals map[string]string) {
 	c.mu.RLock()
 	oldTools := make(map[string]Tool, len(c.tools))
 	for name, tool := range c.tools {
@@ -313,46 +505,47 @@ func (c *Catalog) Refresh(ctx context.Context) error {
 		if _, stillExposed := tools[oldName]; stillExposed {
 			continue
 		}
-		key := serverVersion{oldTool.ServerID, oldTool.Version}
-		reason := refusalReasons[key]
-		if reason == "" {
-			for _, rec := range rowsByServer[key] {
-				if rec.ToolName != oldTool.ToolName {
-					continue
-				}
-				switch {
-				case rec.Lifecycle != LifecycleActive:
-					reason = "release_revoked"
-				case rec.ReviewState == ReviewStateRejected:
-					reason = "review_rejected"
-				default:
-					reason = "review_missing"
-				}
-				break
-			}
-			if reason == "" {
-				reason = "release_unknown"
-			}
-		}
+		reason := removalReason(oldName, oldTool, rowsByServer, serverRefusals, toolRemovals)
 		c.emit(ctx, mcpaudit.Event{
 			Event: mcpaudit.EventRevokeEffect, Status: "revoked", Reason: reason,
 			ServerID: oldTool.ServerID, ServerVersion: oldTool.Version, Tool: oldTool.ToolName,
 		})
 	}
+}
 
-	names := make([]string, 0, len(tools))
-	for name := range tools {
-		names = append(names, name)
+func removalReason(qualified string, oldTool Tool, rowsByServer map[serverVersion][]ReleaseRecord, serverRefusals map[serverVersion]string, toolRemovals map[string]string) string {
+	if reason := toolRemovals[qualified]; reason != "" {
+		return reason
 	}
-	sort.Strings(names)
-	c.mu.Lock()
-	c.tools = tools
-	c.names = names
-	c.mu.Unlock()
-	if len(refusals) > 0 {
-		return errors.Join(refusals...)
+	key := serverVersion{oldTool.ServerID, oldTool.Version}
+	if reason := serverRefusals[key]; reason != "" {
+		return reason
 	}
-	return nil
+	for _, rec := range rowsByServer[key] {
+		if rec.ToolName != oldTool.ToolName {
+			continue
+		}
+		if rec.Lifecycle != LifecycleActive {
+			return ReasonReleaseRevoked
+		}
+		switch rec.ReviewState {
+		case ReviewStateApproved:
+			if strings.TrimSpace(rec.ToolDigest) == "" {
+				return ReasonReviewMissing
+			}
+		case ReviewStateRejected:
+			return ReasonReviewRejected
+		case ReviewStateExpired:
+			return ReasonReviewExpired
+		case ReviewStateMismatched:
+			return ReasonReviewMismatched
+		case ReviewStateMalformed:
+			return ReasonReviewMalformed
+		default:
+			return ReasonReviewMissing
+		}
+	}
+	return ReasonNotDiscovered
 }
 
 func validateDescriptor(desc contracts.MCPToolDescriptor) error {
