@@ -184,8 +184,7 @@ func (h *devHost) initMCP(ctx context.Context, opts *devFlags) int {
 	if opts == nil || opts.mcp == nil {
 		return 0
 	}
-	mode := strings.TrimSpace(*opts.mcp)
-	switch mode {
+	switch mode := strings.TrimSpace(*opts.mcp); mode {
 	case "", mcpModeOff:
 		if warning := mcpFlagsIgnoredWarning(opts); warning != "" {
 			fmt.Fprintln(os.Stderr, warning)
@@ -205,10 +204,7 @@ func (h *devHost) initMCP(ctx context.Context, opts *devFlags) int {
 		fmt.Fprintln(os.Stderr, "mcp: --mcp=on requires a PostgreSQL signal_log audit sink")
 		return 2
 	}
-	configPath := ""
-	if opts.mcpConfig != nil {
-		configPath = strings.TrimSpace(*opts.mcpConfig)
-	}
+	configPath := mcpConfigPath(opts)
 	if configPath == "" || !filepath.IsAbs(configPath) {
 		fmt.Fprintln(os.Stderr, "mcp: --mcp=on requires --mcp-config with an absolute path")
 		return 2
@@ -218,15 +214,38 @@ func (h *devHost) initMCP(ctx context.Context, opts *devFlags) int {
 		fmt.Fprintf(os.Stderr, "mcp: %v\n", err)
 		return 2
 	}
+	module, specs, exit := buildMCPHome(cfg)
+	if exit != 0 {
+		return exit
+	}
+	catalog, exit := h.buildMCPCatalog(ctx, opts, module, specs, audit)
+	if exit != 0 {
+		return exit
+	}
+	h.installMCP(module, catalog, audit, specs)
+	return 0
+}
+
+// mcpConfigPath returns the trimmed --mcp-config flag value, if set.
+func mcpConfigPath(opts *devFlags) string {
+	if opts.mcpConfig == nil {
+		return ""
+	}
+	return strings.TrimSpace(*opts.mcpConfig)
+}
+
+// buildMCPHome parses the gateway targets and TLS roots and constructs the
+// router MCP gateway. A non-zero exit code is a configuration error.
+func buildMCPHome(cfg devMCPConfig) (*routerMCP.Module, []mcpagent.ServerSpec, int) {
 	targets, specs, err := buildMCPTargets(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mcp: %v\n", err)
-		return 2
+		return nil, nil, 2
 	}
 	roots, err := loadMCPRootCAs(cfg.TLSRootCAFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mcp: %v\n", err)
-		return 2
+		return nil, nil, 2
 	}
 	module, err := routerMCP.New(routerMCP.Config{
 		Enabled: true, Targets: targets, Secrets: routerMCP.SecretResolverFunc(envMCPSecrets),
@@ -234,8 +253,14 @@ func (h *devHost) initMCP(ctx context.Context, opts *devFlags) int {
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mcp: gateway config: %v\n", err)
-		return 2
+		return nil, nil, 2
 	}
+	return module, specs, 0
+}
+
+// buildMCPCatalog opens the quarantine store, assembles the catalog and runs
+// discovery. It closes the gateway module when assembly or discovery fails.
+func (h *devHost) buildMCPCatalog(ctx context.Context, opts *devFlags, module *routerMCP.Module, specs []mcpagent.ServerSpec, audit *mcpaudit.Sink) (*mcpagent.Catalog, int) {
 	quarantineRoot := ""
 	if opts.mcpQuarantineRoot != nil {
 		quarantineRoot = strings.TrimSpace(*opts.mcpQuarantineRoot)
@@ -243,13 +268,13 @@ func (h *devHost) initMCP(ctx context.Context, opts *devFlags) int {
 	if quarantineRoot == "" || !filepath.IsAbs(quarantineRoot) {
 		_ = module.Close()
 		fmt.Fprintln(os.Stderr, "mcp: --mcp=on requires --mcp-quarantine-root with an absolute path")
-		return 2
+		return nil, 2
 	}
 	quarantine, err := skillasset.NewQuarantineStore(quarantineRoot)
 	if err != nil {
 		_ = module.Close()
 		fmt.Fprintf(os.Stderr, "mcp: quarantine root: %v\n", err)
-		return 2
+		return nil, 2
 	}
 	catalog, err := mcpagent.NewCatalog(mcpagent.CatalogConfig{
 		Gateway: module, Releases: capabilityMCPReleaseLister{store: h.capabilityStore},
@@ -258,20 +283,24 @@ func (h *devHost) initMCP(ctx context.Context, opts *devFlags) int {
 	if err != nil {
 		_ = module.Close()
 		fmt.Fprintf(os.Stderr, "mcp: catalog config: %v\n", err)
-		return 2
+		return nil, 2
 	}
 	if err := catalog.Refresh(ctx); err != nil {
 		_ = module.Close()
 		fmt.Fprintf(os.Stderr, "mcp: discovery: %v\n", err)
-		return 1
+		return nil, 1
 	}
+	return catalog, 0
+}
+
+// installMCP wires the assembled gateway, catalog and executor onto the host.
+func (h *devHost) installMCP(module *routerMCP.Module, catalog *mcpagent.Catalog, audit *mcpaudit.Sink, specs []mcpagent.ServerSpec) {
 	executor := mcpagent.NewExecutor(catalog, h.toolSeam.Executor, audit, capabilityCallerSubject)
 	h.mcp = &devMCPHost{
 		module: module, catalog: catalog, executor: executor, audit: audit, caller: capabilityCallerSubject,
 		specs: catalog.ToolSpecs(), names: catalog.Names(), lastRefresh: time.Now(),
 		line: fmt.Sprintf("mcp: enabled (servers=%d, tools=%d)", len(specs), len(catalog.Names())),
 	}
-	return 0
 }
 
 // applyMCP injects the MCP tool definitions, composite executor and permit

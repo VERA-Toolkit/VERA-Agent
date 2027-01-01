@@ -89,13 +89,7 @@ func (e *Executor) Execute(tool string, arguments json.RawMessage) runflow.ToolE
 // ExecuteContext runs one already-validated call under the run context.
 func (e *Executor) ExecuteContext(ctx context.Context, tool string, arguments json.RawMessage) runflow.ToolExecution {
 	if !isMCPTool(tool) {
-		if contextExecutor, ok := e.base.(runflow.ContextToolExecutor); ok {
-			return contextExecutor.ExecuteContext(ctx, tool, arguments)
-		}
-		if e.base == nil {
-			return runflow.ToolExecution{Tool: tool, ErrorCode: "unknown_tool"}
-		}
-		return e.base.Execute(tool, arguments)
+		return e.executeDelegated(ctx, tool, arguments)
 	}
 	if e.catalog == nil {
 		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, ErrorCode: "server_unknown"}
@@ -106,12 +100,33 @@ func (e *Executor) ExecuteContext(ctx context.Context, tool string, arguments js
 		// event; do not emit an invalid/dropped event.
 		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, ErrorCode: "unknown_tool"}
 	}
+	resp, refusal, ok := e.callMCPTool(ctx, tool, target, arguments)
+	if !ok {
+		return refusal
+	}
+	return e.mapMCPResponse(ctx, tool, target, resp)
+}
+
+// executeDelegated forwards non-MCP tools to the wrapped base executor.
+func (e *Executor) executeDelegated(ctx context.Context, tool string, arguments json.RawMessage) runflow.ToolExecution {
+	if contextExecutor, ok := e.base.(runflow.ContextToolExecutor); ok {
+		return contextExecutor.ExecuteContext(ctx, tool, arguments)
+	}
+	if e.base == nil {
+		return runflow.ToolExecution{Tool: tool, ErrorCode: "unknown_tool"}
+	}
+	return e.base.Execute(tool, arguments)
+}
+
+// callMCPTool validates arguments, emits the started event and invokes the
+// gateway. ok=false means refusal is the final execution result.
+func (e *Executor) callMCPTool(ctx context.Context, tool string, target Tool, arguments json.RawMessage) (contracts.MCPCallResponse, runflow.ToolExecution, bool) {
 	if !validArguments(arguments) {
 		e.emit(ctx, mcpaudit.Event{
 			Event: mcpaudit.EventCallDenied, Status: "refused", Decision: "denied", Reason: "invalid_request",
 			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 		})
-		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, ErrorCode: "invalid_request", ErrorMessage: "mcp arguments must be a JSON object"}
+		return contracts.MCPCallResponse{}, runflow.ToolExecution{Tool: tool, ToolVersion: 1, ErrorCode: "invalid_request", ErrorMessage: "mcp arguments must be a JSON object"}, false
 	}
 	e.emit(ctx, mcpaudit.Event{
 		Event: mcpaudit.EventCallStarted, Status: "started",
@@ -127,51 +142,24 @@ func (e *Executor) ExecuteContext(ctx context.Context, tool string, arguments js
 			Event: mcpaudit.EventCallError, Status: "unknown", Reason: "gateway_error",
 			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 		})
-		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, Unknown: true, ErrorCode: "disconnected", ErrorMessage: "mcp gateway unavailable"}
+		return contracts.MCPCallResponse{}, runflow.ToolExecution{Tool: tool, ToolVersion: 1, Unknown: true, ErrorCode: "disconnected", ErrorMessage: "mcp gateway unavailable"}, false
 	}
 	if err := resp.Validate(); err != nil {
 		e.emit(ctx, mcpaudit.Event{
 			Event: mcpaudit.EventCallError, Status: "unknown", Reason: "protocol_error",
 			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 		})
-		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, Unknown: true, ErrorCode: "protocol_error", ErrorMessage: "mcp gateway response invalid"}
+		return contracts.MCPCallResponse{}, runflow.ToolExecution{Tool: tool, ToolVersion: 1, Unknown: true, ErrorCode: "protocol_error", ErrorMessage: "mcp gateway response invalid"}, false
 	}
+	return resp, runflow.ToolExecution{}, true
+}
+
+// mapMCPResponse maps a validated gateway response to an execution result and
+// emits the terminal audit event for its status.
+func (e *Executor) mapMCPResponse(ctx context.Context, tool string, target Tool, resp contracts.MCPCallResponse) runflow.ToolExecution {
 	switch resp.Status {
 	case contracts.MCPStatusOK:
-		outcome := scanResult(resp.Result)
-		if outcome.quarantined() {
-			_ = e.catalog.recordQuarantineNamed("mcp-result:"+target.ServerID+":"+target.ToolName, target.Version, outcome)
-			e.emit(ctx, mcpaudit.Event{
-				Event: mcpaudit.EventCallResult, Status: "quarantined", Reason: ReasonInjectionQuarantine,
-				ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
-			})
-			return runflow.ToolExecution{Tool: tool, ToolVersion: 1, ErrorCode: ReasonInjectionQuarantine, ErrorMessage: "mcp result quarantined"}
-		}
-		reason := ""
-		if resp.IsError {
-			reason = "is_error"
-		}
-		if reason == "" && outcome.Verdict == scanVerdictAnnotated {
-			reason = "injection_ordinary"
-		}
-		e.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventCallResult, Status: "ok", Reason: reason,
-			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
-		})
-		trust, scanReason := scanSourceTrustTrusted, ""
-		if target.LowTrust {
-			trust, scanReason = scanSourceTrustLow, target.ScanReason
-		}
-		if outcome.Verdict == scanVerdictAnnotated {
-			trust = scanSourceTrustLow
-			if scanReason == "" {
-				scanReason = outcome.Reason
-			}
-		}
-		return runflow.ToolExecution{
-			Tool: tool, ToolVersion: 1, OK: true, Output: resp.Result,
-			SourceTrust: trust, ScanReason: scanReason,
-		}
+		return e.mapMCPResult(ctx, tool, target, resp)
 	case contracts.MCPStatusRefused:
 		e.emit(ctx, mcpaudit.Event{
 			Event: mcpaudit.EventCallDenied, Status: "refused", Decision: "denied", Reason: string(resp.ErrorCode),
@@ -200,6 +188,45 @@ func (e *Executor) ExecuteContext(ctx context.Context, tool string, arguments js
 			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 		})
 		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, Unknown: true, ErrorCode: "protocol_error", ErrorMessage: "mcp status invalid"}
+	}
+}
+
+// mapMCPResult maps a successful gateway response, including injection scan
+// outcome and source-trust annotations.
+func (e *Executor) mapMCPResult(ctx context.Context, tool string, target Tool, resp contracts.MCPCallResponse) runflow.ToolExecution {
+	outcome := scanResult(resp.Result)
+	if outcome.quarantined() {
+		_ = e.catalog.recordQuarantineNamed("mcp-result:"+target.ServerID+":"+target.ToolName, target.Version, outcome)
+		e.emit(ctx, mcpaudit.Event{
+			Event: mcpaudit.EventCallResult, Status: "quarantined", Reason: ReasonInjectionQuarantine,
+			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
+		})
+		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, ErrorCode: ReasonInjectionQuarantine, ErrorMessage: "mcp result quarantined"}
+	}
+	reason := ""
+	if resp.IsError {
+		reason = "is_error"
+	}
+	if reason == "" && outcome.Verdict == scanVerdictAnnotated {
+		reason = "injection_ordinary"
+	}
+	e.emit(ctx, mcpaudit.Event{
+		Event: mcpaudit.EventCallResult, Status: "ok", Reason: reason,
+		ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
+	})
+	trust, scanReason := scanSourceTrustTrusted, ""
+	if target.LowTrust {
+		trust, scanReason = scanSourceTrustLow, target.ScanReason
+	}
+	if outcome.Verdict == scanVerdictAnnotated {
+		trust = scanSourceTrustLow
+		if scanReason == "" {
+			scanReason = outcome.Reason
+		}
+	}
+	return runflow.ToolExecution{
+		Tool: tool, ToolVersion: 1, OK: true, Output: resp.Result,
+		SourceTrust: trust, ScanReason: scanReason,
 	}
 }
 
