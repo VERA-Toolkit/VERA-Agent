@@ -8,14 +8,19 @@ import (
 	"strings"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/mcpaudit"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/mcpwire"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
 )
 
-// Executor routes mcp:<server_id>:<tool_name> calls to the router MCP gateway
-// and delegates every other tool name to the wrapped base executor. It
-// implements runflow.ToolExecutor, runflow.ContextToolExecutor and
-// runflow.ToolCapabilityResolver.
+// Executor routes MCP tool calls to the router MCP gateway and delegates every
+// other tool name to the wrapped base executor. The model-visible MCP tool
+// name is the provider-safe wire alias mcp__<server_id>__<tool_name>; the
+// executor maps it through the catalog's explicit alias table back to the
+// canonical mcp:<server_id>:<tool_name> identity, which carries every audit,
+// capability, gateway and result record. It implements runflow.ToolExecutor,
+// runflow.ContextToolExecutor, runflow.ToolCapabilityResolver and
+// runflow.ModelToolResolver.
 type Executor struct {
 	catalog *Catalog
 	base    runflow.ToolExecutor
@@ -27,6 +32,7 @@ var (
 	_ runflow.ToolExecutor           = (*Executor)(nil)
 	_ runflow.ContextToolExecutor    = (*Executor)(nil)
 	_ runflow.ToolCapabilityResolver = (*Executor)(nil)
+	_ runflow.ModelToolResolver      = (*Executor)(nil)
 )
 
 // NewExecutor builds the composite executor. base may be nil (MCP-only).
@@ -34,7 +40,51 @@ func NewExecutor(catalog *Catalog, base runflow.ToolExecutor, audit *mcpaudit.Si
 	return &Executor{catalog: catalog, base: base, audit: audit, caller: caller}
 }
 
-func isMCPTool(tool string) bool { return strings.HasPrefix(tool, "mcp:") }
+// isMCPName reports whether tool is in the MCP tool namespace: either the
+// canonical mcp:<server_id>:<tool_name> identity used by host paths or the
+// model-visible wire alias mcp__<server_id>__<tool_name>.
+func isMCPName(tool string) bool {
+	return strings.HasPrefix(tool, mcpwire.CanonicalPrefix) || strings.HasPrefix(tool, mcpwire.Prefix)
+}
+
+// resolveCatalogTool resolves a model-visible wire alias or a canonical
+// qualified name to the exact catalog tool. Aliases go through the catalog's
+// explicit alias table (never by splitting the name); canonical names go
+// through their canonical key. Anything else fails closed.
+func (e *Executor) resolveCatalogTool(name string) (Tool, bool) {
+	if e.catalog == nil {
+		return Tool{}, false
+	}
+	if tool, ok := e.catalog.ToolByWire(name); ok {
+		return tool, true
+	}
+	if strings.HasPrefix(name, mcpwire.CanonicalPrefix) {
+		return e.catalog.Tool(name)
+	}
+	return Tool{}, false
+}
+
+// CanonicalToolName implements runflow.ModelToolResolver. It maps the exact
+// model-visible MCP wire alias to its canonical mcp:<server_id>:<tool_name>
+// identity through the catalog's explicit alias table. Canonical colon names
+// and unknown wire aliases are not valid model tool names and fail closed
+// (ok=false); names outside the MCP namespace are delegated unchanged so the
+// wrapped base executor keeps its own compiled table.
+func (e *Executor) CanonicalToolName(modelTool string) (string, bool) {
+	if strings.HasPrefix(modelTool, mcpwire.CanonicalPrefix) {
+		return "", false
+	}
+	if target, ok := e.resolveCatalogTool(modelTool); ok {
+		return target.QualifiedName, true
+	}
+	if strings.HasPrefix(modelTool, mcpwire.Prefix) {
+		return "", false
+	}
+	if e.base != nil {
+		return modelTool, true
+	}
+	return "", false
+}
 
 func validArguments(arguments json.RawMessage) bool {
 	if len(arguments) == 0 {
@@ -47,13 +97,11 @@ func validArguments(arguments json.RawMessage) bool {
 	return strings.HasPrefix(trimmed, "{") && json.Valid(arguments)
 }
 
-// Lookup reports the compiled version of a registered tool.
+// Lookup reports the compiled version of a registered tool. An MCP tool is
+// found by its model-visible wire alias or its canonical qualified name.
 func (e *Executor) Lookup(tool string) (int, bool) {
-	if isMCPTool(tool) {
-		if e.catalog == nil {
-			return 0, false
-		}
-		if _, ok := e.catalog.Tool(tool); ok {
+	if isMCPName(tool) {
+		if _, ok := e.resolveCatalogTool(tool); ok {
 			return 1, true
 		}
 		return 0, false
@@ -66,11 +114,8 @@ func (e *Executor) Lookup(tool string) (int, bool) {
 
 // Validate checks raw arguments against the tool's narrow parameter schema.
 func (e *Executor) Validate(tool string, arguments json.RawMessage) bool {
-	if isMCPTool(tool) {
-		if e.catalog == nil {
-			return false
-		}
-		if _, ok := e.catalog.Tool(tool); !ok {
+	if isMCPName(tool) {
+		if _, ok := e.resolveCatalogTool(tool); !ok {
 			return false
 		}
 		return validArguments(arguments)
@@ -88,23 +133,27 @@ func (e *Executor) Execute(tool string, arguments json.RawMessage) runflow.ToolE
 
 // ExecuteContext runs one already-validated call under the run context.
 func (e *Executor) ExecuteContext(ctx context.Context, tool string, arguments json.RawMessage) runflow.ToolExecution {
-	if !isMCPTool(tool) {
+	if !isMCPName(tool) {
 		return e.executeDelegated(ctx, tool, arguments)
 	}
 	if e.catalog == nil {
 		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, ErrorCode: "server_unknown"}
 	}
-	target, ok := e.catalog.Tool(tool)
+	target, ok := e.resolveCatalogTool(tool)
 	if !ok {
 		// An unknown MCP tool has no server identity to attach to an audit
 		// event; do not emit an invalid/dropped event.
 		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, ErrorCode: "unknown_tool"}
 	}
-	resp, refusal, ok := e.callMCPTool(ctx, tool, target, arguments)
+	// Every downstream audit, gateway request and result record uses the
+	// canonical identity, whether the model named the wire alias or a host
+	// path named the canonical qualified name.
+	canonical := target.QualifiedName
+	resp, refusal, ok := e.callMCPTool(ctx, canonical, target, arguments)
 	if !ok {
 		return refusal
 	}
-	return e.mapMCPResponse(ctx, tool, target, resp)
+	return e.mapMCPResponse(ctx, canonical, target, resp)
 }
 
 // executeDelegated forwards non-MCP tools to the wrapped base executor.
@@ -234,11 +283,8 @@ func (e *Executor) mapMCPResult(ctx context.Context, tool string, target Tool, r
 // and sub_key. MCP tools keep the bare tool_name in the ref and mcp:<tool_name>
 // as the sub_key; the qualified model name is validated by the CapabilityGate.
 func (e *Executor) ResolveCapability(tool string) (contracts.CapabilityToolRef, string, bool) {
-	if isMCPTool(tool) {
-		if e.catalog == nil {
-			return contracts.CapabilityToolRef{}, "", false
-		}
-		target, ok := e.catalog.Tool(tool)
+	if isMCPName(tool) {
+		target, ok := e.resolveCatalogTool(tool)
 		if !ok {
 			return contracts.CapabilityToolRef{}, "", false
 		}

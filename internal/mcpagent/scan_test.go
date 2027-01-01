@@ -134,7 +134,7 @@ func TestCatalogQuarantinesHighRiskMetadataAndAnnotatesOrdinary(t *testing.T) {
 	}
 	foundSpec := false
 	for _, spec := range catalog.ToolSpecs() {
-		if spec.Name == "mcp:search:note" {
+		if spec.Name == "mcp__search__note" {
 			foundSpec = true
 			if spec.SourceTrust != "low" || !strings.Contains(spec.ScanReason, "instruction_directive") {
 				t.Fatalf("ordinary tool spec annotation = %+v", spec)

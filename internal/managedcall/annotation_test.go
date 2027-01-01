@@ -12,7 +12,7 @@ import (
 
 func TestChatRequestCarriesLowTrustAnnotationForToolsAndResults(t *testing.T) {
 	definitions := []runflow.ToolDefinition{{
-		Name: "mcp:search:note", Description: "Read a note.",
+		Name: "mcp__search__note", Description: "Read a note.",
 		Parameters:  json.RawMessage(`{"type":"object"}`),
 		SourceTrust: runflow.ToolSourceTrustLow, ScanReason: "injection_ordinary:instruction_directive",
 	}, {
@@ -22,12 +22,12 @@ func TestChatRequestCarriesLowTrustAnnotationForToolsAndResults(t *testing.T) {
 	batches := []runflow.ToolBatchSummary{{
 		BatchID: "run:tool:1",
 		Calls: []runflow.ToolCall{
-			{ToolCallID: "call_low", Tool: "mcp:search:note", Arguments: json.RawMessage(`{}`)},
+			{ToolCallID: "call_low", Tool: "mcp__search__note", Arguments: json.RawMessage(`{}`)},
 			{ToolCallID: "call_clean", Tool: "read_file", Arguments: json.RawMessage(`{}`)},
 		},
 		Results: []runflow.ToolCallResult{
 			{
-				ToolCallID: "call_low", Tool: "mcp:search:note", ToolDisposition: runflow.ToolExecuted,
+				ToolCallID: "call_low", Tool: "mcp__search__note", ToolDisposition: runflow.ToolExecuted,
 				Output: json.RawMessage(`{"ok":true}`), SourceTrust: runflow.ToolSourceTrustLow,
 				ScanReason: "injection_ordinary:instruction_directive",
 			},

@@ -94,8 +94,10 @@ func TestApplyMCPInjectsDefinitionsPermitAndExecutor(t *testing.T) {
 
 	capture := &mcpAuditCapture{}
 	h.mcp = &devMCPHost{
+		// The model-visible tool declaration name is the provider-safe wire
+		// alias; the permit keeps the canonical qualified names (catalog.Names).
 		specs: []runflow.ToolSpec{{
-			Name: "mcp:search:search", Description: "d",
+			Name: "mcp__search__search", Description: "d",
 			Parameters: json.RawMessage(`{"type":"object"}`),
 		}},
 		names:    []string{"mcp:search:search"},
@@ -112,7 +114,7 @@ func TestApplyMCPInjectsDefinitionsPermitAndExecutor(t *testing.T) {
 	if code := h.applyMCP(&runConfig); code != 0 {
 		t.Fatalf("applyMCP code = %d", code)
 	}
-	if len(runConfig.ToolDefinitions) != 2 || runConfig.ToolDefinitions[0].Name != "read_file" || runConfig.ToolDefinitions[1].Name != "mcp:search:search" {
+	if len(runConfig.ToolDefinitions) != 2 || runConfig.ToolDefinitions[0].Name != "read_file" || runConfig.ToolDefinitions[1].Name != "mcp__search__search" {
 		t.Fatalf("definitions = %+v", runConfig.ToolDefinitions)
 	}
 	if runConfig.ToolPermit == nil || len(runConfig.ToolPermit.Tools) != 2 || runConfig.ToolPermit.Tools[0] != "read_file" || runConfig.ToolPermit.Tools[1] != "mcp:search:search" || runConfig.ToolPermit.RootRef != "workspace-1" || runConfig.ToolPermit.Version != 2 {

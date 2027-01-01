@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/VERA-Toolkit/VERA-Agent/internal/mcpaudit"
+	"github.com/VERA-Toolkit/VERA-Agent/internal/mcpwire"
 	"github.com/VERA-Toolkit/VERA-Agent/internal/skillasset"
 	"github.com/VERA-Toolkit/VERA-Agent/kernel/runflow"
 	"github.com/VERA-Toolkit/VERA-Core/contracts"
@@ -84,8 +85,12 @@ type ServerSpec struct {
 }
 
 // Tool is one discovered, reviewed and currently active MCP tool.
+// QualifiedName is the canonical identity mcp:<server_id>:<tool_name>;
+// WireName is the provider-safe model-visible alias
+// mcp__<server_id>__<tool_name> built deterministically from the same parts.
 type Tool struct {
 	QualifiedName   string
+	WireName        string
 	ServerID        string
 	Version         string
 	ToolName        string
@@ -123,6 +128,10 @@ type Catalog struct {
 	mu        sync.RWMutex
 	tools     map[string]Tool
 	names     []string
+	// wire maps an exposed tool's exact model-visible wire alias to its
+	// canonical qualified name. It is built only from known tools (never by
+	// parsing an alias), and Refresh refuses colliding aliases fail-closed.
+	wire map[string]string
 }
 
 // NewCatalog validates the server specs and builds an empty catalog.
@@ -154,7 +163,7 @@ func NewCatalog(cfg CatalogConfig) (*Catalog, error) {
 	return &Catalog{
 		gateway: cfg.Gateway, releases: cfg.Releases, servers: servers,
 		audit: cfg.Audit, caller: cfg.Caller, quarantine: cfg.Quarantine,
-		tools: map[string]Tool{},
+		tools: map[string]Tool{}, wire: map[string]string{},
 	}, nil
 }
 
@@ -180,7 +189,7 @@ func validMCPNamePart(value string) bool {
 }
 
 func qualifiedToolName(serverID, toolName string) string {
-	return "mcp:" + serverID + ":" + toolName
+	return mcpwire.Canonical(serverID, toolName)
 }
 
 func validateIdentity(serverID, toolName string) (string, error) {
@@ -272,6 +281,11 @@ func (c *Catalog) Refresh(ctx context.Context) error {
 	}
 	rowsByServer, eligible := groupReleaseRows(records)
 	tools := make(map[string]Tool)
+	// wireOwners tracks the canonical qualified name each model-visible wire
+	// alias was built from. Two distinct canonical tools whose parts contain
+	// "__" can spell the same alias (mcp__a__b__c); the colliding server is
+	// refused fail-closed so an ambiguous alias is never exposed.
+	wireOwners := make(map[string]string)
 	serverRefusals := make(map[serverVersion]string)
 	toolRemovals := make(map[string]string)
 	refusals := make([]error, 0)
@@ -301,10 +315,28 @@ func (c *Catalog) Refresh(ctx context.Context) error {
 			serverRefusals[key] = refused
 			continue
 		}
+		collision := false
+		for _, name := range sortedToolNames(discovered) {
+			tool := discovered[name]
+			if owner, taken := wireOwners[tool.WireName]; taken && owner != name {
+				c.emit(ctx, mcpaudit.Event{
+					Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonDuplicateTool,
+					ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: tool.ToolName,
+				})
+				collision = true
+				break
+			}
+		}
+		if collision {
+			serverRefusals[key] = ReasonDuplicateTool
+			refusals = append(refusals, serverRefuseErr(spec, ReasonDuplicateTool))
+			continue
+		}
 		for name, reason := range removals {
 			toolRemovals[name] = reason
 		}
 		for name, tool := range discovered {
+			wireOwners[tool.WireName] = name
 			tools[name] = tool
 		}
 	}
@@ -362,14 +394,24 @@ func (c *Catalog) refuseServer(ctx context.Context, spec ServerSpec, reason stri
 	return fmt.Errorf("mcpagent: discovery %q/%q refused: %s", spec.ServerID, spec.Version, reason)
 }
 
-func (c *Catalog) replaceTools(tools map[string]Tool) {
+func sortedToolNames(tools map[string]Tool) []string {
 	names := make([]string, 0, len(tools))
 	for name := range tools {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	return names
+}
+
+func (c *Catalog) replaceTools(tools map[string]Tool) {
+	names := sortedToolNames(tools)
+	wire := make(map[string]string, len(tools))
+	for _, name := range names {
+		wire[tools[name].WireName] = name
+	}
 	c.mu.Lock()
 	c.tools = tools
+	c.wire = wire
 	c.names = names
 	c.mu.Unlock()
 }
@@ -498,13 +540,25 @@ func (c *Catalog) discoverOneTool(ctx context.Context, spec ServerSpec, desc con
 		})
 		return Tool{}, "", ReasonIdentityInvalid, []error{serverRefuseErr(spec, ReasonIdentityInvalid)}
 	}
+	// The provider-safe wire alias is built deterministically from the same
+	// parts. A canonical-legal part outside [A-Za-z0-9_-] (e.g. ".") or an
+	// alias over 64 bytes refuses the server fail-closed: the tool is never
+	// exposed, truncated or rewritten.
+	wire, ok := mcpwire.Alias(spec.ServerID, desc.Name)
+	if !ok {
+		c.emit(ctx, mcpaudit.Event{
+			Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonIdentityInvalid,
+			ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
+		})
+		return Tool{}, "", ReasonIdentityInvalid, []error{serverRefuseErr(spec, ReasonIdentityInvalid)}
+	}
 	computed, err := ComputeToolDigest(desc)
 	if err != nil || computed != digest {
 		c.emit(ctx, mcpaudit.Event{
 			Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonDigestMismatch,
 			ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
 		})
-		return Tool{QualifiedName: qualified}, "", ReasonDigestMismatch, []error{serverRefuseErr(spec, ReasonDigestMismatch)}
+		return Tool{QualifiedName: qualified, WireName: wire}, "", ReasonDigestMismatch, []error{serverRefuseErr(spec, ReasonDigestMismatch)}
 	}
 	outcome := scanToolMetadata(desc)
 	if outcome.quarantined() {
@@ -517,14 +571,14 @@ func (c *Catalog) discoverOneTool(ctx context.Context, spec ServerSpec, desc con
 		if recordErr != nil {
 			errs = append(errs, recordErr)
 		}
-		return Tool{QualifiedName: qualified}, ReasonInjectionQuarantine, "", errs
+		return Tool{QualifiedName: qualified, WireName: wire}, ReasonInjectionQuarantine, "", errs
 	}
 	lowTrust, scanReason := serverLowTrust, serverScanReason
 	if outcome.Verdict == scanVerdictAnnotated {
 		lowTrust, scanReason = true, outcome.Reason
 	}
 	return Tool{
-		QualifiedName: qualified, ServerID: spec.ServerID, Version: spec.Version,
+		QualifiedName: qualified, WireName: wire, ServerID: spec.ServerID, Version: spec.Version,
 		ToolName: desc.Name, ToolDigest: digest, Description: desc.Description,
 		InputSchema:     append(json.RawMessage(nil), desc.InputSchema...),
 		ApprovedOrigins: append([]string(nil), spec.ApprovedOrigins...),
@@ -641,14 +695,17 @@ func (c *Catalog) Tools() []Tool {
 	return out
 }
 
-// Names returns the exposed qualified tool names in deterministic order.
+// Names returns the exposed canonical qualified tool names
+// (mcp:<server_id>:<tool_name>) in deterministic order. These are the
+// authorization, whitelist and audit identities; the model-visible tool
+// declaration name is the wire alias in Tool.WireName (see ToolSpecs).
 func (c *Catalog) Names() []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return append([]string(nil), c.names...)
 }
 
-// Tool looks up one exposed tool by qualified name.
+// Tool looks up one exposed tool by its canonical qualified name.
 func (c *Catalog) Tool(name string) (Tool, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -656,9 +713,26 @@ func (c *Catalog) Tool(name string) (Tool, bool) {
 	return tool, ok
 }
 
-// ToolSpecs projects exposed tools into provider-ready tool specs. The schema
-// is omitted from the call path and only materialized for exposure; a tool
-// with no discovered schema exposes the empty object schema.
+// ToolByWire looks up one exposed tool by its exact model-visible wire
+// alias. The alias table is built only from known tools and is never derived
+// by parsing a string; canonical qualified names are not wire aliases and are
+// not found here.
+func (c *Catalog) ToolByWire(alias string) (Tool, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	name, ok := c.wire[alias]
+	if !ok {
+		return Tool{}, false
+	}
+	tool, ok := c.tools[name]
+	return tool, ok
+}
+
+// ToolSpecs projects exposed tools into provider-ready tool specs. The model
+// sees the provider-safe wire alias (Tool.WireName) as the tool name; the
+// canonical qualified name never leaves the host. The schema is omitted from
+// the call path and only materialized for exposure; a tool with no discovered
+// schema exposes the empty object schema.
 func (c *Catalog) ToolSpecs() []runflow.ToolSpec {
 	tools := c.Tools()
 	specs := make([]runflow.ToolSpec, 0, len(tools))
@@ -668,7 +742,7 @@ func (c *Catalog) ToolSpecs() []runflow.ToolSpec {
 			schema = json.RawMessage(`{"type":"object"}`)
 		}
 		spec := runflow.ToolSpec{
-			Name: tool.QualifiedName, Description: tool.Description, Parameters: schema,
+			Name: tool.WireName, Description: tool.Description, Parameters: schema,
 		}
 		if tool.LowTrust {
 			spec.SourceTrust = runflow.ToolSourceTrustLow
