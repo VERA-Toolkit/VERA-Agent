@@ -172,13 +172,13 @@ func (e *Executor) executeDelegated(ctx context.Context, tool string, arguments 
 func (e *Executor) callMCPTool(ctx context.Context, tool string, target Tool, arguments json.RawMessage) (contracts.MCPCallResponse, runflow.ToolExecution, bool) {
 	if !validArguments(arguments) {
 		e.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventCallDenied, Status: "refused", Decision: "denied", Reason: "invalid_request",
+			Event: mcpaudit.EventCallDenied, Status: mcpaudit.StatusRefused, Decision: mcpaudit.DecisionDenied, Reason: mcpaudit.ReasonInvalidRequest,
 			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 		})
 		return contracts.MCPCallResponse{}, runflow.ToolExecution{Tool: tool, ToolVersion: 1, ErrorCode: "invalid_request", ErrorMessage: "mcp arguments must be a JSON object"}, false
 	}
 	e.emit(ctx, mcpaudit.Event{
-		Event: mcpaudit.EventCallStarted, Status: "started",
+		Event: mcpaudit.EventCallStarted, Status: mcpaudit.StatusStarted,
 		ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 	})
 	resp, err := e.catalog.gateway.Call(ctx, contracts.MCPCallRequest{
@@ -188,14 +188,14 @@ func (e *Executor) callMCPTool(ctx context.Context, tool string, target Tool, ar
 	})
 	if err != nil {
 		e.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventCallError, Status: "unknown", Reason: "gateway_error",
+			Event: mcpaudit.EventCallError, Status: mcpaudit.StatusUnknown, Reason: mcpaudit.ReasonGatewayError,
 			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 		})
 		return contracts.MCPCallResponse{}, runflow.ToolExecution{Tool: tool, ToolVersion: 1, Unknown: true, ErrorCode: "disconnected", ErrorMessage: "mcp gateway unavailable"}, false
 	}
 	if err := resp.Validate(); err != nil {
 		e.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventCallError, Status: "unknown", Reason: "protocol_error",
+			Event: mcpaudit.EventCallError, Status: mcpaudit.StatusUnknown, Reason: mcpaudit.ReasonProtocolError,
 			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 		})
 		return contracts.MCPCallResponse{}, runflow.ToolExecution{Tool: tool, ToolVersion: 1, Unknown: true, ErrorCode: "protocol_error", ErrorMessage: "mcp gateway response invalid"}, false
@@ -211,7 +211,7 @@ func (e *Executor) mapMCPResponse(ctx context.Context, tool string, target Tool,
 		return e.mapMCPResult(ctx, tool, target, resp)
 	case contracts.MCPStatusRefused:
 		e.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventCallDenied, Status: "refused", Decision: "denied", Reason: string(resp.ErrorCode),
+			Event: mcpaudit.EventCallDenied, Status: mcpaudit.StatusRefused, Decision: mcpaudit.DecisionDenied, Reason: string(resp.ErrorCode),
 			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 		})
 		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, ErrorCode: string(resp.ErrorCode), ErrorMessage: "mcp call refused"}
@@ -221,19 +221,19 @@ func (e *Executor) mapMCPResponse(ctx context.Context, tool string, target Tool,
 			event = mcpaudit.EventCallTimeout
 		}
 		e.emit(ctx, mcpaudit.Event{
-			Event: event, Status: "unknown", Reason: string(resp.ErrorCode),
+			Event: event, Status: mcpaudit.StatusUnknown, Reason: string(resp.ErrorCode),
 			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 		})
 		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, Unknown: true, ErrorCode: string(resp.ErrorCode), ErrorMessage: "mcp outcome unknown"}
 	case contracts.MCPStatusCancelled:
 		e.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventCallCancelled, Status: "cancelled", Reason: "cancelled",
+			Event: mcpaudit.EventCallCancelled, Status: mcpaudit.StatusCancelled, Reason: mcpaudit.ReasonCancelled,
 			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 		})
 		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, ErrorCode: "cancelled", ErrorMessage: "mcp call cancelled"}
 	default:
 		e.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventCallError, Status: "unknown", Reason: "protocol_error",
+			Event: mcpaudit.EventCallError, Status: mcpaudit.StatusUnknown, Reason: mcpaudit.ReasonProtocolError,
 			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 		})
 		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, Unknown: true, ErrorCode: "protocol_error", ErrorMessage: "mcp status invalid"}
@@ -247,20 +247,20 @@ func (e *Executor) mapMCPResult(ctx context.Context, tool string, target Tool, r
 	if outcome.quarantined() {
 		_ = e.catalog.recordQuarantineNamed("mcp-result:"+target.ServerID+":"+target.ToolName, target.Version, outcome)
 		e.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventCallResult, Status: "quarantined", Reason: ReasonInjectionQuarantine,
+			Event: mcpaudit.EventCallResult, Status: mcpaudit.StatusQuarantined, Reason: ReasonInjectionQuarantine,
 			ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 		})
 		return runflow.ToolExecution{Tool: tool, ToolVersion: 1, ErrorCode: ReasonInjectionQuarantine, ErrorMessage: "mcp result quarantined"}
 	}
 	reason := ""
 	if resp.IsError {
-		reason = "is_error"
+		reason = mcpaudit.ReasonIsError
 	}
 	if reason == "" && outcome.Verdict == scanVerdictAnnotated {
-		reason = "injection_ordinary"
+		reason = mcpaudit.ReasonInjectionOrdinary
 	}
 	e.emit(ctx, mcpaudit.Event{
-		Event: mcpaudit.EventCallResult, Status: "ok", Reason: reason,
+		Event: mcpaudit.EventCallResult, Status: mcpaudit.StatusOK, Reason: reason,
 		ServerID: target.ServerID, ServerVersion: target.Version, Tool: target.ToolName,
 	})
 	trust, scanReason := scanSourceTrustTrusted, ""

@@ -71,6 +71,24 @@ func (e Event) validate() error {
 	if e.ServerID == "" || e.ServerVersion == "" {
 		return errors.New("mcpaudit: server_id and server_version are required")
 	}
+	if err := e.validateVocabulary(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateVocabulary rejects any non-empty status, decision or reason outside
+// the closed sets. Empty optional fields stay omitted from the payload.
+func (e Event) validateVocabulary() error {
+	if e.Status != "" && !IsKnownStatus(e.Status) {
+		return fmt.Errorf("mcpaudit: unknown status %q", e.Status)
+	}
+	if e.Decision != "" && !IsKnownDecision(e.Decision) {
+		return fmt.Errorf("mcpaudit: unknown decision %q", e.Decision)
+	}
+	if e.Reason != "" && !IsKnownReason(e.Reason) {
+		return fmt.Errorf("mcpaudit: unknown reason %q", e.Reason)
+	}
 	return nil
 }
 
