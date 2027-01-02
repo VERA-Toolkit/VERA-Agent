@@ -1,7 +1,7 @@
-github.com/VERA-Toolkit/VERA-Capability v0.0.0-20261231234007-6561649a53ba h1:eguAiY3qCfvc0/rv+kWtQokRZKARriKaP1yWCBDi0mY=
-github.com/VERA-Toolkit/VERA-Capability v0.0.0-20261231234007-6561649a53ba/go.mod h1:ydS3dgZSC1oP9H2m0HO7hkk2po4bXwFFxDlyxtJOUdI=
-github.com/VERA-Toolkit/VERA-Core v0.0.0-20261231225341-7d1bf8cd5be1 h1:IwxXVRMuAGrtgQUA09Dh2HBmRuhJN5LS6X6WqZ+lOV8=
-github.com/VERA-Toolkit/VERA-Core v0.0.0-20261231225341-7d1bf8cd5be1/go.mod h1:okRHOoscikFOTXAbgahpQOSnxHJAYkiET8EFkCbDmi0=
+github.com/VERA-Toolkit/VERA-Capability v0.0.0-20270101234124-eb78e1460aef h1:mccTMHVRBxSCWyNthlTmyLsZakBkMk3zFqiEcMBNCL0=
+github.com/VERA-Toolkit/VERA-Capability v0.0.0-20270101234124-eb78e1460aef/go.mod h1:j5ga1JU/KD5VDf1oZFHK4zJ4DM4Qzc5jmwl3XEsQQiY=
+github.com/VERA-Toolkit/VERA-Core v0.0.0-20270101233747-43fdba0e795b h1:I76xyTj4XDG/j9YfrACTjHW691nR1+L2lHkzG80J7CQ=
+github.com/VERA-Toolkit/VERA-Core v0.0.0-20270101233747-43fdba0e795b/go.mod h1:okRHOoscikFOTXAbgahpQOSnxHJAYkiET8EFkCbDmi0=
 github.com/VERA-Toolkit/VERA-Router v0.0.0-20261231230400-adcf296ec6cb h1:Y64RYQxEGDMx7GmoELlxqk9HnUpN2UnvvIOMY2JiQmU=
 github.com/VERA-Toolkit/VERA-Router v0.0.0-20261231230400-adcf296ec6cb/go.mod h1:ejCYkN5ofQS91wPtAky2gPPT7bQ9pL/yTelBPqVReBU=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=

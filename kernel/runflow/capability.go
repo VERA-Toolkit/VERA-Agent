@@ -119,8 +119,8 @@ func validTrustedCaller(caller contracts.TrustedCaller, scope sessioninput.Scope
 // (never the bare name, the canonical colon name or any other alias) and the
 // sub_key MUST be the exact matching mcp:<tool_name>.
 func resolverIdentityMatches(ref contracts.CapabilityToolRef, subKey, modelTool string) bool {
-	if strings.HasPrefix(subKey, "mcp:") {
-		if subKey != "mcp:"+ref.ToolName || ref.ServerID == "" {
+	if strings.HasPrefix(subKey, contracts.MCPSubKeyPrefix) {
+		if subKey != contracts.MCPSubKey(ref.ToolName) || ref.ServerID == "" {
 			return false
 		}
 		alias, ok := mcpwire.Alias(ref.ServerID, ref.ToolName)
@@ -189,7 +189,7 @@ func authorizeProposal(ctx context.Context, gate CapabilityGate, scope sessionin
 	if !decision.Reason.Valid() || decision.Reason == contracts.AuthorizationReasonAllowed {
 		return unavailableOutcome(&CapabilityEvidence{Ref: ref, SubKey: subKey})
 	}
-	if gate.MCPDenied != nil && strings.HasPrefix(subKey, "mcp:") {
+	if gate.MCPDenied != nil && strings.HasPrefix(subKey, contracts.MCPSubKeyPrefix) {
 		gate.MCPDenied(ctx, ref, subKey, decision.Reason)
 	}
 	return capabilityOutcome{

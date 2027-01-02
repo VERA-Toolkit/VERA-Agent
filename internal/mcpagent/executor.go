@@ -291,7 +291,7 @@ func (e *Executor) ResolveCapability(tool string) (contracts.CapabilityToolRef, 
 		return contracts.CapabilityToolRef{
 			ServerID: target.ServerID, Version: target.Version,
 			ToolName: target.ToolName, Digest: target.ToolDigest,
-		}, "mcp:" + target.ToolName, true
+		}, contracts.MCPSubKey(target.ToolName), true
 	}
 	if resolver, ok := e.base.(runflow.ToolCapabilityResolver); ok {
 		return resolver.ResolveCapability(tool)

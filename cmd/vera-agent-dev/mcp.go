@@ -415,7 +415,7 @@ func (h *devHost) applyMCP(runConfig *runflow.Config) int {
 			if previous != nil {
 				previous(ctx, ref, subKey, reason)
 			}
-			if !strings.HasPrefix(subKey, "mcp:") {
+			if !strings.HasPrefix(subKey, contracts.MCPSubKeyPrefix) {
 				return
 			}
 			_ = audit.Emit(ctx, mcpaudit.Event{

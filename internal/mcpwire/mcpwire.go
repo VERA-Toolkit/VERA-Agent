@@ -14,9 +14,12 @@
 // rewritten or truncated.
 package mcpwire
 
+import "github.com/VERA-Toolkit/VERA-Core/contracts"
+
 const (
-	// CanonicalPrefix is the prefix of the canonical qualified tool name.
-	CanonicalPrefix = "mcp:"
+	// CanonicalPrefix is the prefix of the canonical qualified tool name,
+	// owned by the neutral contracts vocabulary.
+	CanonicalPrefix = contracts.MCPSubKeyPrefix
 	// Prefix is the prefix of the model-visible wire alias.
 	Prefix = "mcp__"
 	// Separator separates server_id and tool_name in the wire alias.
@@ -29,7 +32,7 @@ const (
 // Canonical returns the canonical qualified tool name
 // mcp:<server_id>:<tool_name>.
 func Canonical(serverID, toolName string) string {
-	return CanonicalPrefix + serverID + ":" + toolName
+	return contracts.MCPQualifiedToolName(serverID, toolName)
 }
 
 // Alias builds the provider-safe wire alias mcp__<server_id>__<tool_name>.
