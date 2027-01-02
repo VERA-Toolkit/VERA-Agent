@@ -219,50 +219,17 @@ func NewService(cfg Config) (*Service, error) {
 // the same-package legacy test helper; the exported NewService never admits a
 // tool executor without a capability gate.
 func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
-	if (cfg.Store == nil) == (cfg.Journal == nil) {
-		return nil, fmt.Errorf("%w: exactly one of store or journal is required", ErrInvalid)
-	}
-	if cfg.Model == nil {
-		return nil, fmt.Errorf("%w: model is required", ErrInvalid)
-	}
-	if cfg.ToolExecutor != nil && !allowLegacyTools {
-		if err := validateCapabilityGate(cfg.Capability, cfg.CapabilityCaller); err != nil {
-			return nil, err
-		}
-		cfg.CapabilityCaller.Roles = append([]string(nil), cfg.CapabilityCaller.Roles...)
-	}
-	journalBackend, err := journalRunBackendOf(cfg)
+	journalBackend, err := validateServiceBase(&cfg, allowLegacyTools)
 	if err != nil {
 		return nil, err
 	}
-	now := cfg.Now
-	if now == nil {
-		now = time.Now
-	}
-	replayLimit, err := positiveLimitOrDefault(cfg.ReplayLimit, DefaultReplayLimit, "replay limit")
+	limits, err := resolveServiceLimits(cfg)
 	if err != nil {
 		return nil, err
 	}
-	finishTimeout := cfg.FinishTimeout
-	if finishTimeout < 0 {
-		return nil, fmt.Errorf("%w: finish timeout must not be negative", ErrInvalid)
-	}
-	if finishTimeout == 0 {
-		finishTimeout = DefaultFinishTimeout
-	}
-	maxToolRounds, err := positiveLimitOrDefault(cfg.MaxToolRounds, DefaultMaxToolRounds, "max tool rounds")
+	permit, err := validatedToolPermit(cfg.ToolPermit)
 	if err != nil {
 		return nil, err
-	}
-	maxRefusedToolRounds, err := positiveLimitOrDefault(cfg.MaxRefusedToolRounds, DefaultMaxRefusedToolRounds, "max refused tool rounds")
-	if err != nil {
-		return nil, err
-	}
-	permit := cfg.ToolPermit.clone()
-	if permit != nil {
-		if permit.Scope == "" || permit.Version < 1 {
-			return nil, fmt.Errorf("%w: tool permit needs a scope and a positive version", ErrInvalid)
-		}
 	}
 	compaction, err := validateCompactionConfig(cfg.Compaction)
 	if err != nil {
@@ -287,14 +254,18 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 			return nil, fmt.Errorf("%w: journal-backed run requires a model identity source with requested model and protocol", err)
 		}
 	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{
 		cfg:                  cfg,
 		now:                  func() time.Time { return now().UTC() },
-		replayLimit:          replayLimit,
-		finishTimeout:        finishTimeout,
-		maxToolRounds:        maxToolRounds,
-		maxRefusedToolRounds: maxRefusedToolRounds,
+		replayLimit:          limits.replayLimit,
+		finishTimeout:        limits.finishTimeout,
+		maxToolRounds:        limits.maxToolRounds,
+		maxRefusedToolRounds: limits.maxRefusedToolRounds,
 		permit:               permit,
 		compaction:           compaction,
 		thinking:             thinking,
@@ -304,6 +275,69 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 		cancel:               cancel,
 		live:                 make(map[RunID]*liveRun),
 	}, nil
+}
+
+// validateServiceBase checks the persistence, model and capability-gate
+// preconditions of a new service and returns its journal backend view. It
+// copies the trusted caller roles so the stored config owns its slice.
+func validateServiceBase(cfg *Config, allowLegacyTools bool) (journalRunBackend, error) {
+	if (cfg.Store == nil) == (cfg.Journal == nil) {
+		return nil, fmt.Errorf("%w: exactly one of store or journal is required", ErrInvalid)
+	}
+	if cfg.Model == nil {
+		return nil, fmt.Errorf("%w: model is required", ErrInvalid)
+	}
+	if cfg.ToolExecutor != nil && !allowLegacyTools {
+		if err := validateCapabilityGate(cfg.Capability, cfg.CapabilityCaller); err != nil {
+			return nil, err
+		}
+		cfg.CapabilityCaller.Roles = append([]string(nil), cfg.CapabilityCaller.Roles...)
+	}
+	return journalRunBackendOf(*cfg)
+}
+
+// serviceLimits is the resolved positive-bound set of a Service.
+type serviceLimits struct {
+	replayLimit          int
+	finishTimeout        time.Duration
+	maxToolRounds        int
+	maxRefusedToolRounds int
+}
+
+// resolveServiceLimits applies the zero-value defaults and rejects negative
+// bounds, keeping the configured replay/tool/finish limits.
+func resolveServiceLimits(cfg Config) (serviceLimits, error) {
+	var limits serviceLimits
+	var err error
+	if limits.replayLimit, err = positiveLimitOrDefault(cfg.ReplayLimit, DefaultReplayLimit, "replay limit"); err != nil {
+		return serviceLimits{}, err
+	}
+	limits.finishTimeout = cfg.FinishTimeout
+	if limits.finishTimeout < 0 {
+		return serviceLimits{}, fmt.Errorf("%w: finish timeout must not be negative", ErrInvalid)
+	}
+	if limits.finishTimeout == 0 {
+		limits.finishTimeout = DefaultFinishTimeout
+	}
+	if limits.maxToolRounds, err = positiveLimitOrDefault(cfg.MaxToolRounds, DefaultMaxToolRounds, "max tool rounds"); err != nil {
+		return serviceLimits{}, err
+	}
+	if limits.maxRefusedToolRounds, err = positiveLimitOrDefault(cfg.MaxRefusedToolRounds, DefaultMaxRefusedToolRounds, "max refused tool rounds"); err != nil {
+		return serviceLimits{}, err
+	}
+	return limits, nil
+}
+
+// validatedToolPermit clones the optional host tool permit and rejects one
+// that lacks a scope or a positive version.
+func validatedToolPermit(raw *ToolPermit) (*ToolPermit, error) {
+	permit := raw.clone()
+	if permit != nil {
+		if permit.Scope == "" || permit.Version < 1 {
+			return nil, fmt.Errorf("%w: tool permit needs a scope and a positive version", ErrInvalid)
+		}
+	}
+	return permit, nil
 }
 
 // journalRunBackendOf returns the journal adapter view of a journal-backed

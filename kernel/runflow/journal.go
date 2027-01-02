@@ -175,35 +175,11 @@ func (s *Service) launchJournalTurn(ctx context.Context, turn Turn, started Even
 		}
 		return StartResult{Turn: replayed.Turn, Replayed: true}, nil
 	}
-	live := newLiveRun(s.replayLimit)
-	live.ctx, live.cancelRun = context.WithCancel(s.ctx)
-	live.scope = turn.Scope
-	live.session = turn.SessionID
-	live.inputOperationID = turn.InputOperationID
-	s.mu.Lock()
-	s.live[turn.RunID] = live
-	s.mu.Unlock()
-
+	live := s.registerLiveRun(turn)
 	live.publishMu.Lock()
-	res, err := s.journal.Start(s.ctx, journal.StartSpec{
-		Fence:              s.cfg.Fence,
-		Scope:              string(turn.Scope),
-		SessionID:          string(turn.SessionID),
-		TurnID:             string(turn.TurnID),
-		RunID:              string(turn.RunID),
-		MessageID:          string(turn.MessageID),
-		RequestOperationID: turn.RequestOperationID,
-		InputOperationID:   turn.InputOperationID,
-		Trace:              journal.TraceSpec{ID: s.cfg.TraceID},
-		First: []journal.FactDraft{
-			{Kind: journal.FactInputAccepted, At: turn.CreatedAt, Payload: journalInputPayload(input.Content, s.binding)},
-			{Kind: journal.FactRunStarted, At: turn.CreatedAt},
-		},
-	})
+	res, err := s.journal.Start(s.ctx, journalStartSpec(s.cfg.Fence, s.cfg.TraceID, turn, input, s.binding))
 	if err != nil {
-		live.publishMu.Unlock()
-		live.cancelRun()
-		s.removeLive(turn.RunID)
+		s.discardLiveRun(turn.RunID, live)
 		if errors.Is(err, journal.ErrConflict) {
 			if replayed, found, rerr := s.lookupExistingJournalTurn(ctx, turn); rerr == nil && found {
 				return StartResult{Turn: replayed.Turn, Replayed: true}, nil
@@ -212,29 +188,10 @@ func (s *Service) launchJournalTurn(ctx context.Context, turn Turn, started Even
 		return StartResult{}, mapJournalError(err)
 	}
 	if res.Replayed {
-		live.publishMu.Unlock()
-		live.cancelRun()
-		s.removeLive(turn.RunID)
-		replayed, found, rerr := s.reader().GetTurn(s.ctx, turn.Scope, RunID(res.Stream.RunID))
-		if rerr != nil {
-			return StartResult{}, rerr
-		}
-		if !found {
-			return StartResult{}, fmt.Errorf("%w: replayed run %s is not readable", ErrNotFound, res.Stream.RunID)
-		}
-		return StartResult{Turn: replayed.Turn, Replayed: true}, nil
+		s.discardLiveRun(turn.RunID, live)
+		return s.readReplayedJournalTurn(turn, res.Stream.RunID)
 	}
-	live.setJournalStreamID(res.Stream.ID)
-	firstEvent := Event{
-		RunID:   turn.RunID,
-		TurnID:  turn.TurnID,
-		Seq:     1,
-		EventID: NewEventID(turn.RunID, 1),
-		Type:    EventTurnStarted,
-		At:      turn.CreatedAt,
-		Payload: mustMarshalEventPayload(started.Payload),
-	}
-	live.prime(firstEvent)
+	s.primeLiveRun(turn, live, started, res.Stream.ID)
 	live.publishMu.Unlock()
 
 	go func() {
@@ -243,6 +200,76 @@ func (s *Service) launchJournalTurn(ctx context.Context, turn Turn, started Even
 	}()
 	handedOff = true
 	return StartResult{Turn: turn}, nil
+}
+
+// registerLiveRun creates the live run state under the service context and
+// publishes it in the live map before the journal start transaction.
+func (s *Service) registerLiveRun(turn Turn) *liveRun {
+	live := newLiveRun(s.replayLimit)
+	live.ctx, live.cancelRun = context.WithCancel(s.ctx)
+	live.scope = turn.Scope
+	live.session = turn.SessionID
+	live.inputOperationID = turn.InputOperationID
+	s.mu.Lock()
+	s.live[turn.RunID] = live
+	s.mu.Unlock()
+	return live
+}
+
+// discardLiveRun tears down a live run whose journal start did not commit. The
+// caller must hold live.publishMu; it is released here in the original order.
+func (s *Service) discardLiveRun(runID RunID, live *liveRun) {
+	live.publishMu.Unlock()
+	live.cancelRun()
+	s.removeLive(runID)
+}
+
+// readReplayedJournalTurn reads the canonical turn of a replayed journal run
+// and fails closed when the read model does not expose it.
+func (s *Service) readReplayedJournalTurn(turn Turn, streamRunID string) (StartResult, error) {
+	replayed, found, rerr := s.reader().GetTurn(s.ctx, turn.Scope, RunID(streamRunID))
+	if rerr != nil {
+		return StartResult{}, rerr
+	}
+	if !found {
+		return StartResult{}, fmt.Errorf("%w: replayed run %s is not readable", ErrNotFound, streamRunID)
+	}
+	return StartResult{Turn: replayed.Turn, Replayed: true}, nil
+}
+
+// primeLiveRun binds the committed journal stream and primes the first
+// turn.started event. The caller still holds live.publishMu.
+func (s *Service) primeLiveRun(turn Turn, live *liveRun, started EventDraft, streamID string) {
+	live.setJournalStreamID(streamID)
+	live.prime(Event{
+		RunID:   turn.RunID,
+		TurnID:  turn.TurnID,
+		Seq:     1,
+		EventID: NewEventID(turn.RunID, 1),
+		Type:    EventTurnStarted,
+		At:      turn.CreatedAt,
+		Payload: mustMarshalEventPayload(started.Payload),
+	})
+}
+
+// journalStartSpec builds the single journal start transaction spec: stream
+// plus input.accepted and run.started facts.
+func journalStartSpec(fence journal.OwnerFence, traceID string, turn Turn, input AdmittedInput, binding ModelBinding) journal.StartSpec {
+	return journal.StartSpec{
+		Fence:              fence,
+		Scope:              string(turn.Scope),
+		SessionID:          string(turn.SessionID),
+		TurnID:             string(turn.TurnID),
+		RunID:              string(turn.RunID),
+		MessageID:          string(turn.MessageID),
+		RequestOperationID: turn.RequestOperationID,
+		InputOperationID:   turn.InputOperationID,
+		Trace:              journal.TraceSpec{ID: traceID},
+		First: []journal.FactDraft{
+			{Kind: journal.FactInputAccepted, At: turn.CreatedAt, Payload: journalInputPayload(input.Content, binding)},
+			{Kind: journal.FactRunStarted, At: turn.CreatedAt},
+		},
+	}
 }
 
 // lookupExistingJournalTurn resolves an idempotent turn-start replay through
