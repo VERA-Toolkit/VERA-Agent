@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package mcpwire is the single authority for the MCP provider-safe wire tool
-// name. The model-visible tool name is the deterministic wire alias
-// mcp__<server_id>__<tool_name> over the provider-safe character set
-// [A-Za-z0-9_-], at most 64 bytes, never truncated. The canonical qualified
-// name mcp:<server_id>:<tool_name> is unchanged and remains the only
-// authorization, sub_key, capability-library and audit identity.
+// Package mcpwire is the Agent-facing name for the MCP provider-safe wire tool
+// name. The rules live in the neutral contracts vocabulary
+// (contracts.MCPWireAlias / contracts.ValidMCPWireAlias): the model-visible
+// tool name is the deterministic wire alias mcp__<server_id>__<tool_name>
+// over the provider-safe character set [A-Za-z0-9_-], at most 64 bytes, never
+// truncated. The canonical qualified name mcp:<server_id>:<tool_name> is
+// unchanged and remains the only authorization, sub_key, capability-library
+// and audit identity.
 //
-// This package builds and validates the two names only. It deliberately offers
-// no reverse parser (never split on "__"): the reverse mapping is an explicit
+// This package keeps the Agent-facing names only. It deliberately offers no
+// reverse parser (never split on "__"): the reverse mapping is an explicit
 // alias -> canonical lookup table built by the catalog from known tools, with
 // collision detection. An alias that cannot be built safely is rejected, never
 // rewritten or truncated.
@@ -21,12 +23,12 @@ const (
 	// owned by the neutral contracts vocabulary.
 	CanonicalPrefix = contracts.MCPSubKeyPrefix
 	// Prefix is the prefix of the model-visible wire alias.
-	Prefix = "mcp__"
+	Prefix = contracts.MCPWireAliasPrefix
 	// Separator separates server_id and tool_name in the wire alias.
-	Separator = "__"
+	Separator = contracts.MCPWireAliasSeparator
 	// MaxBytes bounds the wire alias in bytes (provider function-name bound,
 	// the same 64-byte bound as the canonical qualified name).
-	MaxBytes = 64
+	MaxBytes = contracts.MCPWireAliasMaxBytes
 )
 
 // Canonical returns the canonical qualified tool name
@@ -40,31 +42,11 @@ func Canonical(serverID, toolName string) string {
 // outside [A-Za-z0-9_-] (for example the canonical-legal "."), or when the
 // alias exceeds 64 bytes. The alias is never truncated, escaped or rewritten.
 func Alias(serverID, toolName string) (string, bool) {
-	if serverID == "" || toolName == "" {
-		return "", false
-	}
-	alias := Prefix + serverID + Separator + toolName
-	if !Valid(alias) {
-		return "", false
-	}
-	return alias, true
+	return contracts.MCPWireAlias(serverID, toolName)
 }
 
 // Valid reports whether name is a well-formed wire alias: non-empty, at most
 // 64 bytes, and every byte in [A-Za-z0-9_-].
 func Valid(name string) bool {
-	if name == "" || len(name) > MaxBytes {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		if !validByte(name[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func validByte(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-		(c >= '0' && c <= '9') || c == '_' || c == '-'
+	return contracts.ValidMCPWireAlias(name)
 }
