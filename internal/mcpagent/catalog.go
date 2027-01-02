@@ -37,24 +37,25 @@ const (
 	ReviewStateApproved   = string(contracts.MCPReviewStateApproved)
 )
 
-// Closed discovery/revoke reason vocabulary emitted by the catalog.
+// Closed discovery/revoke reason vocabulary emitted by the catalog, aliasing
+// the single closed set owned by mcpaudit.
 const (
-	ReasonReleaseUnknown      = "release_unknown"
-	ReasonReleaseRevoked      = "release_revoked"
-	ReasonReviewMissing       = "review_missing"
-	ReasonReviewRejected      = "review_rejected"
-	ReasonReviewExpired       = "review_expired"
-	ReasonReviewMismatched    = "review_mismatched"
-	ReasonReviewMalformed     = "review_malformed"
-	ReasonDigestMismatch      = "digest_mismatch"
-	ReasonNotDiscovered       = "not_discovered"
-	ReasonInjectionQuarantine = "injection_quarantine"
-	ReasonGatewayError        = "gateway_error"
-	ReasonProtocolError       = "protocol_error"
-	ReasonAuthorityError      = "authority_error"
-	ReasonDescriptorInvalid   = "descriptor_invalid"
-	ReasonIdentityInvalid     = "identity_invalid"
-	ReasonDuplicateTool       = "duplicate_tool"
+	ReasonReleaseUnknown      = mcpaudit.ReasonReleaseUnknown
+	ReasonReleaseRevoked      = mcpaudit.ReasonReleaseRevoked
+	ReasonReviewMissing       = mcpaudit.ReasonReviewMissing
+	ReasonReviewRejected      = mcpaudit.ReasonReviewRejected
+	ReasonReviewExpired       = mcpaudit.ReasonReviewExpired
+	ReasonReviewMismatched    = mcpaudit.ReasonReviewMismatched
+	ReasonReviewMalformed     = mcpaudit.ReasonReviewMalformed
+	ReasonDigestMismatch      = mcpaudit.ReasonDigestMismatch
+	ReasonNotDiscovered       = mcpaudit.ReasonNotDiscovered
+	ReasonInjectionQuarantine = mcpaudit.ReasonInjectionQuarantine
+	ReasonGatewayError        = mcpaudit.ReasonGatewayError
+	ReasonProtocolError       = mcpaudit.ReasonProtocolError
+	ReasonAuthorityError      = mcpaudit.ReasonAuthorityError
+	ReasonDescriptorInvalid   = mcpaudit.ReasonDescriptorInvalid
+	ReasonIdentityInvalid     = mcpaudit.ReasonIdentityInvalid
+	ReasonDuplicateTool       = mcpaudit.ReasonDuplicateTool
 )
 
 // ReleaseRecord is one reviewed MCP per-tool release fact read from the
@@ -299,7 +300,7 @@ func (c *Catalog) Refresh(ctx context.Context) error {
 			tool := discovered[name]
 			if owner, taken := wireOwners[tool.WireName]; taken && owner != name {
 				c.emit(ctx, mcpaudit.Event{
-					Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonDuplicateTool,
+					Event: mcpaudit.EventDiscoveryCompleted, Status: mcpaudit.StatusRefused, Reason: ReasonDuplicateTool,
 					ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: tool.ToolName,
 				})
 				collision = true
@@ -356,7 +357,7 @@ func (c *Catalog) clearOnAuthorityError(ctx context.Context) {
 	c.mu.RUnlock()
 	for _, oldTool := range oldTools {
 		c.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventRevokeEffect, Status: "revoked", Reason: ReasonAuthorityError,
+			Event: mcpaudit.EventRevokeEffect, Status: mcpaudit.StatusRevoked, Reason: ReasonAuthorityError,
 			ServerID: oldTool.ServerID, ServerVersion: oldTool.Version, Tool: oldTool.ToolName,
 		})
 	}
@@ -367,7 +368,7 @@ func (c *Catalog) clearOnAuthorityError(ctx context.Context) {
 
 func (c *Catalog) refuseServer(ctx context.Context, spec ServerSpec, reason string) error {
 	c.emit(ctx, mcpaudit.Event{
-		Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: reason,
+		Event: mcpaudit.EventDiscoveryCompleted, Status: mcpaudit.StatusRefused, Reason: reason,
 		ServerID: spec.ServerID, ServerVersion: spec.Version,
 	})
 	return fmt.Errorf("mcpagent: discovery %q/%q refused: %s", spec.ServerID, spec.Version, reason)
@@ -397,7 +398,7 @@ func (c *Catalog) replaceTools(tools map[string]Tool) {
 
 func (c *Catalog) discoverServer(ctx context.Context, spec ServerSpec, serverEligible map[string]string, expectedSnapshot string) (map[string]Tool, map[string]string, []error, string) {
 	c.emit(ctx, mcpaudit.Event{
-		Event: mcpaudit.EventDiscoveryStarted, Status: "started",
+		Event: mcpaudit.EventDiscoveryStarted, Status: mcpaudit.StatusStarted,
 		ServerID: spec.ServerID, ServerVersion: spec.Version,
 	})
 	resp, err := c.gateway.Discover(ctx, contracts.MCPDiscoveryRequest{
@@ -406,7 +407,7 @@ func (c *Catalog) discoverServer(ctx context.Context, spec ServerSpec, serverEli
 	})
 	if err != nil {
 		c.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventDiscoveryCompleted, Status: "error", Reason: ReasonGatewayError,
+			Event: mcpaudit.EventDiscoveryCompleted, Status: mcpaudit.StatusError, Reason: ReasonGatewayError,
 			ServerID: spec.ServerID, ServerVersion: spec.Version,
 		})
 		return nil, nil, []error{fmt.Errorf("mcpagent: discovery %q/%q: %w", spec.ServerID, spec.Version, err)}, ReasonGatewayError
@@ -423,7 +424,7 @@ func (c *Catalog) discoverServer(ctx context.Context, spec ServerSpec, serverEli
 	for _, desc := range resp.Tools {
 		if seenTools[desc.Name] {
 			c.emit(ctx, mcpaudit.Event{
-				Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonDuplicateTool,
+				Event: mcpaudit.EventDiscoveryCompleted, Status: mcpaudit.StatusRefused, Reason: ReasonDuplicateTool,
 				ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
 			})
 			return nil, nil, []error{serverRefuseErr(spec, ReasonDuplicateTool)}, ReasonDuplicateTool
@@ -446,7 +447,7 @@ func (c *Catalog) discoverServer(ctx context.Context, spec ServerSpec, serverEli
 		return nil, nil, errs, refused
 	}
 	c.emit(ctx, mcpaudit.Event{
-		Event: mcpaudit.EventDiscoveryCompleted, Status: "ok",
+		Event: mcpaudit.EventDiscoveryCompleted, Status: mcpaudit.StatusOK,
 		ServerID: spec.ServerID, ServerVersion: spec.Version,
 	})
 	return tools, removals, errs, ""
@@ -461,7 +462,7 @@ func (c *Catalog) scanServerInstructions(ctx context.Context, spec ServerSpec, i
 		return false, "", nil
 	}
 	c.emit(ctx, mcpaudit.Event{
-		Event: mcpaudit.EventDiscoveryCompleted, Status: "quarantined", Reason: ReasonInjectionQuarantine,
+		Event: mcpaudit.EventDiscoveryCompleted, Status: mcpaudit.StatusQuarantined, Reason: ReasonInjectionQuarantine,
 		ServerID: spec.ServerID, ServerVersion: spec.Version,
 	})
 	recordErr := c.recordQuarantine(spec.ServerID, "", spec.Version, outcome)
@@ -492,7 +493,7 @@ func (c *Catalog) discoverTools(ctx context.Context, spec ServerSpec, descriptor
 		}
 		if _, dup := tools[tool.QualifiedName]; dup {
 			c.emit(ctx, mcpaudit.Event{
-				Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonDuplicateTool,
+				Event: mcpaudit.EventDiscoveryCompleted, Status: mcpaudit.StatusRefused, Reason: ReasonDuplicateTool,
 				ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
 			})
 			refusals = append(refusals, serverRefuseErr(spec, ReasonDuplicateTool))
@@ -506,7 +507,7 @@ func (c *Catalog) discoverTools(ctx context.Context, spec ServerSpec, descriptor
 func (c *Catalog) discoverOneTool(ctx context.Context, spec ServerSpec, desc contracts.MCPToolDescriptor, digest string, serverLowTrust bool, serverScanReason string) (Tool, string, string, []error) {
 	if err := validateDescriptor(desc); err != nil {
 		c.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonDescriptorInvalid,
+			Event: mcpaudit.EventDiscoveryCompleted, Status: mcpaudit.StatusRefused, Reason: ReasonDescriptorInvalid,
 			ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
 		})
 		return Tool{}, "", ReasonDescriptorInvalid, []error{serverRefuseErr(spec, ReasonDescriptorInvalid)}
@@ -514,7 +515,7 @@ func (c *Catalog) discoverOneTool(ctx context.Context, spec ServerSpec, desc con
 	qualified, err := validateIdentity(spec.ServerID, desc.Name)
 	if err != nil {
 		c.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonIdentityInvalid,
+			Event: mcpaudit.EventDiscoveryCompleted, Status: mcpaudit.StatusRefused, Reason: ReasonIdentityInvalid,
 			ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
 		})
 		return Tool{}, "", ReasonIdentityInvalid, []error{serverRefuseErr(spec, ReasonIdentityInvalid)}
@@ -526,7 +527,7 @@ func (c *Catalog) discoverOneTool(ctx context.Context, spec ServerSpec, desc con
 	wire, ok := mcpwire.Alias(spec.ServerID, desc.Name)
 	if !ok {
 		c.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonIdentityInvalid,
+			Event: mcpaudit.EventDiscoveryCompleted, Status: mcpaudit.StatusRefused, Reason: ReasonIdentityInvalid,
 			ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
 		})
 		return Tool{}, "", ReasonIdentityInvalid, []error{serverRefuseErr(spec, ReasonIdentityInvalid)}
@@ -534,7 +535,7 @@ func (c *Catalog) discoverOneTool(ctx context.Context, spec ServerSpec, desc con
 	computed, err := ComputeToolDigest(desc)
 	if err != nil || computed != digest {
 		c.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventDiscoveryCompleted, Status: "refused", Reason: ReasonDigestMismatch,
+			Event: mcpaudit.EventDiscoveryCompleted, Status: mcpaudit.StatusRefused, Reason: ReasonDigestMismatch,
 			ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
 		})
 		return Tool{QualifiedName: qualified, WireName: wire}, "", ReasonDigestMismatch, []error{serverRefuseErr(spec, ReasonDigestMismatch)}
@@ -542,7 +543,7 @@ func (c *Catalog) discoverOneTool(ctx context.Context, spec ServerSpec, desc con
 	outcome := scanToolMetadata(desc)
 	if outcome.quarantined() {
 		c.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventDiscoveryCompleted, Status: "quarantined", Reason: ReasonInjectionQuarantine,
+			Event: mcpaudit.EventDiscoveryCompleted, Status: mcpaudit.StatusQuarantined, Reason: ReasonInjectionQuarantine,
 			ServerID: spec.ServerID, ServerVersion: spec.Version, Tool: desc.Name,
 		})
 		recordErr := c.recordQuarantine(spec.ServerID, desc.Name, spec.Version, outcome)
@@ -612,7 +613,7 @@ func (c *Catalog) removeStaleTools(ctx context.Context, tools map[string]Tool, r
 		}
 		reason := removalReason(oldName, oldTool, rowsByServer, serverRefusals, toolRemovals)
 		c.emit(ctx, mcpaudit.Event{
-			Event: mcpaudit.EventRevokeEffect, Status: "revoked", Reason: reason,
+			Event: mcpaudit.EventRevokeEffect, Status: mcpaudit.StatusRevoked, Reason: reason,
 			ServerID: oldTool.ServerID, ServerVersion: oldTool.Version, Tool: oldTool.ToolName,
 		})
 	}

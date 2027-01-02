@@ -419,7 +419,7 @@ func (h *devHost) applyMCP(runConfig *runflow.Config) int {
 				return
 			}
 			_ = audit.Emit(ctx, mcpaudit.Event{
-				Event: mcpaudit.EventCallDenied, Status: "denied", Decision: "denied", Reason: string(reason),
+				Event: mcpaudit.EventCallDenied, Status: mcpaudit.StatusDenied, Decision: mcpaudit.DecisionDenied, Reason: string(reason),
 				ServerID: ref.ServerID, ServerVersion: ref.Version, Tool: ref.ToolName, Caller: caller,
 			})
 		}
