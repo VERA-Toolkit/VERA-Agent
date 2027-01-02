@@ -118,6 +118,9 @@ type Config struct {
 	// MaxRefusedToolRounds bounds how many tool rounds may be refused without
 	// executing anything. Zero means DefaultMaxRefusedToolRounds.
 	MaxRefusedToolRounds int
+	// FinishTimeout bounds one journal terminal commit (Finish or
+	// FinishUnknown). Zero means DefaultFinishTimeout; negative is invalid.
+	FinishTimeout time.Duration
 	// Signals is the optional append-only audit seam of the turn trace. When
 	// nil no trace id is generated and no signal is written; that is the
 	// unconfigured behavior of the SQLite bootstrap path. When set, one trace
@@ -151,9 +154,10 @@ type Config struct {
 // Service owns the turn/run state machine, the live event fan-out and the
 // bounded replay window. It is safe for concurrent use.
 type Service struct {
-	cfg         Config
-	now         func() time.Time
-	replayLimit int
+	cfg           Config
+	now           func() time.Time
+	replayLimit   int
+	finishTimeout time.Duration
 	// journal is the runflow-facing view of cfg.Journal (Journal plus the two
 	// adapter operations M1/M2 needs); nil on the legacy Store path.
 	journal journalRunBackend
@@ -161,6 +165,13 @@ type Service struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+	// lifeMu guards closed and every positive wg.Add (beginRun). Close sets
+	// closed under lifeMu before it waits, so a launch slot is either
+	// registered before Close starts waiting or refused with ErrClosed: no
+	// wg.Add can race with wg.Wait at counter zero and no run goroutine can
+	// start after Close returned.
+	lifeMu sync.Mutex
+	closed bool
 
 	mu   sync.Mutex
 	live map[RunID]*liveRun
@@ -232,6 +243,13 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	finishTimeout := cfg.FinishTimeout
+	if finishTimeout < 0 {
+		return nil, fmt.Errorf("%w: finish timeout must not be negative", ErrInvalid)
+	}
+	if finishTimeout == 0 {
+		finishTimeout = DefaultFinishTimeout
+	}
 	maxToolRounds, err := positiveLimitOrDefault(cfg.MaxToolRounds, DefaultMaxToolRounds, "max tool rounds")
 	if err != nil {
 		return nil, err
@@ -274,6 +292,7 @@ func newService(cfg Config, allowLegacyTools bool) (*Service, error) {
 		cfg:                  cfg,
 		now:                  func() time.Time { return now().UTC() },
 		replayLimit:          replayLimit,
+		finishTimeout:        finishTimeout,
 		maxToolRounds:        maxToolRounds,
 		maxRefusedToolRounds: maxRefusedToolRounds,
 		permit:               permit,
@@ -367,10 +386,17 @@ func (s *Service) capabilityGate() *CapabilityGate {
 	return &CapabilityGate{Authorizer: s.cfg.Capability, Caller: s.cfg.CapabilityCaller, MCPDenied: s.cfg.MCPDenialAudit}
 }
 
-// Close stops in-flight runs and waits for their goroutines. A run that was
-// interrupted this way is left non-terminal; a later Recover call (in the same
-// or a new process) marks it unknown.
+// Close marks the service closed, stops in-flight runs and waits for their
+// goroutines. Once Close begins, StartTurn, ContinueTurn and
+// ActivateContinuedRun are refused with ErrClosed before any durable write or
+// goroutine registration; an operation that registered its run slot before
+// Close began is waited for, so no goroutine outlives Close. A run interrupted
+// this way is left non-terminal (a terminal commit cancelled by Close is
+// logged as class=storage); a later fenced Recover marks it unknown.
 func (s *Service) Close() {
+	s.lifeMu.Lock()
+	s.closed = true
+	s.lifeMu.Unlock()
 	s.cancel()
 	s.wg.Wait()
 	s.mu.Lock()
@@ -381,9 +407,32 @@ func (s *Service) Close() {
 	s.mu.Unlock()
 }
 
+// beginRun reserves one goroutine slot before a launch does any work. It
+// returns ErrClosed once Close has begun, so a launch either registers before
+// Close starts waiting or never starts. Every successful beginRun is paired
+// with exactly one wg.Done: by the launch's error/return path or by the run
+// goroutine when the launch hands the slot off.
+func (s *Service) beginRun() error {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	s.wg.Add(1)
+	return nil
+}
+
+// isClosed reports whether Close has begun.
+func (s *Service) isClosed() bool {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	return s.closed
+}
+
 // StartTurn starts one explicit turn that references an already-admitted input.
 // It is idempotent: a replay returns the original turn, creates no second turn
-// and does not call the model again.
+// and does not call the model again. Once Close has begun it returns ErrClosed
+// without writing anything.
 //
 // The caller (the HTTP host) is responsible for obtaining the admitted input
 // value from the admission read-back; this service only checks that the carried
@@ -392,6 +441,9 @@ func (s *Service) Close() {
 func (s *Service) StartTurn(ctx context.Context, scope sessioninput.Scope, session sessioninput.SessionRef, requestOperationID string, input AdmittedInput) (StartResult, error) {
 	if err := validateStartInput(scope, session, requestOperationID, input); err != nil {
 		return StartResult{}, err
+	}
+	if s.isClosed() {
+		return StartResult{}, ErrClosed
 	}
 	if s.journalBacked() {
 		if err := s.checkJournalScope(scope); err != nil {
@@ -468,6 +520,15 @@ func (s *Service) newStartedTurn(scope sessioninput.Scope, session sessioninput.
 // goroutine. A request the store replays returns the original turn and starts
 // nothing.
 func (s *Service) launchTurn(ctx context.Context, turn Turn, started EventDraft, input AdmittedInput) (StartResult, error) {
+	if err := s.beginRun(); err != nil {
+		return StartResult{}, err
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			s.wg.Done()
+		}
+	}()
 	// Register the live run before persisting so a Stop accepted immediately
 	// after creation always finds the signal channel.
 	live := newLiveRun(s.replayLimit)
@@ -516,11 +577,11 @@ func (s *Service) launchTurn(ctx context.Context, turn Turn, started EventDraft,
 		return StartResult{}, err
 	}
 
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		s.execute(created, live, input, chain, nil)
 	}()
+	handedOff = true
 	return StartResult{Turn: created}, nil
 }
 

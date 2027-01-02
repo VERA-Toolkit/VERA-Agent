@@ -275,6 +275,11 @@ var (
 	// chain, so the turn was recorded as failed and never started. It is a
 	// storage-class failure of the optional signal seam, never a model result.
 	ErrSignalUnavailable = errors.New("runflow: signal audit unavailable")
+	// ErrClosed reports that the service is closed: Close has begun, so a new
+	// turn, successor commit or continued-run activation is refused before any
+	// durable write or goroutine registration. An operation already registered
+	// before Close began is waited for and is not refused with ErrClosed.
+	ErrClosed = errors.New("runflow: service closed")
 )
 
 // Page limits are Go-side limits, not frozen wire values.
@@ -286,6 +291,11 @@ const (
 	// DefaultReplayLimit bounds how many events a resuming consumer may lag
 	// behind before the service asks it to take a history snapshot instead.
 	DefaultReplayLimit = 256
+	// DefaultFinishTimeout bounds one journal terminal commit (Finish or
+	// FinishUnknown). A commit that does not complete in time is logged with
+	// its failure class; the stream stays non-terminal for a later fenced
+	// Recover to mark unknown, and the run's live resources are still released.
+	DefaultFinishTimeout = 10 * time.Second
 )
 
 // NewEventID renders the stable event id for a persisted event.
