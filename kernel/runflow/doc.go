@@ -22,7 +22,17 @@
 //   - reads (run, history, event replay) never call a model or a tool;
 //   - Stop only reports what is known: a reliably accepted request is
 //     stop-requested, never "stopped"; an already terminal run is reported as
-//     already-finished and its history is not rewritten.
+//     already-finished and its history is not rewritten;
+//   - Close is terminal for starting work: Close marks the service closed
+//     before it cancels and waits, so StartTurn, ContinueTurn and
+//     ActivateContinuedRun that observe the closed state return ErrClosed
+//     before any durable write, while a launch that registered before Close
+//     began is waited for. No run goroutine can start after Close returns and
+//     no wg.Add races with Close's wait;
+//   - a failed or timed-out journal terminal commit is logged with its class
+//     (conflict, fenced or storage), is never silently dropped, and leaves
+//     the stream non-terminal for a later fenced Recover to mark unknown; the
+//     run goroutine still exits and releases its live run and subscribers.
 //
 // M2-B tool lifecycle (model tool calls, approval, disposition, supplementary
 // input fence and Stop ordering) lives here too, on top of the tool execution

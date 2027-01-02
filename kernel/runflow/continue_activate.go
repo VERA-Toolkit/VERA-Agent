@@ -33,6 +33,15 @@ func (s *Service) ActivateContinuedRun(ctx context.Context, scope sessioninput.S
 	if scope == "" || runID == "" {
 		return false, fmt.Errorf("%w: scope and run id are required", ErrInvalid)
 	}
+	if err := s.beginRun(); err != nil {
+		return false, err
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			s.wg.Done()
+		}
+	}()
 	if err := s.checkJournalScope(scope); err != nil {
 		return false, err
 	}
@@ -66,11 +75,11 @@ func (s *Service) ActivateContinuedRun(ctx context.Context, scope sessioninput.S
 			"session_id": string(activation.turn.SessionID), "input_operation_id": activation.turn.InputOperationID,
 		}),
 	})
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		s.execute(activation.turn, live, activation.input, nil, activation.resume)
 	}()
+	handedOff = true
 	return true, nil
 }
 

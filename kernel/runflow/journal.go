@@ -160,6 +160,15 @@ func journalInputPayload(content sessioninput.Content, binding ModelBinding) map
 // starts the execution goroutine. The legacy Store/SignalSink path is not
 // touched: exactly one write path exists for this run.
 func (s *Service) launchJournalTurn(ctx context.Context, turn Turn, started EventDraft, input AdmittedInput) (StartResult, error) {
+	if err := s.beginRun(); err != nil {
+		return StartResult{}, err
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			s.wg.Done()
+		}
+	}()
 	if replayed, found, rerr := s.lookupExistingJournalTurn(ctx, turn); rerr != nil || found {
 		if rerr != nil {
 			return StartResult{}, rerr
@@ -228,11 +237,11 @@ func (s *Service) launchJournalTurn(ctx context.Context, turn Turn, started Even
 	live.prime(firstEvent)
 	live.publishMu.Unlock()
 
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		s.execute(turn, live, input, nil, nil)
 	}()
+	handedOff = true
 	return StartResult{Turn: turn}, nil
 }
 
@@ -506,8 +515,11 @@ func (s *Service) recordToolIntent(turn Turn, live *liveRun, proposal ToolPropos
 // journalTerminate commits the single terminal fact through the journal. The
 // terminal fact, state, terminal_seq and outbox row are one transaction; a
 // projection failure later only grows the outbox gap and never rewrites this
-// outcome. A failed terminal commit leaves the stream non-terminal (a later
-// fenced recovery marks the old epoch unknown).
+// outcome. The commit is bounded by finishTimeout: a failure (storage, fencing,
+// conflict, timeout or Close cancellation) is logged with its class, never
+// silently dropped, and leaves the stream non-terminal (a later fenced recovery
+// marks the old epoch unknown). The run's goroutine still exits and finishLive
+// still releases its live run and subscribers.
 func (s *Service) journalTerminate(turn Turn, live *liveRun, state State, outcome TurnOutcome, reason, summary string) {
 	ref, err := s.streamRef(turn, live)
 	if err != nil {
@@ -520,10 +532,12 @@ func (s *Service) journalTerminate(turn Turn, live *liveRun, state State, outcom
 	}
 	live.publishMu.Lock()
 	defer live.publishMu.Unlock()
+	finishCtx, cancel := context.WithTimeout(s.ctx, s.finishTimeout)
+	defer cancel()
 	if state == StateUnknown {
-		_, err = s.journal.FinishUnknown(s.ctx, s.cfg.Fence, ref, out)
+		_, err = s.journal.FinishUnknown(finishCtx, s.cfg.Fence, ref, out)
 	} else {
-		_, err = s.journal.Finish(s.ctx, s.cfg.Fence, ref, out)
+		_, err = s.journal.Finish(finishCtx, s.cfg.Fence, ref, out)
 	}
 	if err != nil {
 		if errors.Is(err, journal.ErrAlreadyTerminal) || errors.Is(err, journal.ErrConflict) {
@@ -532,6 +546,10 @@ func (s *Service) journalTerminate(turn Turn, live *liveRun, state State, outcom
 		}
 		if errors.Is(err, journal.ErrFenced) || errors.Is(err, journal.ErrOwnerLost) {
 			log.Printf("runflow: terminal run fact refused by owner fencing; the stream stays non-terminal (class=fenced)")
+			return
+		}
+		if errors.Is(finishCtx.Err(), context.DeadlineExceeded) {
+			log.Printf("runflow: cannot commit the terminal run fact before the finish timeout; the stream stays non-terminal (class=storage)")
 			return
 		}
 		log.Printf("runflow: cannot commit the terminal run fact; the stream stays non-terminal (class=storage)")

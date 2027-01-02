@@ -50,6 +50,9 @@ func (s *Service) ContinueTurn(ctx context.Context, scope sessioninput.Scope, se
 	if err := validateContinueRequest(scope, session, requestOperationID, inputOperationID, fromRunID); err != nil {
 		return StartResult{}, err
 	}
+	if s.isClosed() {
+		return StartResult{}, ErrClosed
+	}
 	if err := s.checkJournalScope(scope); err != nil {
 		return StartResult{}, err
 	}
@@ -571,6 +574,10 @@ func validateCleanRound(index int, round ModelRound, batches map[string]checkpoi
 // committed turn-started stream and can be replayed, orphan-reconciled or
 // activated later without any model call having been issued.
 func (s *Service) startSuccessor(ctx context.Context, plan successorPlan) (StartResult, error) {
+	if err := s.beginRun(); err != nil {
+		return StartResult{}, err
+	}
+	defer s.wg.Done()
 	if len(plan.segments) >= maxLineageDepth {
 		return StartResult{}, continueError(ErrRecoveryBound, "run lineage is already at the depth bound")
 	}
